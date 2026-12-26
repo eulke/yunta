@@ -97,8 +97,8 @@ pub struct SessionModel {
     named: bool,
     stand_in: Option<StandIn>,
     earlier: Vec<StandIn>,
-    /// What its CLI said last.
-    said: Option<ModelSaid>,
+    /// What its CLI said since the model that runs last changed, each once.
+    heard: Vec<ModelSaid>,
 }
 
 /// A model that ran in the place of a session's own.
@@ -120,31 +120,43 @@ impl SessionModel {
             named: false,
             stand_in: None,
             earlier: Vec::new(),
-            said: None,
+            heard: Vec::new(),
         }
     }
 
-    /// Whether `said` is what the CLI said last, word for word. The log does not keep it again.
+    /// Whether `said` changes what this session says of its model, or is something its CLI did not
+    /// say since that model last changed. The log keeps nothing else.
     #[must_use]
-    pub fn just_heard(&self, said: &ModelSaid) -> bool {
-        self.said.as_ref() == Some(said)
+    pub fn is_news(&self, said: &ModelSaid) -> bool {
+        let mut after = self.clone();
+        after.hears(said);
+        let reads = |it: Self| (it.own, it.named, it.stand_in, it.earlier);
+        reads(after) != reads(self.clone()) || !self.heard.contains(said)
     }
 
     /// Takes in what the CLI said. What cannot be told from it, as with the name a gateway gives
     /// a model, changes nothing: a swap that never happened misleads as much as a silent one.
     pub fn hears(&mut self, said: &ModelSaid) {
-        self.said = Some(said.clone());
+        let ran = self.now().id.clone();
+        self.reads(said);
+        if self.now().id != ran {
+            self.heard.clear();
+        }
+        if !self.heard.contains(said) {
+            self.heard.push(said.clone());
+        }
+    }
+
+    fn reads(&mut self, said: &ModelSaid) {
         let cli = self.own.cli;
         let same = |one: &ExactModel| same_model(cli, &one.id, &said.model);
         let claims_a_swap = said.instead_of.is_some() || said.because.is_some();
+        // An ID that says no model is told by the next one the CLI gives.
+        let is_told_by_this = |one: &ExactModel| !claims_a_swap && !names_a_model(cli, &one.id);
 
-        let is_what_its_id_stood_for =
-            self.stand_in.is_none() && !claims_a_swap && !names_a_model(cli, &self.own.id);
-        if is_what_its_id_stood_for {
+        if self.stand_in.is_none() && is_told_by_this(&self.own) {
             self.named = names_a_model(cli, &said.model);
-            self.own.id.clone_from(&said.model);
-            self.own.name.clone_from(&said.model_name);
-            take_level(&mut self.own, said);
+            take_name(&mut self.own, said);
         } else if same(self.now()) == Some(true) {
             let from = said.instead_of.as_deref().map(|id| self.name_for(id));
             match &mut self.stand_in {
@@ -162,18 +174,32 @@ impl SessionModel {
             self.named = true;
             take_level(&mut self.own, said);
             self.runs(None);
+        } else if let Some(mut stand_in) = self.stand_in.take_if(|it| is_told_by_this(&it.model)) {
+            take_name(&mut stand_in.model, said);
+            self.runs(Some(stand_in));
         } else if claims_a_swap || same(self.now()) == Some(false) {
-            let replaced = said.instead_of.as_deref();
-            self.runs(Some(StandIn {
-                model: ExactModel {
-                    id: said.model.clone(),
-                    name: said.model_name.clone(),
-                    effort: said.effort.clone(),
-                    ..self.own.clone()
+            let ran_before = self.earlier.iter().find(|it| same(&it.model) == Some(true));
+            let next = match ran_before.filter(|_| !claims_a_swap) {
+                Some(again) => {
+                    let mut again = again.clone();
+                    take_level(&mut again.model, said);
+                    again
+                }
+                None => StandIn {
+                    model: ExactModel {
+                        id: said.model.clone(),
+                        name: said.model_name.clone(),
+                        effort: said.effort.clone(),
+                        ..self.own.clone()
+                    },
+                    from: said
+                        .instead_of
+                        .as_deref()
+                        .map_or_else(|| self.own.name.clone(), |id| self.name_for(id)),
+                    because: said.because,
                 },
-                from: replaced.map_or_else(|| self.own.name.clone(), |id| self.name_for(id)),
-                because: said.because,
-            }));
+            };
+            self.runs(Some(next));
         }
     }
 
@@ -194,10 +220,16 @@ impl SessionModel {
         self.stand_in.as_ref()
     }
 
-    /// The stand-ins that do not run now, each once.
+    /// The stand-ins that do not run now, each once, in the order they stopped.
     #[must_use]
     pub fn earlier(&self) -> &[StandIn] {
         &self.earlier
+    }
+
+    /// The stand-in that runs, or the last one that did.
+    #[must_use]
+    pub fn last_stand_in(&self) -> Option<&StandIn> {
+        self.stand_in.as_ref().or(self.earlier.last())
     }
 
     /// The stand-in that runs, as people read it. In a session that ended, the one that ran last.
@@ -224,8 +256,11 @@ impl SessionModel {
 
     /// Whether the CLI said which model runs now, by an ID that says which one it is.
     #[must_use]
-    pub const fn is_named(&self) -> bool {
-        self.stand_in.is_some() || self.named
+    pub fn is_named(&self) -> bool {
+        match &self.stand_in {
+            Some(stand_in) => names_a_model(self.own.cli, &stand_in.model.id),
+            None => self.named,
+        }
     }
 
     /// `next` runs from here on, or the session's own model.
@@ -244,6 +279,12 @@ impl SessionModel {
         }
         name_of(self.own.cli, id)
     }
+}
+
+fn take_name(model: &mut ExactModel, said: &ModelSaid) {
+    model.id.clone_from(&said.model);
+    model.name.clone_from(&said.model_name);
+    take_level(model, said);
 }
 
 fn take_level(model: &mut ExactModel, said: &ModelSaid) {
@@ -382,7 +423,13 @@ mod tests {
                 "a name of a gateway that the CLI says it moved to",
                 OPUS,
                 vec![swapped("corp-small", OPUS, None)],
-                "Corp Small for Opus 5.6",
+                "Corp Small? for Opus 5.6",
+            ),
+            (
+                "that name, then the model behind it",
+                OPUS,
+                vec![swapped("corp-small", OPUS, Some(Down)), said(HAIKU)],
+                "Haiku 5.5 for Opus 5.6, could not answer",
             ),
             (
                 "the answer names the stand-in again",
@@ -424,8 +471,51 @@ mod tests {
                 "Haiku 5.5 for Sonnet 5.6, is not available on this account; \
                  Sonnet 5.6 for Opus 5.6, could not answer",
             ),
+            (
+                "back on the stand-in that ran before the last one",
+                OPUS,
+                vec![
+                    swapped(sonnet, OPUS, Some(Flagged)),
+                    swapped(HAIKU, sonnet, Some(Down)),
+                    said(sonnet),
+                ],
+                "Sonnet 5.6 for Opus 5.6, could not take a request flagged as unsafe; \
+                 Haiku 5.5 for Sonnet 5.6, could not answer",
+            ),
         ] {
             assert_eq!(read(&after(asked, &all)), expected, "{case}");
+        }
+    }
+
+    /// Claude Code can name one stand-in by two IDs, one in its notice and one in the answers, and
+    /// says both again in every turn.
+    #[test]
+    fn what_a_cli_repeats_is_kept_once() {
+        use SwapCause::{Down, Flagged};
+        let dated = said("claude-haiku-5-5-20251001");
+        let mut session = after(OPUS, &[]);
+        for (case, each, is_news) in [
+            ("its own model", said(OPUS), true),
+            ("the same, in the next turn", said(OPUS), false),
+            ("the notice", swapped(HAIKU, OPUS, Some(Down)), true),
+            ("the answers", dated.clone(), true),
+            ("the notice again", swapped(HAIKU, OPUS, Some(Down)), false),
+            ("the answers again", dated.clone(), false),
+            ("another reason", swapped(HAIKU, OPUS, Some(Flagged)), true),
+            ("the first reason", swapped(HAIKU, OPUS, Some(Down)), true),
+            ("back on its own", said(OPUS), true),
+            (
+                "the notice, once more",
+                swapped(HAIKU, OPUS, Some(Down)),
+                true,
+            ),
+            ("a name nobody can place", said("corp-default"), true),
+            ("that name again", said("corp-default"), false),
+        ] {
+            assert_eq!(session.is_news(&each), is_news, "{case}");
+            if is_news {
+                session.hears(&each);
+            }
         }
     }
 

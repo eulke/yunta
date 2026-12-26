@@ -865,9 +865,11 @@ pub(crate) fn unknown_version(
     let cli = provider.offered.cli?;
     let text = candidate.model.as_deref();
     let family = text.and_then(|text| provider.lacks_the_version_of(text));
+    // The name of a family says no version, and the settings of a machine can give it another
+    // model, so not even an entry for the family settles it.
     let limited = |policy: &OrgPolicy| {
         let id = provider.id.as_str();
-        let of_model = policy.check_provider_and_model(id, Some(cli), text);
+        let of_model = policy.check_provider_and_model(id, Some(cli), None);
         policy.leaving_out(id, Some(cli)).is_none() && of_model.is_err()
     };
     let takes_the_rule = family.is_none() || cli.profile().takes_families;
@@ -1649,7 +1651,9 @@ runners:
     }
 
     /// Where the organization allows only some versions, a rule nobody listed a version for
-    /// cannot be judged yet. An ID can be, and so can a provider the organization leaves out.
+    /// cannot be judged yet, not even by an entry for its family: the settings of a machine can
+    /// give that name another model. An ID can be, and so can a provider the organization leaves
+    /// out.
     #[test]
     fn a_limited_rule_waits_for_the_list_that_says_its_version() {
         let config = config(
@@ -1661,7 +1665,9 @@ runners:
             ("claude-opus-5-5", "latest", true, false),
             ("claude-opus-5-5", "own", true, false),
             ("claude-opus-5-5", "fixed", false, false),
-            ("opus", "latest", false, false),
+            ("opus", "latest", false, true),
+            ("opus", "latest", true, false),
+            ("claude/*", "latest", false, false),
             ("claude/*", "own", false, false),
             ("codex/*", "latest", false, false),
         ] {

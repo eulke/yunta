@@ -198,13 +198,17 @@ pub(crate) fn takeovers(events: &[Event]) -> BTreeMap<SessionId, TookOverView> {
 /// to one the organization does not allow, what people need to know is why it moved.
 fn handed_over(lost: &SessionModel, cause: &SessionFailureCause) -> TookOverView {
     let disallowed = matches!(cause, SessionFailureCause::DisallowedModel { .. });
-    let moved = lost.stand_in_view().filter(|_| disallowed);
-    match moved.and_then(|moved| Some((moved.from, moved.because?))) {
-        Some((from, because)) => TookOverView { from, because },
-        None => TookOverView {
-            from: lost.now().name.clone(),
-            because: could_not_go_on(cause).to_owned(),
-        },
+    let moved = lost.last_stand_in().filter(|_| disallowed);
+    if let Some((moved, why)) = moved.and_then(|moved| Some((moved, moved.because?))) {
+        return TookOverView {
+            from: moved.from.clone(),
+            because: why.words().to_owned(),
+        };
+    }
+    let lost = moved.map_or_else(|| lost.now(), |moved| &moved.model);
+    TookOverView {
+        from: lost.name.clone(),
+        because: could_not_go_on(cause).to_owned(),
     }
 }
 
@@ -270,6 +274,7 @@ pub(crate) fn rule_in_words(runner: &RunnerConfig, cli: Option<KnownCli>) -> Str
 }
 
 /// A finished review of a step.
+#[derive(Clone)]
 pub(crate) struct Review<'e> {
     pub(crate) role: &'e RunnerName,
     pub(crate) session: &'e SessionId,
@@ -278,11 +283,12 @@ pub(crate) struct Review<'e> {
     pub(crate) outputs: &'e BTreeMap<OutputName, serde_json::Value>,
     /// The one that ran when it was done.
     pub(crate) model: ExactModel,
+    /// Whether its CLI put that one in the place of the reviewer's own.
+    pub(crate) moved: bool,
 }
 
 /// The reviews of a step that count beside each other.
 pub(crate) struct Reviews<'e> {
-    /// In the order they were done.
     pub(crate) counted: Vec<Review<'e>>,
     /// Why a review is made again: its reviewer ended on the model of another one, and the step
     /// asks for different models.
@@ -321,6 +327,7 @@ pub(crate) fn reviews_of<'e>(
                         contract,
                         outputs,
                         model: model.now().clone(),
+                        moved: model.stand_in().is_some(),
                     });
                 }
             }
@@ -332,13 +339,16 @@ pub(crate) fn reviews_of<'e>(
 
 impl<'e> Reviews<'e> {
     /// The ones that count of `reviews`, which are in the order they were done: the last of each
-    /// reviewer, and of two that `distinct` says must not share a model and do, the first.
+    /// reviewer, and one of two that `distinct` says must not share a model and do. The first
+    /// counts, except that a reviewer whose CLI moved goes after the one that ran its own model:
+    /// that one would run it again.
     pub(crate) fn that_count(reviews: Vec<Review<'e>>, distinct: Option<Distinct>) -> Self {
         let mut last: Vec<Review<'e>> = Vec::new();
         for review in reviews {
             last.retain(|before| before.role != review.role);
             last.push(review);
         }
+        last.sort_by_key(|review| review.moved);
         let mut these = Self {
             counted: Vec::new(),
             alike: None,
@@ -372,13 +382,14 @@ impl<'e> Reviews<'e> {
 }
 
 /// Whether two IDs, each of a provider of the CLI beside it, are one model, so that two reviewers
-/// cannot have one each. Two CLIs write their IDs in two ways, so between them only the same text
-/// says so.
+/// cannot have one each. An agent that runs a model of Claude Code or Codex writes its ID as they
+/// do, so either CLI can tell.
 pub(crate) fn is_one_model(
     (one_cli, one): (Option<KnownCli>, &str),
     (other_cli, other): (Option<KnownCli>, &str),
 ) -> bool {
-    same_model(one_cli.filter(|_| one_cli == other_cli), one, other) == Some(true)
+    let says_so = |cli| same_model(cli, one, other) == Some(true);
+    says_so(one_cli) || says_so(other_cli)
 }
 
 /// The reviews of `step`, whose reviewers must not share what `distinct` says, that still count
@@ -636,4 +647,71 @@ pub(crate) fn out_of_quota(events: &[Event], step: &NodePath) -> Option<String> 
     Some(format!(
         "{account} ran out of quota\nThe {step} step {was}. Wait and retry, or go on with another model."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reviewer whose CLI moved can still run its own model, and the other one already did,
+    /// so the order they were done in only tells between two that moved.
+    ///
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/live_models.rs`
+    #[test]
+    fn of_two_reviews_by_one_model_the_one_whose_cli_moved_is_made_again() {
+        let [logic, style] = ["logic", "style"].map(|role| RunnerName::parse(role).unwrap());
+        let session = SessionId::from_parts(20, 7);
+        let contract = Digest::of_bytes(b"inputs");
+        let outputs = BTreeMap::new();
+        for (done, again) in [
+            ([(&logic, true), (&style, false)], &logic),
+            ([(&style, false), (&logic, true)], &logic),
+            ([(&logic, true), (&style, true)], &style),
+        ] {
+            let reviews = done.map(|(role, moved)| Review {
+                role,
+                session: &session,
+                candidate: "head",
+                contract: &contract,
+                outputs: &outputs,
+                model: ExactModel {
+                    provider: ProviderId::parse("claude").unwrap(),
+                    cli: Some(KnownCli::Claude),
+                    id: "claude-haiku-5-5".to_owned(),
+                    name: "Haiku 5.5".to_owned(),
+                    effort: None,
+                },
+                moved,
+            });
+            let count = |distinct| Reviews::that_count(reviews.to_vec(), distinct);
+            let differ = count(Some(Distinct::Model));
+            let counted: Vec<_> = differ.counted.iter().map(|review| review.role).collect();
+            assert_eq!(counted.len(), 1);
+            assert_ne!(counted[0], again, "{done:?}");
+            assert!(differ.alike.unwrap().contains(" both ran on Haiku 5.5"));
+            assert_eq!(count(None).counted.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_model_is_one_whichever_cli_runs_it() {
+        const CLAUDE: Option<KnownCli> = Some(KnownCli::Claude);
+        const AGENT: Option<KnownCli> = Some(KnownCli::Antigravity);
+        let haiku = "claude-haiku-5-5";
+        for (one, other, same) in [
+            ((CLAUDE, haiku), (AGENT, haiku), true),
+            ((CLAUDE, "claude-haiku-5-5-20251001"), (AGENT, haiku), true),
+            ((AGENT, haiku), (CLAUDE, "anthropic/claude-haiku-5-5"), true),
+            ((CLAUDE, "claude-opus-5-6"), (AGENT, haiku), false),
+            (
+                (CLAUDE, haiku),
+                (Some(KnownCli::Codex), "gpt-6.2-sol"),
+                false,
+            ),
+            ((CLAUDE, haiku), (None, "corp-small"), false),
+            ((None, "corp-small"), (None, "corp-small"), true),
+        ] {
+            assert_eq!(is_one_model(one, other), same, "{one:?} and {other:?}");
+        }
+    }
 }

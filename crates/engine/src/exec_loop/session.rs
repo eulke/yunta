@@ -1118,7 +1118,7 @@ impl OpenTaskSession {
     /// session runs reads it from there on.
     fn hears_model(&mut self, engine: &Engine, report: ModelReport) -> Result<(), ProtocolError> {
         let said = engine.said_of_model(&self.inv.launch_config, self.model.own(), report);
-        if self.model.just_heard(&said) {
+        if !self.model.is_news(&said) {
             return Ok(());
         }
         engine.append_next_event(
@@ -1673,9 +1673,9 @@ impl OpenTaskSession {
             };
             for report in late_reports {
                 self.hears_model(engine, report)?;
-            }
-            if terminal_fail.is_none() && disallowed.is_none() {
-                disallowed = self.disallowed_model(engine);
+                if terminal_fail.is_none() && disallowed.is_none() {
+                    disallowed = self.disallowed_model(engine);
+                }
             }
             active.finish(
                 engine,
@@ -2400,6 +2400,7 @@ fn commit_judged_tree(
 
 /// Only an interrupted task with the same plan, base and dirty checkout can
 /// bypass generation. It still runs the entire closing and integration path.
+/// What a model the organization does not allow left there is for another model to close.
 pub(super) async fn check_recovered_task(
     engine: &Engine,
     inv: &mut SessionInvocation,
@@ -2447,6 +2448,11 @@ pub(super) async fn check_recovered_task(
                 node,
                 ..
             } if id == &task.id && node == &inv.node => owner = Some(session),
+            EventBody::SessionLost {
+                session,
+                refusal: Some(DomainSessionFailureCause::DisallowedModel { .. }),
+                ..
+            } if owner == Some(session) => owner = None,
             EventBody::NodeFailed { node, failure, .. } if node == &inv.node => {
                 interrupted = matches!(
                     failure,

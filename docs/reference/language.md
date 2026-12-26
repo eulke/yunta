@@ -163,8 +163,8 @@ A CLI can put another model in the place of the one a session was asked to run. 
 - **The model you picked stays.** Screens and receipts keep naming it, and say beside it who took over, with the reason when the CLI gives one: `Fable 5.2 · High. Opus 4.8 took over, because Fable 5.2 could not take a request flagged as unsafe`. An answer that another model wrote says so on itself.
 - **A retry or a resume** starts on the model you picked, not on the one that took over.
 - **Spending and permission** follow the model that answers. Each turn counts for the model that ended it, and [`models_allow`](../guides/organizations.md#allow-models) judges a model the CLI moves to.
-- **Reviewers under `independence: model`** must end on different models. When two of them end on one, the step fails and says which: `review failed: logic and compatibility both ran on Haiku 5.5, and this step asks for different models.` A retry runs the later one again, and can take another model for it.
-- **Behind a gateway,** Yunta neither tells nor stops a change to a name it cannot place, such as `corp-large`.
+- **Reviewers under `independence: model`** must end on different models. When two of them end on one, the step fails and says which: `review failed: logic and compatibility both ran on Haiku 5.5, and this step asks for different models.` A retry runs one of them again, the one whose CLI moved when only one did, and can take another model for it.
+- **Behind a gateway,** Yunta neither tells nor stops a change to a name it cannot place, such as `corp-large`, unless the CLI says that it moved to it.
 
 Run `yunta provider status` to see what each runner stands for, and `yunta check --config` to check the file. `yunta migrate --apply --id config.project.auto_models` takes out the versions an earlier starter configuration wrote.
 

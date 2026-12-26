@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use yunta_domain::config::{HostConfig, KnownCli};
 use yunta_domain::document::TokenTotals;
-use yunta_domain::event::{Actor, DecisionKind, Event, EventBody, RunStatus, Surface};
+use yunta_domain::event::{Actor, DecisionKind, Event, EventBody, Failure, RunStatus, Surface};
 use yunta_domain::id::{OptionId, ProviderId, RunnerName, SessionId, Timestamp, WorkerId};
 use yunta_domain::model::{models, ExactModel, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
@@ -468,6 +468,16 @@ async fn a_picked_model_that_cannot_go_on_leaves_the_step_to_the_fallback() {
     }
 }
 
+/// The sessions of Claude Code run in `claude` from here on, and those of the others in `others`.
+fn apart(engine: &Engine, claude: ProtocolTestMode, others: ProtocolTestMode) {
+    let claude = ProtocolTestProvider::factory(claude, TestProviderTrace::new());
+    let others = ProtocolTestProvider::factory(others, TestProviderTrace::new());
+    engine.set_provider_factory(Arc::new(move |kind| match kind {
+        ProviderKind::Claude => claude(kind),
+        _ => others(kind),
+    }));
+}
+
 /// Every session of `provider` says `events` in its first turn, before it does its work.
 fn saying(provider: &str, events: Vec<SessionEvent>) -> ProtocolTestMode {
     ProtocolTestMode::Saying {
@@ -611,54 +621,70 @@ async fn an_answer_keeps_the_model_that_wrote_it() {
     );
 }
 
-/// An agent says its model again with every change of its other options. The log keeps it once,
-/// and again when another model answered in between.
+/// An agent says its model again with every change of its other options, and Claude Code can name a
+/// fallback by one ID in its notice and by another in the answers of every turn. The log keeps
+/// each once, and again when another model answered in between.
 ///
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/session_model.rs`
 #[tokio::test]
 async fn a_model_said_again_is_kept_once() {
+    let dated = "claude-haiku-5-5-20251001";
     let project = Project::new(&[("build", BUILD)]);
-    let said = [OPUS, OPUS, HAIKU, HAIKU, OPUS, OPUS].map(answers);
-    let engine = project.engine(saying("claude", said.to_vec()));
-    let run = start(&engine, "build", &[]).await;
-    let events = events(&engine, &run);
-    let kept = events.iter().filter_map(|event| match &event.body {
-        EventBody::SessionModelResolved { said, .. } => Some(said.model.as_str()),
-        _ => None,
-    });
-    assert_eq!(kept.collect::<Vec<_>>(), [OPUS, HAIKU, OPUS]);
+    for (said, expected) in [
+        (
+            [OPUS, OPUS, HAIKU, HAIKU, OPUS, OPUS].map(answers).to_vec(),
+            vec![OPUS, HAIKU, OPUS],
+        ),
+        (
+            (0..3)
+                .flat_map(|_| [moves(OPUS, HAIKU, Some(SwapCause::Down)), answers(dated)])
+                .collect(),
+            vec![HAIKU, dated],
+        ),
+    ] {
+        let engine = project.engine(saying("claude", said));
+        let run = start(&engine, "build", &[]).await;
+        let events = events(&engine, &run);
+        let kept = events.iter().filter_map(|event| match &event.body {
+            EventBody::SessionModelResolved { said, .. } => Some(said.model.as_str()),
+            _ => None,
+        });
+        assert_eq!(kept.collect::<Vec<_>>(), expected);
+    }
 }
 
 /// What a CLI says of its model can wait in the queue when its turn ends. It still tells who
-/// wrote that turn, and the organization still judges it.
+/// wrote that turn, and the organization still judges each model of it, even when the CLI is back
+/// on its own by then.
 ///
 /// Reached by: `crates/engine/src/exec_loop/session.rs`
 #[tokio::test]
 async fn a_model_said_at_the_end_of_a_turn_is_not_lost() {
-    let late = || ProtocolTestMode::Saying {
+    let late = |said: &[&str]| ProtocolTestMode::Saying {
         provider: "claude".to_owned(),
         turns: vec![SaidInTurn {
             before_its_work: Vec::new(),
-            after_its_end: vec![answers(HAIKU)],
+            after_its_end: said.iter().copied().map(answers).collect(),
         }],
     };
     let project = Project::new(&[("build", BUILD)]);
-    let engine = project.engine(late());
+    let engine = project.engine(late(&[HAIKU]));
     let spent = spend(&engine);
     let run = start(&engine, "build", &[]).await;
     assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
     assert_eq!(others_of(&run.sessions[0]), ["Haiku 5.5 took over"]);
     assert_eq!(*spent.lock().unwrap(), [HAIKU]);
 
-    let engine = project.engine(late());
-    only(&engine, &[OPUS]);
-    let spent = spend(&engine);
-    let run = start(&engine, "build", &[]).await;
-    assert!(
-        failure(&engine, &run).question.contains("Haiku 5.5"),
-        "{run:#?}"
-    );
-    assert_eq!(*spent.lock().unwrap(), [HAIKU], "what it used counts");
+    for (said, charged) in [(&[HAIKU][..], HAIKU), (&[HAIKU, OPUS], OPUS)] {
+        let engine = project.engine(late(said));
+        only(&engine, &[OPUS]);
+        let spent = spend(&engine);
+        let run = start(&engine, "build", &[]).await;
+        assert_eq!(run.status, RunStatus::Waiting, "{said:?}: {run:#?}");
+        let asks = failure(&engine, &run).question;
+        assert!(asks.contains("went on with Haiku 5.5"), "{said:?}: {asks}");
+        assert_eq!(*spent.lock().unwrap(), [charged], "what it used counts");
+    }
 }
 
 /// The organization allows `models` alone.
@@ -671,7 +697,8 @@ fn only(engine: &Engine, models: &[&str]) {
 
 /// A CLI that goes on with a model the organization does not allow stops there. The same model
 /// would meet the same end, so no route of the workflow starts it again: the fallback of the role
-/// goes on, or a person decides.
+/// goes on, or a person decides. The fallback says why the CLI moved, also when it was back on its
+/// own model by the time its session ended.
 ///
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/model_views.rs`, `crates/domain/src/event.rs`, `crates/domain/src/policy.rs`
 #[tokio::test]
@@ -686,20 +713,33 @@ async fn a_model_the_organization_does_not_allow_stops_the_session_that_moved_to
     let rule = "Model `claude-haiku-5-5` is not allowed by organization policy";
     for (said, went_on, took_from, took_because) in [
         (
-            unavailable(),
+            vec![unavailable()],
             "Claude Code went on with Haiku 5.5, because Opus 5.6 is not available on this \
              account.",
             "Opus 5.6",
             "is not available on this account",
         ),
         (
-            answers(HAIKU),
+            vec![unavailable(), answers(OPUS)],
+            "Claude Code went on with Haiku 5.5, because Opus 5.6 is not available on this \
+             account.",
+            "Opus 5.6",
+            "is not available on this account",
+        ),
+        (
+            vec![answers(HAIKU)],
+            "Claude Code went on with Haiku 5.5 in place of Opus 5.6.",
+            "Haiku 5.5",
+            "is not allowed by the organization",
+        ),
+        (
+            vec![answers(HAIKU), answers(OPUS)],
             "Claude Code went on with Haiku 5.5 in place of Opus 5.6.",
             "Haiku 5.5",
             "is not allowed by the organization",
         ),
     ] {
-        let engine = project.engine(saying("claude", vec![said]));
+        let engine = project.engine(saying("claude", said));
         only(&engine, &[OPUS, "codex/*"]);
         let run = start(&engine, "build", &[]).await;
         assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
@@ -725,6 +765,56 @@ async fn a_model_the_organization_does_not_allow_stops_the_session_that_moved_to
             (took.from.as_str(), took.because.as_str()),
             (took_from, took_because)
         );
+    }
+}
+
+/// What a model the organization does not allow left in the tree of a task is not a task done. The
+/// model a person goes on with reads it and closes the task, in a retry and in a resume.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`
+#[tokio::test]
+async fn a_task_a_disallowed_model_worked_on_is_closed_by_another_model() {
+    let workflow = r#"version: 1
+defaults: { runner: builder, on_failure: { "*": ask } }
+nodes:
+  plan: { kind: agent, permissions: read, runner: spare, prompt: Plan it, outputs: { tasks: tasks } }
+  impl: { kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Do it }
+"#;
+    let plan = serde_json::json!({
+        "summary": "Write the result",
+        "tasks": [{
+            "id": "t1", "title": "Write it", "scope": ["src/**"],
+            "criteria": [{ "cmd": "test -s src/result.txt", "proves": "it is there", "proof": [] }]
+        }]
+    });
+    let project = Project::new(&[("impl", workflow)]);
+    for stops_first in [false, true] {
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        apart(
+            &engine,
+            saying("claude", vec![moves(OPUS, HAIKU, Some(SwapCause::Down))]),
+            ProtocolTestMode::AutoFulfillWithPlan {
+                plan: Box::new(serde_json::from_value(plan.clone()).unwrap()),
+            },
+        );
+        only(&engine, &[OPUS, "codex/*"]);
+        let run = start(&engine, "impl", &[]).await;
+        assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+        let src = PathBuf::from(&run.trees[0].path).join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("result.txt"), "written by Haiku\n").unwrap();
+
+        from_here_on(&engine, ProtocolTestMode::AutoFulfill);
+        let other = Some("codex/gpt-6.2-sol");
+        let run = if stops_first {
+            let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+            resume(&engine, &stopped, None, other).await.unwrap()
+        } else {
+            answer(&engine, &run, "retry", other).await.unwrap()
+        };
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        let last = ran(&run).pop().unwrap();
+        assert_eq!(last, "impl builder: GPT 6.2 Sol high", "{stops_first}");
     }
 }
 
@@ -1309,6 +1399,56 @@ async fn two_reviews_that_ended_on_one_model_do_not_count_as_two() {
         let runs = if picked.is_some() { "GPT 6.2 Sol" } else { own };
         assert_eq!(sessions[3], format!("review {last}: {runs} medium"));
     }
+}
+
+/// Of two reviews by one model, the one to make again is that of the reviewer whose CLI moved to
+/// it: the other one ran the model it was asked for, and would run it again.
+///
+/// Reached by: `crates/engine/src/model_views.rs`, `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn the_reviewer_whose_cli_moved_is_the_one_that_runs_again() {
+    let project = Project::new(&[("reviewed", REVIEWED)]);
+    let engine = project.engine(saying("claude", vec![answers(HAIKU)]));
+    let picks = ["review@reviewer-alt=claude-haiku-5-5"];
+    let run = start(&engine, "reviewed", &picks).await;
+    let asks = failure(&engine, &run);
+    assert_eq!(asks.stopped_on.unwrap().runner.as_str(), "reviewer");
+    assert_eq!(
+        asks.question,
+        "review failed: reviewer-alt and reviewer both ran on Haiku 5.5, and this step asks for \
+         different models."
+    );
+    from_here_on(&engine, saying("claude", vec![answers(OPUS)]));
+    let run = answer(&engine, &run, "retry", None).await.unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    let last = ran(&run).pop().unwrap();
+    assert_eq!(last, "review reviewer: Opus 5.6 medium");
+}
+
+/// Two reviewers must run two models, and a name nobody can place can be either one's: a review by
+/// it does not count, whether its CLI started there or moved to it.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/session_model.rs`
+#[tokio::test]
+async fn a_review_by_a_model_nobody_can_place_does_not_count() {
+    let project = Project::new(&[("reviewed", REVIEWED)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    apart(
+        &engine,
+        saying("claude", vec![moves(OPUS, "corp-small", None)]),
+        saying("codex", vec![answers("gpt-6.3-astra")]),
+    );
+    let run = start(&engine, "reviewed", &[]).await;
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+    let events = events(&engine, &run);
+    let failures = events.iter().filter_map(|event| match &event.body {
+        EventBody::NodeFailed { failure, .. } => Some(failure),
+        _ => None,
+    });
+    let unconfirmed = Failure::Guards {
+        red: vec!["The provider did not confirm the required review model".to_owned()],
+    };
+    assert_eq!(failures.collect::<Vec<_>>(), [&unconfirmed]);
 }
 
 /// A review that finished stays, so its reviewer is what it ran, for the answer and for the

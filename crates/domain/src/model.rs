@@ -733,10 +733,20 @@ const fn tells_models_by_shape(cli: KnownCli) -> bool {
     }
 }
 
-/// Whether the family of the model `id` of a provider of `cli` is `family`.
+/// Whether the family of the model `id` of a provider of `cli` is `family`, however a cloud or a
+/// gateway writes the ID.
 #[must_use]
 pub fn is_of_family(cli: Option<KnownCli>, id: &str, family: &str) -> bool {
-    ModelId::read(cli, id).family_id() == family
+    let plain = cli.and_then(|cli| ModelId::plain(cli, id));
+    ModelId::read(cli, plain.as_deref().unwrap_or(id)).family_id() == family
+}
+
+/// Whether `id` is `plain`, an ID of a provider of `cli`, as a cloud or a gateway writes it:
+/// `us.anthropic.claude-opus-4-8-v1:0` for `claude-opus-4-8`. Not [`same_model`], which also
+/// holds between two sizes of the context of one model.
+#[must_use]
+pub fn is_written_as(cli: Option<KnownCli>, id: &str, plain: &str) -> bool {
+    cli.and_then(|cli| ModelId::plain(cli, id)).as_deref() == Some(plain)
 }
 
 /// Whether [`ADAPTIVE`] finds in `efforts` every level it chooses among.
@@ -854,9 +864,9 @@ impl ModelId {
     }
 
     /// `id`, an ID of Claude Code or Codex, without what a cloud or a gateway writes around it:
-    /// `us.anthropic.claude-opus-4-8-v1:0` is `claude-opus-4-8`. `None` when it does not say
-    /// which model it is.
-    fn placed(cli: KnownCli, id: &str) -> Option<Self> {
+    /// `us.anthropic.claude-opus-4-8-v1:0` is `claude-opus-4-8`. `None` when nothing in it is
+    /// written as their IDs are.
+    fn plain(cli: KnownCli, id: &str) -> Option<String> {
         let id = id.rsplit('/').next().unwrap_or(id);
         let (base, variant) = id.split_at(id.find('[').unwrap_or(id.len()));
         let base = base.split(['@', ':']).next().unwrap_or(base);
@@ -865,12 +875,20 @@ impl ModelId {
             Some((rest, revision)) if is_digits(revision) => rest,
             _ => base,
         };
-        let base = match (cli, base.rsplit_once(".claude-")) {
-            (KnownCli::Claude, Some((_, rest))) => rest,
-            (KnownCli::Claude, None) => base.strip_prefix("claude-")?,
-            _ => base,
-        };
-        let read = Self::read(Some(cli), &format!("{base}{variant}"));
+        match cli {
+            KnownCli::Claude => {
+                let inside = base.rsplit_once(".claude-").map(|(_, rest)| rest);
+                let rest = inside.or_else(|| base.strip_prefix("claude-"))?;
+                Some(format!("claude-{rest}{variant}"))
+            }
+            KnownCli::Codex => Some(format!("{base}{variant}")),
+            KnownCli::Antigravity => None,
+        }
+    }
+
+    /// `id` taken apart when it says which model of Claude Code or Codex it is.
+    fn placed(cli: KnownCli, id: &str) -> Option<Self> {
+        let read = Self::read(Some(cli), &Self::plain(cli, id)?);
         let mut words = read.words.iter().map(String::as_str);
         let has_a_digit = |word: &str| word.contains(|c: char| c.is_ascii_digit());
         let names_one = match cli {
