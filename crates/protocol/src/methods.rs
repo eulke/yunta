@@ -1193,6 +1193,18 @@ pub struct RunStartParams {
     pub return_after_commit: bool,
 }
 
+/// Result of `run.start`: the run's own fields, and beside them what this start warns about.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunStartResult {
+    #[serde(flatten)]
+    pub run: RunView,
+    /// The warnings of the launch report that let the run start. The start asks a provider for
+    /// the models it lacks first, so they can say what an earlier `run.preflight` did not. Empty
+    /// when the idempotency key gives back a run already started: that call checks nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunIdParams {
@@ -2187,7 +2199,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         ),
         Method::RunStart => (
             schema_flattening_run_request::<RunStartParams>(),
-            schema_val::<RunView>(),
+            schema_val::<RunStartResult>(),
         ),
         Method::RunGet | Method::RunSync => (schema_val::<RunIdParams>(), schema_val::<RunView>()),
         Method::RunStop | Method::RunClose => {

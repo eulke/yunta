@@ -466,19 +466,30 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
     }
     let asked = models::Asked::by_a_start(checked.as_ref(), &args.models);
     let started = models::saying_who_is_asked(ctx, asked, ctx.invoke(Method::RunStart, req));
-    let start_val = match started.await {
+    let mut start_val = match started.await {
         Ok(v) => v,
         Err(err) => return start_refused(ctx, &err),
     };
+
+    // A check that found an issue printed nothing, and the start can pass where it did not.
+    let printed = checked.as_ref().filter(|report| report.ok());
+    let already = printed.map_or(&[][..], |report| &report.warnings);
+    say_warnings(ctx, &mut start_val, already);
 
     if args.detach {
         return ctx.show(Method::RunStart, &start_val, None).await;
     }
 
-    let settled = match followed(ctx, start_val).await {
+    // The run that settles is read from the daemon, which tells a start's warnings to its answer
+    // alone.
+    let warnings = start_val.get("warnings").cloned();
+    let mut settled = match followed(ctx, start_val).await {
         Ok(settled) => settled,
         Err(out) => return out,
     };
+    if let (Some(run), Some(warnings)) = (settled.as_object_mut(), warnings) {
+        run.insert("warnings".into(), warnings);
+    }
     settled_exit(ctx.show(Method::RunStart, &settled, None).await, &settled)
 }
 
@@ -937,10 +948,8 @@ pub(super) async fn handle_resume(
 }
 
 /// Sends `method`, which takes a run on, with `model` in its `params` when a person picks one.
-/// It answers as soon as the run goes on, for the reasons a start does, and its warnings print
-/// here: they are about what the run does next, so a person reads them before the wait, and the
-/// answer that returns no longer holds them. With `--json` or `--tsv` nothing prints, and the
-/// answer keeps them.
+/// It answers as soon as the run goes on, for the reasons a start does, once
+/// [its warnings are said](say_warnings).
 async fn go_on(
     ctx: &CommandCtx<'_>,
     method: Method,
@@ -955,16 +964,27 @@ async fn go_on(
     }
     let asked = models::Asked::by_a_start(None, model.as_slice());
     let mut answer = models::saying_who_is_asked(ctx, asked, ctx.invoke(method, params)).await?;
-    if !ctx.flags.json && !ctx.flags.tsv {
-        let warnings = answer.as_object_mut().and_then(|it| it.remove("warnings"));
-        let warnings = warnings.and_then(|it| serde_json::from_value::<Vec<String>>(it).ok());
-        if let Some(warnings) = warnings.filter(|warnings| !warnings.is_empty()) {
-            let said = ctx.draw(&render_warnings(&warnings), true);
-            // best-effort: a closed diagnostics stream does not keep the run from going on.
-            let _ = io::stderr().write_all(said.as_bytes());
-        }
-    }
+    say_warnings(ctx, &mut answer, &[]);
     Ok(answer)
+}
+
+/// Prints the warnings of `answer` that `already` does not hold, and takes them all out of it.
+/// They are about what the run does next, so a person reads them before the wait and the text of
+/// the answer does not repeat them. With `--json` or `--tsv` nothing prints, and the answer keeps
+/// them.
+fn say_warnings(ctx: &CommandCtx<'_>, answer: &mut Value, already: &[String]) {
+    if ctx.flags.json || ctx.flags.tsv {
+        return;
+    }
+    let warnings = answer.as_object_mut().and_then(|it| it.remove("warnings"));
+    let warnings = warnings.and_then(|it| serde_json::from_value::<Vec<String>>(it).ok());
+    let mut warnings = warnings.unwrap_or_default();
+    warnings.retain(|warning| !already.contains(warning));
+    if !warnings.is_empty() {
+        let said = ctx.draw(&render_warnings(&warnings), true);
+        // best-effort: a closed diagnostics stream does not keep the run from going on.
+        let _ = io::stderr().write_all(said.as_bytes());
+    }
 }
 
 pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> CliOutput {

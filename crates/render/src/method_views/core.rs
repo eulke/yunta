@@ -9,7 +9,7 @@ use yunta_domain::event::Event;
 use yunta_domain::model::{effort_name, Model, ModelRule, ProviderModels};
 use yunta_protocol::methods::{
     readiness_verdict, DecisionResolveResult, RunDeleteResult, RunGrantResult, RunPruneResult,
-    RunResumeResult, WorkflowSaveResult,
+    RunResumeResult, RunStartResult, WorkflowSaveResult,
 };
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, MigrationPlanView, ModelListSource,
@@ -123,6 +123,12 @@ pub fn render_run_grant(res: &RunGrantResult) -> Document {
 #[must_use]
 pub fn render_decision_resolve(res: &DecisionResolveResult) -> Document {
     run_with_lines(&res.run, applied_lines(res))
+}
+
+/// Renders `run.start` result (`yunta run`): the run, and what its start warns about.
+#[must_use]
+pub fn render_run_start(res: &RunStartResult) -> Document {
+    run_with_lines(&res.run, goes_on_lines(None, &res.warnings))
 }
 
 /// Renders `run.resume` result (`yunta resume`): the run, and what it goes on with.

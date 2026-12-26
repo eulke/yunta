@@ -5632,7 +5632,7 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.",
+        "description": "Result of `run.start`: the run's own fields, and beside them what this start warns about.",
         "properties": {
           "base_sha": {
             "type": "string"
@@ -5791,6 +5791,13 @@
           "usage": {
             "$ref": "#/$defs/UsageView"
           },
+          "warnings": {
+            "description": "The warnings of the launch report that let the run start. The start asks a provider for\nthe models it lacks first, so they can say what an earlier `run.preflight` did not. Empty\nwhen the idempotency key gives back a run already started: that call checks nothing.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "work_item_fingerprint": {
             "type": [
               "string",
@@ -5827,7 +5834,7 @@
           "trees",
           "delivery"
         ],
-        "title": "RunView",
+        "title": "RunStartResult",
         "type": "object"
       }
     },

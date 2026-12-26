@@ -829,6 +829,107 @@ nodes:
         daemon.stop().await;
     }
 
+    /// A start can know what the check before it did not, because it asks a provider nobody asked
+    /// yet for its models. `yunta run` prints that warning while the run's first step is held, so
+    /// before it waits for the run, and prints one the check said already only once. With `--json`
+    /// the answer holds the warnings, detached or followed, and nothing prints; with `--tsv`
+    /// nothing says them.
+    ///
+    /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/server/src/dispatch.rs`, `crates/protocol/src/methods.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_prints_the_warnings_its_check_did_not_know() {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        use yunta_domain::config::KnownCli;
+        use yunta_domain::event::RunStatus;
+        use yunta_testkit::models::{plant_cli, DoubleModel};
+
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, proj) = setup_daemon_with_config(tmp.path(), CLAUDE_BUILDER).await;
+        let sock = daemon.socket_path().to_path_buf();
+        let opus = DoubleModel::new("claude-opus-5-6", "Opus 5.6", &["low", "high"]);
+        plant_cli(&tmp.path().join("fake-bin"), KnownCli::Claude, &[opus]);
+        let go = tmp.path().join("go");
+        let workflow = format!(
+            "version: 1\ndefaults:\n  runner: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  wait:\n    kind: command\n    script: \"while [ ! -f '{}' ]; do sleep 0.1; done\"\n  entry:\n    kind: gate\n    after: [wait]\n    options:\n      - id: go\n        label: Go\n  draft:\n    kind: agent\n    after: [entry]\n    prompt: Draft it\n    outputs:\n      summary: text\n",
+            go.display()
+        );
+        std::fs::write(proj.join(".yunta/workflows/held.yaml"), workflow).unwrap();
+        let warning =
+            "Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it.";
+        let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let times = |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes);
+            one_line(&text).matches(warning).count()
+        };
+        let run = ["run", "held", "--model", "claude/claude-haiku-9-9"];
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_yunta"))
+            .current_dir(&proj)
+            .arg("--socket")
+            .arg(&sock)
+            .args(run)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let warned = tokio::task::spawn_blocking(move || {
+            let mut said = String::new();
+            while !one_line(&said).contains(&format!("warning: {warning}")) {
+                let read = stderr.read_line(&mut said).unwrap();
+                assert_ne!(read, 0, "the command ended without its warning: {said:?}");
+            }
+            stderr
+        });
+        let warned = tokio::time::timeout(Duration::from_secs(20), warned).await;
+        let status = engine.list_runs().unwrap().remove(0).status;
+        std::fs::write(&go, "").unwrap();
+        let mut stderr = warned.expect("the warning prints").unwrap();
+        assert_eq!(
+            status,
+            RunStatus::Running,
+            "it prints before the run settles"
+        );
+        let (rest, ended) = within(
+            "the command ending once its run settled",
+            tokio::task::spawn_blocking(move || {
+                let mut rest = Vec::new();
+                stderr.read_to_end(&mut rest).unwrap();
+                (rest, child.wait_with_output().unwrap())
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ended.status.code(), Some(3), "{ended:?}");
+        assert_eq!((times(&rest), times(&ended.stdout)), (0, 0));
+
+        // The list is there now, so the check before the start says the warning too.
+        for (before, after, says) in [
+            (&[][..], &[][..], (1, 0)),
+            (&["--tsv"], &[], (0, 0)),
+            (&["--json"], &[], (0, 1)),
+            (&["--json"], &["--detach"], (0, 1)),
+        ] {
+            let args = [before, &run, after].concat();
+            let out = run_bin_async(&sock, &proj, &args, &[("NO_COLOR", "1")]);
+            let out = within("`yunta run` ending", out).await;
+            assert_eq!(
+                (times(&out.stderr), times(&out.stdout)),
+                says,
+                "{args:?}: {out:?}"
+            );
+            if before == ["--json"] {
+                let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(answer["warnings"], serde_json::json!([warning]));
+                assert_eq!(answer["workflow"], "held");
+            }
+        }
+
+        daemon.stop().await;
+    }
+
     /// A model nobody lists is warned about where a person gives it to a run that is going, as
     /// `yunta run` warns about one: `yunta decide <run> retry` and `yunta resume` print the
     /// warning while the session that takes the model is held, so before the wait it is about,

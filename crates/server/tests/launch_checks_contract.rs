@@ -2886,6 +2886,42 @@ async fn a_run_that_goes_on_says_the_warnings_of_a_start() {
     assert_eq!(resumed["warnings"], unlisted("claude-haiku-9-7"));
 }
 
+/// A start asks a provider nobody asked yet for its models, and the report a person reads before
+/// it asks nobody. So the answer of the start says what its own check warns about. The same start
+/// sent again checks nothing, and answers the run alone.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/protocol/src/methods.rs`, `crates/engine/src/launches.rs`, `crates/engine/src/engine.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_says_the_warnings_of_its_own_check() {
+    use yunta_testkit::models::{plant_cli, DoubleModel};
+
+    let fx = served(launchable_fixture().tmp);
+    let bin = fx.tmp.path().join("home/.local/bin");
+    let sonnet = DoubleModel::new("claude-sonnet-5", "Sonnet 5", &["low", "high"]);
+    plant_cli(&bin, KnownCli::Claude, &[sonnet]);
+    let request = RunRequest {
+        models: vec!["claude/claude-haiku-9-9".parse().unwrap()],
+        idempotency_key: Some("haiku".into()),
+        ..named("launch")
+    };
+    let report: PreflightReport =
+        serde_json::from_value(call_rpc(&fx.disp, "run.preflight", json!(request)).await).unwrap();
+    assert!(report.ok() && report.warnings.is_empty(), "{report:#?}");
+
+    let started = call_rpc(&fx.disp, "run.start", json!(request)).await;
+    assert_eq!(started["status"], "waiting", "{started:#}");
+    assert_eq!(
+        started["warnings"],
+        json!(["Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it."]),
+        "{started:#}"
+    );
+    let mut again = call_rpc(&fx.disp, "run.start", json!(request)).await;
+    assert!(again.get("warnings").is_none(), "{again:#}");
+    again["warnings"] = started["warnings"].clone();
+    assert_eq!(again, started, "the key gives back its run");
+}
+
 /// The runner a person names for a resume can be of a provider nobody asked for its models. Its
 /// CLI is asked before the run goes on, as a start asks one, so the answer warns of a model that
 /// CLI does not list. A CLI that gives no list stops nothing.

@@ -30,7 +30,7 @@ The server supplies a short guide on connection. Each tool description includes 
 
 For a new project, ask the assistant to preview `project_init` with `dry_run` set to `true`. Check the root, proposed configuration and provider before allowing a write. To add a workflow, check its source with `workflow_check`, inspect the diagnostics and approve `workflow_save` with `expected` set to `{"kind":"absent"}`. For edits, use `{"kind":"revision","sha256":"<revision>"}` with the revision from `workflow_get`. Read a conflict again before saving.
 
-For a workspace, use `workspace_workflows` and `work_diagnose` to inspect routing. Check the intended project, workspace, inputs and write scope with `run_preflight` in launch mode. Ask the assistant to show any blockers and warnings before it calls `run_start`.
+For a workspace, use `workspace_workflows` and `work_diagnose` to inspect routing. Check the intended project, workspace, inputs and write scope with `run_preflight` in launch mode. Ask the assistant to show any blockers and warnings before it calls `run_start`. The answer of `run_start` can hold a warning the check did not know, as when the start is the first to ask a provider for its models.
 
 ## Choose the models before launch
 

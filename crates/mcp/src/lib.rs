@@ -2289,6 +2289,26 @@ mod tests {
         }
     }
 
+    /// An agent that starts a run reads what the start warns about beside the run.
+    /// Reached by: `crates/render/src/method_views/mod.rs`, `crates/protocol/src/methods.rs`
+    #[test]
+    fn a_start_says_its_warnings_as_markdown() {
+        let run = a_running_run();
+        let mut answer = json!(run);
+        answer["warnings"] = json!([
+            "Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it."
+        ]);
+        let page = render_result_markdown(Method::RunStart, &answer);
+        for said in [
+            "warning: Claude Code does not list",
+            "claude-haiku-9-9",
+            &format!("Follow `run_get` with run_id `{}`", run.id),
+            run.workflow.as_str(),
+        ] {
+            assert!(page.contains(said), "{said:?} in\n{page}");
+        }
+    }
+
     /// A failed step whose session ran out of quota, waiting for an answer.
     struct FailedStep(Arc<Mutex<Vec<Value>>>);
 

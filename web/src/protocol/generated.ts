@@ -3046,6 +3046,37 @@ export type RunStartParams = {
   workspace?: string | null | undefined;
 };
 
+export type RunStartResult = {
+  base_sha: string;
+  branch?: string | null | undefined;
+  corrects?: RunId | null | undefined;
+  decisions: Array<DecisionSummaryView>;
+  delivery: Array<DeliveryView>;
+  failures?: Array<NodeFailureView> | undefined;
+  findings: Array<FindingView>;
+  head_commit: string;
+  id: RunId;
+  outcome?: RunOutcome | null | undefined;
+  project?: string | null | undefined;
+  pull_request?: PullRequestView | null | undefined;
+  receipt?: Digest | null | undefined;
+  request?: string | null | undefined;
+  revision: number;
+  route: RouteView;
+  sessions: Array<SessionView>;
+  status: RunStatus;
+  stop_reason?: StopReason | null | undefined;
+  stopped_on?: StoppedSessionView | null | undefined;
+  target?: RunTarget | null | undefined;
+  tasks: Array<TaskView>;
+  trees: Array<TreeView>;
+  usage: UsageView;
+  warnings?: Array<string> | undefined;
+  work_item_fingerprint?: string | null | undefined;
+  worker_recovery?: WorkerRecoveryView | null | undefined;
+  workflow: string;
+};
+
 export type RunStatsParams = {
   run_id?: RunId | null | undefined;
   workflow?: string | null | undefined;
@@ -4391,7 +4422,7 @@ export interface MethodMap {
   };
   "run.start": {
     params: RunStartParams;
-    result: RunView;
+    result: RunStartResult;
     minRole: "runner";
     errors: ProtocolErrorCode;
   };

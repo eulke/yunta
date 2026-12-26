@@ -60,13 +60,13 @@ use yunta_protocol::methods::{
     MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
     ProjectParams, RunActionParams, RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams,
     RunListParams, RunPreflightParams, RunPruneParams, RunRequest, RunResumeParams, RunStartParams,
-    RunStatsParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
-    ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
-    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
-    WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
-    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
-    WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
+    RunStartResult, RunStatsParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult,
+    ScheduleListParams, ScheduleNameParams, ScheduleSetParams, SessionMessageParams,
+    SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams,
+    WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams,
+    WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams,
+    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowListParams,
+    WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -2655,6 +2655,7 @@ impl Dispatcher {
                     }
                 }
                 let reserved = self.reserve_workspace_run(&catalog, &actor.id, &mut p)?;
+                let mut warnings = Vec::new();
                 let launch_report = async {
                     target_engine
                         .ask_for_models_of(
@@ -2673,7 +2674,11 @@ impl Dispatcher {
                             auth,
                         )
                         .await?;
-                    report.refusal().map_or(Ok(()), Err)
+                    if let Some(refusal) = report.refusal() {
+                        return Err(refusal);
+                    }
+                    warnings = report.warnings;
+                    Ok(())
                 };
                 let admission = target_engine
                     .admit_run_for_project_scoped(
@@ -2685,18 +2690,23 @@ impl Dispatcher {
                         launch_report,
                     )
                     .await?;
-                let run = match admission {
+                let answer = match admission {
                     Admission::AlreadyStarted(run) => {
                         self.tell_of_a_driven_run(&run, auth.remote);
-                        *run
+                        RunStartResult {
+                            run: *run,
+                            warnings: Vec::new(),
+                        }
                     }
                     Admission::Created(run_id) => {
                         let early = p.return_after_commit;
-                        self.drive_on(&target_engine, &run_id, actor, early, auth.remote)
-                            .await?
+                        let run = self
+                            .drive_on(&target_engine, &run_id, actor, early, auth.remote)
+                            .await?;
+                        RunStartResult { run, warnings }
                     }
                 };
-                to_val(run)
+                to_val(answer)
             }
             "run.get" => {
                 let p: RunIdParams = parse_params(params)?;
