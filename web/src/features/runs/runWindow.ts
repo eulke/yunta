@@ -1486,7 +1486,7 @@ function writerOf(said: Said): Writer {
       // The reason can come after the first call.
       return said.calls.at(-1)?.frame.stand_in ?? "own";
     case "output":
-      // A remote worker runs that command itself.
+      // A remote worker runs that command itself, in a session where no model says a word.
       return "own";
   }
 }

@@ -178,7 +178,7 @@ impl Said {
         let stand_in = match self {
             Self::Prose { stand_in, .. } => stand_in.as_ref(),
             Self::Tools(group) => group.stand_in(),
-            // A remote worker runs that command itself.
+            // A remote worker runs that command itself, in a session where no model says a word.
             Self::Output { .. } => None,
         };
         stand_in.into()

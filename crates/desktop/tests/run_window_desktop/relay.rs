@@ -271,27 +271,23 @@ fn a_line_runs_beside_everything_the_other_model_does() -> Outcome {
     let other = opus_4_8();
     run.says("I read the policy first.", None)?;
     run.says("The limit lives in one place.", Some(&other))?;
-    run.sends(
-        run.frame("output", "64 attempts\n128 attempts"),
-        Some(&other),
-    )?;
     for command in ["ls src", "cat src/retry.rs", "cargo test cap"] {
         run.runs("tool_finished", command, Some(&other))?;
     }
     run.runs("tool_started", "cargo test", Some(&other))?;
     // The group shows its calls while one of them runs.
-    run.desk.click(&named("tools:3/1"))?;
+    run.desk.click(&named("tools:2/1"))?;
     // The relay has come in.
     run.desk.passes(1_000)?;
 
     let relay = run.relay()?.id;
-    let mut beside = vec![named("say:2:0"), named("out:3:0"), named("tools:3")];
-    beside.extend([named("tools:3/0"), named("tools:3/1")]);
+    let mut beside = vec![named("say:2:0"), named("tools:2")];
+    beside.extend([named("tools:2/0"), named("tools:2/1")]);
     for fact in ["Tool", "Command", "Exit code", "Result"] {
-        let fact = named(&format!("tools:3/1/{fact}"));
+        let fact = named(&format!("tools:2/1/{fact}"));
         beside.extend([fact.clone(), format!("{fact}/text:0")]);
     }
-    beside.push(named("tools:3/2"));
+    beside.push(named("tools:2/2"));
     let mut above = run.bounds(&format!("line:{relay}"))?;
     let step = run.bounds(STEP)?;
     let node = run.bounds(&format!("{relay}/node"))?;
@@ -320,15 +316,15 @@ fn a_line_runs_beside_everything_the_other_model_does() -> Outcome {
 
     run.runs("tool_finished", "cargo test", Some(&other))?;
     run.says("I cap it there.", None)?;
-    for name in ["say:9:0", "live"] {
+    for name in ["say:8:0", "live"] {
         for line in ["line", "line-fades"] {
             let line = format!("{line}:{}", named(name));
             assert_eq!(run.desk.bounds(&line), None, "the person's is back");
         }
     }
     // Every call ended, so the group folds.
-    let calls = run.bounds(&format!("line:{}", named("tools:3")))?;
-    let after = run.bounds(&format!("row:{}", named("say:9:0")))?;
+    let calls = run.bounds(&format!("line:{}", named("tools:2")))?;
+    let after = run.bounds(&format!("row:{}", named("say:8:0")))?;
     assert_eq!(calls.bottom(), after.top());
     Ok(())
 }
