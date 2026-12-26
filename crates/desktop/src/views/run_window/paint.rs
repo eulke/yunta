@@ -195,9 +195,14 @@ impl RunWindowView {
                 voice,
                 by,
             } => {
-                let say = self.say(side, spot, words, *voice, by.as_ref(), t, cx);
+                let end = End {
+                    goes_on: *voice == Voice::Writes,
+                    by: by.as_ref(),
+                };
+                let written = self.written(spot, words, end, t, cx);
                 let name = by.as_ref().map(|by| relay::who_wrote(&row.key, by, t));
-                padded(in_card, div().child(say.relative().children(name)), t)
+                let said = in_the_voice(*voice, side, t).relative().child(written);
+                padded(in_card, div().child(said.children(name)), t)
             }
             Piece::Printed {
                 spot,
@@ -580,48 +585,6 @@ impl RunWindowView {
         line
     }
 
-    fn say(
-        &self,
-        side: Side,
-        spot: &Spot,
-        words: &Words,
-        voice: Voice,
-        by: Option<&SharedString>,
-        t: &DesktopTheme,
-        cx: &Context<Self>,
-    ) -> Div {
-        let end = End {
-            goes_on: voice == Voice::Writes,
-            by,
-        };
-        let written = self.written(spot, words, end, t, cx);
-        let (letter, line) = if side == Side::Evidence {
-            (13., 20.)
-        } else {
-            (14., 21.)
-        };
-        let words = div()
-            .max_w(t.scaled(LONGEST_LINE))
-            .text_size(t.scaled(letter))
-            .line_height(t.scaled(line));
-        let quiet = |words: Div, ink| {
-            words
-                .text_size(t.scaled(13.))
-                .line_height(t.scaled(20.))
-                .text_color(ink)
-        };
-        let words = match voice {
-            Voice::Talk | Voice::Writes | Voice::Body => words.text_color(t.ink_body()),
-            Voice::Strong => words
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.ink_primary()),
-            Voice::Soft => quiet(words, t.ink_muted()),
-            Voice::Caution => quiet(words, t.tone_warning_fg()),
-            Voice::Bad => quiet(words, t.tone_danger_fg()),
-        };
-        words.child(written)
-    }
-
     fn printed(
         &self,
         spot: &Spot,
@@ -971,6 +934,34 @@ impl RunWindowView {
             );
         }
         chips.into_any_element()
+    }
+}
+
+/// The letters of `voice`, in lines of the longest a person reads with ease.
+fn in_the_voice(voice: Voice, side: Side, t: &DesktopTheme) -> Div {
+    let (letter, line) = if side == Side::Evidence {
+        (13., 20.)
+    } else {
+        (14., 21.)
+    };
+    let words = div()
+        .max_w(t.scaled(LONGEST_LINE))
+        .text_size(t.scaled(letter))
+        .line_height(t.scaled(line));
+    let quiet = |words: Div, ink| {
+        words
+            .text_size(t.scaled(13.))
+            .line_height(t.scaled(20.))
+            .text_color(ink)
+    };
+    match voice {
+        Voice::Talk | Voice::Writes | Voice::Body => words.text_color(t.ink_body()),
+        Voice::Strong => words
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.ink_primary()),
+        Voice::Soft => quiet(words, t.ink_muted()),
+        Voice::Caution => quiet(words, t.tone_warning_fg()),
+        Voice::Bad => quiet(words, t.tone_danger_fg()),
     }
 }
 
