@@ -19,6 +19,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, RunnerName};
 use yunta_domain::model::{at_effort, name_of, Model, ModelFamily};
+use yunta_domain::relay::{conversations, Conversation};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     DaemonNoticeTone, DaemonStatusView, Distinct, ExecutionRunner, ExecutionStep, LaunchIssueView,
@@ -34,7 +35,6 @@ use crate::blocks::{
 };
 use crate::method_views::workflow_place_label;
 use crate::plan::warning_line;
-use crate::session_model::SessionModelWords;
 
 pub use crate::method_views::{
     render_doctor_maintenance_report, render_doctor_report, render_method_result,
@@ -299,42 +299,48 @@ pub fn render_run_status(run: &RunView) -> Document {
     }
     doc = doc.with(kv_block(facts));
 
-    let sessions: Vec<_> = run
-        .sessions
+    let conversations: Vec<_> = conversations(&run.sessions)
         .iter()
-        .filter_map(|s| {
-            let a = s.accounting.as_ref()?;
-            let status = if a.uncertain {
+        .filter_map(|conversation| {
+            let measured = || {
+                conversation
+                    .sessions()
+                    .filter_map(|s| s.accounting.as_ref())
+            };
+            let last = conversation.last();
+            let reviewed = measured().last()?.reviewed_commit.as_ref();
+            let status = if measured().any(|a| a.uncertain) {
                 "uncertain"
-            } else if a.reviewed_commit.as_ref() == Some(&run.head_commit) {
+            } else if reviewed == Some(&run.head_commit) {
                 "review recorded"
-            } else if s.parked {
+            } else if last.parked {
                 "waiting"
-            } else if s.active {
+            } else if last.active {
                 "running"
             } else {
                 "closed"
             };
+            let weighted = measured().map(|a| a.tokens.weighted_tokens);
+            let weighted = weighted.fold(0_u64, u64::saturating_add);
             Some(TableRow::new(vec![
-                cell_strong(session_label(s)),
-                cell_plain(at_effort(&s.model_name, s.effort.as_deref())),
-                cell_plain(a.tokens.weighted_tokens.to_string()),
+                cell_strong(conversation_label(conversation)),
+                cell_plain(conversation.figure().to_string()),
+                cell_plain(weighted.to_string()),
                 cell_plain(status),
             ]))
         })
         .collect();
-    if !sessions.is_empty() {
-        let mut blocks = vec![table_block(
+    if !conversations.is_empty() {
+        let table = table_block(
             vec![
                 col_left("Task or role"),
                 col_left("Model"),
                 col_right("Weighted"),
                 col_left("State"),
             ],
-            sessions,
-        )];
-        blocks.extend(model_notes(&run.sessions, session_label));
-        doc = doc.with(section("Sessions", blocks));
+            conversations,
+        );
+        doc = doc.with(section("Sessions", vec![table]));
     }
     if !run.route.nodes.is_empty() {
         let rows: Vec<TableRow> = run
@@ -1143,30 +1149,13 @@ fn what_stops<'a>(
     }
 }
 
-/// What a session is for, in a word: its task, its review role, or else its step.
-fn session_label(session: &SessionView) -> &str {
-    let own = session.accounting.as_ref();
-    let own = own.and_then(|own| own.task.as_ref().or(own.review_role.as_ref()));
-    own.map_or(session.node.as_str(), String::as_str)
-}
-
-/// The lines under a table of `sessions` that say more of a model than its name and level: what a
-/// fallback runs in place of, and who else answered. Each comes after its `label`, because a cell
-/// has no room for a reason, and a table cuts what does not fit.
-pub(crate) fn model_notes<'a>(
-    sessions: impl IntoIterator<Item = &'a SessionView>,
-    label: impl Fn(&SessionView) -> &str,
-) -> Vec<Block> {
-    let mut lines: Vec<String> = Vec::new();
-    for session in sessions {
-        let words = SessionModelWords::of(session);
-        let line = format!("{}: {words}", label(session));
-        let says_more = session.took_over.is_some() || !words.others.is_empty();
-        if says_more && !lines.contains(&line) {
-            lines.push(line);
-        }
-    }
-    lines.into_iter().map(note).collect()
+/// What a conversation is for, in a word: its task, its review role, or else its step.
+fn conversation_label<'a>(conversation: &Conversation<'a, SessionView>) -> &'a str {
+    let mut own = conversation
+        .sessions()
+        .filter_map(|s| s.accounting.as_ref());
+    let own = own.find_map(|own| own.task.as_ref().or(own.review_role.as_ref()));
+    own.map_or(conversation.first().node.as_str(), String::as_str)
 }
 
 /// Summarize the current launch in an interactive terminal.
@@ -1234,7 +1223,14 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
         ),
         kv("sessions", receipt.sessions.len().to_string()),
     ];
-    rows.extend(models_of(receipt).map(|words| kv("model", words.to_string())));
+    let mut models: Vec<String> = Vec::new();
+    for conversation in conversations(&receipt.sessions) {
+        let model = conversation.figure().to_string();
+        if !models.contains(&model) {
+            models.push(model);
+        }
+    }
+    rows.extend(models.into_iter().map(|model| kv("model", model)));
     rows.extend([
         kv(
             "tokens",
@@ -1277,17 +1273,6 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
         ));
     }
     titled_doc("Run receipt").with(kv_block(rows))
-}
-
-/// The models of the sessions of `receipt`, each said once.
-fn models_of(receipt: &Receipt) -> impl Iterator<Item = SessionModelWords> {
-    let mut said: Vec<SessionModelWords> = Vec::new();
-    for words in receipt.sessions.iter().map(SessionModelWords::of_receipt) {
-        if !said.contains(&words) {
-            said.push(words);
-        }
-    }
-    said.into_iter()
 }
 
 /// Renders a full pull-request delivery receipt [`Document`] from a canonical [`Receipt`] and
@@ -1566,15 +1551,17 @@ pub fn render_receipt_pr_document(
     }
 
     if !receipt.sessions.is_empty() {
-        let rows: Vec<TableRow> = receipt
-            .sessions
+        let rows: Vec<TableRow> = conversations(&receipt.sessions)
             .iter()
-            .map(|s| {
+            .map(|conversation| {
+                let providers = conversation.each_once(|s| s.provider.as_str());
+                let boxes = conversation.each_once(|s| s.sandbox.as_str());
+                let launches = conversation.each_once(|s| s.launch.summary());
                 TableRow::new(vec![
-                    cell_strong(s.provider.as_str()),
-                    cell_plain(&s.model_name),
-                    cell_plain(&s.sandbox),
-                    cell_plain(s.launch.summary()),
+                    cell_strong(providers.join(", ")),
+                    cell_plain(conversation.figure().to_string()),
+                    cell_plain(boxes.join(", ")),
+                    cell_plain(launches.join(", ")),
                 ])
             })
             .collect();
@@ -1584,10 +1571,7 @@ pub fn render_receipt_pr_document(
             col_left("Sandbox"),
             col_left("Launch"),
         ];
-        let mut blocks = vec![table_block(cols, rows)];
-        let notes = models_of(receipt).filter(|words| !words.others.is_empty());
-        blocks.extend(notes.map(|words| note(words.to_string())));
-        doc = doc.with(section("Sessions", blocks));
+        doc = doc.with(section("Sessions", vec![table_block(cols, rows)]));
     }
 
     let total_input = receipt

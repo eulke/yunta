@@ -20,7 +20,7 @@ use yunta_protocol::views::{
     DecisionSummaryView, DecisionView, NodeRouteView, Page, PreflightReport, RunView, SessionView,
 };
 use yunta_render::plan::{applied_lines, goes_on_lines};
-use yunta_render::session_model::SessionModelWords;
+use yunta_render::relay::step_agents;
 use yunta_render::views::render_warnings;
 
 use super::{models, parse_note_address, preflight_exit_code, CliOutput, CommandCtx};
@@ -196,8 +196,19 @@ pub(super) fn terminal_summary(
         } else {
             theme.node_glyph(state)
         };
-        let (models, others) = models_of(&run, node);
-        let models = models.map_or_else(String::new, |models| format!(" {sep} {models}"));
+        let mut models: Vec<String> = Vec::new();
+        for agent in step_agents(&run.sessions, node) {
+            let model = theme.words(&agent.figure.to_string());
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
+        let models = models.join(", ");
+        let models = if models.is_empty() {
+            models
+        } else {
+            format!(" {sep} {models}")
+        };
         line(
             node_status_tone(state),
             format!(
@@ -205,9 +216,6 @@ pub(super) fn terminal_summary(
                 node.path.as_str()
             ),
         );
-        for sentence in others {
-            line(Tone::Muted, format!("     {sentence}"));
-        }
     }
     if let Some(reason) = &run.stop_reason {
         line(
@@ -286,30 +294,6 @@ pub(super) fn terminal_summary(
         line(Tone::Accent, format!("  yunta status {id} --follow"));
     }
     Some(out)
-}
-
-/// The models of `node` in words: what its sessions were asked to run on this visit, or what the
-/// run fixed for them before the first one opens, and then who else answered. A step with one
-/// session at a time says the last.
-fn models_of(run: &RunView, node: &NodeRouteView) -> (Option<String>, Vec<String>) {
-    let of_visit =
-        |session: &&SessionView| session.node == node.path && session.visit == node.visits;
-    let ran = run.sessions.iter().filter(of_visit);
-    let mut ran: Vec<_> = ran.map(SessionModelWords::of).collect();
-    if node.seats.len() < 2 {
-        ran.drain(..ran.len().saturating_sub(1));
-    }
-    let mut models: Vec<String> = ran.iter().map(|words| words.pick.clone()).collect();
-    if models.is_empty() {
-        models.extend(node.seats.iter().map(|seat| seat.model.clone()));
-    }
-    let mut others: Vec<String> = ran.into_iter().flat_map(|words| words.others).collect();
-    for words in [&mut models, &mut others] {
-        let mut seen = BTreeSet::new();
-        words.retain(|each| seen.insert(each.clone()));
-    }
-    let models = (!models.is_empty()).then(|| models.join(", "));
-    (models, others)
 }
 
 pub(super) fn append_next_command(

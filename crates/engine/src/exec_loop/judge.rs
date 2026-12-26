@@ -26,7 +26,7 @@ use yunta_domain::naming::{
     resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
     WorkspaceVarSpec, WorktreeNamingConfig,
 };
-use yunta_domain::session_model::who_else_answered;
+use yunta_domain::relay::conversations;
 use yunta_domain::workflow::{NetworkSpec, NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
@@ -2445,16 +2445,17 @@ fn render_receipt_markdown(
 
     if !receipt.sessions.is_empty() {
         out.push_str("\n### Sessions\n");
-        for s in &receipt.sessions {
-            out.push_str(&format!(
-                "- `{}` / `{}` (sandbox: `{}`)\n",
-                s.provider, s.model_name, s.sandbox
-            ));
+        for conversation in conversations(&receipt.sessions) {
+            let providers = conversation.each_once(|s| s.provider.as_str());
+            let boxes = conversation.each_once(|s| s.sandbox.as_str());
             // In code, because a gateway can name a model `@maker/model`, and outside of it a
             // forge reads that as a person.
-            for sentence in who_else_answered(s.stand_in.as_ref(), &s.earlier_stand_ins) {
-                out.push_str(&format!("  - `{sentence}`\n"));
-            }
+            out.push_str(&format!(
+                "- `{}` / `{}` (sandbox: `{}`)\n",
+                providers.join("`, `"),
+                conversation.figure(),
+                boxes.join("`, `")
+            ));
         }
     }
     let total_input = receipt
