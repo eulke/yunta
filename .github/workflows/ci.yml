@@ -28,41 +28,5 @@ jobs:
         cache-save-if: false
     - name: build
       run: cargo build --bin yunta --locked 2>&1 | tail -2; cargo test -p yunta-sandbox --test sandbox_contract --locked --no-run 2>&1 | tail -2
-    - name: what the machine has
-      run: |
-        sw_vers; xcode-select -p; ls -la /private/var/select /private/var/db/xcode_select_link || true
-        ls -d /Applications/Xcode* | head -20
-        temp="$(getconf DARWIN_USER_TEMP_DIR)"; echo "TMPDIR=$TMPDIR temp=$temp"; ls -la "$temp"xcrun_db* || true
-        env | cut -d= -f1 | grep -iE 'xcode|sdk|developer|toolchain|xcrun|DYLD' | sort || true
-        PATH=/usr/bin:/bin git --version; ls -la "$temp"xcrun_db* || true
-        PATH=/usr/bin:/bin /usr/bin/xcrun --log --verbose --find git 2>&1 | cut -c1-400 || true
-    - name: the tests, eight times
-      run: |
-        t=$(ls -t target/debug/build/yunta-sandbox/*/out/sandbox_contract-* target/debug/deps/sandbox_contract-* 2>/dev/null | grep -v '\.d$' | head -1)
-        cd crates/sandbox
-        for i in 1 2 3 4 5 6 7 8; do "../../$t" > /tmp/out.txt 2>&1 || true; echo "== run $i"; grep -E '^test result|FAILED$' /tmp/out.txt; if [ "$i" -lt 3 ]; then sed -n '/^failures:/,$p' /tmp/out.txt | cut -c1-900 | head -60; fi; done
-    - name: the same box by hand, with what xcrun says and what the kernel denied
-      run: |
-        temp="$(cd "$(getconf DARWIN_USER_TEMP_DIR)" && pwd -P)"
-        work=$(mktemp -d /tmp/box.XXXXXX); work=$(cd "$work" && pwd -P)
-        {
-          echo '(version 1)'; echo '(allow default)'; echo '(deny network*)'; echo '(deny file-write*)'
-          echo '(allow file-write* (literal "/dev/null"))'; echo '(allow file-write* (literal "/dev/dtracehelper"))'
-          echo "(allow file-write* (subpath \"$work\"))"
-          for op in file-read-data file-read-metadata; do echo "(deny $op (subpath \"/private/var\"))"; done
-          for p in /private/var/db/timezone /private/var/db/xcode_select_link /private/var/select "$temp/xcrun_db"; do
-            for op in file-read-data file-read-metadata; do echo "(allow $op (subpath \"$p\"))"; done
-          done
-          d="$temp"; while [ "$d" != / ]; do echo "(allow file-read-metadata (literal \"$d\"))"; d=$(dirname "$d"); done
-          echo '(allow file-read-metadata (literal "/private/var/db"))'
-        } > "$work/box.sb"
-        for tool in 'xcode-select --print-path' 'git --version' 'date +%Z' 'python3 --version'; do
-          echo "== $tool"
-          env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work" sandbox-exec -f "$work/box.sb" /bin/sh -c "$tool" 2>&1 | cut -c1-600 | head -20; echo "exit ${PIPESTATUS[0]}"
-        done
-        echo '== git, telling its log'
-        env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work" xcrun_log=1 xcrun_verbose=1 sandbox-exec -f "$work/box.sb" /bin/sh -c 'git --version' 2>&1 | cut -c1-600 | head -60
-        echo '== denied by the kernel'
-        sudo log show --last 4m --style compact --predicate 'eventMessage CONTAINS "deny("' 2>/dev/null | sed -E 's/^.*(Sandbox: )/\1/; s/\([0-9]+\)/()/' | sort | uniq -c | sort -rn | cut -c1-300 | head -60 || true
-    - name: this check only says things
-      run: exit 1
+    - name: why it fails
+      run: bash .github/say-why.sh
