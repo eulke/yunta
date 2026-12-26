@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::relay::conversations;
-use yunta_protocol::views::{NodeRouteView, RunView, SessionView};
+use yunta_protocol::views::RunView;
 use yunta_render::relay::step_agents;
 use yunta_render::views::{node_status_tone, run_status_label, run_status_tone, run_target_label};
 

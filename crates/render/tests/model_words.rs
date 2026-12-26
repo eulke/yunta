@@ -3,6 +3,8 @@
 
 // The script's crate builds on Unix alone.
 #![cfg(unix)]
+// Every function here is of a test, where a value that does not parse fails it.
+#![allow(clippy::expect_used)]
 
 use serde_json::{json, Value};
 use yunta_domain::config::Config;

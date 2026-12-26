@@ -1,7 +1,7 @@
 //! Run lifecycle, live status following, decision notes/resolution, session
 //! steering, event stream, and browser open handlers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -16,9 +16,7 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     DecisionResolveResult, Method, ProviderModelsParams, RunGrantResult, RunResumeResult,
 };
-use yunta_protocol::views::{
-    DecisionSummaryView, DecisionView, NodeRouteView, Page, PreflightReport, RunView, SessionView,
-};
+use yunta_protocol::views::{DecisionSummaryView, DecisionView, Page, PreflightReport, RunView};
 use yunta_render::plan::{applied_lines, goes_on_lines};
 use yunta_render::relay::step_agents;
 use yunta_render::views::render_warnings;
