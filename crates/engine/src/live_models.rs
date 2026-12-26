@@ -184,13 +184,13 @@ impl Engine {
     pub(crate) fn runner_to_go_on(
         &self,
         run_id: &RunId,
+        events: &[Event],
         state: &RunState,
         runner: &RunnerName,
         config: &Config,
         providers: &Providers<'_>,
     ) -> Result<ToGoOn, ProtocolError> {
-        let events = self.events_for_run(run_id)?;
-        let place = self.seat_to_take(run_id, &events, state, runner)?;
+        let place = self.seat_to_take(run_id, events, state, runner)?;
         let mut models = state.models.clone();
         let versions = models.fix(providers.versions_of_a_line(&config.run, runner));
         let seat = Seat::alone(runner.clone());
@@ -206,20 +206,22 @@ impl Engine {
         })
     }
 
-    /// What `params` gives the run of `state` to go on with, or why it cannot: a model, a runner,
-    /// or nothing.
+    /// What `params` gives the run of `events` and `state` to go on with, or why it cannot: a
+    /// model, a runner, or nothing.
     pub(crate) fn picks_of_a_resume(
         &self,
         params: &RunResumeParams,
+        events: &[Event],
         state: &RunState,
     ) -> Result<ToGoOn, ProtocolError> {
+        let run_id = &params.run_id;
         let Some(pick) = &params.model else {
             let Some(runner) = &params.runner_override else {
                 return Ok(ToGoOn::default());
             };
             let config = self.run_launch_config(state)?;
             let providers = self.providers(&config);
-            let given = self.runner_to_go_on(&params.run_id, state, runner, &config, &providers)?;
+            let given = self.runner_to_go_on(run_id, events, state, runner, &config, &providers)?;
             let mut models = state.models.clone();
             models.fix(given.versions.clone());
             let (launches, places) = (&given.launches, given.place.as_slice());
@@ -232,15 +234,14 @@ impl Engine {
                 "Pick a model or a runner, not both.",
             ));
         }
-        let events = self.events_for_run(&params.run_id)?;
-        let stopped = self.session_run_stopped_on(&params.run_id, &events, state);
+        let stopped = self.session_run_stopped_on(run_id, events, state);
         let is_for = |step: &&NodePath| match &pick.step {
             Some(named) => named == *step,
             None => pick.runner.is_none() && stopped.is_none(),
         };
         if let Some(step) = failures_that_wait(state).find(is_for) {
             let takes_a_model = self
-                .session_step_failed_on(&params.run_id, &events, state, step)
+                .session_step_failed_on(run_id, events, state, step)
                 .is_some();
             let answer = if takes_a_model {
                 "Answer it with retry and the model."
@@ -252,7 +253,7 @@ impl Engine {
                 format!("{step} failed and waits for an answer. {answer}"),
             ));
         }
-        self.picks_to_go_on(&params.run_id, &events, state, stopped.as_ref(), pick)
+        self.picks_to_go_on(run_id, events, state, stopped.as_ref(), pick)
     }
 
     /// What `pick` gives the run of `state` when `option` answers the open decision of `kind` on

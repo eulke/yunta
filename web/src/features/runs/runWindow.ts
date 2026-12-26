@@ -66,6 +66,7 @@ import {
   type RunResumeResult,
   type RunStartParams,
   type RunStartResult,
+  type RunSyncParams,
   type RunThread,
   type RunView,
   type RunVoiceParams,
@@ -326,8 +327,8 @@ export type Call =
   /** `run.start`, answered by `started`. */
   | { readonly kind: "start"; readonly params: RunStartParams }
   /** `run.sync`, answered by `runRead`. */
-  | { readonly kind: "sync"; readonly params: RunIdParams }
-  /** `side_chat.get`, on a connection of its own when it waits. Answered by `chatRead`. */
+  | { readonly kind: "sync"; readonly params: RunSyncParams }
+  /** `side_chat.get`, answered by `chatRead`: with an `after`, once the chat says more. */
   | { readonly kind: "read_chat"; readonly params: SideChatGetParams }
   /** `side_chat.ask`, answered by `questionTaken`. */
   | { readonly kind: "ask"; readonly params: SideChatAskParams }
@@ -2362,7 +2363,7 @@ export class RunWindow {
     this.closeThePicker();
     switch (item) {
       case "refresh_pull_request":
-        return send({ kind: "sync", params: this.thisRun() });
+        return send({ kind: "sync", params: { ...this.thisRun(), return_after_commit: true } });
       case "raise_limit":
       case "stop":
       case "close":

@@ -11,7 +11,11 @@ All notable product releases of Yunta are documented here.
 - `run.thread` returns the thread in the words every screen shows, `run.plan` the plan with what is known of each proof, and `run.changes` the files and their lines. `yunta read <run-id>` prints the thread, a step with `--step <node>` and the plan with `--plan`. `yunta changes <run-id> [path]` prints the files, or the lines of one. MCP has `run_thread`, `run_plan` and `run_changes`.
 - `session.steer` takes an `idempotency_key`, as `run.start` does. A message sent again under its key is recorded once.
 - The daemon carries out each request it receives, even when whoever sent it goes away. Before, reloading the page that resumed a run left that run with nobody driving it.
-- `run.resume` takes `return_after_commit`, as `run.start` does. The screens use it, so a run that goes on shows at once. `yunta resume` waits for the run to finish, stop or need a decision.
+- The daemon works on everything a client asks at the same time. Before, the terminal UI and the desktop app stood still behind the slowest answer, such as a CLI that lists its models or a run that went on after **Refresh pull request**.
+- Schedules, the deadlines of gates, the answers of GitHub, the merge queue and initiatives are each looked at on their own. Before, a run that one of them started or moved held up all of them until it finished, stopped or needed a decision. `yunta schedule fire` answers as soon as its run starts.
+- The stages of an initiative that wait for nothing start together, and `yunta initiative start` answers as soon as their runs exist. So does a ticket that starts a run, and a team's request once someone starts it. A merge repair goes on by itself, and the queues of the other projects go on meanwhile. Before, each of them waited for its run to finish, stop or need a decision.
+- Closing or deleting a merge repair removes the branch it worked on. Before, that branch stayed, and the pull request's local branch could be removed in its place.
+- `run.resume` and `run.sync` take `return_after_commit`, as `run.start` does. The screens use it, so a run that goes on shows at once, and the GitHub bridge answers a webhook before GitHub gives up on it. `yunta resume` and `yunta sync` wait for the run to finish, stop or need a decision.
 - The steps New run shows stay under the run's title and say how far it is: which one works, which one waits for you, which one failed, and where a stopped run was.
 - A finding opens with what its reviewer wrote about it. The screens showed its title alone.
 - An agent of a step starts and works while another agent of the same step waits for an answer. Before, its start failed the step. One that stops meanwhile does not fail the step either: its row says why it stopped, and it starts again with the answer.
@@ -85,7 +89,7 @@ All notable product releases of Yunta are documented here.
 - **Notes of a task:** a task in a run's view no longer has `carried_notes`. `run.thread` returns the notes of each answer in its decision.
 - **Reading outside your home:** with `permissions.read.mode: allowlist`, a session reads no directory at the top of the file system but the ones the operating system runs from. Mounted disks and directories of your own, such as `/Volumes` or `/data`, were readable. Name one in `permissions.read.allow` of a trusted layer if a session needs it.
 - **Stored state:** a store gains the tables that hold what agents say and each person's side chat, its projections carry version 3 and are rebuilt, and an earlier release does not open it after that. Back it up before you upgrade.
-- **Protocol version:** `protocol_version` is `5`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`. Build a client of your own again from the published schemas or SDK.
+- **Protocol version:** `protocol_version` is `5`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`. Build a client of your own again from the published schemas or SDK. On a Unix socket or a WebSocket, answers can come in another order than their requests, so match each one by its `id`.
 
 ## 0.2.0
 

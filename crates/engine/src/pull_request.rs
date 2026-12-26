@@ -8,15 +8,15 @@
 //! shows what the log says until it asks again. While the forge does not answer, what it last said
 //! still shows, and the view says that it may no longer be so.
 //!
-//! [`Engine::sync_run`] asks when a person or a webhook of the forge says so, and before a run
-//! that follows this one starts. [`Engine::follow_pull_request`] asks because somebody reads the
-//! run. An answer that changes the view reaches whoever follows the run, at the revision it had.
+//! [`Engine::hear_from_the_forge`] asks when a person or a webhook of the forge says so, and
+//! before a run that follows this one starts. [`Engine::follow_pull_request`] asks because
+//! somebody reads the run. An answer that changes the view reaches whoever follows the run, at the
+//! revision it had.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use tokio::task::JoinHandle;
-use yunta_domain::event::Actor;
 use yunta_domain::id::{RunId, Timestamp};
 use yunta_forge::port::{PullRequestRecord, PullRequestState};
 use yunta_protocol::error::ProtocolError;
@@ -143,7 +143,7 @@ impl Engine {
         &self,
         run: &RunId,
         answer: &PullRequestRecord,
-    ) -> Result<RunView, ProtocolError> {
+    ) -> Result<(), ProtocolError> {
         let mut view = self.get_run(run)?;
         let known = view.pull_request.clone();
         self.ended_pull_requests.keep(run, self.now(), answer);
@@ -151,7 +151,7 @@ impl Engine {
         if view.pull_request != known {
             self.emit_run_event(run);
         }
-        Ok(view)
+        Ok(())
     }
 
     /// Asks the forge what became of the pull request of `run`, which somebody reads, when the
@@ -174,7 +174,7 @@ impl Engine {
         let engine = Arc::clone(self);
         let run = run.id.clone();
         Some(tokio::spawn(async move {
-            let answer = engine.sync_run(&run, Actor::engine()).await;
+            let answer = engine.hear_from_the_forge(&run).await;
             if answer.is_err() && engine.ended_pull_requests.went_unanswered(&run) {
                 engine.emit_run_event(&run);
             }

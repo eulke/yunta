@@ -512,15 +512,6 @@ pub fn should_retry_on_reconnect(method: Method, err: &ProtocolError) -> bool {
     }
 }
 
-/// Returns `true` when the daemon may hold its answer until something changes. It serves one
-/// request at a time on each connection, so such a call goes on one of its own: anywhere else it
-/// holds up every call after it, the one that stops what it waits for among them.
-#[cfg(unix)]
-#[must_use]
-pub fn holds_its_connection(method: Method, params: &serde_json::Value) -> bool {
-    method == Method::SideChatGet && params.get("after").is_some_and(|after| !after.is_null())
-}
-
 /// Returns `true` when `method` is strictly read-only and idempotent to replay on reconnect.
 #[cfg(unix)]
 #[must_use]

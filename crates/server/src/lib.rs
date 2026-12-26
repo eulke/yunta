@@ -17,6 +17,7 @@
 //! - `oidc`: External OIDC discovery and JWKS JWT verifier (`RS256`, `ES256`, `EdDSA`) ([`oidc::OidcVerifier`]).
 //! - `outbox`: Control-store-backed outward public event stream and async HMAC-SHA256 HTTP webhook delivery worker ([`outbox::OutboxHub`]).
 //! - `policy`: Verified [`policy::PolicyManager`], durably persisted signed policy bundles, UTC spend ceilings, and rate limits.
+//! - `requests`: The requests of one connection, each in a task of its own.
 //! - `schedules`: Control-store-backed restart-idempotent cron schedule registry and overlap queue ([`schedules::ScheduleStore`]).
 //! - `socket`: `0600` Unix-domain-socket [`socket::LocalDaemon`] listener.
 //! - `topic`: What a subscriber follows, parsed once.
@@ -36,6 +37,7 @@ pub mod maintenance;
 pub mod oidc;
 pub mod outbox;
 pub mod policy;
+mod requests;
 pub mod schedules;
 pub mod socket;
 mod topic;

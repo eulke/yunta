@@ -26,8 +26,10 @@ use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::views::RunView;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
+use yunta_testkit::parity::until;
 
 const JIRA_CFG: &str = r#"version: 1
 runners:
@@ -1231,7 +1233,8 @@ async fn jira_bridge_recovers_issue_mappings_including_finished_runs_across_rest
     let relay_json: serde_json::Value = relay_resp.json().await.unwrap();
     assert_eq!(relay_json["relayed"], serde_json::json!("decide"));
     let run_id = dispatcher.engine().list_runs().unwrap()[0].id.clone();
-    until(dispatcher.engine(), &run_id, "the run finishing", |run| {
+    until("the run finishing", || {
+        let run = dispatcher.engine().get_run(&run_id).unwrap();
         run.status == yunta_domain::event::RunStatus::Finished
     })
     .await;
@@ -1328,8 +1331,8 @@ async fn jira_bridge_delegated_note_and_decide_match_cli_canonical_event_log_and
     use yunta_protocol::methods::{
         DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, RunRequest,
     };
-    use yunta_protocol::views::{DecisionView, ExpectedRevision, RunView, WorkflowPlace};
-    use yunta_testkit::parity::{assert_canonical_event_logs_match, until, CanonicalizeOptions};
+    use yunta_protocol::views::{DecisionView, ExpectedRevision, WorkflowPlace};
+    use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
 
     const GATED_PARITY_WF: &str = r#"version: 1
 description: Jira bridge canonical parity workflow
@@ -1647,16 +1650,6 @@ async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T 
         .unwrap_or_else(|_| panic!("{what} did not happen within {WAIT_BOUND:?}"))
 }
 
-/// Waits until `run` is as `wanted` says.
-async fn until(
-    engine: &Engine,
-    run: &RunId,
-    what: &str,
-    wanted: impl Fn(&yunta_protocol::views::RunView) -> bool,
-) {
-    yunta_testkit::parity::until(what, || wanted(&engine.get_run(run).unwrap())).await;
-}
-
 /// A run whose first step waits for an answer because its account is out of quota, and the bridge
 /// of the issue it belongs to, `PAY-7`. From here on every session works only once a person
 /// interrupts it. The provider of Claude Code lists Haiku 5.5 alone.
@@ -1847,10 +1840,12 @@ nodes:
 
     /// Waits until a session works on the run's step, which it does until a person interrupts it.
     async fn works(&self) {
-        until(&self.engine, &self.run, "a session working", |run| {
-            run.sessions.iter().any(|session| session.active)
-        })
-        .await;
+        let works = || self.read().sessions.iter().any(|session| session.active);
+        until("a session working", works).await;
+    }
+
+    fn read(&self) -> RunView {
+        self.engine.get_run(&self.run).unwrap()
     }
 
     async fn stop(self) {
@@ -1924,13 +1919,8 @@ async fn a_command_in_jira_leaves_one_comment_with_what_it_applied() {
 
     let goes_on = "/yunta say --interrupt go on";
     assert_eq!(jira.comments("ev-say", goes_on).await, 200);
-    until(
-        &jira.engine,
-        &jira.run,
-        "the run asking at its gate",
-        |run| run.status == RunStatus::Waiting,
-    )
-    .await;
+    let asks = || jira.read().status == RunStatus::Waiting;
+    until("the run asking at its gate", asks).await;
     let note = "/yunta note plan Tighter scope.";
     assert_eq!(jira.comments("ev-note", note).await, 200);
     let grant = "/yunta grant 5 --cap visits";

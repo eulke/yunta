@@ -574,64 +574,20 @@ nodes:
             .unwrap()
     }
 
-    /// Two signals around the opening of each agent session: the provider raises `opening` once
-    /// a drive opens a session, and opens it only after the test raises `release`. Each signal
-    /// keeps its permit, so neither side must be waiting first.
-    #[derive(Clone, Default)]
-    struct Hold {
-        opening: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-    }
-
-    /// A provider that fulfills every node, each session once [`Hold::release`] lets it open.
-    struct HeldProvider {
-        hold: Hold,
-        inner: yunta_testkit::agent_double::ProtocolTestProvider,
-    }
-
-    use yunta_providers::port::ProviderRuntime;
-    use yunta_testkit::agent_double::ProtocolTestMode;
-
-    impl ProviderRuntime for HeldProvider {
-        fn kind(&self) -> yunta_providers::declaration::ProviderKind {
-            self.inner.kind()
-        }
-
-        fn open<'a>(
-            &'a self,
-            spec: yunta_providers::port::SessionSpec,
-        ) -> futures_util::future::BoxFuture<
-            'a,
-            Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
-        > {
-            Box::pin(async move {
-                self.hold.opening.notify_one();
-                self.hold.release.notified().await;
-                self.inner.open(spec).await
-            })
-        }
-    }
+    use yunta_testkit::agent_double::{OpenHold, ProtocolTestMode};
 
     /// A daemon over a project with `config` whose workflow `rebind` runs the agent node `draft`,
-    /// and whose sessions open as the returned [`Hold`] lets them, then do what `mode` says.
+    /// and whose sessions open as the returned [`OpenHold`] lets them, then do what `mode` says.
     async fn held_daemon(
         root: &Path,
         config: &str,
         mode: ProtocolTestMode,
-    ) -> (LocalDaemon, PathBuf, Hold) {
+    ) -> (LocalDaemon, PathBuf, OpenHold) {
         use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
-        use yunta_testkit::agent_double::{ProtocolTestProvider, TestProviderTrace};
 
         let (daemon, engine, proj) = setup_daemon_with_config(root, config).await;
-        let hold = Hold::default();
-        let trace = TestProviderTrace::new();
-        let provider_hold = hold.clone();
-        engine.set_provider_factory(Arc::new(move |kind| {
-            Box::new(HeldProvider {
-                hold: provider_hold.clone(),
-                inner: ProtocolTestProvider::new(kind, mode.clone(), Arc::clone(&trace)),
-            })
-        }));
+        let hold = OpenHold::default();
+        engine.set_provider_factory(hold.factory_in(mode));
         engine
             .workflows()
             .save(
@@ -684,7 +640,7 @@ nodes:
     async fn held_command(
         daemon: &LocalDaemon,
         proj: &Path,
-        hold: &Hold,
+        hold: &OpenHold,
         args: &[&str],
         envs: &[(&str, &str)],
     ) -> HeldCommand {

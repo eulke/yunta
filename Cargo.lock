@@ -7032,7 +7032,6 @@ dependencies = [
  "yunta-protocol",
  "yunta-render",
  "yunta-server",
- "yunta-store",
  "yunta-testkit",
 ]
 
@@ -7403,6 +7402,7 @@ dependencies = [
  "jsonwebtoken",
  "lol_html",
  "mime_guess",
+ "nix 0.32.0",
  "prometheus-client",
  "rcgen",
  "reqwest",

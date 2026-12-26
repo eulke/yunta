@@ -212,14 +212,19 @@ nodes:
         person.approves_with_a_note("Looks sharp", "Ship it").await;
 
         // The answer is taken before the daemon opens the pull request.
-        person.reads(&["Opened pull request #"]).await;
+        person
+            .reads(&[
+                "Opened pull request #",
+                "Answers itself once the pull request",
+            ])
+            .await;
         let tui_run = tui_engine.list_runs().unwrap().remove(0);
         let tui_run_id = tui_run.id.clone();
         let opened = tui_run.pull_request.expect("the run opened a pull request");
         tui_forge
             .set_state(opened.number, PullRequestState::Approved)
             .unwrap();
-        person.presses(KeyCode::Char('y'));
+        person.takes_key('y', "Refresh pull request").await;
         person.reads(&["Delivered"]).await;
 
         // 3. Compare event logs event-by-event: identical except `actor.via` (`cli` vs `tui`)!

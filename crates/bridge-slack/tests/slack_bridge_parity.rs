@@ -22,7 +22,7 @@ use yunta_bridge_slack::{
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Part;
-use yunta_domain::event::{EventBody, Surface};
+use yunta_domain::event::{EventBody, RunStatus, Surface};
 use yunta_domain::id::{OptionId, Timestamp};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
@@ -32,6 +32,7 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::{DecisionView, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
+use yunta_testkit::parity::until;
 
 const SLACK_CFG: &str = r#"version: 1
 runners:
@@ -461,16 +462,6 @@ async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T 
         .unwrap_or_else(|_| panic!("{what} did not happen within {WAIT_BOUND:?}"))
 }
 
-/// Waits until `run` is as `wanted` says.
-async fn until(
-    engine: &Engine,
-    run: &yunta_domain::id::RunId,
-    what: &str,
-    wanted: impl Fn(&RunView) -> bool,
-) {
-    yunta_testkit::parity::until(what, || wanted(&engine.get_run(run).unwrap())).await;
-}
-
 /// A run whose first step waits for an answer because its account is out of quota, and the bridge
 /// of the thread it belongs to. From here on every session works only once a person interrupts
 /// it. The provider of Claude Code lists Haiku 5.5 alone.
@@ -488,7 +479,7 @@ impl RunInSlack {
     async fn with(private: axum::routing::MethodRouter) -> Self {
         use std::sync::atomic::{AtomicI64, Ordering};
         use yunta_domain::config::{HostConfig, KnownCli};
-        use yunta_domain::event::{Actor, RunStatus};
+        use yunta_domain::event::Actor;
         use yunta_domain::id::ProviderId;
         use yunta_domain::model::{models, ListedModel, ProviderModels};
         use yunta_testkit::agent_double::{
@@ -689,8 +680,12 @@ impl RunInSlack {
 
     /// Waits until a session works on the run's step, which it does until a person interrupts it.
     async fn works(&self) {
-        let works = |run: &RunView| run.sessions.iter().any(|session| session.active);
-        until(&self.engine, &self.run, "a session working", works).await;
+        let works = || self.read().sessions.iter().any(|session| session.active);
+        until("a session working", works).await;
+    }
+
+    fn read(&self) -> RunView {
+        self.engine.get_run(&self.run).unwrap()
     }
 
     async fn stop(self) {
@@ -723,8 +718,6 @@ fn told_in(thread: &str, text: &str) -> serde_json::Value {
 /// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-slack/src/blocks.rs`, `crates/bridge-slack/src/lib.rs`, `crates/render/src/plan.rs`
 #[tokio::test]
 async fn a_run_goes_on_from_slack_with_the_model_a_command_names() {
-    use yunta_domain::event::RunStatus;
-
     let (sent, mut told) = tokio::sync::mpsc::unbounded_channel();
     let slack = RunInSlack::with(axum::routing::post(
         move |axum::Json(message): axum::Json<serde_json::Value>| async move {
@@ -800,14 +793,8 @@ async fn a_run_goes_on_from_slack_with_the_model_a_command_names() {
 
     let goes_on = "/yunta say --interrupt go on";
     assert_eq!(slack.writes("Ev-say", goes_on).await, 200);
-    let waits = |run: &RunView| run.status == RunStatus::Waiting;
-    until(
-        &slack.engine,
-        &slack.run,
-        "the run asking at its gate",
-        waits,
-    )
-    .await;
+    let asks = || slack.read().status == RunStatus::Waiting;
+    until("the run asking at its gate", asks).await;
     let dialog = slack.dialog("approve").await;
     assert_eq!(
         slack.confirm(&dialog).await,
@@ -1840,8 +1827,8 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         "replayed Slack view_submission must return invalid_or_replayed_confirmation: {replay_json}"
     );
 
-    until(disp.engine(), &run_id, "the run finishing", |run| {
-        run.status == yunta_domain::event::RunStatus::Finished
+    until("the approved run ending", || {
+        disp.engine().get_run(&run_id).unwrap().status == RunStatus::Finished
     })
     .await;
     let events = disp.engine().events_for_run(&run_id).unwrap();
@@ -2785,11 +2772,11 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         "Slack modal confirm failed: {}",
         sub_resp.text().await.unwrap_or_default()
     );
-
-    until(disp_b.engine(), &run_b.id, "the run finishing", |run| {
-        run.status == yunta_domain::event::RunStatus::Finished
+    until("the approved run ending", || {
+        disp_b.engine().get_run(&run_b.id).unwrap().status == RunStatus::Finished
     })
     .await;
+
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
     let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();
     let slack_noted = evs_b

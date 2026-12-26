@@ -4,9 +4,9 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { yuntaClient } from "./client";
-import type { InitializeResult } from "./generated";
+import type { InitializeResult, RunView } from "./generated";
 import { PROTOCOL_VERSION } from "./generated";
-import { queryKeys, RealtimeProvider, useRealtime } from "./queries";
+import { queryKeys, RealtimeProvider, useRealtime, useRun, useRuns } from "./queries";
 
 class MockWebSocket {
   static readonly CONNECTING = 0;
@@ -55,6 +55,35 @@ const INIT_OK: InitializeResult = {
 
 const RUN = "01JTEST000000000000000099";
 
+const RUN_A = {
+  id: "01JTESTRUN0000000000000001",
+  base_sha: "a",
+  head_commit: "b",
+  workflow: "fragua",
+  project: "proj-a",
+  revision: 1,
+  status: "running",
+  route: { nodes: [] },
+  decisions: [],
+  delivery: [],
+  findings: [],
+  sessions: [],
+  tasks: [],
+  trees: [],
+  usage: {
+    cache_hit_rate: 0,
+    cap: 100,
+    weighted_tokens: 10,
+    tokens: {
+      uncached_input: 5,
+      output: 5,
+      cache_read: 0,
+      cache_write: 0,
+      weighted_tokens: 10,
+    },
+  },
+};
+
 /** A page that shows a run at `revision`, as the run's window hears it. */
 function RunListener({ revision }: { revision: number }) {
   const { subscribeTopic } = useRealtime();
@@ -65,6 +94,13 @@ function RunListener({ revision }: { revision: number }) {
       for (const leave of leaves) leave();
     };
   }, [subscribeTopic]);
+  return null;
+}
+
+/** A page that asks for the active runs and for one of them. */
+function RunReader() {
+  useRuns(false);
+  useRun(RUN_A.id);
   return null;
 }
 
@@ -210,35 +246,7 @@ describe("RealtimeProvider", () => {
       defaultOptions: { queries: { retry: false } },
     });
 
-    const runA = {
-      id: "01JTESTRUN0000000000000001",
-      base_sha: "a",
-      head_commit: "b",
-      workflow: "fragua",
-      project: "proj-a",
-      revision: 1,
-      status: "running",
-      route: { nodes: [] },
-      decisions: [],
-      delivery: [],
-      findings: [],
-      sessions: [],
-      tasks: [],
-      trees: [],
-      usage: {
-        cache_hit_rate: 0,
-        cap: 100,
-        weighted_tokens: 10,
-        tokens: {
-          uncached_input: 5,
-          output: 5,
-          cache_read: 0,
-          cache_write: 0,
-          weighted_tokens: 10,
-        },
-      },
-    };
-    queryClient.setQueryData(queryKeys.runs(false), { items: [runA] });
+    queryClient.setQueryData(queryKeys.runs(false), { items: [RUN_A] });
     queryClient.setQueryData(queryKeys.mergeQueue(undefined), {
       mode: "pr_api_strict",
       paused: false,
@@ -307,24 +315,24 @@ describe("RealtimeProvider", () => {
           kind: "run_changed",
           topic: "runs",
           change: {
-            run_id: runA.id,
+            run_id: RUN_A.id,
             revision: 2,
-            snapshot: { ...runA, revision: 2, status: "finished", outcome: "delivered" },
+            snapshot: { ...RUN_A, revision: 2, status: "finished", outcome: "delivered" },
           },
         },
       });
     });
 
     const keysAfterChange = invalidateSpy.mock.calls.map((c) => JSON.stringify(c[0]?.queryKey));
-    expect(keysAfterChange).toContain(JSON.stringify(queryKeys.runReceipt(runA.id)));
-    expect(keysAfterChange).toContain(JSON.stringify(queryKeys.runVerify(runA.id)));
+    expect(keysAfterChange).toContain(JSON.stringify(queryKeys.runReceipt(RUN_A.id)));
+    expect(keysAfterChange).toContain(JSON.stringify(queryKeys.runVerify(RUN_A.id)));
     expect(keysAfterChange).toContain(JSON.stringify(["metricsSummary"]));
     expect(keysAfterChange).toContain(JSON.stringify(queryKeys.daemonStatus));
     expect(keysAfterChange).toContain(JSON.stringify(["packs"]));
     expect(keysAfterChange).toContain(JSON.stringify(["config"]));
 
     // run_deleted immediately evicts the run from cached runs lists.
-    queryClient.setQueryData(queryKeys.runs(true), { items: [runA] });
+    queryClient.setQueryData(queryKeys.runs(true), { items: [RUN_A] });
     act(() => {
       sock?.receive({
         jsonrpc: "2.0",
@@ -332,7 +340,7 @@ describe("RealtimeProvider", () => {
         params: {
           kind: "run_deleted",
           topic: "runs",
-          run_id: runA.id,
+          run_id: RUN_A.id,
         },
       });
     });
@@ -358,5 +366,84 @@ describe("RealtimeProvider", () => {
     expect(keysAfterResync).toContain(JSON.stringify(["preflight"]));
     expect(keysAfterResync).toContain(JSON.stringify(["packs"]));
     expect(keysAfterResync).toContain(JSON.stringify(["config"]));
+  });
+
+  it("takes back nothing the daemon told while a question was on its way", async () => {
+    (globalThis as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket;
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
+    const asked: { method: string; answer: (held: unknown) => void }[] = [];
+    vi.spyOn(yuntaClient, "call").mockImplementation(
+      (method) =>
+        new Promise((resolve) => {
+          asked.push({ method, answer: resolve as (held: unknown) => void });
+        }),
+    );
+    const sockets: MockWebSocket[] = [];
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeProvider
+          wsFactory={() => {
+            const sock = new MockWebSocket();
+            sockets.push(sock);
+            return sock as unknown as WebSocket;
+          }}
+        >
+          <RunReader />
+        </RealtimeProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    const tells = (params: unknown) =>
+      act(() => {
+        sockets[0]?.receive({ jsonrpc: "2.0", method: "subscription.event", params });
+      });
+    const moves = (run: { id: string; revision: number }) =>
+      tells({
+        kind: "run_changed",
+        topic: "runs",
+        change: { run_id: run.id, revision: run.revision, snapshot: run },
+      });
+    const answers = async (list: unknown[], run: unknown) => {
+      for (const { method, answer } of asked.splice(0)) {
+        answer(method === "run.list" ? { items: list } : run);
+      }
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    };
+    const shown = () => {
+      const says = (run: RunView) => `${run.id.slice(-1)} at ${run.revision}`;
+      const page = queryClient.getQueryData<{ items: RunView[] }>(queryKeys.runs(false));
+      const run = queryClient.getQueryData<RunView>(queryKeys.run(RUN_A.id));
+      return { list: page?.items.map(says), run: run && says(run) };
+    };
+    act(() => {
+      sockets[0]?.open();
+      const { id } = JSON.parse(sockets[0]?.sent[0] ?? "{}") as { id: number };
+      sockets[0]?.receive({
+        jsonrpc: "2.0",
+        id,
+        result: { protocol_version: PROTOCOL_VERSION },
+      });
+    });
+    const runB = { ...RUN_A, id: "01JTESTRUN0000000000000002" };
+    const runC = { ...RUN_A, id: "01JTESTRUN0000000000000003" };
+
+    // The first question is on its way when a run starts and another is deleted.
+    await waitFor(() => expect(asked).toHaveLength(2));
+    moves(runC);
+    tells({ kind: "run_deleted", topic: "runs", run_id: runB.id });
+    moves({ ...RUN_A, revision: 2 });
+    await answers([RUN_A, runB], RUN_A);
+    expect(shown()).toEqual({ list: ["3 at 1", "1 at 2"], run: "1 at 2" });
+
+    // A later question is answered with what the daemon held before the run moved again.
+    act(() => {
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.run(RUN_A.id) });
+    });
+    await waitFor(() => expect(asked).toHaveLength(2));
+    moves({ ...RUN_A, revision: 3 });
+    await answers([runC, { ...RUN_A, revision: 2 }], { ...RUN_A, revision: 2 });
+    expect(shown()).toEqual({ list: ["3 at 1", "1 at 3"], run: "1 at 3" });
   });
 });

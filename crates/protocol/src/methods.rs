@@ -1039,6 +1039,17 @@ pub struct RunResumeResult {
     pub warnings: Vec<String>,
 }
 
+/// Parameters for `run.sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunSyncParams {
+    pub run_id: RunId,
+    /// `true` answers as soon as the forge's answer is recorded, while the daemon drives the run it
+    /// moved, with the run as the daemon reads it then. `false` (default) answers once a run that
+    /// moved finishes, stops or waits for a decision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub return_after_commit: bool,
+}
+
 /// Parameters for `run.grant`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunGrantParams {
@@ -1983,7 +1994,8 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_flattening_run_request::<RunStartParams>(),
             schema_val::<RunStartResult>(),
         ),
-        Method::RunGet | Method::RunSync => (schema_val::<RunIdParams>(), schema_val::<RunView>()),
+        Method::RunGet => (schema_val::<RunIdParams>(), schema_val::<RunView>()),
+        Method::RunSync => (schema_val::<RunSyncParams>(), schema_val::<RunView>()),
         Method::RunStop | Method::RunClose => {
             (schema_val::<RunActionParams>(), schema_val::<RunView>())
         }
@@ -2390,7 +2402,8 @@ pub struct TokenView {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStopParams {
     /// When `true`, refuse shutdown with `Conflict` (`daemon_busy`) unless the daemon is
-    /// atomically idle (`live_runs == 0`, `active_clients <= 1`, and no active local web sessions).
+    /// atomically idle (`live_runs == 0`, `active_clients <= 1`, no other request under way, and
+    /// no active local web sessions).
     #[serde(default)]
     pub only_if_idle: bool,
 }

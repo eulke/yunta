@@ -89,10 +89,7 @@ impl RunCall {
     pub fn params(&self) -> Value {
         match self {
             Self::Window(call) => match &**call {
-                Call::ReadRun(run)
-                | Call::ReadThread(run)
-                | Call::Sync(run)
-                | Call::StopChat(run) => value(run),
+                Call::ReadRun(run) | Call::ReadThread(run) | Call::StopChat(run) => value(run),
                 Call::ReadDecision(_, params) => value(params),
                 Call::ReadVoice(params) => value(params),
                 Call::KeepNote(_, params) => value(params),
@@ -104,6 +101,7 @@ impl RunCall {
                 Call::Grant(params) => value(params),
                 Call::Delete(params) => value(params),
                 Call::Start(params) => value(params),
+                Call::Sync(params) => value(params),
                 Call::ReadChat(params) => value(params),
                 Call::Ask(params) => value(params),
                 Call::ReadModels(refresh) => value(ProviderModelsParams { refresh: *refresh }),

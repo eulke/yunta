@@ -30,6 +30,7 @@ use yunta_protocol::views::{DaemonStatusView, RunView, RunViewSurface};
 use crate::backend::SurcoTtyBackend;
 use crate::editor::{edit_text, open_file, run_external_editor};
 use crate::intent::{decode_push_notification, Effect, News, PushOutcome};
+use crate::questions::Questions;
 use crate::state::{Foreground, InitialView, TuiApp, TuiExit};
 use crate::theme::TuiTheme;
 use crate::views::render_frame;
@@ -177,6 +178,7 @@ pub struct DaemonPerformer<T: TuiTransport + 'static> {
     watched_run: Arc<Mutex<Option<String>>>,
     /// The wait for the next answer of the side chat. A new one takes its place.
     chat_wait: Mutex<Option<tokio::task::AbortHandle>>,
+    questions: Questions,
     watch_tx: mpsc::UnboundedSender<WatchRequest>,
     resync_needed: Arc<AtomicBool>,
     disconnect_epoch: Arc<AtomicU64>,
@@ -232,6 +234,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
             pump_started: AtomicBool::new(false),
             watched_run,
             chat_wait: Mutex::new(None),
+            questions: Questions::default(),
             watch_tx,
             resync_needed,
             disconnect_epoch,
@@ -266,6 +269,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         let disconnect_epoch = Arc::clone(&self.disconnect_epoch);
         let resync_lock = Arc::clone(&self.resync_lock);
         let last_role = Arc::clone(&self.last_emitted_role);
+        let questions = self.questions.clone();
         let mail = news_tx.clone();
         self.runtime.spawn(async move {
             subscribe_global_topics(tx.as_ref()).await;
@@ -285,7 +289,15 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                     };
                     match heard {
                         Ok(TransportEvent::Notification(notif)) => {
-                            if forward_notification(tx.as_ref(), &mut core, &mail, notif).await {
+                            if forward_notification(
+                                tx.as_ref(),
+                                &mut core,
+                                &questions,
+                                &mail,
+                                notif,
+                            )
+                            .await
+                            {
                                 resync_after_lag_inner(
                                     tx.as_ref(),
                                     &watched,
@@ -295,6 +307,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                                     &last_role,
                                     true,
                                     false,
+                                    &questions,
                                     &mail,
                                 )
                                 .await;
@@ -310,6 +323,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                                 &last_role,
                                 true,
                                 false,
+                                &questions,
                                 &mail,
                             )
                             .await;
@@ -339,6 +353,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                                 &last_role,
                                 true,
                                 false,
+                                &questions,
                                 &mail,
                             )
                             .await;
@@ -353,6 +368,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                                 &last_role,
                                 true,
                                 false,
+                                &questions,
                                 &mail,
                             )
                             .await;
@@ -374,7 +390,15 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                 loop {
                     match rx.recv().await {
                         Ok(notif) => {
-                            if forward_notification(tx.as_ref(), &mut core, &mail, notif).await {
+                            if forward_notification(
+                                tx.as_ref(),
+                                &mut core,
+                                &questions,
+                                &mail,
+                                notif,
+                            )
+                            .await
+                            {
                                 resync_after_lag_inner(
                                     tx.as_ref(),
                                     &watched,
@@ -384,6 +408,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                                     &last_role,
                                     true,
                                     false,
+                                    &questions,
                                     &mail,
                                 )
                                 .await;
@@ -399,6 +424,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                                 &last_role,
                                 true,
                                 false,
+                                &questions,
                                 &mail,
                             )
                             .await;
@@ -446,6 +472,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
             let disconnect_epoch = Arc::clone(&self.disconnect_epoch);
             let resync_lock = Arc::clone(&self.resync_lock);
             let last_role = Arc::clone(&self.last_emitted_role);
+            let questions = self.questions.clone();
             let mail = news_tx.clone();
             self.runtime.spawn(async move {
                 resync_after_lag_inner(
@@ -457,6 +484,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                     &last_role,
                     false,
                     true,
+                    &questions,
                     &mail,
                 )
                 .await;
@@ -466,12 +494,12 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         let waits = matches!(&effect, Effect::Run { call, .. } if call.waits());
         let tx = Arc::clone(&self.transport);
         let last_role = Arc::clone(&self.last_emitted_role);
+        let question = self.questions.asks();
         let mail = news_tx.clone();
         let task = self.runtime.spawn(async move {
             let news = execute_effect(tx.as_ref(), effect).await;
             emit_connected_role_if_changed(tx.as_ref(), &last_role, &mail);
-            // best-effort: receiver may already be closed during shutdown.
-            let _ = mail.send(news);
+            question.answered(&mail, news);
         });
         if waits {
             if let Ok(mut held) = self.chat_wait.lock() {
@@ -547,6 +575,7 @@ async fn resync_after_lag(
         last_role,
         emit_connected_progress,
         false,
+        &Questions::default(),
         mail,
     )
     .await;
@@ -562,6 +591,7 @@ async fn resync_after_lag_inner(
     last_role: &Arc<Mutex<Option<Role>>>,
     emit_connected_progress: bool,
     only_if_needed: bool,
+    questions: &Questions,
     mail: &mpsc::UnboundedSender<News>,
 ) {
     let _serial_guard = resync_lock.lock().await;
@@ -630,6 +660,7 @@ async fn resync_after_lag_inner(
         }
     }
 
+    let question = questions.asks();
     match tx.invoke(Method::RunList, json!({ "all": true })).await {
         Ok(val) => {
             if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
@@ -638,14 +669,12 @@ async fn resync_after_lag_inner(
             }
             emit_connected_role_if_changed(tx, last_role, mail);
             let news = Effect::ListRuns { all: true }.decode_response(val);
-            if matches!(news, News::Error(_)) {
+            let unreadable = matches!(news, News::Error(_));
+            question.answered(mail, news);
+            if unreadable {
                 resync_needed.store(true, Ordering::Release);
-                // best-effort: surface decode failure and stay in resyncing state.
-                let _ = mail.send(news);
                 return;
             }
-            // best-effort: receiver may close during shutdown.
-            let _ = mail.send(news);
         }
         Err(err)
             if err.code == ErrorCode::Unavailable
@@ -706,6 +735,7 @@ async fn resync_after_lag_inner(
     }
 
     let mut all_ok = true;
+    let question = questions.asks();
     match tx.invoke(Method::MergeQueueStatus, json!({})).await {
         Ok(val) => {
             if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
@@ -716,8 +746,7 @@ async fn resync_after_lag_inner(
             if matches!(news, News::Error(_)) {
                 all_ok = false;
             }
-            // best-effort: receiver may close during shutdown.
-            let _ = mail.send(news);
+            question.answered(mail, news);
         }
         Err(err) => {
             if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
@@ -730,6 +759,7 @@ async fn resync_after_lag_inner(
         }
     }
 
+    let question = questions.asks();
     match tx.invoke(Method::InitiativeList, json!({})).await {
         Ok(val) => {
             if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
@@ -740,8 +770,7 @@ async fn resync_after_lag_inner(
             if matches!(news, News::Error(_)) {
                 all_ok = false;
             }
-            // best-effort: refresh initiatives alongside runs and merge queue on lag recovery.
-            let _ = mail.send(news);
+            question.answered(mail, news);
         }
         Err(err) => {
             if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
@@ -758,6 +787,7 @@ async fn resync_after_lag_inner(
 
     let watched = watched_run.lock().ok().and_then(|g| g.clone());
     if let Some(run_id_str) = watched {
+        let question = questions.asks();
         match tx
             .invoke(Method::RunGet, json!({ "run_id": run_id_str }))
             .await
@@ -768,10 +798,7 @@ async fn resync_after_lag_inner(
                     return;
                 }
                 match serde_json::from_value::<RunView>(val) {
-                    Ok(run) => {
-                        // best-effort: refresh the watched run after lag recovery.
-                        let _ = mail.send(News::RunUpdated(run));
-                    }
+                    Ok(run) => question.answered(mail, News::RunUpdated(run)),
                     Err(err) => {
                         all_ok = false;
                         // best-effort: report decode failure and keep resyncing active.
@@ -830,6 +857,7 @@ async fn resync_after_lag_inner(
 async fn forward_notification(
     transport: &dyn TuiTransport,
     core: &mut ClientCore,
+    questions: &Questions,
     news_tx: &mpsc::UnboundedSender<News>,
     notif: RpcNotification,
 ) -> bool {
@@ -838,8 +866,7 @@ async fn forward_notification(
     };
     match outcome {
         PushOutcome::Deliver(news) => {
-            // best-effort: receiver may close during shutdown.
-            let _ = news_tx.send(*news);
+            questions.tells(news_tx, *news);
             false
         }
         PushOutcome::RefreshRun { run_id, fallback } => {
@@ -856,8 +883,7 @@ async fn forward_notification(
                 }
                 None => *fallback,
             };
-            // best-effort: receiver may close during shutdown.
-            let _ = news_tx.send(News::RunUpdated(run));
+            questions.tells(news_tx, News::RunUpdated(run));
             false
         }
         PushOutcome::ResyncAll => true,
@@ -1449,7 +1475,7 @@ mod tests {
     use yunta_domain::id::RunId;
     use yunta_domain::merge_queue::MergeQueueMode;
     use yunta_protocol::methods::MergeQueueStatusView;
-    use yunta_protocol::views::WorkflowGraphView;
+    use yunta_protocol::views::{PullRequestView, RunChange, SubscriptionEvent, WorkflowGraphView};
 
     struct ScriptedTransport {
         mq_calls: AtomicUsize,
@@ -1703,6 +1729,142 @@ mod tests {
             drifting_news,
             News::WorkflowGraphLoaded { revision: None, .. }
         ));
+    }
+
+    /// A daemon that answers each question when the test says.
+    struct SlowToAnswer {
+        told: broadcast::Sender<RpcNotification>,
+        answers: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
+    }
+
+    impl TuiTransport for SlowToAnswer {
+        fn invoke<'a>(
+            &'a self,
+            _method: Method,
+            _params: Value,
+        ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move { Ok(self.answers.lock().await.recv().await.unwrap()) })
+        }
+
+        fn notifications(&self) -> Option<broadcast::Receiver<RpcNotification>> {
+            Some(self.told.subscribe())
+        }
+    }
+
+    /// The terminal with the runs of [`crate::state::seeded_app`], and the daemon in the hands
+    /// of the test.
+    struct Follows {
+        app: TuiApp,
+        performer: DaemonPerformer<SlowToAnswer>,
+        told: broadcast::Sender<RpcNotification>,
+        answers: mpsc::UnboundedSender<Value>,
+        mail: mpsc::UnboundedSender<News>,
+        heard: mpsc::UnboundedReceiver<News>,
+    }
+
+    impl Follows {
+        fn new() -> Self {
+            let (told, _) = broadcast::channel(8);
+            let (answers, held) = mpsc::unbounded_channel();
+            let daemon = SlowToAnswer {
+                told: told.clone(),
+                answers: tokio::sync::Mutex::new(held),
+            };
+            let here = tokio::runtime::Handle::current();
+            let performer = DaemonPerformer::new(Arc::new(daemon), here);
+            let (mail, heard) = mpsc::unbounded_channel();
+            performer.ensure_subscription_pump(&mail);
+            Self {
+                app: crate::state::seeded_app(),
+                performer,
+                told,
+                answers,
+                mail,
+                heard,
+            }
+        }
+
+        /// The daemon tells `event`, and the app hears it.
+        async fn hears(&mut self, event: SubscriptionEvent) {
+            self.told.send(event.into_notification()).unwrap();
+            self.takes_the_next().await;
+        }
+
+        async fn hears_of(&mut self, run: &RunView) {
+            self.hears(SubscriptionEvent::RunChanged {
+                topic: "runs".into(),
+                change: Box::new(RunChange {
+                    run_id: run.id.clone(),
+                    revision: run.revision,
+                    snapshot: run.clone(),
+                }),
+            })
+            .await;
+        }
+
+        async fn takes_the_next(&mut self) {
+            let next = tokio::time::timeout(Duration::from_secs(10), self.heard.recv());
+            let news = next.await.expect("the app hears nothing").unwrap();
+            self.app.apply_news(news);
+        }
+    }
+
+    /// The daemon answers a question while it tells of what changes, so a list can be read
+    /// before a run starts, or before another is deleted, and arrive after the terminal heard so.
+    ///
+    /// Reached by: `crates/tui/src/questions.rs`
+    #[tokio::test]
+    async fn a_list_that_comes_late_takes_back_nothing_told_meanwhile() {
+        let mut terminal = Follows::new();
+        let listed = terminal.app.runs.clone();
+        let mut starts = listed[0].clone();
+        starts.id = RunId::from_parts(1_800_000_000_000, 9);
+        let mut moves = listed[1].clone();
+        moves.revision += 1;
+        let asks = Effect::ListRuns { all: true };
+        terminal.performer.dispatch_effect(asks, &terminal.mail);
+
+        terminal.hears_of(&starts).await;
+        terminal.hears_of(&moves).await;
+        let deleted = SubscriptionEvent::RunDeleted {
+            topic: "runs".into(),
+            run_id: listed[2].id.clone(),
+            project_id: None,
+        };
+        terminal.hears(deleted).await;
+        let late = json!({ "items": listed });
+        terminal.answers.send(late).unwrap();
+        terminal.takes_the_next().await;
+
+        let shows = |run: &RunView| (run.id.clone(), run.revision);
+        let mut shown: Vec<_> = terminal.app.runs.iter().map(shows).collect();
+        shown.sort();
+        assert_eq!(shown, [&listed[0], &moves, &starts].map(shows));
+    }
+
+    /// The forge goes on answering about the pull request of a run that is over, so the daemon
+    /// tells of it again at the revision the terminal has.
+    ///
+    /// Reached by: `crates/tui/src/intent.rs`
+    #[tokio::test]
+    async fn a_pull_request_merged_once_its_run_is_over_shows_as_merged() {
+        let mut terminal = Follows::new();
+        let mut run = terminal.app.runs[0].clone();
+        run.revision += 1;
+        for state in ["open", "merged"] {
+            run.pull_request = Some(PullRequestView {
+                number: 7,
+                url: "https://github.com/acme/build/pull/7".into(),
+                head_branch: "yunta/retry-backoff".into(),
+                base_branch: "main".into(),
+                state: state.into(),
+                merge_commit: None,
+                stale: false,
+            });
+            terminal.hears_of(&run).await;
+            let shown = terminal.app.runs.iter().find(|shown| shown.id == run.id);
+            assert_eq!(shown.unwrap().pull_request, run.pull_request);
+        }
     }
 
     #[tokio::test]

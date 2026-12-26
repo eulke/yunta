@@ -58,8 +58,8 @@ pub(super) struct RunCalls {
     clock: Option<gpui::Task<()>>,
 }
 
-/// A call in flight. It ends when nobody waits for its answer any more: a question that waits for
-/// the side chat to say more would hold its connection after the pane closed.
+/// A call in flight. It ends when nobody waits for its answer any more, as the read that waits for
+/// the side chat to say more does when the pane closes.
 struct EndsWithItsReader(tokio::task::AbortHandle);
 
 impl Drop for EndsWithItsReader {
@@ -723,7 +723,7 @@ impl DaemonConnection {
         }
     }
 
-    /// A read that waits for more has a connection of its own, and ends when the pane closes.
+    /// A read that waits for more ends when the pane closes.
     fn read_side_chat(
         &mut self,
         place: &RunPlace,
@@ -735,7 +735,6 @@ impl DaemonConnection {
             place,
             Method::SideChatGet,
             params,
-            waits,
             cx,
             |conn, place, answer, cx| {
                 conn.tell_run(place, cx, |window, _| match answer {
@@ -838,8 +837,7 @@ impl DaemonConnection {
         answered: impl FnOnce(&mut Self, &RunPlace, Result<T, ProtocolError>, &mut Context<Self>)
             + 'static,
     ) {
-        self.ask_run(place, method, params, false, cx, answered)
-            .detach();
+        self.ask_run(place, method, params, cx, answered).detach();
     }
 
     fn ask_run<T: DeserializeOwned + Send + 'static, P: Serialize>(
@@ -847,12 +845,11 @@ impl DaemonConnection {
         place: &RunPlace,
         method: Method,
         params: P,
-        waits: bool,
         cx: &mut Context<Self>,
         answered: impl FnOnce(&mut Self, &RunPlace, Result<T, ProtocolError>, &mut Context<Self>)
             + 'static,
     ) -> gpui::Task<()> {
-        let answer = self.run_call::<T>(place, method, json!(params), waits, cx);
+        let answer = self.run_call::<T>(place, method, json!(params), cx);
         let drops = self.link_drops(place, cx);
         let place = place.clone();
         cx.spawn(async move |conn, cx| {
@@ -881,7 +878,6 @@ impl DaemonConnection {
         place: &RunPlace,
         method: Method,
         params: Value,
-        waits: bool,
         cx: &mut Context<Self>,
     ) -> impl Future<Output = Result<T, ProtocolError>> + use<T> {
         let store = self.store.read(cx);
@@ -900,11 +896,7 @@ impl DaemonConnection {
                 Some(answer) => answer?,
                 None => {
                     let call = runtime.spawn(async move {
-                        if waits {
-                            (transport.invoke_waiting(generation, method, params)).await
-                        } else {
-                            (transport.invoke_for_generation(generation, method, params)).await
-                        }
+                        (transport.invoke_for_generation(generation, method, params)).await
                     });
                     let _ends = EndsWithItsReader(call.abort_handle());
                     call.await.map_err(|error| {

@@ -3303,6 +3303,11 @@ export type RunStatsParams = {
 
 export type RunStatus = "running" | "waiting" | "stopped" | "finished" | "closed";
 
+export type RunSyncParams = {
+  return_after_commit?: boolean | undefined;
+  run_id: RunId;
+};
+
 export type RunTarget = {
   changed_paths: Array<string>;
   delivery_conditions?: Array<string> | undefined;
@@ -4919,7 +4924,7 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "run.sync": {
-    params: RunIdParams;
+    params: RunSyncParams;
     result: RunView;
     minRole: "runner";
     errors: ProtocolErrorCode;

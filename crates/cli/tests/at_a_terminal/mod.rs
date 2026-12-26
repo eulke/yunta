@@ -21,7 +21,7 @@ const GRID: (u16, u16) = (120, 40);
 
 /// How long the daemon has to do what a person waits to read, in seconds. A step runs a real
 /// command and a real commit, on a machine that runs other tests at the same time.
-const DAEMON_SECS: u64 = 20;
+pub const DAEMON_SECS: u64 = 20;
 
 /// The most times Tab is pressed on the way to something.
 const MOST_TABS: usize = 60;
@@ -75,6 +75,23 @@ impl Person {
         self.performer.dispatch_all(outcome.effects, &self.news_tx);
         // A key acts on what the last frame painted.
         let _ = self.grid();
+    }
+
+    /// Presses `key` once the list of keys says that it does `what`. What a run did and what can be
+    /// done to it are two reads of the daemon, so the words that call for a key can come before the
+    /// key does anything.
+    pub async fn takes_key(&mut self, key: char, what: &str) {
+        self.presses(KeyCode::Char('?'));
+        let does = |cell: &str| {
+            let after_the_key = cell.trim().strip_prefix(key);
+            after_the_key.is_some_and(|says| says.starts_with(' ') && says.trim().starts_with(what))
+        };
+        self.reads_until(&format!("`{key}` beside {what:?}"), |grid| {
+            grid.lines().any(|row| row.split('│').any(does))
+        })
+        .await;
+        self.presses(KeyCode::Esc);
+        self.presses(KeyCode::Char(key));
     }
 
     pub fn types(&mut self, words: &str) {

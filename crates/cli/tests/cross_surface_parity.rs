@@ -514,13 +514,18 @@ nodes:
         person.approves_with_a_note("Looks sharp", "Ship it").await;
 
         // The decision response acknowledges the durable answer. Delivery follows on the driver.
-        person.reads(&["Opened pull request #"]).await;
+        person
+            .reads(&[
+                "Opened pull request #",
+                "Answers itself once the pull request",
+            ])
+            .await;
         let run = fix.engine.list_runs().unwrap().remove(0);
         let opened = run.pull_request.expect("the run opened a pull request");
         fix.forge
             .set_state(opened.number, PullRequestState::Approved)
             .unwrap();
-        person.presses(KeyCode::Char('y'));
+        person.takes_key('y', "Refresh pull request").await;
         person.reads(&["Delivered"]).await;
         fix.engine.events_for_run(&run.id).unwrap()
     }

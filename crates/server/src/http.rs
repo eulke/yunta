@@ -60,6 +60,7 @@ use crate::dispatch::{ActiveClientGuard, Dispatcher};
 use crate::gateway::MAX_GATEWAY_BUFFERED_BODY_BYTES;
 use crate::maintenance::DaemonService;
 use crate::oidc::{OidcDiscoveryView, OidcVerifier};
+use crate::requests::carry_out;
 use crate::web_assets::{
     build_web_csp_header, build_web_csp_meta, is_spa_route, load_index_html_from,
     load_static_asset_from, sanitize_next_path,
@@ -1594,20 +1595,10 @@ async fn handle_rpc(
             // In a task of its own: the server drops what runs here when the caller hangs up, and
             // what the daemon was doing for it would end halfway.
             let service = Arc::clone(&state.service);
-            let id = req.id.clone();
-            tokio::spawn(async move { service.handle_with_auth(req, surface, &auth).await })
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::error!(%error, "A request ended before its answer");
-                    RpcResponse::err(
-                        id,
-                        ProtocolError::new(
-                            ErrorCode::Internal,
-                            Some("request_ended"),
-                            "The daemon could not finish this request",
-                        ),
-                    )
-                })
+            carry_out(state.service.requests(), req, |req| async move {
+                service.handle_with_auth(req, surface, &auth).await
+            })
+            .await
         }
         Ok(_) => RpcResponse::err(
             RpcId::Null,

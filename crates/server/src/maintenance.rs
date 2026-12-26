@@ -20,6 +20,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
+use tokio_util::task::TaskTracker;
 use yunta_domain::event::Surface;
 use yunta_domain::policy::PolicyKeyPair;
 use yunta_engine::engine::{store_error_to_protocol, Clock, Engine, ReceiptBodyRenderer};
@@ -73,6 +74,10 @@ const LOCAL_WEB_PORT_RANGE_LEN: u16 = 10_848;
 /// Broadcast buffer size for graceful daemon shutdown notifications.
 const SHUTDOWN_BROADCAST_CAPACITY: usize = 8;
 
+/// 2 s: what is still under way once a stopping daemon let go of its runs is a change that takes a
+/// moment, such as the checkout a run starts in, or an answer that nobody will wait for.
+const REQUESTS_END_WITHIN: Duration = Duration::from_secs(2);
+
 /// Poll interval in milliseconds for closing the on-demand loopback web listener once idle.
 const LOCAL_WEB_REAPER_POLL_MS: u64 = 250;
 
@@ -102,6 +107,9 @@ pub struct SharedDaemonState {
     pub(crate) shutdown_tx: broadcast::Sender<()>,
     pub(crate) shutting_down: AtomicBool,
     pub(crate) active_clients: Arc<AtomicUsize>,
+    /// What the daemon was asked over any connection and has yet to finish, also when whoever
+    /// asked is gone.
+    pub(crate) requests: TaskTracker,
     pub(crate) requests_total: AtomicU64,
     pub(crate) web_sessions: Arc<WebSessionStore>,
     pub(crate) local_web: tokio::sync::Mutex<Option<LocalWebSlot>>,
@@ -128,6 +136,7 @@ impl SharedDaemonState {
             shutdown_tx,
             shutting_down: AtomicBool::new(false),
             active_clients: Arc::new(AtomicUsize::new(0)),
+            requests: TaskTracker::new(),
             requests_total: AtomicU64::new(0),
             web_sessions: Arc::new(WebSessionStore::default()),
             local_web: tokio::sync::Mutex::new(None),
@@ -166,6 +175,12 @@ impl SharedDaemonState {
     #[must_use]
     pub fn requests_total(&self) -> u64 {
         self.requests_total.load(Ordering::Relaxed)
+    }
+
+    /// Whether somebody besides the client that asks this uses the daemon: another client, a
+    /// request under way or a browser session.
+    pub(crate) fn is_in_use(&self, has_web_sessions: bool) -> bool {
+        self.active_clients() > 1 || self.requests.len() > 1 || has_web_sessions
     }
 
     /// Signals graceful shutdown to every listener and background task.
@@ -651,6 +666,11 @@ impl DaemonService {
         self.shared.requests_total()
     }
 
+    /// What the daemon was asked over any connection and has yet to finish.
+    pub(crate) fn requests(&self) -> &TaskTracker {
+        &self.shared.requests
+    }
+
     /// Returns the count of live executing runs (`0` while in Maintenance Mode).
     #[must_use]
     pub fn live_running_count(&self) -> usize {
@@ -783,8 +803,8 @@ impl DaemonService {
         }
     }
 
-    /// Flushes durable audit logs and SQLite WAL checkpoints when in Ready mode,
-    /// and stops any spawned background workers + on-demand loopback web listener.
+    /// Stops the background workers, the on-demand loopback web listener and the runs, lets what
+    /// the daemon was asked come to its end, and flushes durable audit logs and the SQLite WAL.
     pub async fn shutdown_and_flush_async(&self) {
         self.stop_local_web().await;
         let workers = self
@@ -797,9 +817,17 @@ impl DaemonService {
             // best-effort: wait for background worker cancellation before flushing storage.
             let _ = handle.await;
         }
-        if let Some(disp) = self.ready_dispatcher() {
+        let ready = self.ready_dispatcher();
+        if let Some(disp) = &ready {
             disp.audit().flush_async().await;
             disp.shutdown_async().await;
+        }
+        self.requests().close();
+        // best-effort: what takes longer ends with the process, as in a crash.
+        let _ = tokio::time::timeout(REQUESTS_END_WITHIN, self.requests().wait()).await;
+        if let Some(disp) = &ready {
+            disp.audit().flush_async().await;
+            disp.engine().flush_storage();
         }
     }
 
@@ -1124,11 +1152,12 @@ impl DaemonService {
             }
             "daemon.stop" => {
                 let p: DaemonStopParams = parse_params(params)?;
-                if p.only_if_idle && (self.active_clients() > 1 || self.has_active_web_sessions()) {
+                if p.only_if_idle && self.shared.is_in_use(self.has_active_web_sessions()) {
                     return Err(ProtocolError::new(
                         ErrorCode::Conflict,
                         Some("daemon_busy"),
-                        "daemon has connected clients or an active local web session",
+                        "daemon has connected clients, requests under way or an active local web \
+                         session",
                     ));
                 }
                 self.request_shutdown();
@@ -1688,4 +1717,59 @@ fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {
 fn to_val<T: Serialize>(v: T) -> Result<Value, ProtocolError> {
     serde_json::to_value(v)
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+    use yunta_domain::id::Timestamp;
+    use yunta_forge::port::InMemoryForge;
+
+    use super::*;
+
+    /// 1 s, less than a daemon that stops gives its requests.
+    const A_SECOND: Duration = Duration::from_secs(1);
+
+    fn service(root: &Path) -> Arc<DaemonService> {
+        let dirs = ["repo", "person", "data"].map(|name| root.join(name));
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let [repo, person, data] = dirs;
+        let engine = Engine::open(
+            repo,
+            person,
+            data,
+            Arc::new(InMemoryForge::new()),
+            Arc::new(|| Timestamp::from_millis(1_780_000_000_000)),
+            true,
+            yunta_testkit::host::host_paths(root.join("home")),
+        )
+        .unwrap();
+        let dispatcher = Dispatcher::new(Arc::new(engine), root.join("d.sock"), "ana".into());
+        DaemonService::ready(Arc::new(dispatcher.unwrap()))
+    }
+
+    /// What the daemon was asked comes to its end before it lets go of its store, and what never
+    /// ends does not hold it for ever.
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_stops_lets_its_requests_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let one = service(&tmp.path().join("one"));
+        let (ends, waits) = oneshot::channel::<()>();
+        let request = one.requests().spawn(waits);
+        let mut stops = std::pin::pin!(one.shutdown_and_flush_async());
+        assert!(timeout(A_SECOND, &mut stops).await.is_err());
+        ends.send(()).unwrap();
+        stops.await;
+        assert!(request.is_finished());
+
+        let other = service(&tmp.path().join("other"));
+        other.requests().spawn(std::future::pending::<()>());
+        let stops = other.shutdown_and_flush_async();
+        assert!(timeout(REQUESTS_END_WITHIN + A_SECOND, stops).await.is_ok());
+    }
 }

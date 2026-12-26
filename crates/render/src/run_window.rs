@@ -55,8 +55,8 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionMarkOpenedParams, DecisionNoteParams, DecisionSubmission, Method,
     ModelRefresh, ResumeSubmission, Role, RunActionParams, RunDeleteParams, RunGrantParams,
-    RunIdParams, RunStartParams, RunVoiceParams, SessionMessageParams, SideChatAskParams,
-    SideChatGetParams,
+    RunIdParams, RunStartParams, RunSyncParams, RunVoiceParams, SessionMessageParams,
+    SideChatAskParams, SideChatGetParams,
 };
 use yunta_protocol::thread::{
     Addressee, AddresseeKind, DecisionState, RunThread, ThreadEntry, ThreadEntryBody,
@@ -236,9 +236,9 @@ pub enum Call {
     /// `run.start`, answered by [`RunWindow::started`].
     Start(Box<RunStartParams>),
     /// `run.sync`, answered by [`RunWindow::run_read`].
-    Sync(RunIdParams),
-    /// `side_chat.get`, on a connection of its own when it waits. Answered by
-    /// [`RunWindow::chat_read`].
+    Sync(RunSyncParams),
+    /// `side_chat.get`, answered by [`RunWindow::chat_read`]: with an `after`, once the chat says
+    /// more.
     ReadChat(SideChatGetParams),
     /// `side_chat.ask`, answered by [`RunWindow::question_taken`].
     Ask(SideChatAskParams),
@@ -622,7 +622,10 @@ impl RunWindow {
         }
         self.close_the_picker();
         match item {
-            MenuAct::RefreshPullRequest => Reaction::send(Call::Sync(self.this_run())),
+            MenuAct::RefreshPullRequest => Reaction::send(Call::Sync(RunSyncParams {
+                run_id: self.id.clone(),
+                return_after_commit: true,
+            })),
             MenuAct::RaiseLimit => self.ask_to(RunAct::RaiseLimit, now),
             MenuAct::Stop => self.ask_to(RunAct::Stop, now),
             MenuAct::Close => self.ask_to(RunAct::Close, now),

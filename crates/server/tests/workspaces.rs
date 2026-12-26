@@ -5,8 +5,12 @@
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
-use yunta_domain::{event::Surface, id::Timestamp};
+use yunta_domain::{
+    event::{RunStatus, Surface},
+    id::Timestamp,
+};
 use yunta_engine::engine::Engine;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::{
@@ -15,6 +19,12 @@ use yunta_protocol::{
     rpc::{RpcId, RpcRequest},
 };
 use yunta_server::{auth::AuthContext, dispatch::Dispatcher};
+use yunta_testkit::agent_double::OpenHold;
+use yunta_testkit::parity::until;
+
+/// How long a test waits for a call to answer, a held agent to open its session or a run to settle
+/// before it fails.
+const WAIT_BOUND: Duration = Duration::from_secs(30);
 
 fn open(tmp: &TempDir) -> Dispatcher {
     let data = tmp.path().join("data");
@@ -67,6 +77,15 @@ fn assert_no_leaks(payload: &str, secrets: &[&str]) {
     for secret in secrets {
         assert!(!payload.contains(secret), "leaked `{secret}`: {payload}");
     }
+}
+
+/// Waits until the runs the daemon drives by itself have ended or wait for a person.
+async fn runs_settle(d: &Dispatcher) {
+    until("every run settling", || {
+        let runs = d.engine().list_runs().unwrap();
+        runs.iter().all(|run| run.status != RunStatus::Running)
+    })
+    .await;
 }
 
 async fn registered_repos() -> (TempDir, Dispatcher) {
@@ -156,6 +175,41 @@ async fn fixture() -> (TempDir, Dispatcher, Value) {
         {"subject":"pay","project":"vault","access":"approve"}],
         "operations":[{"name":"reconcile","project":"vault","workflow":"review","consumers":["checkout"]}]}})).await;
     (tmp, d, consumer)
+}
+
+/// Gives the project `shop`, which takes one run at a time, the workflow `held`, which needs the
+/// text `input` and whose agent opens its session once the test releases it, and makes `d` own
+/// itself as a daemon's does.
+fn with_a_held_agent(tmp: &TempDir, d: Dispatcher, input: &str) -> (Arc<Dispatcher>, OpenHold) {
+    let shop_root = tmp.path().join("shop");
+    std::fs::write(
+        shop_root.join(".yunta/config.yaml"),
+        "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+    )
+    .unwrap();
+    let held = r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+inputs:
+  ticket: { type: text, required: true }
+nodes:
+  work:
+    kind: agent
+    prompt: "Check ${inputs.ticket}"
+    outputs:
+      summary: text
+"#;
+    std::fs::write(
+        shop_root.join(".yunta/workflows/held.yaml"),
+        held.replace("ticket", input),
+    )
+    .unwrap();
+    let hold = OpenHold::default();
+    d.engine().set_provider_factory(hold.factory());
+    let d = Arc::new(d);
+    d.attach_self(&d);
+    (d, hold)
 }
 
 /// Runs `git` in `root` as a person whose commits carry `date`, so the order of branches does not
@@ -1145,6 +1199,7 @@ async fn enterprise_workspace_journey_from_team_grants_through_operation_initiat
     )
     .await;
     d.tick_initiatives().await;
+    runs_settle(&d).await;
 
     drop(d);
     let d = open(&tmp);
@@ -1292,84 +1347,12 @@ async fn enterprise_workspace_journey_from_team_grants_through_operation_initiat
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`.
 #[tokio::test]
 async fn workspace_detached_start_preserves_target_idempotency_and_launch_refusals() {
-    use futures_util::future::BoxFuture;
-    use std::time::Duration;
-    use tokio::sync::{broadcast, Notify};
-    use yunta_domain::event::RunStatus;
+    use tokio::sync::broadcast;
     use yunta_domain::id::RunId;
     use yunta_protocol::views::{PreflightIssueKind, PreflightReport, SubscriptionEvent};
-    use yunta_providers::declaration::ProviderKind;
-    use yunta_providers::port::{ProviderError, ProviderRuntime, Session, SessionSpec};
-    use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
-
-    /// Upper bound on waiting for a held provider session or detached run settlement.
-    const WAIT_BOUND: Duration = Duration::from_secs(30);
-
-    #[derive(Clone, Default)]
-    struct Hold {
-        opening: Arc<Notify>,
-        release: Arc<Notify>,
-    }
-
-    struct HeldProvider {
-        hold: Hold,
-        inner: ProtocolTestProvider,
-    }
-
-    impl ProviderRuntime for HeldProvider {
-        fn kind(&self) -> ProviderKind {
-            self.inner.kind()
-        }
-
-        fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
-            Box::pin(async move {
-                self.hold.opening.notify_one();
-                self.hold.release.notified().await;
-                self.inner.open(spec).await
-            })
-        }
-    }
 
     let (tmp, d, _) = fixture().await;
-    let shop_root = tmp.path().join("shop");
-    std::fs::write(
-        shop_root.join(".yunta/config.yaml"),
-        "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
-    )
-    .unwrap();
-    std::fs::write(
-        shop_root.join(".yunta/workflows/held.yaml"),
-        r#"version: 1
-defaults:
-  runner: builder
-  on_failure: { "*": ask }
-inputs:
-  ticket: { type: text, required: true }
-nodes:
-  work:
-    kind: agent
-    prompt: "Check ${inputs.ticket}"
-    outputs:
-      summary: text
-"#,
-    )
-    .unwrap();
-
-    let hold = Hold::default();
-    let trace = TestProviderTrace::new();
-    let provider_hold = hold.clone();
-    d.engine().set_provider_factory(Arc::new(move |kind| {
-        Box::new(HeldProvider {
-            hold: provider_hold.clone(),
-            inner: ProtocolTestProvider::new(
-                kind,
-                ProtocolTestMode::AutoFulfill,
-                Arc::clone(&trace),
-            ),
-        })
-    }));
-    let d = Arc::new(d);
-    d.attach_self(&d);
+    let (d, hold) = with_a_held_agent(&tmp, d, "ticket");
 
     let alice = user("alice", Role::Runner);
     let bob = user("bob", Role::Runner);
@@ -1554,4 +1537,33 @@ nodes:
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["run_id"], first["id"]);
     assert_eq!(items[0]["status"], "finished");
+}
+
+/// Whoever starts a team's request is answered while the agent of its run is held, and the
+/// request shows that run at work.
+/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`.
+#[tokio::test]
+async fn a_team_request_is_answered_without_waiting_for_its_run() {
+    let (tmp, d, _) = fixture().await;
+    let (d, hold) = with_a_held_agent(&tmp, d, "request");
+    let alice = user("alice", Role::Runner);
+    let request = json!({
+        "workspace": "checkout",
+        "project": "shop",
+        "workflow": "held",
+        "request": "Check the totals",
+        "idempotency_key": "totals-1"
+    });
+    let asked = rpc_ok(&d, &alice, "work.submit", request).await;
+    let start = json!({"id": asked["id"], "action": "start"});
+    let started = tokio::time::timeout(WAIT_BOUND, rpc_ok(&d, &alice, "work.respond", start)).await;
+    let started = started.expect("the request is answered while its agent is held");
+    assert!(started["run_id"].is_string(), "{started:#}");
+    assert_eq!(started["status"], "running", "{started:#}");
+
+    hold.release.notify_one();
+    runs_settle(&d).await;
+    let ended = rpc_ok(&d, &alice, "work.list", json!({"target": asked["id"]})).await;
+    assert_eq!(ended["items"][0]["run_id"], started["run_id"]);
+    assert_eq!(ended["items"][0]["status"], "finished", "{ended:#}");
 }

@@ -41,7 +41,7 @@ use yunta_domain::edit::{apply_edit, WorkflowEdit};
 use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
 use yunta_domain::id::{OptionId, PackRef, RunId, RunnerName, SessionId, Timestamp};
 use yunta_domain::learning::{LearningSignal, LearningSignalKind};
-use yunta_domain::merge_queue::MergeQueueItemState;
+use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState};
 use yunta_domain::naming::NamingContext;
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
 use yunta_domain::workflow::parse_workflow;
@@ -72,6 +72,7 @@ use yunta_server::policy::PolicyManager;
 use yunta_server::socket::LocalDaemon;
 use yunta_store::backend::BlobBackend;
 use yunta_store::traits::BlobStore;
+use yunta_testkit::parity::until;
 use yunta_workspace::git::HermeticGit;
 
 /// Fixed epoch timestamp in milliseconds for deterministic test clocks.
@@ -124,6 +125,27 @@ fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
     .unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     git.commit_all(dir, "init").unwrap();
+}
+
+/// Runs the round that starts the repair of `item` and the next one, which puts what the repair
+/// delivered on its pull request, and answers with the item as that left it.
+async fn repaired_by_the_next_round(engine: &Arc<Engine>, item: &str) -> MergeQueueItem {
+    let started = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap()
+        .expect("a round that takes the item");
+    assert_eq!(started.item_id, item);
+    assert_eq!(started.state, MergeQueueItemState::Repairing);
+    engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap();
+    engine
+        .store_arc()
+        .get_merge_queue_item(item)
+        .unwrap()
+        .expect("the item it repaired")
 }
 
 async fn rpc_call(
@@ -2890,6 +2912,10 @@ nodes:
         engine.get_run(&cancelled.id).unwrap().status,
         RunStatus::Waiting
     );
+    until("the run of the expired gate finishing", || {
+        engine.get_run(&gate_run.id).unwrap().status == RunStatus::Finished
+    })
+    .await;
     let after_exp_events = engine.events_for_run(&gate_run.id).unwrap();
     assert!(
         after_exp_events
@@ -2906,10 +2932,6 @@ nodes:
     } if decision == &gate_dec_id && option.as_str()=="reject"))
             .count(),
         1
-    );
-    assert_eq!(
-        engine.get_run(&gate_run.id).unwrap().status,
-        RunStatus::Finished
     );
     assert_eq!(
         disp.tick_expired_decisions_at(FIXED_NOW_MS + (SECS_PER_MINUTE + 6) * MS_PER_SEC)
@@ -4512,16 +4534,15 @@ async fn distributed_isolation_and_state_hardening_contract() {
         .store_arc()
         .upsert_merge_queue_item(&stuck_row)
         .unwrap();
-    let (reconciled_opt, watcher_changed) = engine
-        .merge_queue_reconcile_next_with_activity(Some("default"))
-        .await
-        .unwrap();
+    let (reconciled, news) = engine
+        .merge_queue_reconcile_next_report(Some("default"))
+        .await;
     assert!(
-        reconciled_opt.is_none(),
+        reconciled.unwrap().is_none(),
         "recovered item needing reapproval should stop in AwaitingReapproval"
     );
     assert!(
-        watcher_changed,
+        news.changed,
         "watcher-only transition out of unbound Repairing must report activity"
     );
     let recovered = engine
@@ -5114,11 +5135,7 @@ async fn distributed_isolation_and_state_hardening_contract() {
             pr_head_sha: sha_gen1.clone(),
         })
         .unwrap();
-    let gen1_repaired = engine
-        .merge_queue_reconcile_next(Some("default"))
-        .await
-        .unwrap()
-        .expect("cycle 1 repair");
+    let gen1_repaired = repaired_by_the_next_round(&engine, &gen1_enq.item_id).await;
     assert_eq!(gen1_repaired.state, MergeQueueItemState::AwaitingReapproval);
     let sha_old_repair = gen1_repaired.pr_head_sha.clone();
     assert_ne!(sha_old_repair, sha_gen1);
@@ -5194,11 +5211,7 @@ async fn distributed_isolation_and_state_hardening_contract() {
         Timestamp::from_millis(FIXED_NOW_MS + 50),
     )
     .unwrap();
-    let gen2_repaired = engine
-        .merge_queue_reconcile_next(Some("default"))
-        .await
-        .unwrap()
-        .expect("cycle 2 repair");
+    let gen2_repaired = repaired_by_the_next_round(&engine, &gen2_enq.item_id).await;
     assert_eq!(gen2_repaired.state, MergeQueueItemState::AwaitingReapproval);
     assert_ne!(
         gen2_repaired.pr_head_sha, sha_old_repair,
@@ -5391,12 +5404,11 @@ nodes:
     // 2. Forge watcher ignores unidentified/bot approvals (`approved_by == None`) and promotes
     //    only when a human reviewer login is present, recording that reviewer identity.
     forge.approve_with_reviewer(pr_c1.number, None).unwrap();
-    let (_, bot_changed) = engine
-        .merge_queue_reconcile_next_with_activity(Some("default"))
-        .await
-        .unwrap();
+    let (_, news) = engine
+        .merge_queue_reconcile_next_report(Some("default"))
+        .await;
     assert!(
-        !bot_changed,
+        !news.changed,
         "unidentified or bot approval must NOT satisfy mandatory human reapproval"
     );
     assert_eq!(
@@ -5513,12 +5525,11 @@ nodes:
     forge
         .set_state(pr_inflight.number, PullRequestState::Merged)
         .unwrap();
-    let (_, recovered_merged) = engine
-        .merge_queue_reconcile_next_with_activity(Some("default"))
-        .await
-        .unwrap();
+    let (_, news) = engine
+        .merge_queue_reconcile_next_report(Some("default"))
+        .await;
     assert!(
-        recovered_merged,
+        news.changed,
         "watcher must recover merged Rejudging row carrying a valid passing RejudgmentReceipt"
     );
     assert_eq!(
@@ -5587,11 +5598,10 @@ nodes:
     forge
         .set_state(pr_unverified.number, PullRequestState::Merged)
         .unwrap();
-    let (_, evicted_unverified) = engine
-        .merge_queue_reconcile_next_with_activity(Some("default"))
-        .await
-        .unwrap();
-    assert!(evicted_unverified);
+    let (_, news) = engine
+        .merge_queue_reconcile_next_report(Some("default"))
+        .await;
+    assert!(news.changed);
     assert_eq!(
         engine
             .store_arc()
@@ -8148,12 +8158,7 @@ nodes:
         pr_repair.number,
         Err(ForgeError::Conflict("merge conflict against main".into())),
     );
-    let repaired = engine
-        .merge_queue_reconcile_next(Some("default"))
-        .await
-        .unwrap()
-        .expect("reconciled remote-only repair item");
-    assert_eq!(repaired.item_id, repair_item.item_id);
+    let repaired = repaired_by_the_next_round(&engine, &repair_item.item_id).await;
     assert_eq!(repaired.repair_count, 1);
     assert_ne!(repaired.pr_head_sha, remote_repair_sha);
     // Verify the remote branch on `origin.git` now descends from `remote_repair_sha` and preserves `remote_keep_me.txt`.
@@ -8513,6 +8518,11 @@ nodes:
         .run_id
         .clone()
         .expect("initiative stage s1 must spawn a run");
+    let stage_run = RunId::parse(&stage_run_id).unwrap();
+    until("the run of the stage ending", || {
+        engine.get_run(&stage_run).unwrap().status == RunStatus::Finished
+    })
+    .await;
     let stage_pr = forge
         .open_pull_request(
             &PullRequestSpec {
@@ -8528,7 +8538,7 @@ nodes:
     let stage_mq = engine
         .merge_queue_enqueue(&MergeQueueEnqueueParams {
             project_id: Some("default".into()),
-            run_id: RunId::parse(&stage_run_id).unwrap(),
+            run_id: stage_run,
             pr_number: stage_pr.number,
             branch_name: "feat/init-stage".into(),
             target_branch: "main".into(),
@@ -8962,30 +8972,26 @@ nodes:
         "in-flight starting schedule firing must queue overlapping Queue slot before RunCreated: {overlap_queue:?}"
     );
 
-    // Simulate daemon crash recovery: `tick_schedules_at` drains the durable queue slot,
-    // starts the EXACT reserved `reserved_run_id`, and never starts a duplicate on the next tick.
-    let recovered_count = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 5_000).await;
-    assert!(
-        recovered_count >= 1,
-        "schedule tick must recover the crash-interrupted reserved firing (count={recovered_count})"
-    );
-    let reserved_events = engine
-        .events_for_run(&RunId::parse(&reserved_run_id).unwrap())
-        .unwrap();
-    assert!(
-        !reserved_events.is_empty(),
-        "recovered reserved run `{reserved_run_id}` must exist in the event log"
-    );
-    let runs_after_first_tick = engine.store_arc().list_runs().unwrap().len();
-    let second_tick_count = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 10_000).await;
+    // Simulate daemon crash recovery: `tick_schedules_at` starts the EXACT reserved
+    // `reserved_run_id`, the queued slot starts once no run is in its way, and no later tick
+    // within the same minute starts either again.
+    let runs_before = engine.store_arc().list_runs().unwrap().len();
+    let mut started = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 5_000).await;
+    let reserved_run = RunId::parse(&reserved_run_id).unwrap();
+    until("the recovered run ending", || {
+        engine
+            .get_run(&reserved_run)
+            .is_ok_and(|run| run.status.is_final())
+    })
+    .await;
+    started += disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 10_000).await;
+    assert_eq!(started, 2);
     assert_eq!(
-        second_tick_count, 0,
-        "second tick within the same minute must not re-fire already-recovered reserved run"
+        disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 15_000).await,
+        0
     );
-    assert_eq!(
-        engine.store_arc().list_runs().unwrap().len(),
-        runs_after_first_tick
-    );
+    let runs_now = engine.store_arc().list_runs().unwrap().len();
+    assert_eq!(runs_now - runs_before, 2);
 
     // F1. Explicit `worker.claim(Some(finished_run_id))` fails closed with `run_already_final`
     //     and commits ZERO active leases.
@@ -9960,10 +9966,14 @@ nodes:
 
         let started_after_free = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 2_000).await;
         assert_eq!(started_after_free, 1);
-        let cap_events = engine
-            .events_for_run(&RunId::parse(&cap_candidate).unwrap())
+        let cap_run = RunId::parse(&cap_candidate).unwrap();
+        engine
+            .get_run(&cap_run)
             .expect("capacity-deferred schedule firing must start with its exact reserved run_id");
-        assert!(!cap_events.is_empty());
+        until("the deferred scheduled run finishing", || {
+            engine.get_run(&cap_run).unwrap().status == RunStatus::Finished
+        })
+        .await;
 
         // 3c. Terminal `'started'` must never regress when stale `'queued'` or `'starting'`
         //     updates arrive (verified directly in SQLite immediately after each stale write AND
@@ -10698,6 +10708,11 @@ nodes:
                 .run_id
                 .clone()
                 .expect("initiative stage run_id");
+            let stage_run = RunId::parse(&stage_run_id).unwrap();
+            until("the run of the stage waiting at its gate", || {
+                engine.get_run(&stage_run).unwrap().status == RunStatus::Waiting
+            })
+            .await;
             // Seed a `tracked_prs` row with a `merge_sha` AND a malformed `merge_queue_items` row.
             engine
                 .store_arc()

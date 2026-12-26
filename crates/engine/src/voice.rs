@@ -1,8 +1,8 @@
 //! What an agent says and does, kept as it happens and read back the way a person reads it.
 //!
 //! A turn arrives as frames of a few words, or as one state of a tool call. [`VoiceKeeper`] joins
-//! them into rows and says when to write them; [`page`] reads the rows back and joins the ones a
-//! long answer was cut into, so no reader sees where a row closed.
+//! them into rows and says when to write them, [`Voice`] writes them, and [`page`] reads the rows
+//! back and joins the ones a long answer was cut into, so no reader sees where a row closed.
 //!
 //! Writing each frame would rewrite the store for every word, and writing only at the end of a
 //! turn would lose all of it when the daemon dies. So the words of a turn wait at most
@@ -13,8 +13,12 @@
 //! session is in a kept row. A client draws the kept rows and applies the live frames above that
 //! `seq`, in whatever order the two arrive. That is why the rows waiting are always written
 //! together, never one ahead of an earlier one.
+//!
+//! Whoever reads a session at work has the rows waiting written first, so a page holds every word
+//! told before it was asked for: a client was not listening to an agent nobody had opened.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -52,9 +56,42 @@ struct Body {
     stand_in: Option<Box<StandInView>>,
 }
 
+/// What a session at work says, shared by the turn that hears it and whoever reads it. A write
+/// is over before another hand takes it, so no row is ever on its way when a page is read.
+#[derive(Clone)]
+pub(crate) struct Voice(Arc<Mutex<VoiceKeeper>>);
+
+impl Voice {
+    pub(crate) fn new(redactor: SecretRedactor) -> Self {
+        Self(Arc::new(Mutex::new(VoiceKeeper::new(redactor))))
+    }
+
+    /// Takes the next frame, and writes the rows that cannot wait after it.
+    pub(crate) fn hear(&self, store: &ControlStore, frame: VoiceMessage) {
+        let mut keeper = self.keeper();
+        let rows = keeper.hear(frame);
+        keeper.write(store, rows);
+    }
+
+    /// Writes every row that waits.
+    pub(crate) fn write(&self, store: &ControlStore) {
+        let mut keeper = self.keeper();
+        let rows = keeper.unwritten();
+        keeper.write(store, rows);
+    }
+
+    pub(crate) fn has_unwritten(&self) -> bool {
+        self.keeper().has_unwritten()
+    }
+
+    fn keeper(&self) -> MutexGuard<'_, VoiceKeeper> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Joins the frames of one session into rows, and says when each must be written. A row is a
 /// stretch of prose, or a tool call in its latest state.
-pub(crate) struct VoiceKeeper {
+struct VoiceKeeper {
     redactor: SecretRedactor,
     prose: Option<Prose>,
     /// Rows that are complete, or in their latest state, and not written yet, by first frame.
@@ -93,7 +130,7 @@ impl Prose {
 }
 
 impl VoiceKeeper {
-    pub(crate) fn new(redactor: SecretRedactor) -> Self {
+    fn new(redactor: SecretRedactor) -> Self {
         Self {
             redactor,
             prose: None,
@@ -103,7 +140,7 @@ impl VoiceKeeper {
 
     /// Takes the next frame, and returns the rows to write at once: all that wait, when a tool
     /// call starts or ends or a row of prose is full, else none.
-    pub(crate) fn hear(&mut self, frame: VoiceMessage) -> Vec<VoiceMessage> {
+    fn hear(&mut self, frame: VoiceMessage) -> Vec<VoiceMessage> {
         let due = match frame.tool_call.as_ref().map(|call| call.id) {
             Some(id) => {
                 self.close_prose();
@@ -186,13 +223,25 @@ impl VoiceKeeper {
         self.prose = None;
     }
 
-    pub(crate) fn has_unwritten(&self) -> bool {
+    /// A store that refuses `rows` stops no agent: they wait for the next write, and the log says
+    /// so.
+    fn write(&mut self, store: &ControlStore, rows: Vec<VoiceMessage>) {
+        let Some(first) = rows.first() else {
+            return;
+        };
+        if let Err(err) = keep(store, &rows) {
+            tracing::warn!(run_id = %first.run_id, session_id = %first.session_id, "cannot keep what the agent said: {err}");
+            self.keep_waiting(rows);
+        }
+    }
+
+    fn has_unwritten(&self) -> bool {
         !self.waiting.is_empty() || self.prose.as_ref().is_some_and(|prose| !prose.written)
     }
 
     /// Every row not written, taken as written. The prose under way goes in as it stands and
     /// goes on: a later write replaces its row.
-    pub(crate) fn unwritten(&mut self) -> Vec<VoiceMessage> {
+    fn unwritten(&mut self) -> Vec<VoiceMessage> {
         let mut rows = std::mem::take(&mut self.waiting);
         if let Some(prose) = self.prose.as_mut().filter(|prose| !prose.written) {
             rows.insert(prose.message.first_seq, prose.row());
@@ -202,7 +251,7 @@ impl VoiceKeeper {
     }
 
     /// Takes back rows that could not be written, for the next write to carry.
-    pub(crate) fn keep_waiting(&mut self, rows: Vec<VoiceMessage>) {
+    fn keep_waiting(&mut self, rows: Vec<VoiceMessage>) {
         for row in rows {
             self.waiting
                 .entry(row.first_seq)
@@ -212,7 +261,7 @@ impl VoiceKeeper {
     }
 }
 
-pub(crate) fn keep(store: &ControlStore, rows: &[VoiceMessage]) -> Result<(), StoreError> {
+fn keep(store: &ControlStore, rows: &[VoiceMessage]) -> Result<(), StoreError> {
     let records = rows
         .iter()
         .map(|row| {

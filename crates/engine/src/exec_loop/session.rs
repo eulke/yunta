@@ -1089,7 +1089,7 @@ pub(crate) struct OpenTaskSession {
     session_token_cap: u64,
     requested_effort: Option<String>,
     voice_seq: u64,
-    voice: crate::voice::VoiceKeeper,
+    voice: crate::voice::Voice,
     /// When what the session said and nobody wrote is due in the store.
     voice_due: Option<tokio::time::Instant>,
     last_response_text: String,
@@ -1253,29 +1253,21 @@ impl OpenTaskSession {
     }
 
     fn say(&mut self, engine: &Engine, frame: VoiceMessage) {
-        engine.emit_voice(frame.clone());
-        let rows = self.voice.hear(frame);
-        self.keep_voice(engine, rows);
+        self.voice.hear(&engine.store_arc(), frame.clone());
+        engine.emit_voice(frame);
+        self.await_the_next_write(self.voice_due);
     }
 
     fn keep_unwritten_voice(&mut self, engine: &Engine) {
-        let rows = self.voice.unwritten();
-        self.keep_voice(engine, rows);
+        self.voice.write(&engine.store_arc());
+        self.await_the_next_write(None);
     }
 
-    /// A store that refuses `rows` stops no agent: they wait for the next write, and the log says
-    /// so.
-    fn keep_voice(&mut self, engine: &Engine, rows: Vec<VoiceMessage>) {
-        if !rows.is_empty() {
-            if let Err(err) = crate::voice::keep(&engine.store_arc(), &rows) {
-                tracing::warn!(run_id = %self.inv.run_id, session_id = %self.session_id, "cannot keep what the agent said: {err}");
-                self.voice.keep_waiting(rows);
-            }
-            self.voice_due = None;
-        }
-        if self.voice_due.is_none() && self.voice.has_unwritten() {
-            self.voice_due = Some(tokio::time::Instant::now() + crate::voice::KEEP_EVERY);
-        }
+    /// What waits is written `due`, or a second from now when nothing was due.
+    fn await_the_next_write(&mut self, due: Option<tokio::time::Instant>) {
+        let in_a_second = || tokio::time::Instant::now() + crate::voice::KEEP_EVERY;
+        let waits = self.voice.has_unwritten();
+        self.voice_due = waits.then(|| due.unwrap_or_else(in_a_second));
     }
 
     /// Drives provider turns starting from `initial_prompt` until closing judgment passes,
@@ -4133,12 +4125,14 @@ async fn run_assigned_session(
             let opening = opening.collect();
             // Install the inbox before subscribers can see the opening event.
             let steer_inbox = Arc::new(Mutex::new(saved_instructions));
+            let voice = crate::voice::Voice::new(session_redactor.clone());
             engine.register_live_session(
                 session_id.clone(),
                 LiveSessionHandle {
                     run_id: inv.run_id.clone(),
                     control: Arc::clone(&session.control),
                     steer_inbox: Arc::clone(&steer_inbox),
+                    voice: voice.clone(),
                 },
             );
 
@@ -4230,7 +4224,7 @@ async fn run_assigned_session(
                 model,
                 policy,
                 writes_tree,
-                voice: crate::voice::VoiceKeeper::new(session_redactor.clone()),
+                voice,
                 voice_due: None,
                 redactor: session_redactor,
                 session,

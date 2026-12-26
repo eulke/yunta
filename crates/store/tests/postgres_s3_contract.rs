@@ -719,6 +719,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
             barrier.wait();
             store.append_admitted_batch(
                 &second,
+                2,
                 at,
                 vec![
                     (
@@ -745,6 +746,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
         barrier.wait();
         let start = store.append_admitted_batch(
             &third,
+            0,
             at,
             vec![(Actor::engine(), run_created_event(&third).body)],
             1,

@@ -31,8 +31,8 @@ use yunta_protocol::methods::{
     ProjectParams, ProviderModelsParams, ProviderProbeParams, ProviderProbeResult,
     ResumeSubmission, Role, RunDeleteParams, RunGrantParams, RunGrantResult, RunListParams,
     RunPreflightParams, RunPruneParams, RunPruneResult, RunResumeParams, RunResumeResult,
-    RunStartParams, RunStartResult, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
-    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
+    RunStartParams, RunStartResult, RunSyncParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -346,9 +346,13 @@ impl Effect {
                 project: None,
             }),
             Self::Run { call, .. } => call.params(),
-            Self::StopRun { run_id } | Self::CloseRun { run_id } | Self::SyncRun { run_id } => {
+            Self::StopRun { run_id } | Self::CloseRun { run_id } => {
                 json!({ "run_id": run_id.as_str() })
             }
+            Self::SyncRun { run_id } => to_json(RunSyncParams {
+                run_id: run_id.clone(),
+                return_after_commit: true,
+            }),
             Self::RunPreflight { params, .. } => to_json(params),
             Self::PreviewProjectInit { project } => to_json(ProjectInitParams {
                 force: false,
@@ -1025,7 +1029,8 @@ pub enum PushOutcome {
 
 /// Decodes a canonical `subscription.event` JSON-RPC push notification via
 /// [`SubscriptionEvent::from_notification`], enforcing revision ordering and
-/// gap recovery via `core`.
+/// gap recovery via `core`. A run comes again at the revision it had when only its pull request
+/// went on.
 #[must_use]
 pub fn decode_push_notification(
     core: &mut ClientCore,
@@ -1043,9 +1048,6 @@ pub fn decode_push_notification(
                         seen,
                         incoming: rev,
                     })));
-                }
-                if rev == seen {
-                    return None;
                 }
             }
             if core.record_revision(run_id.as_str(), rev) {

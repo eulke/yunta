@@ -1,6 +1,7 @@
 //! Real end-to-end tests over `LocalDaemon` Unix domain sockets verifying:
 //! 1. A terminal that opens reads what the daemon has, globally installed packs included, and
-//!    then what the runs do arrives by itself, also while a side chat waits for its answer.
+//!    then what the runs do arrives by itself, also while the daemon owes it an answer that takes
+//!    long: a side chat that waits, a CLI that does not say its models, a run that goes on.
 //! 2. Scoped `config.get` + CAS `config.save` round-trip and stale-revision
 //!    conflict detection over a real daemon.
 //! 3. `McpServer` over persistent `SocketRpcTransport` returning real typed
@@ -25,7 +26,7 @@ mod unix_live_subscriptions {
     use yunta_domain::event::{CapKind, EventBody, RunStatus, Surface};
     use yunta_domain::id::Timestamp;
     use yunta_engine::engine::{Clock, Engine};
-    use yunta_forge::port::InMemoryForge;
+    use yunta_forge::port::{InMemoryForge, PullRequestState};
     use yunta_mcp::McpServer;
     use yunta_protocol::methods::{AuditExportParams, Method, RunRequest};
     use yunta_protocol::views::RunView;
@@ -36,11 +37,12 @@ mod unix_live_subscriptions {
     };
     use yunta_server::dispatch::Dispatcher;
     use yunta_server::socket::LocalDaemon;
+    use yunta_testkit::parity::until;
     use yunta_tui::{
         DaemonPerformer, Effect, InitialView, News, ScreenId, SettingsScope, TuiApp, TuiTransport,
     };
 
-    use crate::at_a_terminal::Person;
+    use crate::at_a_terminal::{Person, DAEMON_SECS};
 
     fn fixed_clock() -> Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -70,10 +72,50 @@ nodes:
       - { id: go, label: Proceed }
 "#;
 
+    /// Changes a file, waits for its pull request, and has an agent work after that.
+    const SHIPS_WF: &str = r#"
+version: 1
+description: Goes on once its pull request is approved
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  change:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: "printf 'ready\n' > README.md"
+  open-pr:
+    kind: pull_request
+    after: [change]
+    title: Ready to ship
+  wait-pr:
+    kind: gate
+    after: [open-pr]
+    external: pull_request
+    options:
+      - { id: approved, label: Approved }
+      - { id: merged, label: Merged }
+      - { id: closed, label: Closed }
+  announce:
+    kind: agent
+    after: [wait-pr]
+    prompt: Say what changed.
+    outputs: { summary: text }
+"#;
+
     /// `boxed` is a machine where Yunta puts its own sandbox around what it launches.
     async fn setup_daemon_with_global_pack(
         root: &std::path::Path,
         boxed: bool,
+    ) -> (LocalDaemon, Arc<Engine>, std::path::PathBuf) {
+        setup_daemon_with_forge(root, boxed, Arc::new(InMemoryForge::new())).await
+    }
+
+    async fn setup_daemon_with_forge(
+        root: &std::path::Path,
+        boxed: bool,
+        forge: Arc<InMemoryForge>,
     ) -> (LocalDaemon, Arc<Engine>, std::path::PathBuf) {
         let proj = root.join("proj");
         let person = root.join("person");
@@ -82,7 +124,7 @@ nodes:
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
         std::fs::write(
             proj.join(".yunta/config.yaml"),
-            "version: 1\nproject:\n  base: main\n",
+            "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
         )
         .unwrap();
         std::fs::write(proj.join("README.md"), "live subscription test\n").unwrap();
@@ -92,11 +134,12 @@ nodes:
         std::fs::create_dir_all(pack_dir.join("workflows")).unwrap();
         std::fs::write(
             pack_dir.join("pack.yaml"),
-            "name: demo\npublisher: demo\nversion: 0.1.0\ndescription: Global demo pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/quick.yaml\n    - workflows/gated.yaml\n",
+            "name: demo\npublisher: demo\nversion: 0.1.0\ndescription: Global demo pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/quick.yaml\n    - workflows/gated.yaml\n    - workflows/ships.yaml\n",
         )
         .unwrap();
         std::fs::write(pack_dir.join("workflows/quick.yaml"), QUICK_WF).unwrap();
         std::fs::write(pack_dir.join("workflows/gated.yaml"), GATED_WF).unwrap();
+        std::fs::write(pack_dir.join("workflows/ships.yaml"), SHIPS_WF).unwrap();
 
         for git_args in [
             &["init", "-b", "main"][..],
@@ -117,7 +160,6 @@ nodes:
             assert!(st.success());
         }
 
-        let forge = Arc::new(InMemoryForge::new());
         let engine = Arc::new(
             Engine::open(
                 proj.clone(),
@@ -143,7 +185,7 @@ nodes:
         news_rx: &mut mpsc::UnboundedReceiver<News>,
         mut pred: impl FnMut(&TuiApp) -> bool,
     ) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(DAEMON_SECS);
         loop {
             while let Ok(news) = news_rx.try_recv() {
                 let effects = app.apply_news(news);
@@ -230,8 +272,8 @@ nodes:
     /// the initiatives, the run and its voice.
     const TOPICS: usize = 6;
 
-    /// How many times the person's terminal asked the daemon for `method`.
-    fn asked_for(daemon: &LocalDaemon, method: &str) -> usize {
+    /// How many times the daemon answered `method` to the person's terminal.
+    fn answered(daemon: &LocalDaemon, method: &str) -> usize {
         let dispatcher = daemon.ready_dispatcher().expect("ready dispatcher");
         let audit = dispatcher
             .audit()
@@ -274,10 +316,10 @@ nodes:
         person.reads(&["Offline"]).await;
     }
 
-    /// The side chat waits for its answer on a connection of its own, so what the run does
-    /// meanwhile arrives as it happens, and the terminal keeps the one subscription it had.
+    /// While the side chat waits for its answer, the person reads the rest of the run and hears what
+    /// it does, over the one connection and the one subscription their terminal had.
     ///
-    /// Reached by: `crates/client/src/socket.rs`, `crates/server/src/dispatch.rs`, `crates/tui/src/runtime.rs`, `crates/tui/src/state/run.rs`
+    /// Reached by: `crates/server/src/requests.rs`, `crates/server/src/socket.rs`, `crates/server/src/dispatch.rs`, `crates/tui/src/runtime.rs`, `crates/tui/src/state/run.rs`
     #[tokio::test]
     async fn a_side_chat_that_waits_leaves_the_run_live() {
         let tmp = TempDir::new().unwrap();
@@ -294,20 +336,118 @@ nodes:
         person.presses(KeyCode::Enter);
         person.reads(&["It waits for you to answer.", "Stop"]).await;
 
-        // The answer never ends, so the read that waits for more of it is held for as long as
-        // this takes.
+        // The answer never ends, so the daemon still owes the terminal more of it.
+        let told = answered(&daemon, "side_chat.get");
+        person.presses(KeyCode::Esc);
+        person.presses(KeyCode::Char('r'));
+        person.reads(&["Record", "run_created"]).await;
+        assert_eq!(
+            answered(&daemon, "side_chat.get"),
+            told,
+            "the record came once the chat had stopped waiting"
+        );
+        until("the terminal having one connection", || {
+            daemon.service().active_clients() == 1
+        })
+        .await;
+        person.presses(KeyCode::Esc);
+        person.presses(KeyCode::Char('a'));
+        person.reads(&["It waits for you to answer.", "Stop"]).await;
+
         let decision = run.decisions.first().expect("the gate is open").id.clone();
         let answer = json!({"run_id": run.id, "decision_id": decision, "option": "go"});
         let cli = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
         cli.invoke(Method::DecisionResolve, answer).await.unwrap();
         let grid = person.reads(&["Finished without changes"]).await;
         assert!(grid.contains("It waits for you to answer."), "{grid}");
-        assert_eq!(asked_for(&daemon, "subscribe"), TOPICS);
-        assert_eq!(asked_for(&daemon, "unsubscribe"), 0);
+        assert_eq!(answered(&daemon, "subscribe"), TOPICS);
+        assert_eq!(answered(&daemon, "unsubscribe"), 0);
         // What is asked beside a run is no part of it.
         let events = engine.events_for_run(&run.id).unwrap();
         let log = serde_json::to_string(&events).unwrap();
         assert!(!log.contains("What does it wait for?"), "{log}");
+        daemon.stop().await;
+    }
+
+    /// A person answers their run while a CLI is asked for its models and says nothing.
+    ///
+    /// Reached by: `crates/server/src/requests.rs`, `crates/server/src/socket.rs`, `crates/tui/src/runtime.rs`
+    #[tokio::test]
+    async fn a_cli_that_does_not_say_its_models_leaves_the_terminal_live() {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let (daemon, _engine, _proj) = setup_daemon_with_global_pack(tmp.path(), false).await;
+        // It says who it is, and then nothing for longer than the daemon waits for it.
+        let started = tmp.path().join("started");
+        let silent = format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+            started.display()
+        );
+        let claude = tmp.path().join("home/.local/bin/claude");
+        std::fs::write(&claude, silent).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let silent_cli = || {
+            let wrote = std::fs::read_to_string(&started).ok()?;
+            let pid = Pid::from_raw(wrote.trim().parse().ok()?);
+            kill(pid, None).is_ok().then_some(pid)
+        };
+
+        starts(&daemon, "demo/gated", "Go on without the list").await;
+        let mut person = Person::opens(daemon.socket_path(), InitialView::Runs);
+        person.reads(&["Go on without the list"]).await;
+        // New run shows models, so opening it asks each CLI for the ones it has now.
+        person.presses(KeyCode::Char('s'));
+        person
+            .reads_until("New run while the CLI is asked", |grid| {
+                grid.contains("New run in") && silent_cli().is_some()
+            })
+            .await;
+        person.presses(KeyCode::Esc);
+        person.presses(KeyCode::Enter);
+        person.reads(&["Needs you", "[Proceed]"]).await;
+        person.presses(KeyCode::Char('1'));
+        person.signs("Proceed").await;
+        person.reads(&["Finished without changes"]).await;
+        let still_asked = silent_cli();
+        let cli = still_asked.expect("the run waited for the daemon to give the CLI up");
+        kill(cli, Signal::SIGKILL).unwrap();
+        daemon.stop().await;
+    }
+
+    /// Whoever refreshes a pull request that lets its run go on is answered while the run's agent
+    /// works, sees what the run does next, and can stop it.
+    ///
+    /// Reached by: `crates/server/src/requests.rs`, `crates/server/src/socket.rs`, `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/tui/src/runtime.rs`
+    #[tokio::test]
+    async fn a_run_that_goes_on_after_its_pull_request_can_be_stopped() {
+        let tmp = TempDir::new().unwrap();
+        let forge = Arc::new(InMemoryForge::new());
+        let (daemon, engine, _proj) =
+            setup_daemon_with_forge(tmp.path(), false, Arc::clone(&forge)).await;
+        engine.set_provider_factory(Arc::new(|_| Box::new(NeverEnds)));
+        let run = starts(&daemon, "demo/ships", "Ship it and say so").await;
+        let opened = run.pull_request.expect("the run opened a pull request");
+        let mut person = Person::opens(daemon.socket_path(), InitialView::Run(run.id.clone()));
+        person
+            .reads(&["Answers itself once the pull request"])
+            .await;
+
+        forge
+            .set_state(opened.number, PullRequestState::Approved)
+            .unwrap();
+        person.takes_key('y', "Refresh pull request").await;
+        person.reads(&["It waits for you to answer."]).await;
+        until("the refresh being answered", || {
+            answered(&daemon, "run.sync") == 1
+        })
+        .await;
+        person.takes_key('x', "Stop run").await;
+        person.signs("Stop run").await;
+        person.reads(&["This run is stopped."]).await;
+        assert_eq!(engine.get_run(&run.id).unwrap().status, RunStatus::Stopped);
         daemon.stop().await;
     }
 
@@ -322,7 +462,7 @@ nodes:
         person.reads(&["Act on it", "Needs you"]).await;
         let status = || engine.get_run(&run.id).unwrap().status;
 
-        person.presses(KeyCode::Char('g'));
+        person.takes_key('g', "Raise a limit").await;
         person
             .reads(&["Raise a limit", "Say how much to add."])
             .await;
@@ -360,7 +500,7 @@ nodes:
             ),
         ] {
             let before = status();
-            person.presses(KeyCode::Char(key));
+            person.takes_key(key, confirm).await;
             person.reads(&[&format!("Enter {confirm}")]).await;
             person.presses(KeyCode::Esc);
             assert_eq!(status(), before, "`{key}` and Esc");
@@ -453,7 +593,7 @@ nodes:
         performer.dispatch_all(reconnect_effects, &news_tx);
         // Drain the reconnect ConfigLoaded response and confirm dirty source + base revision stayed intact.
         let mut saw_config_loaded = false;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(DAEMON_SECS);
         while !saw_config_loaded && std::time::Instant::now() < deadline {
             if let Ok(Some(news)) =
                 tokio::time::timeout(std::time::Duration::from_millis(200), news_rx.recv()).await

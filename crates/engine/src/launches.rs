@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::config::{Config, HostConfig};
+use yunta_domain::event::Event;
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{NodePath, ProviderId, RunId, RunnerName};
 use yunta_domain::model::{Candidate, RunModels};
@@ -86,10 +87,10 @@ impl Engine {
         &self,
         params: &RunResumeParams,
     ) -> Result<(Config, Vec<Candidate>), ProtocolError> {
-        let state = self.load_existing_run_state(&params.run_id)?;
-        let given = self.picks_of_a_resume(params, &state)?;
+        let (events, state) = self.existing_run(&params.run_id)?;
+        let given = self.picks_of_a_resume(params, &events, &state)?;
         let config = self.run_launch_config(&state)?;
-        let launches = self.launches_resumed(&params.run_id, &state, &given, &config)?;
+        let launches = self.launches_resumed(&params.run_id, &events, &state, &given, &config)?;
         Ok((config, launches))
     }
 
@@ -98,12 +99,13 @@ impl Engine {
     pub(crate) fn launches_resumed(
         &self,
         run_id: &RunId,
+        events: &[Event],
         state: &RunState,
         given: &ToGoOn,
         config: &Config,
     ) -> Result<Vec<Candidate>, ProtocolError> {
         if given.launches.is_empty() {
-            return self.launches_to_come(run_id, state, config);
+            return self.launches_to_come(run_id, events, state, config);
         }
         Ok(given.launches.clone())
     }
@@ -113,11 +115,11 @@ impl Engine {
     pub(crate) fn launches_to_come(
         &self,
         run_id: &RunId,
+        events: &[Event],
         state: &RunState,
         config: &Config,
     ) -> Result<Vec<Candidate>, ProtocolError> {
-        let events = self.events_for_run(run_id)?;
-        let reached = self.reached_by_a_run(run_id, &events, state, None)?;
+        let reached = self.reached_by_a_run(run_id, events, state, None)?;
         let sessions = reached.sessions(config, &state.models);
         let to_come = (sessions.into_iter()).filter(|session| !is_done(state, &session.step));
         Ok(to_come.flat_map(|session| session.candidates).collect())
@@ -176,10 +178,11 @@ impl Engine {
         let Some(runner) = &params.runner_override else {
             return Ok(());
         };
-        let state = self.load_existing_run_state(&params.run_id)?;
+        let run_id = &params.run_id;
+        let (events, state) = self.existing_run(run_id)?;
         let config = self.run_launch_config(&state)?;
         let listed = self.providers(&config);
-        let given = self.runner_to_go_on(&params.run_id, &state, runner, &config, &listed)?;
+        let given = self.runner_to_go_on(run_id, &events, &state, runner, &config, &listed)?;
         let launches = given.launches.into_iter();
         let providers = launches.map(|each| each.provider).collect();
         self.ask_for_missing_models(&config, &providers, is_remote)

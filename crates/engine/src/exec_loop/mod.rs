@@ -1245,12 +1245,14 @@ pub(crate) fn compute_run_changed_paths_with_git(
 
 /// Live handle registered for an open session so `steer_session` queues steering messages
 /// into an ordered inbox consumed strictly at turn boundaries without racing active turns,
-/// and `stop_run` / `close_run` can cleanly terminate all active sessions for a run.
+/// `run_voice` reads all that the session said, and `stop_run` / `close_run` can cleanly
+/// terminate all active sessions for a run.
 #[derive(Clone)]
 pub(crate) struct LiveSessionHandle {
     pub(crate) run_id: RunId,
     pub(crate) control: Arc<dyn SessionControl>,
     pub(crate) steer_inbox: Arc<Mutex<VecDeque<(String, Digest, bool)>>>,
+    pub(crate) voice: crate::voice::Voice,
 }
 
 /// Factory opening a [`ProviderRuntime`] for a [`ProviderKind`].

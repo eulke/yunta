@@ -358,6 +358,36 @@ async fn what_each_model_said_is_kept_apart() {
     assert_eq!(stage.signed(&restarted), said);
 }
 
+/// A client that opens an agent in the middle of a sentence was not listening to the start of
+/// it, so what it reads holds every word up to there and not only the ones written by then.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn a_word_can_be_read_as_soon_as_it_is_told() {
+    let stage = Stage::set().await;
+    let (reads, mut read) = mpsc::unbounded_channel();
+    let reader = Arc::downgrade(&stage.engine);
+    stage.engine.set_voice_sink(Arc::new(move |frame| {
+        let asked = RunVoiceParams {
+            run_id: frame.run_id,
+            session_id: frame.session_id,
+            before: None,
+            limit: None,
+        };
+        let page = reader.upgrade().unwrap().run_voice(&asked).unwrap();
+        let said: String = page.items.into_iter().map(|row| row.text).collect();
+        // The stage may be gone while the turn still ends.
+        let _ = reads.send(said);
+    }));
+    for (says_now, said) in [
+        ("I read ", "I read "),
+        ("the parser.", "I read the parser."),
+    ] {
+        stage.puppet.events.send(says(says_now)).await.unwrap();
+        assert_eq!(within(read.recv()).await.unwrap(), said);
+    }
+}
+
 /// Words spoken while a tool runs wait their second, and the end of the tool writes them with
 /// it: its result is never on record while something the agent said before it is missing.
 ///
@@ -375,8 +405,6 @@ async fn a_tool_call_that_ends_takes_the_words_spoken_meanwhile_with_it() {
             Some("3 passed"),
         ))
         .await;
-    // A frame that shows live was not necessarily written yet. This one makes sure the end was.
-    stage.plays(says("They pass.")).await;
 
     let restarted = stage.killed().await;
     assert_eq!(

@@ -7083,6 +7083,146 @@ fn daemon_section_says_each_warning_and_the_trust_store_state(cx: &mut TestAppCo
     main_cx.run_until_parked();
 }
 
+/// The daemon answers the questions of one connection in any order. A list that is asked for again
+/// while its first question waits shows what the last question was told, whichever answer comes
+/// last.
+#[gpui::test]
+fn a_list_answered_late_takes_back_nothing_told_since(cx: &mut TestAppContext) {
+    use tokio::sync::oneshot;
+
+    /// Keeps the questions about the merge queue and the initiatives until the test answers them.
+    #[derive(Default)]
+    struct AnsweredByHand {
+        asked: std::sync::Mutex<Vec<(Method, oneshot::Sender<Value>)>>,
+    }
+
+    impl AnsweredByHand {
+        /// Answers the question about `method` that has waited the longest, or the newest one.
+        fn answer(&self, method: Method, newest: bool, with: Value) {
+            let mut asked = self.asked.lock().unwrap();
+            let mut waiting = (0..asked.len()).filter(|at| asked[*at].0 == method);
+            let at = if newest {
+                waiting.next_back()
+            } else {
+                waiting.next()
+            };
+            let (_, answer) = asked.remove(at.expect("a question that waits"));
+            answer.send(with).unwrap();
+        }
+
+        fn waiting(&self, method: Method) -> usize {
+            let asked = self.asked.lock().unwrap();
+            asked.iter().filter(|(of, _)| *of == method).count()
+        }
+    }
+
+    impl DesktopTransport for AnsweredByHand {
+        fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
+            Some(yunta_protocol::methods::Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move {
+                match method {
+                    Method::MergeQueueStatus | Method::InitiativeList => {
+                        let (answer, answered) = oneshot::channel();
+                        self.asked.lock().unwrap().push((method, answer));
+                        Ok(answered.await.expect("the test answers what is asked"))
+                    }
+                    Method::RunList | Method::WorkflowList | Method::ProjectList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let daemon = Arc::new(AnsweredByHand::default());
+    let option = DaemonOption {
+        id: "local:/tmp/answered-by-hand.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                option.clone(),
+                vec![option],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let transport: Arc<dyn DesktopTransport> = daemon.clone();
+        let shared = store.clone();
+        let connection =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), shared, cx));
+        (store, connection)
+    });
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..8 {
+            cx.run_until_parked();
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
+        }
+        cx.run_until_parked();
+    };
+    settle(cx);
+
+    let sample = yunta_desktop::preview::build_preview_dataset();
+    let before = yunta_protocol::methods::MergeQueueStatusView {
+        paused: false,
+        items: Vec::new(),
+        ..sample.merge_queue.clone()
+    };
+    let after = yunta_protocol::methods::MergeQueueStatusView {
+        paused: true,
+        ..sample.merge_queue.clone()
+    };
+    for _ in 0..2 {
+        connection.update(cx, |c, cx| {
+            c.load_merge_queue(cx);
+            c.load_initiatives(cx);
+        });
+        settle(cx);
+    }
+    for list in [Method::MergeQueueStatus, Method::InitiativeList] {
+        assert_eq!(daemon.waiting(list), 2, "{list:?}");
+    }
+
+    daemon.answer(Method::MergeQueueStatus, true, json!(after));
+    daemon.answer(
+        Method::InitiativeList,
+        true,
+        json!({ "initiatives": sample.initiatives }),
+    );
+    settle(cx);
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.merge_queue.as_ref(), Some(&after));
+        assert_eq!(s.initiatives, sample.initiatives);
+    });
+
+    daemon.answer(Method::MergeQueueStatus, false, json!(before));
+    daemon.answer(Method::InitiativeList, false, json!({ "initiatives": [] }));
+    settle(cx);
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.merge_queue.as_ref(), Some(&after), "the merge queue");
+        assert_eq!(s.initiatives, sample.initiatives, "the initiatives");
+    });
+}
+
 /// A read asked while another read of the same decision is in flight is owed, never dropped: the
 /// read in flight may carry what the daemon held before the ask, so the app reads once more when
 /// it lands.
