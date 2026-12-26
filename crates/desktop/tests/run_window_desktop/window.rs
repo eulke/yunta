@@ -12,7 +12,7 @@ use yunta_domain::id::{RunId, Timestamp};
 use yunta_domain::outline::{RouteStop, RouteStopKind, RouteStopMark};
 use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
-use yunta_protocol::views::{NodeRouteView, Page, TookOverView, VoiceMessage};
+use yunta_protocol::views::{NodeRouteView, Page, RunView, TookOverView, VoiceMessage};
 use yunta_render::run_window::{Action, Press};
 use yunta_testkit::run_thread::RecordedRun;
 use yunta_testkit::run_window::RunWindowScript;
@@ -592,6 +592,32 @@ fn a_daemon_that_goes_away_is_looked_for_until_it_is_back() -> Outcome {
     assert_eq!(seen.text().value, "Shorter, please");
     seen.something_happens("after")?;
     assert!(seen.sees("after"), "and it goes on with the run");
+    Ok(())
+}
+
+/// A deleted run does not come back while its daemon is there. The daemon that comes after may
+/// have it, when an older store was restored, and then the app shows it.
+///
+/// Reached by: `crates/desktop/src/connection/link.rs`
+#[test]
+fn a_run_deleted_before_the_daemon_went_away_shows_once_the_next_one_has_it() -> Outcome {
+    let is_listed = |seen: &Seen| {
+        let is_it = |run: &RunView| run.id == seen.run;
+        let store = &seen.desk.store;
+        store.read_with(&seen.desk.cx, |s, _| s.runs.iter().any(is_it))
+    };
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    let run = seen.desk.daemon.served().at.run.clone();
+    seen.desk.daemon.push_deletion()?;
+    seen.desk.daemon.push_run(&run)?;
+    seen.desk.settle()?;
+    assert!(!is_listed(&seen));
+
+    seen.desk.daemon.goes_away();
+    seen.desk.settle()?;
+    seen.desk.daemon.served().is_there = true;
+    seen.desk.passes(1_000)?;
+    assert!(is_listed(&seen));
     Ok(())
 }
 

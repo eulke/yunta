@@ -1204,7 +1204,8 @@ pub struct DesktopStore {
     pub stale_decisions: BTreeSet<DecisionId>,
     pub decision_invalidation_seq: BTreeMap<DecisionId, u64>,
     pub run_mutation_seq: u64,
-    /// The runs the daemon deleted: nothing it still says of one brings it back.
+    /// The runs the daemon deleted since the app reached it: nothing it still says of one brings
+    /// it back.
     deleted_runs: BTreeSet<RunId>,
     /// When a run left, as `run_mutation_seq` counts: a list asked for before shows it no more.
     departed_run_seqs: BTreeMap<RunId, u64>,
@@ -2486,6 +2487,12 @@ impl DesktopStore {
     pub fn apply_run_deleted(&mut self, run_id: &RunId) -> Vec<AnyWindowHandle> {
         self.deleted_runs.insert(run_id.clone());
         self.forget_run(run_id)
+    }
+
+    /// The daemon went away and is back. Its store may be an older one, restored, so what it says
+    /// counts again, also of a run that was deleted.
+    pub(crate) fn forget_deletions(&mut self) {
+        self.deleted_runs.clear();
     }
 
     /// Removes a run from all local caches, session tabs, and tear-offs, returning any GPUI

@@ -375,6 +375,16 @@ impl ScriptDaemon {
         })
     }
 
+    /// Says that the run was deleted, though it goes on answering about it.
+    pub fn push_deletion(&self) -> Result<(), String> {
+        let run_id = self.served().at.run.id.clone();
+        self.push(SubscriptionEvent::RunDeleted {
+            topic: "runs".to_string(),
+            run_id,
+            project_id: None,
+        })
+    }
+
     pub fn push_voice(&self, message: VoiceMessage) -> Result<(), String> {
         let run_id = self.served().at.run.id.clone();
         self.push(SubscriptionEvent::RunVoice {
