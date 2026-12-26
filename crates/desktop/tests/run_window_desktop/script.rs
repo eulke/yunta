@@ -1480,8 +1480,7 @@ impl<'a> Driver<'a> {
                 .and_then(|list| list.strip_suffix(" can't run"));
             let runner = runner.ok_or_else(|| format!("`{list}` is no list of a runner"))?;
             self.desk.press("escape")?;
-            self.desk
-                .click(&format!("center-tab-session:{}", self.run))?;
+            self.desk.click(&format!("sidebar-run-{}", self.run))?;
             Some(runner.to_string())
         } else {
             None

@@ -1,4 +1,5 @@
-//! What a session said and did, in rows: prose, what a command prints, and the tools it used.
+//! What the sessions of a row said and did, in rows: prose, what a command prints, the tools they
+//! used, and a relay where another model than the one a person picked comes in.
 //!
 //! A talk can hold twenty thousand lines, and it grows many times a second while its agent
 //! writes. So it is cut in parts of a few lines, always at the same places from its start: a
@@ -9,11 +10,12 @@ use std::rc::Rc;
 
 use gpui::SharedString;
 use yunta_domain::id::SessionId;
+use yunta_render::relay::{Along, Relay};
 use yunta_render::run_window::{Action, Said, TalkLine, ToolGroup, ToolRow};
 use yunta_render::voice::CallStatus;
 
 use super::super::piece::{Does, Piece, Telling, Voice};
-use super::super::roll::Row;
+use super::super::roll::{Goes, Line, Row};
 use super::super::text::{Spot, Words};
 use crate::run_window::RunScreen;
 
@@ -26,15 +28,29 @@ const PART_LETTERS: usize = 4_000;
 /// Between two things an agent says or does.
 const NEXT: f32 = 8.;
 
-/// A stretch of a talk, cut once and kept while it stays as it is.
-#[derive(Debug, Clone)]
-enum Stretch {
+/// What a step holds stands under its name, past its mark. The line along what another model did
+/// goes in that gutter, and an answer starts at the same place with a line beside it or without.
+pub(in crate::views::run_window) const INSIDE: f32 = 24.;
+
+/// A stretch of a talk.
+#[derive(Debug)]
+struct Stretch {
+    what: What,
+    /// How far the line along it goes, where another model than the one a person picked is at
+    /// work.
+    along: Option<Along>,
+}
+
+#[derive(Debug)]
+enum What {
+    Relay(Rc<Relay>),
     Words {
         seq: u64,
         part: usize,
         /// As it was said, to tell whether it stayed the same.
         said: SharedString,
         words: Words,
+        by: Option<SharedString>,
     },
     Printed {
         seq: u64,
@@ -43,15 +59,36 @@ enum Stretch {
         words: Words,
     },
     Tools {
-        seq: usize,
+        at: usize,
         group: Rc<ToolGroup>,
     },
+}
+
+/// What a talk was cut from. It is cut again when it is another.
+#[derive(Debug, PartialEq, Eq)]
+struct CutFrom {
+    /// The sessions of its row: a relay stands between two of them.
+    row: Vec<SessionId>,
+    voices: Vec<u64>,
+    /// The run says which model each session runs.
+    run: u64,
+}
+
+impl CutFrom {
+    fn of(screen: &RunScreen, row: &[SessionId]) -> Self {
+        let voices = row.iter().map(|session| screen.voice_revision(session));
+        Self {
+            row: row.to_vec(),
+            voices: voices.collect(),
+            run: screen.revision(),
+        }
+    }
 }
 
 /// The talks on show, as they were cut last.
 #[derive(Default)]
 pub(in crate::views::run_window) struct Talks {
-    held: BTreeMap<SessionId, (u64, Rc<Vec<Stretch>>)>,
+    held: BTreeMap<SessionId, (CutFrom, Rc<Vec<Stretch>>)>,
 }
 
 pub(in crate::views::run_window) fn cut(text: &str) -> Vec<&str> {
@@ -80,66 +117,111 @@ pub(in crate::views::run_window) fn cut(text: &str) -> Vec<&str> {
 }
 
 impl Talks {
-    /// What `session` said, cut. The parts that stayed as they were are the same ones as before.
-    fn of(&mut self, screen: &RunScreen, session: &SessionId) -> Rc<Vec<Stretch>> {
-        let revision = screen.voice_revision(session);
+    /// What `session` said in a row of the sessions `row`, cut. The words that stayed as they were
+    /// are the same ones as before.
+    fn of(
+        &mut self,
+        screen: &RunScreen,
+        row: &[SessionId],
+        session: &SessionId,
+    ) -> Rc<Vec<Stretch>> {
+        let from = CutFrom::of(screen, row);
         let before = self.held.get(session);
-        if let Some((at, held)) = before {
-            if *at == revision {
+        if let Some((held_from, held)) = before {
+            if *held_from == from {
                 return Rc::clone(held);
             }
         }
         let before = before.map(|(_, held)| Rc::clone(held)).unwrap_or_default();
         let mut stretches: Vec<Stretch> = Vec::new();
-        let row = std::slice::from_ref(session);
-        let lines = screen.window.talk(row, session).into_iter();
-        let said = lines.filter_map(|line| match line {
-            TalkLine::Said { said, .. } => Some(said),
-            TalkLine::Relay(..) => None,
-        });
-        for (at, said) in said.enumerate() {
+        let mut told = 0;
+        for line in screen.window.talk(row, session) {
+            let (said, by, along) = match line {
+                TalkLine::Relay(relay, along) => {
+                    stretches.push(Stretch {
+                        what: What::Relay(Rc::new(relay)),
+                        along: Some(along),
+                    });
+                    continue;
+                }
+                TalkLine::Said { said, by, along } => (said, by, along),
+            };
+            let at = told;
+            told += 1;
             match said {
                 Said::Prose { seq, text, .. } => {
-                    for (part, text) in cut(text.trim()).into_iter().enumerate() {
-                        let same = before.get(stretches.len()).filter(|held| {
-                            matches!(held, Stretch::Words { seq: at, part: held, said, .. }
-                                if (*at, *held) == (seq, part) && **said == *text)
+                    let by = by.map(SharedString::from);
+                    let parts = cut(text.trim());
+                    let last = parts.len().saturating_sub(1);
+                    for (part, text) in parts.into_iter().enumerate() {
+                        let same = before
+                            .get(stretches.len())
+                            .and_then(|held| match &held.what {
+                                What::Words {
+                                    seq: at,
+                                    part: held,
+                                    said,
+                                    words,
+                                    ..
+                                } if (*at, *held) == (seq, part) && **said == *text => {
+                                    Some((said.clone(), words.clone()))
+                                }
+                                _ => None,
+                            });
+                        let (said, words) =
+                            same.unwrap_or_else(|| (text.to_string().into(), Words::coded(text)));
+                        stretches.push(Stretch {
+                            what: What::Words {
+                                seq,
+                                part,
+                                said,
+                                words,
+                                by: by.clone().filter(|_| part == last),
+                            },
+                            along: along_a_part(along, part == last),
                         });
-                        stretches.push(same.cloned().unwrap_or_else(|| Stretch::Words {
-                            seq,
-                            part,
-                            said: text.to_string().into(),
-                            words: Words::coded(text),
-                        }));
                     }
                 }
                 Said::Output { seq, text } => {
                     let parts = cut(text.trim_end());
                     let last = parts.len().saturating_sub(1);
                     for (part, text) in parts.into_iter().enumerate() {
-                        let is_last = part == last;
-                        let same = before.get(stretches.len()).filter(|held| {
-                            matches!(held, Stretch::Printed { seq: at, part: held, last, words }
-                                if (*at, *held, *last) == (seq, part, is_last)
-                                    && *words.plain == *text)
+                        let same = before
+                            .get(stretches.len())
+                            .and_then(|held| match &held.what {
+                                What::Printed {
+                                    seq: at,
+                                    part: held,
+                                    words,
+                                    ..
+                                } if (*at, *held) == (seq, part) && *words.plain == *text => {
+                                    Some(words.clone())
+                                }
+                                _ => None,
+                            });
+                        stretches.push(Stretch {
+                            what: What::Printed {
+                                seq,
+                                part,
+                                last: part == last,
+                                words: same.unwrap_or_else(|| Words::plain(text.to_string())),
+                            },
+                            along: along_a_part(along, part == last),
                         });
-                        stretches.push(same.cloned().unwrap_or_else(|| Stretch::Printed {
-                            seq,
-                            part,
-                            last: is_last,
-                            words: Words::plain(text.to_string()),
-                        }));
                     }
                 }
-                Said::Tools(group) => stretches.push(Stretch::Tools {
-                    seq: at,
-                    group: Rc::new(group),
+                Said::Tools(group) => stretches.push(Stretch {
+                    what: What::Tools {
+                        at,
+                        group: Rc::new(group),
+                    },
+                    along,
                 }),
             }
         }
         let stretches = Rc::new(stretches);
         self.held
-            .insert(session.clone(), (revision, Rc::clone(&stretches)));
+            .insert(session.clone(), (from, Rc::clone(&stretches)));
         stretches
     }
 
@@ -147,16 +229,52 @@ impl Talks {
         self.held.retain(|session, _| shown(session));
     }
 
+    /// What the sessions of a row said and did, one after the other. The last of them is at work
+    /// when `works`.
     pub(in crate::views::run_window) fn tell(
         &mut self,
         tell: &mut Telling,
-        session: &SessionId,
+        row: &[SessionId],
         works: bool,
         above: f32,
     ) {
-        let window = &tell.screen.window;
-        let mut air = above;
-        if window.goes_further_back(session) {
+        let last = row.last();
+        tell.inside(INSIDE, |tell| {
+            let mut comes = false;
+            for session in row {
+                let stretches = self.of(tell.screen, row, session);
+                let works = works && Some(session) == last;
+                comes = one_session(tell, session, &stretches, works, comes, above);
+            }
+        });
+    }
+}
+
+/// How far the line goes along a part of something: past every part but the last.
+fn along_a_part(along: Option<Along>, is_last: bool) -> Option<Along> {
+    if is_last {
+        along
+    } else {
+        along.map(|_| Along::Through)
+    }
+}
+
+/// `comes` says whether the line of another model comes in from the session before, and what it
+/// returns, whether it goes on to the next one.
+fn one_session(
+    tell: &mut Telling,
+    session: &SessionId,
+    stretches: &[Stretch],
+    works: bool,
+    comes: bool,
+    above: f32,
+) -> bool {
+    let window = &tell.screen.window;
+    let mut comes = comes;
+    let mut air = above;
+    let from_before = if comes { Goes::Down } else { Goes::Nowhere };
+    if window.goes_further_back(session) {
+        tell.along(from_before, |tell| {
             tell.press(
                 &format!("{session}/before"),
                 air,
@@ -165,94 +283,132 @@ impl Talks {
                     does: Does::Act(Action::ReadFurtherBack(session.clone())),
                 },
             );
-            air = NEXT;
-        }
-        if let Some(problem) = window.voice_problem(session) {
-            let name = format!("{session}/problem");
-            let spot = Spot::whole(tell.key(&name));
-            tell.put(
-                &name,
-                air,
-                Piece::Say {
-                    spot,
-                    words: Words::plain(problem),
-                    voice: Voice::Bad,
-                },
-            );
-            air = NEXT;
-        }
-        let stretches = self.of(tell.screen, session);
-        let last = stretches.len().saturating_sub(1);
-        // Every stretch is a part of the whole talk, so a selection goes from one to the next.
-        let talk = tell.key(&format!("{session}/talk"));
-        for (at, stretch) in stretches.iter().enumerate() {
-            let spot = Spot {
-                text: talk.clone(),
-                part: at,
-            };
-            match stretch {
-                Stretch::Words {
-                    seq, part, words, ..
-                } => {
-                    let voice = if works && at == last {
-                        Voice::Writes
-                    } else {
-                        Voice::Talk
-                    };
-                    let mut row = tell.row(
-                        &format!("{session}/say:{seq}:{part}"),
-                        if *part == 0 { air } else { 0. },
-                        Piece::Say {
-                            spot,
-                            words: words.clone(),
-                            voice,
-                        },
-                    );
-                    row.begins = *part == 0;
-                    tell.add(row);
-                }
-                Stretch::Printed {
-                    seq,
-                    part,
-                    last,
-                    words,
-                } => {
-                    let mut row = tell.row(
-                        &format!("{session}/out:{seq}:{part}"),
-                        if *part == 0 { air } else { 0. },
-                        Piece::Printed {
-                            spot,
-                            words: words.clone(),
-                            first: *part == 0,
-                            last: *last,
-                        },
-                    );
-                    row.begins = *part == 0;
-                    tell.add(row);
-                }
-                Stretch::Tools { seq, group } => {
-                    tools(tell, session, *seq, group, works && at == last, air);
-                }
-            }
-            air = NEXT;
-        }
-        if works {
-            let name = format!("{session}/live");
-            tell.put(&name, air, Piece::Live(session.clone()));
-        }
+        });
+        air = NEXT;
     }
+    if let Some(problem) = window.voice_problem(session) {
+        let name = format!("{session}/problem");
+        let piece = Piece::Say {
+            spot: Spot::whole(tell.key(&name)),
+            words: Words::plain(problem),
+            voice: Voice::Bad,
+            by: None,
+        };
+        tell.along(from_before, |tell| tell.put(&name, air, piece));
+        air = NEXT;
+    }
+    let last = stretches.len().saturating_sub(1);
+    // Every stretch is a part of the whole talk, so a selection goes from one to the next.
+    let talk = tell.key(&format!("{session}/talk"));
+    let mut part_of_the_talk = 0;
+    for (at, stretch) in stretches.iter().enumerate() {
+        let goes = match stretch.along {
+            None => Goes::Nowhere,
+            // Under the last thing, the line goes on beside what the agent is at.
+            Some(Along::GoesOn) if !works => Goes::Fades,
+            Some(_) => Goes::Down,
+        };
+        let mut spot = || {
+            let part = part_of_the_talk;
+            part_of_the_talk += 1;
+            Spot {
+                text: talk.clone(),
+                part,
+            }
+        };
+        match &stretch.what {
+            What::Relay(relay) => relay_row(tell, relay, Line { comes, goes }, air),
+            What::Words {
+                seq,
+                part,
+                words,
+                by,
+                ..
+            } => {
+                let voice = if works && at == last {
+                    Voice::Writes
+                } else {
+                    Voice::Talk
+                };
+                let piece = Piece::Say {
+                    spot: spot(),
+                    words: words.clone(),
+                    voice,
+                    by: by.clone(),
+                };
+                let name = format!("{session}/say:{seq}:{part}");
+                tell.along(goes, |tell| part_row(tell, &name, *part, air, piece));
+            }
+            What::Printed {
+                seq,
+                part,
+                last,
+                words,
+            } => {
+                let piece = Piece::Printed {
+                    spot: spot(),
+                    words: words.clone(),
+                    first: *part == 0,
+                    last: *last,
+                };
+                let name = format!("{session}/out:{seq}:{part}");
+                tell.along(goes, |tell| part_row(tell, &name, *part, air, piece));
+            }
+            What::Tools {
+                at: group_at,
+                group,
+            } => tell.along(goes, |tell| {
+                tools(tell, session, *group_at, group, works && at == last, air);
+            }),
+        }
+        comes = stretch.along == Some(Along::Through);
+        air = NEXT;
+    }
+    if works {
+        let goes_on = stretches.last().and_then(|last| last.along) == Some(Along::GoesOn);
+        let goes = if goes_on { Goes::Fades } else { Goes::Nowhere };
+        let live = Piece::Live(session.clone());
+        tell.along(goes, |tell| tell.put(&format!("{session}/live"), air, live));
+    }
+    comes
+}
+
+/// A part of something said, which touches the one before it.
+fn part_row(tell: &mut Telling, name: &str, part: usize, air: f32, piece: Piece) {
+    let mut row = tell.row(name, if part == 0 { air } else { 0. }, piece);
+    row.begins = part == 0;
+    tell.add(row);
+}
+
+/// Its node stands in the gutter. A row that starts after a relay repeats it, so it is named by the
+/// session it is of.
+fn relay_row(tell: &mut Telling, relay: &Rc<Relay>, line: Line, above: f32) {
+    let name = format!("{}/relay:{}", relay.session, relay.nth);
+    let key = tell.key(&name);
+    let open = tell.is_open(&key, false);
+    let piece = Piece::Relay {
+        relay: Rc::clone(relay),
+        open,
+    };
+    let mut row = tell.row(&name, above, piece).control(key.clone());
+    if open && relay.list_of.is_some() {
+        row = row.control(format!("{key}/choose"));
+    }
+    row.inset = 0.;
+    row.line = line;
+    tell.add(row);
 }
 
 /// The calls between two things it said. A failed one always shows.
 fn tools(
     tell: &mut Telling,
     session: &SessionId,
-    seq: usize,
+    at: usize,
     group: &ToolGroup,
     works: bool,
     above: f32,
 ) {
-    let name = format!("{session}/tools:{seq}");
+    let name = format!("{session}/tools:{at}");
     let mut air = above;
     let mut shown: Vec<&ToolRow> = group.calls.iter().collect();
     if let Some(summary) = group.summary() {

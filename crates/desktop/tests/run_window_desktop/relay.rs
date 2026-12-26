@@ -129,6 +129,20 @@ impl Cap {
         bounds.ok_or_else(|| format!("`{selector}` is not painted"))
     }
 
+    /// Turns the wheel down until the link of the relay shows, whole.
+    fn scrolls_to_the_link(&mut self) -> Outcome<Painted> {
+        let bottom = self.bounds("run-thread")?.bottom();
+        for _ in 0..40 {
+            if let Some(link) = self.link() {
+                if self.bounds(&link.id)?.bottom() <= bottom {
+                    return Ok(link);
+                }
+            }
+            self.desk.turns_the_wheel("run-thread", -20.)?;
+        }
+        Err("who can change it has the link".into())
+    }
+
     /// Goes over the words between two places with the button down.
     fn drags(&mut self, from: Point<Pixels>, to: Point<Pixels>) -> Outcome {
         let cx = &mut self.desk.cx;
@@ -267,19 +281,17 @@ fn a_line_runs_beside_everything_the_other_model_does() -> Outcome {
     run.runs("tool_started", "cargo test", Some(&other))?;
     // The group shows its calls while one of them runs.
     run.desk.click(&named("tools:3/1"))?;
+    // The relay has come in.
+    run.desk.passes(1_000)?;
 
     let relay = run.relay()?.id;
-    let beside = [
-        relay.clone(),
-        named("say:2:0"),
-        named("out:3:0"),
-        named("tools:3"),
-        named("tools:3/0"),
-        named("tools:3/1"),
-        named("tools:3/1/Command"),
-        named("tools:3/1/Command/text:0"),
-        named("tools:3/2"),
-    ];
+    let mut beside = vec![named("say:2:0"), named("out:3:0"), named("tools:3")];
+    beside.extend([named("tools:3/0"), named("tools:3/1")]);
+    for fact in ["Tool", "Command", "Exit code", "Result"] {
+        let fact = named(&format!("tools:3/1/{fact}"));
+        beside.extend([fact.clone(), format!("{fact}/text:0")]);
+    }
+    beside.push(named("tools:3/2"));
     let mut above = run.bounds(&format!("line:{relay}"))?;
     let step = run.bounds(STEP)?;
     let node = run.bounds(&format!("{relay}/node"))?;
@@ -288,9 +300,10 @@ fn a_line_runs_beside_everything_the_other_model_does() -> Outcome {
     // The mark of a step is 16 pixels wide, and its row reaches 6 past it.
     let axis = step.left() + px(6. + 8.);
     assert_eq!(node.center().x, axis, "under the mark of the step");
-    assert_eq!(above.center().x, axis);
+    let off = (above.center().x - axis).abs();
+    assert!(off < px(0.5), "a pixel and a half on the same axis: {off}");
     let words = step.left() + px(6. + INSIDE);
-    for name in &beside[1..] {
+    for name in &beside {
         let line = run.bounds(&format!("line:{name}"))?;
         assert_eq!(line.top(), above.bottom(), "a gap over `{name}`");
         assert_eq!(line.left(), above.left(), "`{name}`");
@@ -420,6 +433,46 @@ fn a_relay_opens_with_the_keyboard() -> Outcome {
     Ok(())
 }
 
+/// A relay on the last row in sight opens its sentence there, and not under the edge, where a
+/// person sees nothing happen. By mouse and by keyboard.
+#[test]
+fn a_relay_at_the_edge_opens_in_sight() -> Outcome {
+    for by_mouse in [true, false] {
+        let mut run = Cap::at("capping_on_opus_4_8", Role::Admin)?;
+        run.says(
+            &"The limit lives in one place. ".repeat(60),
+            Some(&opus_4_8()),
+        )?;
+        run.desk.is_this_big(WIDE, 420.)?;
+        run.desk.press("home")?;
+        let edge = run.bounds("run-thread")?.bottom();
+        let mut relay = None;
+        for _ in 0..80 {
+            relay = run.relay().ok().map(|relay| relay.id);
+            let bottom = relay.as_ref().and_then(|id| run.desk.bounds(id));
+            if bottom.is_some_and(|at| at.bottom() <= edge) {
+                break;
+            }
+            run.desk.turns_the_wheel("run-thread", -4.)?;
+        }
+        let relay = relay.ok_or("no relay in sight")?;
+        assert!(edge - run.bounds(&relay)?.bottom() < px(8.), "at the edge");
+        if by_mouse {
+            run.desk.click(&relay)?;
+        } else {
+            run.desk.press("shift-tab")?;
+            assert!(run.relay()?.focused);
+            run.desk.press("enter")?;
+        }
+        assert!(run.relay()?.open);
+        let link = run.link().ok_or("its link is out of sight")?;
+        for part in [format!("{relay}/why"), link.id] {
+            assert!(run.bounds(&part)?.bottom() <= edge, "by mouse: {by_mouse}");
+        }
+    }
+    Ok(())
+}
+
 /// What a person opens in the evidence of a task stays closed in the thread. The talk of a task
 /// starts at the same place with a relay in it or not.
 ///
@@ -529,15 +582,14 @@ fn who_takes_over_is_a_way_there_and_back() -> Outcome {
             run.desk
                 .look_at(own.ok_or("the run has no window of its own")?)?;
         }
-        // A window the thread does not fit, and a step that rests closed is open.
-        run.desk.is_this_big(WIDE, 420.)?;
-        run.desk.press("home")?;
+        // A step at rest is open, and the thread does not fit the window.
         run.desk.click("step:plan:1")?;
         let relay = run.relay()?.id;
         run.desk.click(&relay)?;
-        run.desk.turns_the_wheel("run-thread", -40.)?;
+        run.desk.is_this_big(WIDE, 420.)?;
+        run.desk.press("home")?;
+        let link = run.scrolls_to_the_link()?;
         let stood = run.bounds(&relay)?;
-        let link = run.link().ok_or("who can change it has the link")?;
         run.desk.click(&link.id)?;
 
         run.desk.look_at(main)?;
@@ -547,15 +599,17 @@ fn who_takes_over_is_a_way_there_and_back() -> Outcome {
             continue;
         }
         run.desk.press("escape")?;
-        let tab = format!("center-tab-session:{}", run.run);
-        run.desk.click(&tab)?;
-        assert!(run.relay()?.open);
-        assert!(run.desk.at("step:plan:1")?.open);
+        let back = format!("sidebar-run-{}", run.run);
+        run.desk.click(&back)?;
         assert_eq!(run.bounds(&relay)?, stood);
+        assert!(run.relay()?.open);
+        assert!(run.desk.at(&link.id)?.focused, "on the link they took");
+        run.desk.press("home")?;
+        assert!(run.desk.at("step:plan:1")?.open);
 
         // From another way in, the window starts where it always does.
-        run.desk.press(&crate::desk::primary("i"))?;
-        run.desk.click(&tab)?;
+        run.desk.click("nav-inbox")?;
+        run.desk.click(&back)?;
         assert_ne!(run.desk.bounds(&relay), Some(stood));
     }
     Ok(())

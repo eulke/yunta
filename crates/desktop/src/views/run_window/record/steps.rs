@@ -12,7 +12,8 @@ use yunta_render::run_window::{Action, LineTone};
 
 use super::on_the_clock;
 use crate::views::run_window::evidence::entries;
-use crate::views::run_window::piece::{Aside, Does, Piece, Telling, Voice, SECTION};
+use crate::views::run_window::paint::relay::heard;
+use crate::views::run_window::piece::{Aside, Does, Piece, Telling, Voice, Who, SECTION};
 
 pub(super) fn steps(tell: &mut Telling, run: &RunView) {
     let events = &tell.screen.shelf.events.held;
@@ -58,13 +59,16 @@ fn one_step(tell: &mut Telling, run: &RunView, node: &NodeRouteView, events: &[E
     tell.say(&format!("{name}/state"), 0., Voice::Soft, says);
     let agents = step_agents(&run.sessions, node).into_iter();
     for (at, StepAgent { role, figure }) in agents.enumerate() {
-        let cli = figure.parts().last().and_then(|(_, part)| part.cli);
-        let words = match role {
-            Some(role) => format!("{role}: {figure}").into(),
-            None => figure.to_string().into(),
+        let before = role.map(|role| format!("{role}:")).unwrap_or_default();
+        let heard = [before.clone(), heard(&figure)].join(" ");
+        let who = Who {
+            before: before.into(),
+            titles: false,
+            after: figure.label().unwrap_or_default().to_string().into(),
+            heard: heard.trim_start().to_string().into(),
+            figure,
         };
-        let name = format!("{name}/model/{at}");
-        tell.put(&name, 0., Piece::Model { cli, words });
+        tell.put(&format!("{name}/model/{at}"), 0., Piece::Who(Box::new(who)));
     }
     let began = events.iter().filter_map(|event| match &event.body {
         EventBody::NodeStarted {

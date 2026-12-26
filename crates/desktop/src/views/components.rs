@@ -191,25 +191,7 @@ pub(crate) fn agent_mark(cli: Option<KnownCli>, t: &DesktopTheme, size: f32, col
         .text_color(color)
 }
 
-/// Who answers, in lines of `line`. The model that gave its place reads muted.
-pub(crate) fn model_figure(
-    id: impl Into<ElementId>,
-    figure: &Figure,
-    line: f32,
-    t: &DesktopTheme,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(gpui::Role::Label)
-        .aria_label(SharedString::from(figure.spoken()))
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .gap_x(t.scaled(6.))
-        .children(figure_parts(figure, line, t))
-}
-
-/// The models of `figure`, for a line that says something else before them.
+/// The models of `figure`, each in lines of `line`. The one that gave its place reads muted.
 pub(crate) fn figure_parts(figure: &Figure, line: f32, t: &DesktopTheme) -> Vec<Div> {
     let is_alone = figure.parts().count() == 1;
     let parts = figure.parts().map(|(joint, part)| {

@@ -11,10 +11,12 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use gpui::{
-    combine_highlights, div, prelude::*, ClipboardItem, Context, Div, HighlightStyle, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Role, SharedString, Stateful, StyledText,
+    combine_highlights, div, prelude::*, transparent_black, ClipboardItem, Context, Div,
+    HighlightStyle, MouseButton, MouseDownEvent, MouseMoveEvent, Role, SharedString, Stateful,
+    StyledText,
 };
 
+use super::paint::relay::room_for;
 use super::RunWindowView;
 use crate::theme::{mono_font_family, DesktopTheme};
 
@@ -38,6 +40,16 @@ impl Spot {
     fn id(&self) -> SharedString {
         format!("{}#{}", self.text, self.part).into()
     }
+}
+
+/// What stands after the last word of a text. None of it is a letter of the text: nobody copies it
+/// or hears it there.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct End<'a> {
+    /// Its agent writes on, so it ends in a caret.
+    pub(super) goes_on: bool,
+    /// Who wrote it, whose name is painted over the room it takes here.
+    pub(super) by: Option<&'a SharedString>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -164,16 +176,15 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        self.written(spot, words, false, t, cx)
+        self.written(spot, words, End::default(), t, cx)
     }
 
-    /// With a caret at its end while its agent goes on. The caret is no letter of the text: nobody
-    /// copies it or hears it.
+    /// The same, with what `after` says at its end.
     pub(super) fn written(
         &self,
         spot: &Spot,
         words: &Words,
-        goes_on: bool,
+        after: End,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -193,22 +204,30 @@ impl RunWindowView {
             ..HighlightStyle::default()
         };
         let end = words.plain.len();
-        let caret = goes_on.then(|| {
-            let accent = HighlightStyle {
-                color: Some(t.tone_accent_fg()),
-                ..HighlightStyle::default()
-            };
-            (end..end + CARET.len(), accent)
-        });
+        let caret = if after.goes_on { CARET } else { "" };
+        let room = after.by.map(|by| room_for(by)).unwrap_or_default();
+        let ink = |color| HighlightStyle {
+            color: Some(color),
+            ..HighlightStyle::default()
+        };
+        let writes = end..end + caret.len();
+        let signs = writes.end..writes.end + room.len();
+        let at_the_end = [
+            (writes, ink(t.tone_accent_fg())),
+            (signs, ink(transparent_black())),
+        ];
+        let at_the_end = at_the_end
+            .into_iter()
+            .filter(|(range, _)| !range.is_empty());
         let highlights = combine_highlights(
-            (words.code.iter().map(|range| (range.clone(), code))).chain(caret),
+            (words.code.iter().map(|range| (range.clone(), code))).chain(at_the_end),
             selected.map(|range| (range, fill)),
         );
         let fonts = (words.code.iter()).map(|range| (range.clone(), mono_font_family()));
-        let painted = if goes_on {
-            format!("{}{CARET}", words.plain).into()
-        } else {
+        let painted = if caret.is_empty() && room.is_empty() {
             words.plain.clone()
+        } else {
+            format!("{}{caret}{room}", words.plain).into()
         };
         let styled = StyledText::new(painted)
             .with_highlights(highlights)
