@@ -21,7 +21,7 @@ Open a completed run and choose **Verify receipt**. **Finished** describes the r
 - To use your own local repository, choose **Connect repository**. Enter the path or drop the Git folder on the sidebar. Choose **New run** to write the first request.
 - To use a team server, choose **Join a team**, then **Connect Remote Server**. You can also select a server at launch.
 
-For an offline walkthrough, use `yunta-desktop --preview`. Open **Review changes** and compare the Retry-After question with the proof for the 30-second cap.
+For an offline walkthrough, use `yunta-desktop --preview`. Open **Review changes** and compare the Retry-After question with the proof for the 30-second cap. The run about the CSV export shows [what a change of model looks like](#when-another-model-answers).
 
 ## Launching
 
