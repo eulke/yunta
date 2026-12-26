@@ -69,6 +69,7 @@ function StepInside({ step }: { step: Step }) {
       {step.sessions.map((session, at) => (
         <SessionTalk
           key={session}
+          row={step.sessions}
           session={session}
           working={step.state === "working" && at === step.sessions.length - 1}
         />

@@ -14,11 +14,22 @@ import { useClock, useSaid } from "../useLiveRun";
 import { Mark } from "./Mark";
 
 /** What one session said and did, oldest first, and what it is at while it works. */
-export function SessionTalk({ session, working }: { session: string; working: boolean }) {
+export function SessionTalk({
+  row,
+  session,
+  working,
+}: {
+  /** The sessions the row shows one after the other, this one among them. */
+  row: readonly string[];
+  session: string;
+  working: boolean;
+}) {
   const { live } = useRunScreen();
   useSaid(live, session);
   const { model } = live;
-  const said = model.said(session);
+  const said = model
+    .talk(row, session)
+    .flatMap((line) => (line.kind === "said" ? [line.said] : []));
   const problem = model.voiceProblem(session);
   const last = said.at(-1);
   return (

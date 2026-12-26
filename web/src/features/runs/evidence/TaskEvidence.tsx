@@ -62,6 +62,7 @@ export const TaskEvidence = memo(function TaskEvidence({
           {task.sessions.map((session, at) => (
             <SessionTalk
               key={session}
+              row={task.sessions}
               session={session}
               working={task.state === "working" && at === task.sessions.length - 1}
             />

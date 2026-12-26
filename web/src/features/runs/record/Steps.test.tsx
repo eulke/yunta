@@ -2,7 +2,7 @@
 // What the steps of a run say in its record: the order of the rail, and the model each one ran on
 // or starts with.
 //
-// Reached by: `web/src/features/runs/runView.ts`, `web/src/features/models/ModelInUse.tsx`,
+// Reached by: `web/src/features/models/relay.ts`, `web/src/features/models/ModelFigure.tsx`,
 // `crates/protocol/src/views.rs`.
 
 import { act, cleanup, screen, within } from "@testing-library/react";
@@ -67,14 +67,25 @@ it("stand in the order of the rail, and the ones it leaves out come after", asyn
   ]);
 });
 
-it("say the model they start with, whose it is among several, and then the one of the session", async () => {
-  const [draft, review, ship] = await steps(
+it("say the model they start with, whose it is among several, and then the ones that ran", async () => {
+  const session = {
+    visit: 1,
+    runner: "builder",
+    provider: "claude",
+    cli: "claude",
+    model: "claude-haiku-5-5",
+    model_name: "Haiku 5.5",
+    effort: "high",
+  } as const;
+  const visited = {
+    status: "running",
+    visits: 1,
+    seats: [{ ...seat, role: "builder", cli: "claude", model: "Haiku 5.5 · Medium" }],
+  } as const;
+  const [draft, docs, review, ship] = await steps(
     [
-      step("draft", {
-        status: "running",
-        visits: 1,
-        seats: [{ ...seat, role: "builder", cli: "claude", model: "Haiku 5.5 · Medium" }],
-      }),
+      step("draft", { ...visited, seats: [...visited.seats] }),
+      step("docs", { ...visited, seats: [...visited.seats] }),
       step("review", {
         seats: [
           { ...seat, role: "reviewer", cli: "claude", model: "Opus 5.6 · High" },
@@ -83,23 +94,27 @@ it("say the model they start with, whose it is among several, and then the one o
       }),
       step("ship", { kind: "gate" }),
     ],
-    ["draft", "review", "ship"],
+    ["draft", "docs", "review", "ship"],
     [
+      { ...session, id: "01J0000000000000000DRAFT01", node: "draft" },
       {
-        id: "01J0000000000000000DRAFT01",
+        ...session,
+        id: "01J0000000000000000DRAFT02",
         node: "draft",
-        visit: 1,
-        runner: "builder",
+        provider: "codex",
         cli: "codex",
         model: "gpt-6.2-sol",
         model_name: "GPT 6.2 Sol",
         effort: "medium",
-        took_over: { from: "Haiku 5.5", because: "ran out of quota" },
+        goes_on_from: "01J0000000000000000DRAFT01",
+        took_over: { from: "Haiku 5.5", because: "out_of_quota" },
       },
+      { ...session, id: "01J00000000000000000DOCS01", node: "docs" },
     ],
   );
-  expect(draft).toContain("GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota");
+  expect(draft).toContain("Haiku 5.5 then GPT 6.2 Sol out of quota");
   expect(draft).not.toContain("builder");
+  expect(docs).toContain("Haiku 5.5 · High");
   expect(review).toContain("reviewer Opus 5.6 · High");
   expect(review).toContain("reviewer-2 Antigravity default");
   expect(ship).toBe("shippending");
