@@ -166,7 +166,7 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
             .map(|p| render_run_events(&p.items)),
         Method::RunVoice => serde_json::from_value::<Page<VoiceMessage>>(val.clone())
             .ok()
-            .map(|p| render_run_voice(&p.items, &[])),
+            .map(|p| render_run_voice(&p.items, &[], |_| true)),
         Method::RunPlan => serde_json::from_value::<RunPlan>(val.clone())
             .ok()
             .map(|p| render_run_plan(&p)),

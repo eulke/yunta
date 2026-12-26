@@ -2312,6 +2312,37 @@ mod tests {
         }
     }
 
+    /// A page of what an agent said has no list of sessions, so its rows alone say where another
+    /// model comes in and where the one of the session is back.
+    ///
+    /// Reached by: `crates/render/src/method_views/mod.rs`, `crates/render/src/method_views/reading.rs`
+    #[test]
+    fn a_voice_page_names_the_model_that_takes_over() {
+        let frame = |seq, text| {
+            json!({
+                "run_id": RunId::example(), "session_id": "01JABCDEFGHJKMNPQRSTVWXY01",
+                "at": seq, "seq": seq, "first_seq": seq, "turn": 1, "kind": "voice", "text": text,
+            })
+        };
+        let first = frame(1, "I read the parser.");
+        let mut next = frame(2, "The parser has no tests.");
+        next["stand_in"] = json!({
+            "model_name": "Opus 4.8", "from": "Haiku 5.5", "because": "flagged",
+        });
+        let last = frame(3, "I'll write one.");
+        let page = json!({ "items": [first, next, last] });
+        let page = render_result_markdown(Method::RunVoice, &page);
+
+        let told = [
+            "I read the parser.",
+            "Haiku 5.5 → Opus 4.8 (flagged request)",
+            "The parser has no tests.",
+            "Haiku 5.5",
+            "I'll write one.",
+        ];
+        assert!(page.ends_with(&told.join("\n\n")), "{page}");
+    }
+
     /// A failed step whose session ran out of quota, waiting for an answer.
     struct FailedStep(Arc<Mutex<Vec<Value>>>);
 

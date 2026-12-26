@@ -323,7 +323,7 @@ fn a_transcript_says_where_another_model_comes_in_and_where_it_leaves() {
         said(1, "Both paths hold.", json!({})),
         said(9, "Nobody says who I am.", json!({})),
     ];
-    let page = surco_markdown::page(&render_run_voice(&said, &sessions));
+    let page = surco_markdown::page(&render_run_voice(&said, &sessions, |_| true));
     let told = [
         "# What the agent said",
         "## builder · Opus 5.6 + Opus 4.8 (flagged request)",

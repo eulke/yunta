@@ -18,7 +18,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::side_chat::{ExchangeState, SideChat};
 use yunta_protocol::views::{
-    DecisionSummaryView, DecisionView, Page, PreflightReport, RunView, VoiceMessage,
+    DecisionSummaryView, DecisionView, Page, PreflightReport, RunView, SessionView, VoiceMessage,
 };
 use yunta_render::plan::{applied_lines, goes_on_lines};
 use yunta_render::relay::step_agents;
@@ -906,8 +906,10 @@ async fn read_step(
     }
     let of_step = || view.sessions.iter().filter(|s| s.node.as_str() == step);
     let visit = visit.or_else(|| of_step().map(|session| session.visit).max());
+    let opened =
+        |session: &SessionView| session.node.as_str() == step && Some(session.visit) == visit;
     let mut said: Vec<VoiceMessage> = Vec::new();
-    for session in of_step().filter(|session| Some(session.visit) == visit) {
+    for session in view.sessions.iter().filter(|session| opened(session)) {
         let mut before: Option<String> = None;
         let mut heard: Vec<VoiceMessage> = Vec::new();
         loop {
@@ -925,7 +927,7 @@ async fn read_step(
         let page = json!({ "items": said });
         return Ok(ctx.format_output(Method::RunVoice, &page, None));
     }
-    let doc = yunta_render::method_views::render_run_voice(&said, &view.sessions);
+    let doc = yunta_render::method_views::render_run_voice(&said, &view.sessions, opened);
     Ok(CliOutput::ok(ctx.draw(&doc, false)))
 }
 

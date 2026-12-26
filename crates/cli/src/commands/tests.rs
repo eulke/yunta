@@ -1053,6 +1053,52 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
     }
 }
 
+/// A visit is read with who worked in it. The one before does not say the model that comes in
+/// after it, and the one after says that change once.
+///
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/reading.rs`,
+/// `crates/render/src/relay.rs`, `crates/domain/src/relay.rs`
+#[tokio::test]
+async fn a_visit_is_read_with_the_models_that_worked_in_it() {
+    let mut snapshot = sample_run_view(RunStatus::Running);
+    snapshot.route.nodes[0].visits = 2;
+    let mut run = json!(snapshot);
+    let first = yunta_domain::id::SessionId::from_parts(1_700_000_000_000, 1);
+    let later = yunta_domain::id::SessionId::from_parts(1_700_000_000_000, 2);
+    run["sessions"] = json!([
+        {
+            "id": first, "node": "plan", "visit": 1, "runner": "planner", "provider": "claude",
+            "model": "claude-opus-5-6", "model_name": "Opus 5.6",
+            "active": false, "parked": false, "backend": "external"
+        },
+        {
+            "id": later, "node": "plan", "visit": 2, "runner": "planner", "provider": "codex",
+            "model": "gpt-6.3-astra", "model_name": "GPT 6.3 Astra", "goes_on_from": first,
+            "active": true, "parked": false, "backend": "external"
+        }
+    ]);
+    let id = run["id"].as_str().unwrap();
+    let changed = "planner · Opus 5.6 → GPT 6.3 Astra (changed by a person)";
+    for (visit, session, title) in [("1", &first, "planner · Opus 5.6"), ("2", &later, changed)] {
+        let page = json!({ "items": [{
+            "run_id": id, "session_id": session, "seq": 1, "first_seq": 1, "at": 1,
+            "kind": "voice", "text": "I wrote a plan."
+        }]});
+        let tx = RecordingTransport::with_responses(vec![Ok(run.clone()), Ok(page)]);
+        let args = argv(&["read", id, "--step", "plan", "--visit", visit]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        assert_eq!(tx.recorded().remove(1).1["session_id"], json!(session));
+        let said = out.stdout.lines().skip(2).filter(|line| !line.is_empty());
+        assert_eq!(
+            said.collect::<Vec<_>>(),
+            [title, "I wrote a plan."],
+            "visit {visit}"
+        );
+    }
+}
+
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/thread.rs`
 #[cfg(unix)]
 #[tokio::test]
