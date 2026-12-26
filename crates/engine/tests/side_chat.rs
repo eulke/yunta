@@ -1668,8 +1668,8 @@ async fn a_gate_a_stopped_run_waited_at_goes_on_waiting_after_it() {
 
 /// What answers is the run's own provider on its light choice, at the version it lists today. An
 /// organization that does not allow it leaves the run's own model, at its least effort, and one
-/// that allows neither leaves nobody. A project at its ceiling answers nothing, and no question
-/// counts in what it spent.
+/// that allows neither leaves nobody. An earlier answer keeps the name of its own model. A project
+/// at its ceiling answers nothing, and no question counts in what it spent.
 ///
 /// Reached by: `crates/domain/src/policy.rs`, `crates/providers/catalog/src/claude.rs`
 #[tokio::test]
@@ -1693,7 +1693,6 @@ async fn the_organization_and_the_project_decide_who_answers() {
         cli.ends(Some(spends(10))).await;
         let chat = world.sees_the_end(&me).await;
         assert_eq!(last(&chat).model_name.as_deref(), Some(name));
-        // An earlier answer keeps the name of who wrote it.
         assert_eq!(chat.exchanges[0].model_name.as_deref(), Some("Haiku 5.5"));
     }
 

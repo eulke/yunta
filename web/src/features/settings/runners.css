@@ -284,7 +284,6 @@
   height: 14px;
   color: var(--s-tone-accent-fg);
 }
-/* The models a list can take open under this row, in the same scroll. */
 .fallback-another {
   display: flex;
   align-items: center;

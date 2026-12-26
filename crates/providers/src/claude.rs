@@ -494,8 +494,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                 "assistant" => {
                     model_refused =
                         val.get("error").and_then(Value::as_str) == Some("model_not_found");
-                    // What the CLI writes itself is no answer of a model. The end of the turn
-                    // carries it when it says why a turn failed.
+                    // Why a turn failed also comes with its end, so it is not lost here.
                     let by_the_cli =
                         val.pointer("/message/model").and_then(Value::as_str) == Some(SYNTHETIC);
                     if let Some(content) = val

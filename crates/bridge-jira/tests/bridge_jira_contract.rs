@@ -1967,7 +1967,6 @@ async fn a_command_refused_in_jira_is_answered_there_once() {
     .await;
     let on_the_issue = |comment| Some(("PAY-7".to_owned(), comment));
     let log = || jira.engine.events_for_run(&jira.run).unwrap().len();
-    // The organization allows one model from here on.
     jira.engine
         .set_active_policy(Some(yunta_domain::policy::OrgPolicy {
             trusted_identity_mapping: true,

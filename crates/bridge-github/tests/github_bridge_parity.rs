@@ -1998,7 +1998,6 @@ async fn a_command_refused_on_github_is_answered_there_once() {
     let decision = github.engine.get_run(&github.run).unwrap().decisions[0]
         .id
         .clone();
-    // The organization allows one model from here on.
     github
         .engine
         .set_active_policy(Some(yunta_domain::policy::OrgPolicy {

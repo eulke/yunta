@@ -3118,7 +3118,6 @@ done
                 DoubleModel::new("maker-model-9-1", "Model 9.1", &[]),
                 DoubleModel::new("maker-model-9-2", "Model 9.2", &[]),
             ],
-            // It ends its process when a model is asked for.
             expect_no_model: true,
             ..DoubleScript::default()
         };

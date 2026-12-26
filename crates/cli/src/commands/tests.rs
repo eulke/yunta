@@ -4668,8 +4668,7 @@ async fn config_options_use_the_draft_catalog_and_preserve_pipe_output() {
                 "Project requires isolation."
             );
         }
-        // The lists say the levels of the model the runner stands for, and the models that can
-        // take over from it.
+        // The lists say the levels of its model, and the models that can take over from it.
         let asks_for_models = ["runners.build.effort", "runners.build.fallback"].contains(&key);
         assert_eq!(tx.recorded().len(), 2 + usize::from(asks_for_models));
         assert_eq!(tx.recorded()[1].1["edits"], json!([]));

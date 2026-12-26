@@ -524,14 +524,13 @@ export function threadOf<E extends Entry>(
   const steps = stepsOf(conversation, entries);
   const lines: ThreadLine<E>[] = [];
   const had = new Map<string, number>();
-  // Two answers in a row with one key are one stretch. Each has the place of the relay it began
-  // with, and the model a person picked has none.
-  const begun = new Map<string, number>();
+  // Two answers in a row with one key are one stretch.
+  const beganAt = new Map<string, number>();
   let now = ownStretch(conversation[0]);
   const begin = (relay: Omit<Relay, "nth">) => {
     const nth = had.get(relay.session) ?? 0;
     had.set(relay.session, nth + 1);
-    begun.set(now, lines.length);
+    beganAt.set(now, lines.length);
     lines.push({ kind: "relay", ...relay, nth });
   };
   let isPick = true;
@@ -555,7 +554,7 @@ export function threadOf<E extends Entry>(
     }
     if (entry) {
       const author = answers ? authorOf(turn, answers) : null;
-      const relay = isPick ? null : (begun.get(now) ?? null);
+      const relay = isPick ? null : (beganAt.get(now) ?? null);
       lines.push({ kind: "said", entry, author, relay });
     }
   });

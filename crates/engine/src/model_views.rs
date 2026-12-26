@@ -369,8 +369,7 @@ pub(crate) fn reviews_of<'e>(
 ) -> Vec<Review<'e>> {
     let mut models = SessionModels::default();
     let mut reviews = Vec::new();
-    // The sessions whose own model ran when something of the review was kept or a turn ended. One
-    // whose CLI moved before that wrote none of it.
+    // Not the sessions whose CLI moved before their own model wrote anything.
     let mut own_wrote = BTreeSet::new();
     for event in events {
         models.read(&event.body);

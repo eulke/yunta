@@ -837,7 +837,6 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
     ))
     .await;
     let log = || slack.engine.events_for_run(&slack.run).unwrap().len();
-    // The organization allows one model from here on.
     slack
         .engine
         .set_active_policy(Some(yunta_domain::policy::OrgPolicy {

@@ -1383,8 +1383,7 @@ impl OpenTaskSession {
             };
             let expected_turn = format!("turn-{}", self.turn_ordinal);
             let mut turned_down: Option<TurnedDown> = None;
-            // Whether the turn had failed already when its model was turned down.
-            let mut had_failed = false;
+            let mut failed_before_turned_down = false;
             let mut last_words = String::new();
             let mut terminal_fail = None;
             let mut buffered = None;
@@ -1592,7 +1591,7 @@ impl OpenTaskSession {
                             }
                         }
                         if turned_down.is_some() {
-                            had_failed = terminal_fail.is_some();
+                            failed_before_turned_down = terminal_fail.is_some();
                             // best-effort: end a turn that nothing more is taken of.
                             let _ = self.session.control.interrupt().await;
                         }
@@ -1785,7 +1784,7 @@ impl OpenTaskSession {
                     break;
                 }
                 turned_down = self.hears_model(engine, report, &decision)?;
-                had_failed = terminal_fail.is_some();
+                failed_before_turned_down = terminal_fail.is_some();
             }
             if turned_down.is_none() && !last_words.is_empty() {
                 self.last_response_text = last_words;
@@ -1812,7 +1811,7 @@ impl OpenTaskSession {
                 Some(ran),
             );
 
-            if let Some(turned_down) = turned_down.filter(|_| !had_failed) {
+            if let Some(turned_down) = turned_down.filter(|_| !failed_before_turned_down) {
                 return Ok(SessionExit::turned_down(turned_down));
             }
             if let Some(cause) = terminal_fail {
@@ -2914,8 +2913,7 @@ async fn run_assigned_session(
         let digest = build_handover_digest(engine, &inv, runner, detail, &[], &[], "");
         handover = Some(digest);
     }
-    // The session whose work the next one goes on with.
-    let mut before = cut.map(|cut| cut.session.clone());
+    let mut goes_on_from = cut.map(|cut| cut.session.clone());
     let start = cut.map_or(0, |cut| cut.at);
 
     let knowledge = if let Some(assignment) = &review {
@@ -3194,8 +3192,8 @@ async fn run_assigned_session(
                     saved_instructions.push_back((message, digest, interrupt));
                 }
             }
-            if let (Some(digest), Some(before)) = (&mut handover, &before) {
-                let told = told_until(&run_events, before);
+            if let (Some(digest), Some(session)) = (&mut handover, &goes_on_from) {
+                let told = told_until(&run_events, session);
                 let told = told.iter().map(|digest| instruction(engine, digest));
                 digest.person_said = told.collect::<Result<_, _>>()?;
             }
@@ -4087,7 +4085,7 @@ async fn run_assigned_session(
                 .map(|h| h.trim().to_string())
                 .filter(|h| !h.is_empty());
             let mut opening = vec![EventBody::SessionOpened {
-                goes_on_from: before.clone(),
+                goes_on_from: goes_on_from.clone(),
                 task: inv.current_task.as_ref().map(|t| t.id.clone()),
                 review_role: review.as_ref().map(|r| r.role.clone()),
                 session: session_id.clone(),
@@ -4183,7 +4181,7 @@ async fn run_assigned_session(
                 }
             }
 
-            before = Some(session_id.clone());
+            goes_on_from = Some(session_id.clone());
             let (initial_prompt, prompt_parts) = if attempted_native_resume {
                 let answered = cut.is_some_and(|cut| cut.answered);
                 (build_resumed_turn_prompt(&inv, answered), BTreeMap::new())

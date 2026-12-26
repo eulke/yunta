@@ -250,8 +250,7 @@ impl Thread {
         let role = role_of(conversation);
         let steps = steps_of(conversation, entries);
         let mut lines = Vec::new();
-        // The place of each relay, with the stretch it began.
-        let mut begun: Vec<(Stretch<'_>, usize)> = Vec::new();
+        let mut began_at: Vec<(Stretch<'_>, usize)> = Vec::new();
         let mut now = Stretch::Own {
             since: 0,
             is_pick: true,
@@ -260,7 +259,7 @@ impl Thread {
             let (turn, at, answers) = match step {
                 Step::TakesOver { before, turn } => {
                     now = Stretch::of_own(turn);
-                    begun.push((now, lines.len()));
+                    began_at.push((now, lines.len()));
                     lines.push(ThreadLine::Relay(takeover(role, before, turn.session)));
                     continue;
                 }
@@ -271,7 +270,7 @@ impl Thread {
                 let after = steps.iter().skip(place + 1);
                 let is_back = gives_back(after, next);
                 let runner = leads(conversation, turn);
-                begun.push((next, lines.len()));
+                began_at.push((next, lines.len()));
                 lines.push(ThreadLine::Relay(swap(
                     turn.session,
                     runner,
@@ -281,8 +280,8 @@ impl Thread {
             }
             now = next;
             lines.extend(at.map(|at| {
-                let mut begun = begun.iter().rev();
-                let relay = begun.find(|(stretch, _)| *stretch == now && !now.is_pick());
+                let mut latest = began_at.iter().rev();
+                let relay = latest.find(|(stretch, _)| *stretch == now && !now.is_pick());
                 ThreadLine::Said(Said {
                     at,
                     author: answers.map(|writer| author(turn, writer)),
@@ -883,7 +882,6 @@ mod tests {
             row(&sessions, &said(2, &[0]), &[3]),
             ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 …"]
         );
-        // Nothing of it is said yet, so there is nothing to sign.
         assert!(row(&sessions, &[], &[3]).is_empty());
     }
 

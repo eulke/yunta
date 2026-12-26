@@ -213,8 +213,7 @@ impl SessionModel {
         let cli = self.own.cli;
         let same = |one: &ExactModel| same_model(cli, &one.id, &said.model);
         let claims_a_swap = said.instead_of.is_some() || said.because.is_some();
-        // An ID that says no model is told by the next one the CLI gives.
-        let is_told_by_this = |one: &ExactModel| !claims_a_swap && !names_a_model(cli, &one.id);
+        let said_names = |one: &ExactModel| !claims_a_swap && !names_a_model(cli, &one.id);
 
         // The first swap says what `opus` or `auto` stood for.
         let stood_for = said.instead_of.as_ref().filter(|id| {
@@ -225,7 +224,7 @@ impl SessionModel {
             self.own.name = name_of(cli, id);
         }
 
-        if self.stand_in.is_none() && is_told_by_this(&self.own) {
+        if self.stand_in.is_none() && said_names(&self.own) {
             self.named = names_a_model(cli, &said.model);
             take_name(&mut self.own, said);
         } else if same(self.now()) == Some(true) {
@@ -245,7 +244,7 @@ impl SessionModel {
             self.named = true;
             take_level(&mut self.own, said);
             self.runs(None);
-        } else if let Some(mut stand_in) = self.stand_in.take_if(|it| is_told_by_this(&it.model)) {
+        } else if let Some(mut stand_in) = self.stand_in.take_if(|it| said_names(&it.model)) {
             take_name(&mut stand_in.model, said);
             self.runs(Some(stand_in));
         } else if claims_a_swap || same(self.now()) == Some(false) {

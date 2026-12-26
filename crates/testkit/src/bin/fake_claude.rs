@@ -95,8 +95,7 @@ fn main() -> ExitCode {
     let mut stdout = io::stdout();
 
     let session_id = resume_arg.unwrap_or_else(|| script.session_id.clone());
-    // The model the session is set to, which a flagged request changes for good.
-    let mut set_to = script.resolved_model.clone();
+    let mut session_model = script.resolved_model.clone();
 
     let kept = KeptConversation::at(
         home().join(format!(".claude/projects/tree/{session_id}.jsonl")),
@@ -133,15 +132,14 @@ fn main() -> ExitCode {
         );
         let actions = yunta_testkit::script::citing_a_source_of(trimmed, actions);
         turn_idx += 1;
-        // The model that answers, which is not always the one the session is set to.
-        let mut answers = set_to.clone();
+        let mut answering_model = session_model.clone();
 
         let mut init_frame = json!({
             "type": "system",
             "subtype": "init",
             "session_id": session_id,
         });
-        name_model(&mut init_frame, set_to.as_deref());
+        name_model(&mut init_frame, session_model.as_deref());
         emit(&mut stdout, &init_frame);
 
         let mut interrupted = false;
@@ -156,7 +154,7 @@ fn main() -> ExitCode {
                     emit(
                         &mut stdout,
                         &said_by(
-                            answers.as_deref(),
+                            answering_model.as_deref(),
                             json!({
                                 "type": "assistant",
                                 "session_id": session_id,
@@ -169,9 +167,8 @@ fn main() -> ExitCode {
                     );
                 }
                 TurnAction::StreamedVoice { chunks } => {
-                    // A streamed answer names its model before its first word.
                     let mut message = json!({ "role": "assistant", "content": [] });
-                    name_model(&mut message, answers.as_deref());
+                    name_model(&mut message, answering_model.as_deref());
                     emit(
                         &mut stdout,
                         &json!({
@@ -202,7 +199,7 @@ fn main() -> ExitCode {
                     emit(
                         &mut stdout,
                         &said_by(
-                            answers.as_deref(),
+                            answering_model.as_deref(),
                             json!({
                                 "type": "assistant",
                                 "session_id": session_id,
@@ -247,7 +244,7 @@ fn main() -> ExitCode {
                     emit(
                         &mut stdout,
                         &said_by(
-                            answers.as_deref(),
+                            answering_model.as_deref(),
                             json!({
                                 "type": "assistant",
                                 "session_id": session_id,
@@ -275,7 +272,7 @@ fn main() -> ExitCode {
                     emit(
                         &mut stdout,
                         &said_by(
-                            answers.as_deref(),
+                            answering_model.as_deref(),
                             json!({
                                 "type": "assistant",
                                 "session_id": session_id,
@@ -345,7 +342,7 @@ fn main() -> ExitCode {
                     emit(
                         &mut stdout,
                         &said_by(
-                            answers.as_deref(),
+                            answering_model.as_deref(),
                             json!({
                                 "type":"assistant","session_id":session_id,
                                 "message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","id":call_id,"input":{"command":command}}]}
@@ -454,7 +451,7 @@ fn main() -> ExitCode {
                     emit(
                         &mut stdout,
                         &said_by(
-                            answers.as_deref(),
+                            answering_model.as_deref(),
                             json!({
                                 "type": "assistant",
                                 "session_id": session_id,
@@ -475,7 +472,7 @@ fn main() -> ExitCode {
                     emit(
                         &mut stdout,
                         &said_by(
-                            answers.as_deref(),
+                            answering_model.as_deref(),
                             json!({
                                 "type": "assistant",
                                 "session_id": session_id,
@@ -492,7 +489,7 @@ fn main() -> ExitCode {
                     emit(
                         &mut stdout,
                         &said_by(
-                            answers.as_deref(),
+                            answering_model.as_deref(),
                             json!({
                                 "type": "assistant",
                                 "session_id": session_id,
@@ -541,19 +538,26 @@ fn main() -> ExitCode {
                     failed_msg = Some(words.to_string());
                 }
                 TurnAction::RefuseRequest => {
-                    refused = Some(refuse_request(&mut stdout, &session_id, set_to.as_deref()));
+                    refused = Some(refuse_request(
+                        &mut stdout,
+                        &session_id,
+                        session_model.as_deref(),
+                    ));
                     break;
                 }
-                // Its own switch is off, so no other model takes the request.
                 TurnAction::SwapModel { trigger, .. }
                     if trigger.as_deref() == Some("refusal")
                         && std::env::var_os("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK").is_some() =>
                 {
-                    refused = Some(refuse_request(&mut stdout, &session_id, set_to.as_deref()));
+                    refused = Some(refuse_request(
+                        &mut stdout,
+                        &session_id,
+                        session_model.as_deref(),
+                    ));
                     break;
                 }
                 TurnAction::SwapModel { to, trigger } => {
-                    let from = set_to.clone().unwrap_or_default();
+                    let from = session_model.clone().unwrap_or_default();
                     if let Some(trigger) = trigger {
                         let flagged = trigger == "refusal";
                         let mut notice = json!({
@@ -572,10 +576,10 @@ fn main() -> ExitCode {
                         }
                         emit(&mut stdout, &notice);
                         if flagged {
-                            set_to = Some(to.clone());
+                            session_model = Some(to.clone());
                         }
                     }
-                    answers = Some(to);
+                    answering_model = Some(to);
                 }
                 TurnAction::ExitWithCode { code, stderr } => {
                     if !stderr.is_empty() {

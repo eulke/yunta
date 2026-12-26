@@ -4980,9 +4980,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         }
     }
 
-    // Any layer can define a runner, so it is known here which names of a list are of none. One
-    // that a provider has is a model of the list like any other: whatever that provider runs by
-    // default.
+    // Any layer can define a runner, so it is known here which names of a list are of none.
     let names: BTreeSet<RunnerName> = out.run.runners.keys().cloned().collect();
     let lists = (out.run.runners.values_mut()).flat_map(|runner| &mut runner.fallback);
     for each in lists {

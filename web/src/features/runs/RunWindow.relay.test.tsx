@@ -230,7 +230,6 @@ it("moves a relay that comes in while the person looks, and none that was there"
 it("stays the same relay, open, while the run goes on", async () => {
   const { daemon, user } = await opened("building");
   await daemon.tells(1, "I read the policy first.");
-  // The other model came in, and said nothing yet.
   await act(async () => daemon.moves("capping_on_opus_4_8"));
   await settle();
   const button = relay();

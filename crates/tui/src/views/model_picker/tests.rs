@@ -367,7 +367,6 @@ impl<'a> Driver<'a> {
                 if is_it(&on) {
                     return Ok(());
                 }
-                // The end of the list, this way.
                 if before.as_ref() == Some(&on) {
                     break;
                 }

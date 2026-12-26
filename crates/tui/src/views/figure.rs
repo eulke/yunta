@@ -50,7 +50,6 @@ fn models(figure: &Figure, width: usize, inks: Inks, theme: &TuiTheme) -> Vec<It
             (_, true) => inks.quiet,
             (_, false) => inks.answers,
         };
-        // `+` begins what it adds, and an arrow ends what it leaves.
         let before = sign(joint_of(at), Joint::And).map(|sign| format!("{sign} "));
         let after = sign(joint_of(at + 1), Joint::Then).map(|sign| format!(" {sign}"));
         let signs = [&before, &after].into_iter().flatten();

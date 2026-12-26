@@ -136,7 +136,6 @@ export type Step =
   | ({ step: "report" } & Verdict)
   | ({ step: "late_report" } & Verdict)
   | ({ step: "refuse_start" } & Verdict)
-  // What the start warns of, and what the page of the run says of that.
   | { step: "run_started"; warnings?: string[]; says?: string[] }
   // What the screen sent and shows.
   | ({ step: "preflight_sent" } & Sent)

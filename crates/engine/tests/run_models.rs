@@ -1752,7 +1752,6 @@ async fn a_quota_question_says_that_the_fallbacks_could_not_go_on() {
          could not go on either. Wait and retry, or go on with another model."
     );
     let stopped = asked.stopped_on.expect("a session stopped");
-    // A retry starts on the runner the step asks for, not on the fallback that stopped last.
     assert_eq!(stopped.runner.as_str(), "backed");
     assert_eq!(stopped.model.unwrap().name, "Opus 5.6");
 }

@@ -1744,8 +1744,6 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 });
                 return;
             }
-            // Validate effort across the primary runner and everything its transitive `fallback:`
-            // lists reach, so cross-layer provider `cli:` declarations cannot hide an invalid one.
             let Some(host) = host else {
                 return;
             };
