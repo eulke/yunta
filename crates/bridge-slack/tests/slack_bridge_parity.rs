@@ -22,7 +22,7 @@ use yunta_bridge_slack::{
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Part;
-use yunta_domain::event::{EventBody, Surface};
+use yunta_domain::event::{EventBody, RunStatus, Surface};
 use yunta_domain::id::{OptionId, Timestamp};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
@@ -32,6 +32,7 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::{DecisionView, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
+use yunta_testkit::parity::until;
 
 const SLACK_CFG: &str = r#"version: 1
 runners:
@@ -457,11 +458,10 @@ async fn a_retry_from_slack_goes_on_with_the_model_it_names() {
     use std::sync::atomic::{AtomicI64, Ordering};
     use yunta_bridge_slack::SLACK_CONFIRM_LOCK_MS;
     use yunta_domain::config::{HostConfig, KnownCli};
-    use yunta_domain::event::{Actor, RunStatus};
+    use yunta_domain::event::Actor;
     use yunta_domain::id::ProviderId;
     use yunta_domain::model::{models, ListedModel, ProviderModels};
     use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
-    use yunta_testkit::parity::until;
 
     let (_tmp, disp) = setup_repo();
     let engine = disp.engine();
@@ -1390,8 +1390,10 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         "replayed Slack view_submission must return invalid_or_replayed_confirmation: {replay_json}"
     );
 
-    let finished = disp.engine().get_run(&run_id).unwrap();
-    assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
+    until("the approved run ending", || {
+        disp.engine().get_run(&run_id).unwrap().status == RunStatus::Finished
+    })
+    .await;
     let events = disp.engine().events_for_run(&run_id).unwrap();
     let created = events
         .iter()
@@ -2333,6 +2335,10 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         "Slack modal confirm failed: {}",
         sub_resp.text().await.unwrap_or_default()
     );
+    until("the approved run ending", || {
+        disp_b.engine().get_run(&run_b.id).unwrap().status == RunStatus::Finished
+    })
+    .await;
 
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
     let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();

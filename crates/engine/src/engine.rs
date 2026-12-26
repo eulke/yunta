@@ -807,7 +807,7 @@ pub fn load_effective_config_with_machine_path(
 }
 
 /// Pre-resolved ingestion routing decision passed from a dispatcher into
-/// [`Engine::ingest_work_item_with_resolved_route`] so routing rules evaluate once on the
+/// [`Engine::admit_work_item`] so routing rules evaluate once on the
 /// originating engine and target engines never re-route or drop resolved input bindings.
 #[derive(Debug, Clone)]
 pub struct ResolvedIngestionRoute {
@@ -818,6 +818,16 @@ pub struct ResolvedIngestionRoute {
     /// Resolved workflow input bindings, kept distinct between routing-rule expressions
     /// and already-rendered literal values.
     pub inputs: yunta_domain::ingestion::IngestionInputBindings,
+}
+
+/// What [`Engine::admit_work_item`] recorded.
+#[derive(Debug)]
+pub struct AdmittedWorkItem {
+    /// What the one who sent the item is answered.
+    pub answer: IngestionSubmitResult,
+    /// The run the item started, for the caller to drive. `None` when the item joined a run
+    /// already there, or its run waits for a person before it runs anything.
+    pub to_drive: Option<RunId>,
 }
 
 /// Resolved per-stage input maps produced when an initiative stage unlocks downstream stages.
@@ -4148,24 +4158,6 @@ impl Engine {
         })
     }
 
-    /// Binds a resolved branch name to `run_id` by recording `EventBody::BranchBound`.
-    pub fn bind_run_branch(
-        &self,
-        run_id: &RunId,
-        branch_name: impl Into<String>,
-        remote: impl Into<String>,
-    ) -> Result<RunView, ProtocolError> {
-        self.append_next(
-            run_id,
-            Actor::engine(),
-            EventBody::BranchBound {
-                branch_name: branch_name.into(),
-                remote: remote.into(),
-            },
-        )?;
-        self.get_run(run_id)
-    }
-
     /// Records a `EventBody::BranchRebound` event when a run's branch is renamed externally.
     pub fn rebind_run_branch(
         &self,
@@ -4406,82 +4398,45 @@ impl Engine {
         )
     }
 
-    /// Ingests one normalized [`yunta_domain::ingestion::WorkItemEnvelope`], enforcing
-    /// atomic `incidents` deduplication, `packs.require_signature`, `content_trust`
-    /// (`gate_before_any_agent` or `untrusted-safe`), and frozen `effective_level`.
+    /// Records a run for the work item of `params`, as [`Self::admit_work_item`] does with the
+    /// configuration and routes of this engine, and drives it until it ends or waits for a
+    /// decision.
     pub async fn ingest_work_item(
         self: &Arc<Self>,
         params: &IngestionSubmitParams,
         policy: Option<&OrgPolicy>,
         actor: Actor,
     ) -> Result<IngestionSubmitResult, ProtocolError> {
-        let (res, _) = self
-            .ingest_work_item_with_config(params, policy, actor, None, None)
+        let admitted = self
+            .admit_work_item(params, policy, &actor, None, None, None, true)
             .await?;
-        Ok(res)
+        if let Some(run_id) = &admitted.to_drive {
+            self.drive_run(run_id, actor).await?;
+        }
+        Ok(admitted.answer)
     }
 
-    /// Same as [`Self::ingest_work_item`], reusing an already-loaded raw config snapshot
-    /// and optionally folding an allowed protocol audit row into the same atomic database
-    /// transaction when no post-commit `drive_run` execution is required.
+    /// Records a run for the work item of `params`, a normalized
+    /// [`yunta_domain::ingestion::WorkItemEnvelope`], and drives nothing. It enforces atomic
+    /// `incidents` deduplication, `packs.require_signature`, `content_trust`
+    /// (`gate_before_any_agent` or `untrusted-safe`) and the frozen `effective_level`, and writes
+    /// `audit_row`, when there is one, in the transaction that writes the run.
     ///
-    /// Returns `(result, audit_committed_in_tx)`.
-    pub async fn ingest_work_item_with_config(
-        self: &Arc<Self>,
-        params: &IngestionSubmitParams,
-        policy: Option<&OrgPolicy>,
-        actor: Actor,
-        preloaded_config: Option<PreloadedStartConfig>,
-        audit_row: Option<(i64, String, String, String)>,
-    ) -> Result<(IngestionSubmitResult, bool), ProtocolError> {
-        self.ingest_work_item_with_config_scoped(
-            params,
-            policy,
-            actor,
-            preloaded_config,
-            audit_row,
-            true,
-        )
-        .await
-    }
-
-    /// Variant of [`Self::ingest_work_item_with_config`] that excludes host `WorkflowPlace::Person`
-    /// workflows and person-installed packs when `allow_person` is `false` (remote servers).
-    pub async fn ingest_work_item_with_config_scoped(
-        self: &Arc<Self>,
-        params: &IngestionSubmitParams,
-        policy: Option<&OrgPolicy>,
-        actor: Actor,
-        preloaded_config: Option<PreloadedStartConfig>,
-        audit_row: Option<(i64, String, String, String)>,
-        allow_person: bool,
-    ) -> Result<(IngestionSubmitResult, bool), ProtocolError> {
-        self.ingest_work_item_with_resolved_route(
-            params,
-            policy,
-            actor,
-            preloaded_config,
-            None,
-            audit_row,
-            allow_person,
-        )
-        .await
-    }
-
-    /// Variant of [`Self::ingest_work_item_with_config_scoped`] accepting a pre-resolved
-    /// [`ResolvedIngestionRoute`] so cross-project dispatches evaluate routing rules once on the
-    /// originating engine without dropping resolved inputs or re-routing on the target engine.
+    /// `resolved_route` is what the engine that received the item resolved, so its routing rules
+    /// are evaluated once and none of the inputs they bind are lost; without it this engine
+    /// resolves the route. With `allow_person` false, as on a remote server, the host's
+    /// `WorkflowPlace::Person` workflows and the packs a person installed are left out.
     #[allow(clippy::too_many_arguments)]
-    pub async fn ingest_work_item_with_resolved_route(
+    pub async fn admit_work_item(
         self: &Arc<Self>,
         params: &IngestionSubmitParams,
         policy: Option<&OrgPolicy>,
-        actor: Actor,
+        actor: &Actor,
         preloaded_config: Option<PreloadedStartConfig>,
         resolved_route: Option<ResolvedIngestionRoute>,
         audit_row: Option<(i64, String, String, String)>,
         allow_person: bool,
-    ) -> Result<(IngestionSubmitResult, bool), ProtocolError> {
+    ) -> Result<AdmittedWorkItem, ProtocolError> {
         let permit = Arc::clone(&self.ingest_permits)
             .acquire_owned()
             .await
@@ -4534,9 +4489,9 @@ impl Engine {
         drop(permit);
 
         let blob_pins = prep._blob_pins;
-        let (prepared, audit_committed) = match (prep.needs_drive, audit_row) {
-            (false, Some(row)) => (prep.prepared.with_audit_row(row), true),
-            _ => (prep.prepared, false),
+        let prepared = match audit_row {
+            Some(row) => prep.prepared.with_audit_row(row),
+            None => prep.prepared,
         };
 
         if let Some(req_txt) = prep.request_text.as_ref() {
@@ -4595,8 +4550,8 @@ impl Engine {
             if let Ok(mut map) = self.run_workflow_paths.lock() {
                 map.remove(&prep.candidate_run_id);
             }
-            return Ok((
-                IngestionSubmitResult {
+            return Ok(AdmittedWorkItem {
+                answer: IngestionSubmitResult {
                     accepted: false,
                     deduplicated: true,
                     occurrence_count,
@@ -4604,18 +4559,14 @@ impl Engine {
                     gated_untrusted: prep.gated_untrusted,
                     effective_level: prep.effective_level,
                 },
-                audit_committed,
-            ));
+                to_drive: None,
+            });
         }
 
         self.emit_run_event(&prep.candidate_run_id);
-
-        if prep.needs_drive {
-            self.drive_run(&prep.candidate_run_id, actor).await?;
-        }
-
-        Ok((
-            IngestionSubmitResult {
+        let to_drive = prep.needs_drive.then(|| prep.candidate_run_id.clone());
+        Ok(AdmittedWorkItem {
+            answer: IngestionSubmitResult {
                 accepted: true,
                 deduplicated: false,
                 occurrence_count: 1,
@@ -4623,8 +4574,8 @@ impl Engine {
                 gated_untrusted: prep.gated_untrusted,
                 effective_level: prep.effective_level,
             },
-            audit_committed,
-        ))
+            to_drive,
+        })
     }
 
     async fn commit_prepared_ingest_group(
@@ -7187,6 +7138,8 @@ impl Engine {
 
     /// Variant of [`Self::start_run_for_project`] that excludes host `WorkflowPlace::Person`
     /// workflows and person-installed packs when `allow_person` is `false` (remote servers).
+    /// A run its idempotency key already started is returned as it is, for the start that wrote
+    /// it drives it.
     pub async fn start_run_for_project_scoped(
         &self,
         req: &RunRequest,
@@ -7194,32 +7147,27 @@ impl Engine {
         actor: Actor,
         allow_person: bool,
     ) -> Result<RunView, ProtocolError> {
-        self.start_admitted_run(req, project_key, actor, allow_person, None)
-            .await
-    }
-
-    /// A workspace admission reserves one run ID across retries while keeping the
-    /// same validation and policy boundary as an ordinary user launch.
-    pub async fn start_admitted_run(
-        &self,
-        req: &RunRequest,
-        project_key: Option<&str>,
-        actor: Actor,
-        allow_person: bool,
-        reserved: Option<RunId>,
-    ) -> Result<RunView, ProtocolError> {
-        refuse_reserved_names(req)?;
-        self.start_run_internal(
-            req,
-            project_key,
-            actor,
-            allow_person,
-            RunOrigin::Requested {
-                reserved,
-                follows: None,
-            },
-        )
-        .await
+        let params = RunStartParams {
+            run: req.clone(),
+            ..RunStartParams::default()
+        };
+        let admission = self
+            .admit_run_for_project_scoped(
+                &params,
+                project_key,
+                actor.clone(),
+                allow_person,
+                None,
+                |_| std::future::ready(Ok(())),
+            )
+            .await?;
+        match admission {
+            Admission::Created(run_id) => {
+                self.drive_run(&run_id, actor).await?;
+                self.get_run(&run_id)
+            }
+            Admission::AlreadyStarted(run) => Ok(*run),
+        }
     }
 
     /// Admits the run `params` asks for as [`Self::start_run_for_project_scoped`] does, and drives
@@ -7365,36 +7313,6 @@ impl Engine {
         Ok(plan)
     }
 
-    /// Starts the run `req` asks for and drives it until it finishes, stops or waits for a
-    /// decision; a run its idempotency key or reserved id already started is returned as it is,
-    /// for the start that wrote it drives it.
-    async fn start_run_internal(
-        &self,
-        req: &RunRequest,
-        project_key: Option<&str>,
-        actor: Actor,
-        allow_person: bool,
-        origin: RunOrigin,
-    ) -> Result<RunView, ProtocolError> {
-        let admission = self
-            .admit_run(
-                req,
-                project_key,
-                actor.clone(),
-                allow_person,
-                origin,
-                |_| std::future::ready(Ok(())),
-            )
-            .await?;
-        match admission {
-            Admission::Created(run_id) => {
-                self.drive_run(&run_id, actor).await?;
-                self.get_run(&run_id)
-            }
-            Admission::AlreadyStarted(run) => Ok(*run),
-        }
-    }
-
     /// Writes the run `req` asks for after the checks this start makes itself, and drives
     /// nothing.
     ///
@@ -7406,9 +7324,9 @@ impl Engine {
     ///
     /// A start a caller requests is refused first by `launch_report`, the launch preflight
     /// report the server builds. The checks here stay for the starts no request makes
-    /// (schedules, work-item ingestion, merge-queue repair), which no report refuses: what these
-    /// checks let through, such as a provider that cannot launch, the run's first session says
-    /// in a decision.
+    /// (schedules, the stages of an initiative, merge-queue repairs), which no report refuses:
+    /// what these checks let through, such as a provider that cannot launch, the run's first
+    /// session says in a decision.
     async fn admit_run<Report>(
         &self,
         req: &RunRequest,
@@ -13290,38 +13208,31 @@ impl Engine {
     ///    over the union of current `target_branch` project `guards` and parent run `criteria`
     ///    (provisioning virgin isolated environments when declared).
     /// 3. Persists a content-addressed `RejudgmentReceipt`, publishes `yunta/verified`, and merges
-    ///    via `pr_api_strict` (updating clean PR streaks + Phase B learning signals) or spawns a
+    ///    via `pr_api_strict` (updating clean PR streaks + Phase B learning signals) or starts a
     ///    real `yunta/merge-repair` child run (evicting after `max_repairs`).
+    ///
+    /// It drives the repair the tick starts and answers with the item as the tick left it: a
+    /// later tick puts what the repair delivers on the pull request.
     pub async fn merge_queue_reconcile_next(
         self: &Arc<Self>,
         project_id: Option<&str>,
     ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError> {
-        let (item, _) = self
-            .merge_queue_reconcile_next_with_activity(project_id)
-            .await?;
-        Ok(item)
+        let (item, news) = self.merge_queue_reconcile_next_report(project_id).await;
+        if let Some(repair) = &news.repair {
+            self.drive_run(repair, Actor::engine()).await?;
+        }
+        item
     }
 
-    /// Runs one merge queue reconciliation tick and also returns whether the background
-    /// watcher transitioned any `AwaitingReapproval`, `Repairing`, or `Rejudging` item even
-    /// when no queued item was reconciled afterwards (so callers can broadcast live queue updates).
-    pub async fn merge_queue_reconcile_next_with_activity(
-        self: &Arc<Self>,
-        project_id: Option<&str>,
-    ) -> Result<(Option<yunta_domain::merge_queue::MergeQueueItem>, bool), ProtocolError> {
-        let (res, watcher_changed) = self.merge_queue_reconcile_next_report(project_id).await;
-        res.map(|item| (item, watcher_changed))
-    }
-
-    /// Runs one merge queue reconciliation tick returning `(result, watcher_changed)` so callers
-    /// still broadcast live queue changes made by the watcher even when a subsequent queued item
-    /// fails reconciliation.
+    /// Runs one merge queue reconciliation tick, as [`Self::merge_queue_reconcile_next`] does, and
+    /// drives nothing: it answers with the item it took and with what else it did, which holds
+    /// also when that item failed to reconcile.
     pub async fn merge_queue_reconcile_next_report(
         self: &Arc<Self>,
         project_id: Option<&str>,
     ) -> (
         Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError>,
-        bool,
+        QueueTickNews,
     ) {
         let now = (self.clock)();
         let concrete_project = if let Some(p) = project_id.map(str::trim).filter(|s| !s.is_empty())
@@ -13330,7 +13241,7 @@ impl Engine {
         } else {
             let items = match self.store.list_merge_queue_items(None).map_err(store_err) {
                 Ok(items) => items,
-                Err(err) => return (Err(err), false),
+                Err(err) => return (Err(err), QueueTickNews::default()),
             };
             let Some(first) = items.into_iter().find(|i| {
                 matches!(
@@ -13342,14 +13253,14 @@ impl Engine {
                         | yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
                 )
             }) else {
-                return (Ok(None), false);
+                return (Ok(None), QueueTickNews::default());
             };
             first.project_id
         };
         let lock_key = concrete_project.as_str();
         let holder = match random_lease_holder_id("mq") {
             Ok(h) => h,
-            Err(err) => return (Err(err), false),
+            Err(err) => return (Err(err), QueueTickNews::default()),
         };
         let acquired = match self
             .store
@@ -13362,10 +13273,10 @@ impl Engine {
             .map_err(store_err)
         {
             Ok(a) => a,
-            Err(err) => return (Err(err), false),
+            Err(err) => return (Err(err), QueueTickNews::default()),
         };
         if !acquired {
-            return (Ok(None), false);
+            return (Ok(None), QueueTickNews::default());
         }
         /// Renewal cadence fraction (`1/3` of lock TTL) for background reconciliation lock heartbeats.
         const LOCK_RENEWAL_DIVISOR: i64 = 3;
@@ -13411,7 +13322,7 @@ impl Engine {
         let project = concrete_project.clone();
         let owner = holder.clone();
         let tick = tokio::task::spawn_blocking(move || {
-            let mut changed = false;
+            let mut news = QueueTickNews::default();
             let result = tokio::runtime::Handle::current().block_on(
                 engine.merge_queue_reconcile_next_locked(
                     Some(&project),
@@ -13419,10 +13330,10 @@ impl Engine {
                     &owner,
                     &lease_lost,
                     now,
-                    &mut changed,
+                    &mut news,
                 ),
             );
-            (result, changed)
+            (result, news)
         })
         .await;
         // best-effort: signal cancellation of reconciliation lock renewal heartbeat task.
@@ -13440,7 +13351,7 @@ impl Engine {
                     Some("merge_queue"),
                     err.to_string(),
                 )),
-                false,
+                QueueTickNews::default(),
             )
         })
     }
@@ -14186,7 +14097,9 @@ impl Engine {
                         && child_state.outcome == Some(yunta_domain::event::RunOutcome::Delivered)
                         && !child_state.head_commit.is_empty()
                         && child_state.head_commit != child_state.base_sha
-                        && child_state.head_commit != expected_sha;
+                        && child_state.head_commit != expected_sha
+                        && child_state.inputs.get("guard-baseline-sha")
+                            != Some(&child_state.head_commit);
                     if delivered_new_sha {
                         // Classify code changes and CAS into protected `Syncing` state (with
                         // `requires_human_reapproval` durably persisted) BEFORE pushing so
@@ -14302,7 +14215,6 @@ impl Engine {
                             pr_number: cur_item.pr_number,
                             branch_name: cur_item.branch_name.clone(),
                             guard_baseline_sha,
-                            inherited_criteria: Vec::new(),
                             modified_code_files,
                         };
                         if crate::merge_queue::record_merge_repair_fenced(
@@ -14328,13 +14240,15 @@ impl Engine {
                             *watcher_changed = true;
                         }
                     } else if cur_item.repair_count >= cfg.max_repairs {
+                        let failure = (child_state.inputs.get("failure-summary"))
+                            .map_or(String::new(), |summary| format!(": {summary}"));
                         if crate::merge_queue::evict_item_fenced(
                             store,
                             self.forge.as_ref(),
                             &yunta_protocol::methods::MergeQueueEvictParams {
                                 item_id: cur_item.item_id.clone(),
                                 reason: format!(
-                                    "merge-repair child run `{}` ended without delivering a verified repair commit",
+                                    "merge-repair child run `{}` ended without delivering a verified repair commit{failure}",
                                     child_id.as_str()
                                 ),
                             },
@@ -14391,7 +14305,7 @@ impl Engine {
         holder: &str,
         lease_lost: &std::sync::atomic::AtomicBool,
         now: Timestamp,
-        watcher_changed_out: &mut bool,
+        news: &mut QueueTickNews,
     ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError> {
         let cfg = self.effective_merge_queue_config()?;
         let store = &*self.store;
@@ -14411,7 +14325,7 @@ impl Engine {
             &cfg,
             now,
             &check_lock,
-            watcher_changed_out,
+            &mut news.changed,
         )
         .await?;
         if !check_lock()? {
@@ -14477,7 +14391,7 @@ impl Engine {
                         &format!("forge sync conflict: {}", sync_err.fix),
                         now,
                         &check_lock,
-                        watcher_changed_out,
+                        news,
                     )
                     .await?;
                 return Ok(handled);
@@ -14507,7 +14421,7 @@ impl Engine {
         ) {
             Ok(opt) => opt,
             Err(fin_err) if fin_err.rule.as_deref() == Some("forge_merge_ambiguous") => {
-                *watcher_changed_out = true;
+                news.changed = true;
                 return Err(fin_err);
             }
             Err(fin_err)
@@ -14542,7 +14456,7 @@ impl Engine {
         }
 
         if let QueueJudgment::Failed(failure_summary) = judgment {
-            *watcher_changed_out = true;
+            news.changed = true;
             let handled = self
                 .handle_merge_queue_repair_or_evict(
                     updated,
@@ -14551,7 +14465,7 @@ impl Engine {
                     &failure_summary,
                     now,
                     &check_lock,
-                    watcher_changed_out,
+                    news,
                 )
                 .await?;
             return Ok(handled);
@@ -15229,19 +15143,19 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn handle_merge_queue_repair_or_evict<F>(
         &self,
-        mut item: yunta_domain::merge_queue::MergeQueueItem,
+        item: yunta_domain::merge_queue::MergeQueueItem,
         expected_state: yunta_domain::merge_queue::MergeQueueItemState,
         cfg: &yunta_domain::merge_queue::MergeQueueConfig,
         failure_summary: &str,
         now: Timestamp,
         check_lock: &F,
-        watcher_changed_out: &mut bool,
+        news: &mut QueueTickNews,
     ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError>
     where
         F: Fn() -> Result<bool, ProtocolError>,
     {
         let store = &*self.store;
-        let mut cur_rev = item.updated_at_ms;
+        let cur_rev = item.updated_at_ms;
         let item_id_key = item.item_id.clone();
         let still_owned = |rev: i64| -> Result<bool, ProtocolError> {
             if !check_lock()? {
@@ -15321,7 +15235,7 @@ impl Engine {
             if !updated {
                 return Ok(None);
             }
-            *watcher_changed_out = true;
+            news.changed = true;
             return Ok(Some(refreshed));
         }
         if item.repair_count >= cfg.max_repairs {
@@ -15365,7 +15279,7 @@ impl Engine {
             }
         };
 
-        // Spawn a real `yunta/merge-repair` (or `merge-repair`) child run when installed.
+        // Start a real `yunta/merge-repair` (or `merge-repair`) child run when installed.
         let allow_person = !self.is_remote_mode();
         let repair_wf = ["yunta/merge-repair", "merge-repair"]
             .into_iter()
@@ -15399,43 +15313,14 @@ impl Engine {
                     ));
                 }
             };
-            let repair_base_sha = Some(diff_base.clone());
             let mut inputs = BTreeMap::new();
             inputs.insert("parent-run-id".to_string(), item.run_id.clone());
             inputs.insert("pr-number".to_string(), item.pr_number.to_string());
             inputs.insert("branch-name".to_string(), item.branch_name.clone());
             inputs.insert("pr-head-sha".to_string(), item.pr_head_sha.clone());
             inputs.insert("repair-base-sha".to_string(), diff_base.clone());
-            inputs.insert("guard-baseline-sha".to_string(), guard_baseline_sha.clone());
+            inputs.insert("guard-baseline-sha".to_string(), guard_baseline_sha);
             inputs.insert("failure-summary".to_string(), failure_summary.to_string());
-            let mut inherited_criteria = Vec::new();
-            if let Ok(parent_id) = RunId::parse(&item.run_id) {
-                if let Ok(parent_events) = self.events_for_run(&parent_id) {
-                    let active_plans =
-                        crate::exec_loop::judge::collect_active_plans_and_closed_tasks(
-                            self,
-                            &parent_events,
-                        );
-                    for entry in active_plans.plans {
-                        for task in entry.plan.tasks {
-                            for crit in task.criteria {
-                                let proves = match crit {
-                                    yunta_domain::document::TaskCriterion::Cmd {
-                                        proves, ..
-                                    }
-                                    | yunta_domain::document::TaskCriterion::Run {
-                                        proves, ..
-                                    }
-                                    | yunta_domain::document::TaskCriterion::Gone {
-                                        proves, ..
-                                    } => proves,
-                                };
-                                inherited_criteria.push(proves);
-                            }
-                        }
-                    }
-                }
-            }
             let req = RunRequest {
                 workspace: None,
                 work_item: None,
@@ -15449,7 +15334,7 @@ impl Engine {
                 ask_always: false,
                 runners: BTreeMap::new(),
                 models: Vec::new(),
-                base: repair_base_sha.clone(),
+                base: Some(diff_base),
                 with_changes: false,
                 idempotency_key: Some(format!(
                     "{INTERNAL_IDEMPOTENCY_PREFIX}merge-repair:{}:{}:{}:{}",
@@ -15463,17 +15348,23 @@ impl Engine {
             if !still_owned(cur_rev)? {
                 return Ok(None);
             }
-            let child = match self
-                .start_run_internal(
+            let admission = self
+                .admit_run(
                     &req,
                     Some(&item.project_id),
                     Actor::engine(),
                     allow_person,
                     RunOrigin::MergeRepair(item.item_id.clone()),
+                    |_| std::future::ready(Ok(())),
                 )
-                .await
-            {
-                Ok(child) => child,
+                .await;
+            let repair = match admission {
+                Ok(Admission::Created(run_id)) => {
+                    // The caller drives it, whatever becomes of the item from here on.
+                    news.repair = Some(run_id.clone());
+                    run_id
+                }
+                Ok(Admission::AlreadyStarted(run)) => run.id,
                 Err(err)
                     if (err.code == ErrorCode::Refused
                         && !matches!(
@@ -15533,192 +15424,16 @@ impl Engine {
             if !still_owned(cur_rev)? {
                 return Ok(None);
             }
-            // best-effort: bind repair child run to existing PR branch name.
-            let _ = self.bind_run_branch(
-                &child.id,
-                &item.branch_name,
-                self.load_config().run.forge.remote,
-            );
-            let child_state = self.fold_run_state(&child.id).ok();
-            let valid_repair_child = child_state.as_ref().is_some_and(|st| {
-                st.merge_repair_item_id.as_deref() == Some(item.item_id.as_str())
-                    && st.inputs.get("parent-run-id").map(String::as_str)
-                        == Some(item.run_id.as_str())
-                    && st.inputs.get("pr-head-sha").map(String::as_str)
-                        == Some(item.pr_head_sha.as_str())
-                    && st.base_sha == diff_base
-            });
-            let real_repaired_sha = if valid_repair_child
-                && child.status == RunStatus::Finished
-                && child.outcome == Some(yunta_domain::event::RunOutcome::Delivered)
-            {
-                child_state
-                    .as_ref()
-                    .map(|st| st.head_commit.clone())
-                    .filter(|s| {
-                        !s.is_empty()
-                            && s != &guard_baseline_sha
-                            && s != &item.pr_head_sha
-                            && s != &diff_base
-                    })
-            } else {
-                None
-            };
-            if let (Some(repaired_sha), Some(ref st)) = (real_repaired_sha, &child_state) {
-                let modified_code_files = self.classify_repair_code_changes(st, &diff_base);
-                if !still_owned(cur_rev)? {
-                    return Ok(None);
-                }
-                // Bind the finished repair child and transition into protected `Syncing` state
-                // (with `requires_human_reapproval` durably persisted) BEFORE pushing to the forge
-                // so concurrent pause/evict/re-enqueue cannot race with the push and an ambiguous
-                // push + forge confirmation error remains cleanly recoverable by the watcher.
-                let expected_pr_sha = item.pr_head_sha.clone();
-                let mut bound_repair = item.clone();
-                bound_repair.state = yunta_domain::merge_queue::MergeQueueItemState::Syncing;
-                bound_repair.repair_count = bound_repair.repair_count.saturating_add(1);
-                bound_repair.repair_run_id = Some(child.id.as_str().to_string());
-                bound_repair.repair_expected_sha = Some(expected_pr_sha.clone());
-                if !modified_code_files.is_empty() {
-                    bound_repair.requires_human_reapproval = true;
-                }
-                bound_repair.updated_at_ms = crate::merge_queue::next_updated_at_ms(cur_rev, now);
-                if !store
-                    .cas_upsert_merge_queue_item(&bound_repair, cur_rev, Some(expected_state))
-                    .map_err(store_err)?
-                {
-                    return Ok(None);
-                }
-                cur_rev = bound_repair.updated_at_ms;
-                item = bound_repair;
-                *watcher_changed_out = true;
-                if !check_lock()? {
-                    return Ok(None);
-                }
-                let git_lease_sha = if self.forge.uses_synthetic_sync_shas()
-                    && expected_pr_sha.starts_with("sync-pr")
-                {
-                    diff_base.as_str()
-                } else {
-                    expected_pr_sha.as_str()
-                };
-                if let Err(pub_err) = self
-                    .publish_repaired_branch_to_forge(
-                        &item,
-                        cur_rev,
-                        child.id.as_str(),
-                        &expected_pr_sha,
-                        git_lease_sha,
-                        &repaired_sha,
-                        check_lock,
-                    )
-                    .await
-                {
-                    if !check_lock()? {
-                        return Err(pub_err);
-                    }
-                    let permanent_pub_err = pub_err.code == ErrorCode::Refused
-                        || pub_err.code == ErrorCode::NotFound
-                        || matches!(
-                            pub_err.rule.as_deref(),
-                            Some(
-                                "pr_head_mismatch"
-                                    | "pr_branch_mismatch"
-                                    | "fork_pr_unsupported"
-                                    | "pr_not_open"
-                                    | "protected_branch_push"
-                            )
-                        );
-                    if permanent_pub_err {
-                        return crate::merge_queue::evict_item_fenced(
-                            store,
-                            self.forge.as_ref(),
-                            &yunta_protocol::methods::MergeQueueEvictParams {
-                                item_id: item.item_id.clone(),
-                                reason: format!(
-                                    "failed publishing merge-repair commit `{repaired_sha}`: {}",
-                                    pub_err.fix
-                                ),
-                            },
-                            now,
-                            cur_rev,
-                            yunta_domain::merge_queue::MergeQueueItemState::Syncing,
-                            check_lock,
-                        );
-                    }
-                    // Transient or ambiguous publication failure: transition back to `Repairing`
-                    // preserving `repair_run_id`, `repair_expected_sha`, and
-                    // `requires_human_reapproval` so the watcher retries confirmation cleanly.
-                    let mut restored = item.clone();
-                    restored.state = yunta_domain::merge_queue::MergeQueueItemState::Repairing;
-                    restored.updated_at_ms = crate::merge_queue::next_updated_at_ms(cur_rev, now);
-                    // best-effort: restore Repairing state after transient publish error.
-                    let _ = store.cas_upsert_merge_queue_item(
-                        &restored,
-                        cur_rev,
-                        Some(yunta_domain::merge_queue::MergeQueueItemState::Syncing),
-                    );
-                    return Err(pub_err);
-                }
-                let spec = yunta_domain::merge_queue::MergeRepairSpec {
-                    parent_run_id: item.run_id.clone(),
-                    pr_number: item.pr_number,
-                    branch_name: item.branch_name.clone(),
-                    guard_baseline_sha,
-                    inherited_criteria,
-                    modified_code_files,
-                };
-                return crate::merge_queue::record_merge_repair_fenced(
-                    store,
-                    self.forge.as_ref(),
-                    cfg,
-                    &item.item_id,
-                    &spec,
-                    &repaired_sha,
-                    now,
-                    false,
-                    (
-                        cur_rev,
-                        yunta_domain::merge_queue::MergeQueueItemState::Syncing,
-                        Some(child.id.as_str()),
-                    ),
-                    check_lock,
-                );
-            }
-            if !still_owned(cur_rev)? {
-                return Ok(None);
-            }
-            // Repair run did not deliver a new commit (waiting on human decision or failed/no-changes).
-            // Never fabricate a synthetic SHA; record attempt count or evict when max_repairs is reached.
             let mut repairing = item;
-            repairing.repair_count = repairing.repair_count.saturating_add(1);
-            if !matches!(child.status, RunStatus::Waiting | RunStatus::Running)
-                && repairing.repair_count >= cfg.max_repairs
-            {
-                return crate::merge_queue::evict_item_fenced(
-                    store,
-                    self.forge.as_ref(),
-                    &yunta_protocol::methods::MergeQueueEvictParams {
-                        item_id: repairing.item_id.clone(),
-                        reason: format!(
-                            "merge-repair child run `{}` failed to produce a verified fix commit: {failure_summary}",
-                            child.id.as_str()
-                        ),
-                    },
-                    now,
-                    cur_rev,
-                    expected_state,
-                    check_lock,
-                );
-            }
             repairing.state = yunta_domain::merge_queue::MergeQueueItemState::Repairing;
-            repairing.repair_run_id = Some(child.id.as_str().to_string());
+            repairing.repair_count = repairing.repair_count.saturating_add(1);
+            repairing.repair_run_id = Some(repair.as_str().to_string());
             repairing.repair_expected_sha = Some(repairing.pr_head_sha.clone());
             repairing.updated_at_ms = crate::merge_queue::next_updated_at_ms(cur_rev, now);
-            let ok = store
+            if !store
                 .cas_upsert_merge_queue_item(&repairing, cur_rev, Some(expected_state))
-                .map_err(store_err)?;
-            if !ok {
+                .map_err(store_err)?
+            {
                 return Ok(None);
             }
             store
@@ -15726,17 +15441,7 @@ impl Engine {
                     &repairing.item_id,
                     now.as_millis(),
                     yunta_domain::merge_queue::MergeQueueEventKind::RepairSpawned,
-                    &format!(
-                        "merge-repair child run `{}` spawned (status: {})",
-                        child.id.as_str(),
-                        match child.status {
-                            RunStatus::Waiting => "waiting",
-                            RunStatus::Running => "running",
-                            RunStatus::Finished => "finished_no_commit",
-                            RunStatus::Stopped => "stopped",
-                            RunStatus::Closed => "closed",
-                        }
-                    ),
+                    &format!("merge-repair child run `{repair}` spawned"),
                     Some(&repairing.pr_head_sha),
                     repairing.rejudgment_receipt.as_ref(),
                 )
@@ -19626,6 +19331,15 @@ pub struct CheckedPreflight {
     /// Every model a session of the start can launch with. `None` while the workflow does not
     /// load, which the report says.
     pub launches: Option<Vec<Candidate>>,
+}
+
+/// What a tick of the merge queue did besides reconciling its item.
+#[derive(Debug, Default)]
+pub struct QueueTickNews {
+    /// Whether it moved an item, so who follows the queue hears of it.
+    pub changed: bool,
+    /// The repair it started, for the caller to drive.
+    pub repair: Option<RunId>,
 }
 
 /// What admitting a start did: the run exists either way, and the variant says who drives it.

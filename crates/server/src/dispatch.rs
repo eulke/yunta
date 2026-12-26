@@ -1816,13 +1816,14 @@ impl Dispatcher {
                 surface,
                 &req.method,
             );
+            let audited = audit_row.is_some();
             match Box::pin(
                 self.dispatch_ingestion_submit(req.params, surface, auth, local_ctx, audit_row),
             )
             .await
             {
-                Ok((val, audit_committed)) => {
-                    if !audit_committed {
+                Ok(val) => {
+                    if !audited {
                         self.record_audit(
                             now_ms,
                             &auth.actor_id,
@@ -5556,11 +5557,8 @@ impl Dispatcher {
                 to_val(target_engine.sync_knowledge(&p)?)
             }
             "ingestion.submit" => {
-                let (val, _) = Box::pin(
-                    self.dispatch_ingestion_submit(params, surface, auth, local_ctx, None),
-                )
-                .await?;
-                Ok(val)
+                Box::pin(self.dispatch_ingestion_submit(params, surface, auth, local_ctx, None))
+                    .await
             }
             "adoption.status" => {
                 let mut p: AdoptionStatusParams = parse_params(params)?;
@@ -6793,7 +6791,8 @@ impl Dispatcher {
     }
 
     /// Handles `ingestion.submit`, folding the allowed audit record into the atomic ingestion
-    /// transaction when possible to avoid a second serial SQLite/PostgreSQL commit round-trip.
+    /// transaction to avoid a second serial SQLite/PostgreSQL commit round-trip. It answers once
+    /// the run exists: whoever sends a work item, such as a webhook, does not wait for an agent.
     async fn dispatch_ingestion_submit(
         &self,
         params: serde_json::Value,
@@ -6801,7 +6800,7 @@ impl Dispatcher {
         auth: &AuthContext,
         local_ctx: Option<&LocalProjectContext>,
         audit_row: Option<(i64, String, String, String)>,
-    ) -> Result<(serde_json::Value, bool), ProtocolError> {
+    ) -> Result<serde_json::Value, ProtocolError> {
         let mut p: IngestionSubmitParams = parse_params(params)?;
         let actor = Actor::person(&auth.actor_id, surface);
         let active_policy = self.policy.active_policy();
@@ -6849,17 +6848,12 @@ impl Dispatcher {
             || scoped_project.is_some()
             || explicit_non_default
             || local_routed;
-        let (res, audit_committed) = if !needs_routing_or_policy {
-            self.active_default_engine()
-                .ingest_work_item_with_config_scoped(
-                    &p,
-                    None,
-                    ingest_actor,
-                    None,
-                    audit_row,
-                    !auth.remote,
-                )
-                .await?
+        let (engine, admitted) = if !needs_routing_or_policy {
+            let engine = self.active_default_engine();
+            let admitted = engine
+                .admit_work_item(&p, None, &ingest_actor, None, None, audit_row, !auth.remote)
+                .await?;
+            (engine, admitted)
         } else {
             let (base_project_id, root_engine) = if let Some(scoped) = scoped_project {
                 (scoped.to_string(), self.engine_for_project(scoped)?)
@@ -6991,25 +6985,31 @@ impl Dispatcher {
                 workflow: resolved_wf,
                 inputs: resolved_inputs,
             };
-            target_engine
-                .ingest_work_item_with_resolved_route(
+            let admitted = target_engine
+                .admit_work_item(
                     &p,
                     live_policy.as_ref(),
-                    ingest_actor,
+                    &ingest_actor,
                     preloaded,
                     Some(resolved_route),
                     audit_row,
                     !auth.remote,
                 )
-                .await?
+                .await?;
+            (target_engine, admitted)
         };
-        if let Some(id) = &res.run_id {
+        if let Some(run_id) = &admitted.to_drive {
+            self.drive_on(&engine, run_id, ingest_actor, auth.remote, true)
+                .await?;
+        }
+        let answer = admitted.answer;
+        if let Some(id) = &answer.run_id {
             self.link_ingestion(&catalog, &p.envelope, id)?;
         }
-        if res.accepted {
+        if answer.accepted {
             self.outbox.notify_deliveries();
         }
-        Ok((to_val(res)?, audit_committed))
+        to_val(answer)
     }
 
     /// Resolves the initiating [`Actor`] for `ingestion.submit` when submitted by a
@@ -7996,7 +7996,7 @@ impl Dispatcher {
     /// Runs one leader-gated PR-only merge queue reconciliation tick routed through the next
     /// available queued item's owning project engine, advancing `Repairing`/`AwaitingReapproval`
     /// items and skipping projects whose root directory is unavailable so one deleted repository
-    /// never stalls the rest of the queue.
+    /// never stalls the rest of the queue. A repair the tick starts goes on in a task of its own.
     pub async fn tick_merge_queue_once(&self) -> Option<yunta_domain::merge_queue::MergeQueueItem> {
         let all_items = self
             .engine
@@ -8038,9 +8038,16 @@ impl Dispatcher {
                     continue;
                 }
             };
-            let (tick_res, watcher_changed) = target_engine
+            let (tick_res, news) = target_engine
                 .merge_queue_reconcile_next_report(Some(proj.as_str()))
                 .await;
+            if let Some(repair) = &news.repair {
+                let remote = self.is_remote_mode();
+                let driven = self.drive_on(&target_engine, repair, Actor::engine(), remote, true);
+                if let Err(error) = driven.await {
+                    tracing::warn!(run = %repair, ?error, "Cannot read a repair after starting it");
+                }
+            }
             match tick_res {
                 Ok(Some(item)) => {
                     self.merge_queue_rr_cursor
@@ -8049,7 +8056,7 @@ impl Dispatcher {
                     return Some(item);
                 }
                 Ok(None) => {
-                    if watcher_changed {
+                    if news.changed {
                         self.outbox.notify_deliveries();
                         self.publish_merge_queue_change(Some(proj.as_str()));
                     }
@@ -8058,7 +8065,7 @@ impl Dispatcher {
                     continue;
                 }
                 Err(_) => {
-                    if watcher_changed {
+                    if news.changed {
                         self.publish_merge_queue_change(Some(proj.as_str()));
                     }
                     // Wake outbox deliveries in case reconciliation recorded an eviction public event before returning an error.
@@ -9066,6 +9073,9 @@ self.engine.person_root(),
         }
     }
 
+    /// Starts the run of every stage of `view` that is `Running` and has none yet, and answers
+    /// with the initiative that names them. Each run goes on in a task of its own, so the stages
+    /// that depend on nothing pending work at the same time.
     async fn spawn_running_initiative_stage_runs(
         &self,
         spec: &yunta_domain::initiative::InitiativeSpec,
@@ -9155,16 +9165,32 @@ self.engine.person_root(),
             let mut stage_actor = actor.clone();
             let reserved =
                 self.stage_admission(spec, &stage_id, stage_attempt, &mut req, &mut stage_actor)?;
-            let child_run = target_engine
-                .start_admitted_run(
-                    &req,
+            let params = RunStartParams {
+                run: req,
+                ..RunStartParams::default()
+            };
+            let admission = target_engine
+                .admit_run_for_project_scoped(
+                    &params,
                     Some(&stage_spec.project_id),
-                    stage_actor,
+                    stage_actor.clone(),
                     !remote && reserved.is_none(),
                     reserved,
+                    |_| std::future::ready(Ok(())),
                 )
                 .await?;
-            self.publish_run_change(&child_run);
+            // The run goes on before the initiative records it: when that fails, the next round
+            // finds the run under its key and takes it for one that is under way.
+            let child_run = match admission {
+                Admission::Created(run_id) => {
+                    self.drive_on(&target_engine, &run_id, stage_actor, remote, true)
+                        .await?
+                }
+                Admission::AlreadyStarted(run) => {
+                    self.publish_run_change(&run);
+                    *run
+                }
+            };
             let catalog = self.catalog()?;
             if catalog.revision > 0 {
                 let relation = if stage_attempt > yunta_domain::initiative::INITIAL_STAGE_ATTEMPT {

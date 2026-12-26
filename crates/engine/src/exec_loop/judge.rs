@@ -2944,12 +2944,11 @@ pub(crate) enum ClosedTaskSpecBinding {
 pub(crate) struct ActivePlanEntry {
     pub(crate) plan_digest: Digest,
     pub(crate) plan_lineage: super::DocLineage,
-    pub(crate) plan: TasksDocument,
     pub(crate) closed_task_bindings: BTreeMap<String, BTreeSet<ClosedTaskSpecBinding>>,
 }
 
-/// Resolve historical closures with missing origin fields and reconstruct
-/// merge repair inputs without attaching a sibling's identical submission.
+/// Resolves historical closures with missing origin fields without attaching a sibling's
+/// identical submission.
 pub(crate) struct ActivePlansSummary {
     pub(crate) plans: Vec<ActivePlanEntry>,
     pub(crate) spec_docs: BTreeMap<Digest, SpecDocument>,
@@ -3499,9 +3498,9 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         if !active_ids.contains(&plan_id) || !emitted_ids.insert(plan_id.clone()) {
             continue;
         }
-        let Some(plan) = plan_docs.get(&plan_id.0).cloned() else {
+        if !plan_docs.contains_key(&plan_id.0) {
             continue;
-        };
+        }
         let plan_lineage = super::DocLineage::from_opt_origin(plan_id.1);
         let mut pending_bindings = closed_bindings_by_plan
             .remove(&(plan_id.0.clone(), plan_lineage))
@@ -3521,7 +3520,6 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         plans.push(ActivePlanEntry {
             plan_digest: plan_id.0,
             plan_lineage,
-            plan,
             closed_task_bindings,
         });
     }
@@ -3532,9 +3530,9 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         if pending_bindings.is_empty() {
             continue;
         }
-        let Some(plan) = plan_docs.get(&digest).cloned() else {
+        if !plan_docs.contains_key(&digest) {
             continue;
-        };
+        }
         let preserved_lineage = match lin {
             super::DocLineage::Exact(o) => super::DocLineage::Exact(o),
             super::DocLineage::UniqueHistorical | super::DocLineage::Ambiguous => {
@@ -3545,7 +3543,6 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         plans.push(ActivePlanEntry {
             plan_digest: digest,
             plan_lineage: preserved_lineage,
-            plan,
             closed_task_bindings,
         });
     }

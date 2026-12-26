@@ -320,6 +320,10 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
             .expect("ingested run_id"),
     )
     .unwrap();
+    until("the ingested run waiting at its gate", || {
+        disp_b.engine().get_run(&run_b_id).unwrap().status == RunStatus::Waiting
+    })
+    .await;
 
     let cli_b = HttpClient::connect(
         &srv_b.local_addr().to_string(),

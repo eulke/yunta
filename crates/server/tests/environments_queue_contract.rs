@@ -681,7 +681,6 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         pr_number: pr3.number,
         branch_name: pr3.head_branch.clone(),
         guard_baseline_sha: forge.branch_head("main"),
-        inherited_criteria: vec!["cargo test".into()],
         modified_code_files: vec!["src/lib.rs".into()],
     };
     forge

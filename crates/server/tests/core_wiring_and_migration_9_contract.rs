@@ -41,7 +41,7 @@ use yunta_domain::edit::{apply_edit, WorkflowEdit};
 use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
 use yunta_domain::id::{OptionId, PackRef, RunId, RunnerName, SessionId, Timestamp};
 use yunta_domain::learning::{LearningSignal, LearningSignalKind};
-use yunta_domain::merge_queue::MergeQueueItemState;
+use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState};
 use yunta_domain::naming::NamingContext;
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
 use yunta_domain::workflow::parse_workflow;
@@ -125,6 +125,27 @@ fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
     .unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     git.commit_all(dir, "init").unwrap();
+}
+
+/// Runs the round that starts the repair of `item` and the next one, which puts what the repair
+/// delivered on its pull request, and answers with the item as that left it.
+async fn repaired_by_the_next_round(engine: &Arc<Engine>, item: &str) -> MergeQueueItem {
+    let started = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap()
+        .expect("a round that takes the item");
+    assert_eq!(started.item_id, item);
+    assert_eq!(started.state, MergeQueueItemState::Repairing);
+    engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap();
+    engine
+        .store_arc()
+        .get_merge_queue_item(item)
+        .unwrap()
+        .expect("the item it repaired")
 }
 
 async fn rpc_call(
@@ -4512,16 +4533,15 @@ async fn distributed_isolation_and_state_hardening_contract() {
         .store_arc()
         .upsert_merge_queue_item(&stuck_row)
         .unwrap();
-    let (reconciled_opt, watcher_changed) = engine
-        .merge_queue_reconcile_next_with_activity(Some("default"))
-        .await
-        .unwrap();
+    let (reconciled, news) = engine
+        .merge_queue_reconcile_next_report(Some("default"))
+        .await;
     assert!(
-        reconciled_opt.is_none(),
+        reconciled.unwrap().is_none(),
         "recovered item needing reapproval should stop in AwaitingReapproval"
     );
     assert!(
-        watcher_changed,
+        news.changed,
         "watcher-only transition out of unbound Repairing must report activity"
     );
     let recovered = engine
@@ -5114,11 +5134,7 @@ async fn distributed_isolation_and_state_hardening_contract() {
             pr_head_sha: sha_gen1.clone(),
         })
         .unwrap();
-    let gen1_repaired = engine
-        .merge_queue_reconcile_next(Some("default"))
-        .await
-        .unwrap()
-        .expect("cycle 1 repair");
+    let gen1_repaired = repaired_by_the_next_round(&engine, &gen1_enq.item_id).await;
     assert_eq!(gen1_repaired.state, MergeQueueItemState::AwaitingReapproval);
     let sha_old_repair = gen1_repaired.pr_head_sha.clone();
     assert_ne!(sha_old_repair, sha_gen1);
@@ -5194,11 +5210,7 @@ async fn distributed_isolation_and_state_hardening_contract() {
         Timestamp::from_millis(FIXED_NOW_MS + 50),
     )
     .unwrap();
-    let gen2_repaired = engine
-        .merge_queue_reconcile_next(Some("default"))
-        .await
-        .unwrap()
-        .expect("cycle 2 repair");
+    let gen2_repaired = repaired_by_the_next_round(&engine, &gen2_enq.item_id).await;
     assert_eq!(gen2_repaired.state, MergeQueueItemState::AwaitingReapproval);
     assert_ne!(
         gen2_repaired.pr_head_sha, sha_old_repair,
@@ -5391,12 +5403,11 @@ nodes:
     // 2. Forge watcher ignores unidentified/bot approvals (`approved_by == None`) and promotes
     //    only when a human reviewer login is present, recording that reviewer identity.
     forge.approve_with_reviewer(pr_c1.number, None).unwrap();
-    let (_, bot_changed) = engine
-        .merge_queue_reconcile_next_with_activity(Some("default"))
-        .await
-        .unwrap();
+    let (_, news) = engine
+        .merge_queue_reconcile_next_report(Some("default"))
+        .await;
     assert!(
-        !bot_changed,
+        !news.changed,
         "unidentified or bot approval must NOT satisfy mandatory human reapproval"
     );
     assert_eq!(
@@ -5513,12 +5524,11 @@ nodes:
     forge
         .set_state(pr_inflight.number, PullRequestState::Merged)
         .unwrap();
-    let (_, recovered_merged) = engine
-        .merge_queue_reconcile_next_with_activity(Some("default"))
-        .await
-        .unwrap();
+    let (_, news) = engine
+        .merge_queue_reconcile_next_report(Some("default"))
+        .await;
     assert!(
-        recovered_merged,
+        news.changed,
         "watcher must recover merged Rejudging row carrying a valid passing RejudgmentReceipt"
     );
     assert_eq!(
@@ -5587,11 +5597,10 @@ nodes:
     forge
         .set_state(pr_unverified.number, PullRequestState::Merged)
         .unwrap();
-    let (_, evicted_unverified) = engine
-        .merge_queue_reconcile_next_with_activity(Some("default"))
-        .await
-        .unwrap();
-    assert!(evicted_unverified);
+    let (_, news) = engine
+        .merge_queue_reconcile_next_report(Some("default"))
+        .await;
+    assert!(news.changed);
     assert_eq!(
         engine
             .store_arc()
@@ -8148,12 +8157,7 @@ nodes:
         pr_repair.number,
         Err(ForgeError::Conflict("merge conflict against main".into())),
     );
-    let repaired = engine
-        .merge_queue_reconcile_next(Some("default"))
-        .await
-        .unwrap()
-        .expect("reconciled remote-only repair item");
-    assert_eq!(repaired.item_id, repair_item.item_id);
+    let repaired = repaired_by_the_next_round(&engine, &repair_item.item_id).await;
     assert_eq!(repaired.repair_count, 1);
     assert_ne!(repaired.pr_head_sha, remote_repair_sha);
     // Verify the remote branch on `origin.git` now descends from `remote_repair_sha` and preserves `remote_keep_me.txt`.
@@ -8513,6 +8517,11 @@ nodes:
         .run_id
         .clone()
         .expect("initiative stage s1 must spawn a run");
+    let stage_run = RunId::parse(&stage_run_id).unwrap();
+    until("the run of the stage ending", || {
+        engine.get_run(&stage_run).unwrap().status == RunStatus::Finished
+    })
+    .await;
     let stage_pr = forge
         .open_pull_request(
             &PullRequestSpec {
@@ -8528,7 +8537,7 @@ nodes:
     let stage_mq = engine
         .merge_queue_enqueue(&MergeQueueEnqueueParams {
             project_id: Some("default".into()),
-            run_id: RunId::parse(&stage_run_id).unwrap(),
+            run_id: stage_run,
             pr_number: stage_pr.number,
             branch_name: "feat/init-stage".into(),
             target_branch: "main".into(),
@@ -10694,6 +10703,11 @@ nodes:
                 .run_id
                 .clone()
                 .expect("initiative stage run_id");
+            let stage_run = RunId::parse(&stage_run_id).unwrap();
+            until("the run of the stage waiting at its gate", || {
+                engine.get_run(&stage_run).unwrap().status == RunStatus::Waiting
+            })
+            .await;
             // Seed a `tracked_prs` row with a `merge_sha` AND a malformed `merge_queue_items` row.
             engine
                 .store_arc()

@@ -7,8 +7,10 @@
 //! and a call that waits for its run does not hold it: the run goes on when the caller hangs up.
 //!
 //! What the daemon moves by itself goes on the same way. A round of its clock that starts a
-//! scheduled run, applies a gate's deadline or hears that a pull request was approved is over
-//! once that is written, and each kind of round comes round on its own.
+//! scheduled run, a stage of an initiative or a repair of the merge queue, applies a gate's
+//! deadline or hears that a pull request was approved is over once that is written, and each kind
+//! of round comes round on its own. An initiative answers its start, and a work item is accepted,
+//! once the runs they start exist.
 //!
 //! A test holds the run's first node with a provider whose session opens only once the test
 //! releases it, so whether the call answered before the node ended needs no clock. Each wait is
@@ -34,9 +36,14 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
-use yunta_domain::event::{DecisionResolutionHow, EventBody, RunStatus, StopReason, Surface};
+use yunta_domain::event::{
+    DecisionResolutionHow, Event, EventBody, RunStatus, StopReason, Surface,
+};
 use yunta_domain::id::{OptionId, RunId, Timestamp};
-use yunta_domain::initiative::{InitiativeSpec, InitiativeStageSpec};
+use yunta_domain::initiative::{
+    InitiativeSpec, InitiativeStageRuntime, InitiativeStageSpec, UpstreamNoChangesPolicy,
+};
+use yunta_domain::merge_queue::MergeQueueItemState;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::trust::DaemonCaBundle;
 use yunta_forge::port::{
@@ -44,7 +51,9 @@ use yunta_forge::port::{
     PullRequestState,
 };
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{PreflightMode, Role, RunPreflightParams, RunRequest};
+use yunta_protocol::methods::{
+    MergeQueueEnqueueParams, PreflightMode, Role, RunDeleteParams, RunPreflightParams, RunRequest,
+};
 use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
 use yunta_protocol::views::{PreflightIssueKind, PreflightReport, RunView, SubscriptionEvent};
 use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
@@ -53,6 +62,7 @@ use yunta_server::http::RemoteServer;
 use yunta_server::outbox::WebhookWorkerConfig;
 use yunta_testkit::agent_double::OpenHold;
 use yunta_testkit::parity::until;
+use yunta_workspace::git::HermeticGit;
 
 /// How long a test waits for a call to answer, a session to open or a run to settle before it
 /// fails: a drive of these workflows takes well under a second, so only a wait that would never
@@ -210,6 +220,36 @@ nodes:
       summary: text
 "#;
 
+/// The configuration of a repository whose merge queue wants the file `ok.flag`, after the lines
+/// of [`project_config`].
+const QUEUE_CONFIG: &str = r#"guards: [flag]
+merge_queue:
+  mode: pr_api_strict
+commands:
+  flag:
+    cmd: test -f ok.flag
+    repeatable: true
+"#;
+
+/// The agent node `look`, then the change that brings `ok.flag` back.
+const REPAIR_WORKFLOW: &str = r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  look:
+    kind: agent
+    prompt: Say what broke
+    outputs:
+      summary: text
+  fix:
+    kind: command
+    after: [look]
+    permissions: edit
+    scope: tree
+    script: "printf 'green\n' > ok.flag"
+"#;
+
 /// What a test holds until it sends word, once.
 type Held = Mutex<Option<mpsc::Receiver<()>>>;
 
@@ -314,11 +354,7 @@ fn fixture_with_places(places: u32) -> Fixture {
     ] {
         std::fs::write(repo.join(format!(".yunta/workflows/{name}.yaml")), text).unwrap();
     }
-    let git = yunta_workspace::git::HermeticGit::new(
-        tmp.path().join("git"),
-        &yunta_testkit::host::path_var(),
-    )
-    .unwrap();
+    let git = git_for(tmp.path());
     git.run(&repo, &["init", "-b", "main"]).unwrap();
     git.run(&repo, &["add", "."]).unwrap();
     git.run(&repo, &["commit", "-m", "initial"]).unwrap();
@@ -357,6 +393,11 @@ fn fixture_with_places(places: u32) -> Fixture {
         hold,
         now,
     }
+}
+
+/// A Git that reads no configuration of the machine and keeps its own under `dir`.
+fn git_for(dir: &Path) -> HermeticGit {
+    HermeticGit::new(dir.join("git"), &yunta_testkit::host::path_var()).unwrap()
 }
 
 /// A dispatcher over `engine` that owns itself as a daemon's does, its socket under `dir`.
@@ -995,30 +1036,234 @@ async fn an_approval_that_comes_late_does_not_answer_the_next_gate() {
     assert!(waits_at("second"));
 }
 
-/// Each kind of round comes round on its own: while the round of the initiatives waits for the
-/// run of a stage, whose agent is held, another run's gate is answered at its deadline. Every
-/// kind ends when the daemon shuts down.
+/// A stage of an initiative that runs `held` in the project's own repository.
+fn held_stage(id: &str, after: &[&str]) -> InitiativeStageSpec {
+    InitiativeStageSpec {
+        id: id.into(),
+        project_id: "default".into(),
+        workflow: "held".into(),
+        operation: None,
+        wait_for: Default::default(),
+        after: after.iter().map(|id| (*id).to_owned()).collect(),
+        on_upstream_no_changes: UpstreamNoChangesPolicy::Continue,
+        inputs: BTreeMap::from([("request".into(), "the release notes".into())]),
+    }
+}
+
+/// The run of each stage of the initiative `rollout` that started one.
+fn stage_runs(fx: &Fixture) -> BTreeMap<String, RunId> {
+    let of_a_stage = |stage: InitiativeStageRuntime| {
+        let run = stage.run_id?;
+        Some((stage.id, RunId::parse(run).unwrap()))
+    };
+    let rollout = fx.engine.initiative_get("rollout").unwrap();
+    rollout.stages.into_iter().filter_map(of_a_stage).collect()
+}
+
+/// An initiative answers its start while the agents of its first stages are held, both at once,
+/// and shows the run of each. The round after they end starts the stage that follows and is over
+/// while its agent is held, and a round meanwhile starts no stage twice.
 ///
-/// Reached by: `crates/server/src/dispatch.rs`
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn a_round_that_waits_for_its_run_holds_no_other_kind_of_round() {
+async fn an_initiative_starts_its_stages_without_waiting_for_their_runs() {
     let fx = fixture_with_places(2);
     let spec = InitiativeSpec {
         id: "rollout".into(),
         description: "Tell the release".into(),
-        stages: vec![InitiativeStageSpec {
-            id: "notes".into(),
-            project_id: "default".into(),
-            workflow: "held".into(),
-            operation: None,
-            wait_for: Default::default(),
-            after: Vec::new(),
-            on_upstream_no_changes: Default::default(),
-            inputs: BTreeMap::from([("request".into(), "the release notes".into())]),
-        }],
+        stages: vec![
+            held_stage("notes", &[]),
+            held_stage("guide", &[]),
+            held_stage("news", &["notes", "guide"]),
+        ],
     };
     fx.engine.initiative_define(&spec).unwrap();
-    fx.engine.initiative_start(&spec.id).unwrap();
+    within(
+        "the initiative answering its start",
+        rpc(&fx.disp, "initiative.start", json!({"id": "rollout"})),
+    )
+    .await
+    .unwrap();
+    let first = stage_runs(&fx);
+    assert_eq!(first.keys().collect::<Vec<_>>(), ["guide", "notes"]);
+    let at_work = |run: &RunId| {
+        let events = fx.engine.events_for_run(run).unwrap();
+        let begins = |event: &Event| matches!(event.body, EventBody::NodeStarted { .. });
+        events.iter().any(begins)
+    };
+    until("both agents being at work", || first.values().all(at_work)).await;
+
+    let round = || within("a round of the initiatives", fx.disp.tick_initiatives());
+    assert_eq!(round().await, 0);
+    assert_eq!(stage_runs(&fx), first);
+    let ended = |run: &&RunId| fx.engine.get_run(run).unwrap().status == RunStatus::Finished;
+    for how_many in 1..=first.len() {
+        fx.hold.release.notify_one();
+        until("one more of the runs ending", || {
+            first.values().filter(ended).count() == how_many
+        })
+        .await;
+    }
+    round().await;
+    let news = stage_runs(&fx)
+        .remove("news")
+        .expect("the stage that follows starts");
+    goes_on_to_its_end(&fx, &news).await;
+    assert_eq!(fx.engine.list_runs().unwrap().len(), 3);
+}
+
+/// A work item is accepted while the agent of the run it starts is held, and one more with its
+/// fingerprint is told which run it joined.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_work_item_is_accepted_without_waiting_for_its_run() {
+    let fx = fixture();
+    let submits = || {
+        let envelope = json!({
+            "source": "github",
+            "external_id": "acme/app#7",
+            "fingerprint": "github:acme/app#7",
+            "idempotency_key": "delivery-7",
+            "target": {"project_id": "default", "workflow": "held"},
+            "trigger_actor": {"external_account_id": "octocat"},
+            "content_trust": "internal",
+            "payload": {"title": "The release notes"},
+        });
+        within(
+            "the work item being answered",
+            rpc(&fx.disp, "ingestion.submit", json!({"envelope": envelope})),
+        )
+    };
+    let accepted = submits().await.unwrap();
+    assert_eq!(accepted["accepted"], json!(true), "{accepted:#}");
+    let run: RunId = serde_json::from_value(accepted["run_id"].clone()).unwrap();
+    let working = fx.engine.get_run(&run).unwrap();
+    assert_eq!(working.status, RunStatus::Running, "{working:#?}");
+
+    let again = submits().await.unwrap();
+    assert_eq!(again["deduplicated"], json!(true), "{again:#}");
+    assert_eq!(again["run_id"], accepted["run_id"]);
+    goes_on_to_its_end(&fx, &run).await;
+}
+
+/// The round of the merge queue that starts a repair is over while the repair's agent is held,
+/// and the queue names the repair it waits for. The round after the repair ends puts its commit
+/// on the pull request. Closing the repair takes its own branch away and leaves the pull
+/// request's.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_merge_repair_goes_on_after_the_round_that_started_it() {
+    let fx = fixture();
+    let repo = fx.tmp.path().join("repo");
+    let git = git_for(fx.tmp.path());
+    let config = format!("{}{QUEUE_CONFIG}", project_config(1));
+    std::fs::write(repo.join(".yunta/config.yaml"), config).unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/merge-repair.yaml"),
+        REPAIR_WORKFLOW,
+    )
+    .unwrap();
+    std::fs::write(repo.join("ok.flag"), "green\n").unwrap();
+    for args in [
+        &["add", "."][..],
+        &["commit", "-m", "want the flag"][..],
+        &["checkout", "-b", "broken"][..],
+        &["rm", "ok.flag"][..],
+        &["commit", "-m", "lose the flag"][..],
+    ] {
+        git.run(&repo, args).unwrap();
+    }
+    let broken = git.rev_parse(&repo, "HEAD").unwrap();
+    git.run(&repo, &["checkout", "main"]).unwrap();
+    let asks_for = PullRequestSpec {
+        head_branch: "broken".into(),
+        base_branch: "main".into(),
+        title: "Lose the flag".into(),
+        body: String::new(),
+        draft: false,
+    };
+    let opened_pr = fx.forge.open_pull_request(&asks_for, &broken).unwrap();
+    let delivered = start(&fx.disp, json!({"workflow": "leaf"})).await.unwrap();
+    let queued = fx
+        .engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: delivered.id,
+            pr_number: opened_pr.number,
+            branch_name: "broken".into(),
+            target_branch: "main".into(),
+            pr_head_sha: broken.clone(),
+        })
+        .unwrap();
+
+    let round = || {
+        within(
+            "a round of the merge queue",
+            fx.disp.tick_merge_queue_once(),
+        )
+    };
+    let repairing = round().await.expect("the round takes the pull request");
+    assert_eq!(repairing.state, MergeQueueItemState::Repairing);
+    let repair = RunId::parse(repairing.repair_run_id.clone().unwrap()).unwrap();
+    let working = fx.engine.get_run(&repair).unwrap();
+    assert_eq!(working.status, RunStatus::Running, "{working:#?}");
+    round().await;
+    let store = fx.engine.store_arc();
+    let now = || {
+        store
+            .get_merge_queue_item(&queued.item_id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        now(),
+        repairing,
+        "a round meanwhile leaves the item as it is"
+    );
+
+    goes_on_to_its_end(&fx, &repair).await;
+    round().await;
+    let repaired = now();
+    assert_eq!(repaired.state, MergeQueueItemState::AwaitingReapproval);
+    assert_ne!(repaired.pr_head_sha, broken);
+    let there = fx.forge.get_pull_request(opened_pr.number).unwrap();
+    assert_eq!(there.head_sha, repaired.pr_head_sha);
+
+    let ended = fx.engine.get_run(&repair).unwrap();
+    let its_own = ended.branch.expect("the repair works on a branch");
+    assert_ne!(its_own, "broken");
+    fx.engine
+        .delete_run(&RunDeleteParams {
+            run_id: repair,
+            force: false,
+        })
+        .await
+        .unwrap();
+    let branches = fx.engine.workspace().local_branches().unwrap();
+    assert!(!branches.contains(&its_own), "{branches:?}");
+    assert!(branches.contains(&"broken".to_owned()), "{branches:?}");
+}
+
+/// Each kind of round comes round on its own: while the round that asks the forge about a pull
+/// request waits for its answer, another run's gate is answered at its deadline. Every kind ends
+/// when the daemon shuts down.
+///
+/// Reached by: `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_round_that_waits_for_the_forge_holds_no_other_kind_of_round() {
+    let fx = fixture();
+    let shipping = start(&fx.disp, json!({"workflow": "reviews"}))
+        .await
+        .unwrap();
+    assert_eq!(fx.disp.tick_expired_decisions_at(DEADLINE_MS).await, 1);
+    until("the run coming to the gate with no deadline", || {
+        let run = fx.engine.get_run(&shipping.id).unwrap();
+        run.status == RunStatus::Waiting
+    })
+    .await;
+    let lets_it = holds_the_next(&fx.slow_forge.answer);
     let rounds = fx
         .disp
         .spawn_background_workers(
@@ -1027,20 +1272,16 @@ async fn a_round_that_waits_for_its_run_holds_no_other_kind_of_round() {
             Duration::from_millis(50),
         )
         .unwrap();
-    opened(&fx.hold).await;
+    until("the forge being asked", || {
+        fx.slow_forge.answer.lock().unwrap().is_none()
+    })
+    .await;
 
     let waiting = start(&fx.disp, json!({"workflow": "expires"}))
         .await
         .unwrap();
-    opened(&fx.hold).await;
-    let answered = fx.engine.get_run(&waiting.id).unwrap();
-    assert_eq!(answered.status, RunStatus::Running, "{answered:#?}");
-
-    let mut told = fx.disp.subscribe_notifications();
-    fx.hold.release.notify_one();
-    fx.hold.release.notify_one();
-    let finished = settled(&mut told, &waiting.id).await;
-    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+    goes_on_to_its_end(&fx, &waiting.id).await;
+    lets_it.send(()).expect("the forge still being asked");
     fx.disp.request_shutdown();
     for round in rounds {
         within("a kind of round ending with the daemon", round)

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use yunta_domain::{
     event::{
-        Actor, CriterionJudgment, CriterionPhase, CriterionVerdict, EventBody, RunOutcome, Surface,
+        Actor, CriterionJudgment, CriterionPhase, CriterionVerdict, EventBody, RunOutcome,
+        RunStatus, Surface,
     },
     id::{Digest, NodePath, RunId, StepId, Timestamp},
     merge_queue::TrackedPrRecord,
@@ -21,6 +22,7 @@ use yunta_protocol::{
     rpc::{RpcId, RpcRequest},
 };
 use yunta_server::{auth::AuthContext, dispatch::Dispatcher};
+use yunta_testkit::parity::until;
 
 /// Deterministic test clock epoch (milliseconds since Unix epoch).
 const TEST_CLOCK_MS: i64 = 1_760_000_000_000;
@@ -68,6 +70,15 @@ async fn admin(d: &Dispatcher, method: &str, p: Value) -> Value {
     rpc(d, &user("admin", Role::Admin), method, p)
         .await
         .unwrap()
+}
+
+/// Waits until the runs the daemon drives by itself have ended or wait for a person.
+async fn runs_settle(d: &Dispatcher) {
+    until("every run settling", || {
+        let runs = d.engine().list_runs().unwrap();
+        runs.iter().all(|run| run.status != RunStatus::Running)
+    })
+    .await;
 }
 
 async fn fixture() -> (TempDir, Dispatcher, Value, Value) {
@@ -1872,6 +1883,7 @@ async fn concurrent_ticks_and_parallel_handoffs_preserve_all_milestones_without_
         d.tick_initiatives(),
         d.tick_initiatives()
     );
+    runs_settle(&d).await;
 
     drop(d);
     let d = open(&tmp);
