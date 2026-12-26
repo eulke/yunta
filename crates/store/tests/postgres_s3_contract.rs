@@ -734,6 +734,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
                         EventBody::RunResumed {
                             runner_override: None,
                             step: None,
+                            versions: std::collections::BTreeMap::new(),
                         },
                     ),
                 ],

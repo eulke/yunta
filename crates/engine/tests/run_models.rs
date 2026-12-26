@@ -2282,9 +2282,9 @@ async fn a_rebind_drops_the_model_picked_for_its_runner() {
     let rebound: Vec<_> = events
         .iter()
         .filter_map(|event| match &event.body {
-            EventBody::RunnerRebound { versions, .. } => {
-                versions.own.as_ref().map(ToString::to_string)
-            }
+            EventBody::RunnerRebound {
+                runner, versions, ..
+            } => versions[runner].own.as_ref().map(ToString::to_string),
             _ => None,
         })
         .collect();

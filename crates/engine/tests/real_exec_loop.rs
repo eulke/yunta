@@ -8100,12 +8100,12 @@ async fn rebind_to_a_model_the_policy_allows_repairs_a_run_whose_model_it_forbid
     let tmp = TempDir::new().unwrap();
     let (engine, run, decision) = account_refused_run(&tmp).await;
     engine.set_active_policy(Some(yunta_domain::policy::OrgPolicy {
-        models_allow: vec!["opus".into()],
+        models_allow: vec!["claude-opus-5-6".into()],
         ..yunta_domain::policy::OrgPolicy::default()
     }));
     std::fs::write(
         tmp.path().join("repo/.yunta/config.yaml"),
-        "version: 1\nrunners:\n  primary:\n    provider: claude\n    model: opus\n",
+        "version: 1\nrunners:\n  primary:\n    provider: claude\n    model: claude-opus-5-6\n",
     )
     .unwrap();
     let (offered, reason) = rebind_entry(&engine, &run, &decision, false);
@@ -8141,7 +8141,7 @@ async fn rebind_to_a_model_the_policy_allows_repairs_a_run_whose_model_it_forbid
             _ => None,
         })
         .collect();
-    assert_eq!(rebound, [("claude", Some("opus"))]);
+    assert_eq!(rebound, [("claude", Some("claude-opus-5-6"))]);
     assert_eq!(view.status, RunStatus::Finished, "{view:?}");
     assert_eq!(
         trace.opened_providers.lock().unwrap().as_slice(),

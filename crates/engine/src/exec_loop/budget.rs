@@ -577,6 +577,7 @@ mod tests {
                 body: EventBody::RunResumed {
                     runner_override: None,
                     step: None,
+                    versions: BTreeMap::new(),
                 },
             },
         );

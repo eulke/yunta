@@ -1004,6 +1004,23 @@ impl RunConfig {
         found
     }
 
+    /// What `name` is of when a step, a resume or a list asks for it: the runner called so, or
+    /// the provider called so with its own model and level. `None` for a name no provider can
+    /// have.
+    #[must_use]
+    pub fn definition_of(&self, name: &RunnerName) -> Option<RunnerConfig> {
+        let of_a_provider = || {
+            let provider = ProviderId::parse(name.as_str()).ok()?;
+            Some(RunnerConfig {
+                provider,
+                model: None,
+                effort: None,
+                fallback: Vec::new(),
+            })
+        };
+        self.runners.get(name).cloned().or_else(of_a_provider)
+    }
+
     /// Returns a clone safe to expose over RPC or persist in event logs, redacting any
     /// embedded credentials or local paths in repository URLs and remote names.
     #[must_use]

@@ -778,6 +778,7 @@ export type EventBody = {
   kind: "run_resumed";
   runner_override?: RunnerName | null | undefined;
   step?: NodePath | null | undefined;
+  versions?: Record<string, RunnerVersions> | undefined;
 } | {
   kind: "run_finished";
   outcome: RunOutcome;
@@ -793,7 +794,7 @@ export type EventBody = {
   config: RunnerConfig;
   kind: "runner_rebound";
   runner: RunnerName;
-  versions?: RunnerVersions | undefined;
+  versions?: Record<string, RunnerVersions> | undefined;
   warnings?: Array<string> | undefined;
 } | {
   asked: ModelPick;

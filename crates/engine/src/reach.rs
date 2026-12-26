@@ -66,6 +66,7 @@ pub(crate) struct ReachedWorkflows {
 }
 
 /// A step that opens sessions, at one of the paths that lead to it.
+#[derive(Debug)]
 pub(crate) struct Place {
     pub(crate) path: NodePath,
     pub(crate) loads: LoadsPolicy,

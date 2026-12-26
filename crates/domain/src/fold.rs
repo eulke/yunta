@@ -434,10 +434,12 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::RunResumed {
             runner_override,
             step,
+            versions,
         } => {
             if let Some((step, runner)) = step.clone().zip(runner_override.clone()) {
                 state.taken_seats.insert(step, runner);
             }
+            state.models.fix(versions.clone());
             state.stop_reason = None;
             // A restart owns no previous processes. Outstanding charges and
             // parked questions have their own lifetimes across the restart.
@@ -495,7 +497,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             ..
         } => {
             state.config.runners.insert(runner.clone(), config.clone());
-            state.models.rebind(runner, versions.clone());
+            state.models.redefine(runner);
+            state.models.fix(versions.clone());
         }
         EventBody::ModelPicked { pick, .. } => state.models.picks.push(pick.clone()),
         EventBody::NodeStarted {
@@ -1088,7 +1091,6 @@ mod tests {
     use super::*;
     use crate::event::{Actor, DecisionKind, RunOutcome, Surface};
     use crate::id::{DecisionId, Digest, RunId, Seq, SessionId, Timestamp};
-    use crate::model::RunnerVersions;
 
     #[test]
     fn run_finished_and_run_closed_clear_in_flight_and_parked_sessions() {
@@ -1303,6 +1305,7 @@ mod tests {
         let resumes = |path: Option<&str>| EventBody::RunResumed {
             runner_override: path.map(|_| RunnerName::parse("spare").unwrap()),
             step: path.map(step),
+            versions: BTreeMap::new(),
         };
         let finishes = |path: &str| EventBody::NodeFinished {
             node: step(path),
@@ -1362,7 +1365,7 @@ mod tests {
                 body: EventBody::RunnerRebound {
                     runner: builder.clone(),
                     config: rebound.clone(),
-                    versions: RunnerVersions::default(),
+                    versions: BTreeMap::new(),
                     warnings: Vec::new(),
                 },
             },

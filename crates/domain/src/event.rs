@@ -942,6 +942,9 @@ pub enum EventBody {
         /// without a runner, and for a run that goes back to no session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         step: Option<NodePath>,
+        /// The versions the run lacked of that runner and of everyone in its line.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        versions: BTreeMap<RunnerName, RunnerVersions>,
     },
     RunFinished {
         outcome: RunOutcome,
@@ -961,9 +964,10 @@ pub enum EventBody {
     RunnerRebound {
         runner: RunnerName,
         config: RunnerConfig,
-        /// What `config` and the models in its list stood for.
-        #[serde(default, skip_serializing_if = "RunnerVersions::is_empty")]
-        versions: RunnerVersions,
+        /// What `config` and the models in its list stood for, and the versions the run lacked of
+        /// everyone else in its line.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        versions: BTreeMap<RunnerName, RunnerVersions>,
         /// What the person was told of `config` when they applied it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<String>,

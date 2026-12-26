@@ -13,10 +13,10 @@
 //! as what it ran ([`Place::reviewed`]).
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::config::{
-    provider_name, Config, HostConfig, KnownCli, ProviderLookupError, RunnerConfig,
+    provider_name, Config, HostConfig, KnownCli, ProviderLookupError, RunConfig, RunnerConfig,
 };
 use yunta_domain::id::{NodePath, ProviderId, RunnerName};
 use yunta_domain::model::{
@@ -26,11 +26,18 @@ use yunta_domain::model::{
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Seat;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::views::{Distinct, PreflightIssue, PreflightIssueKind};
+use yunta_protocol::views::{Distinct, PreflightIssue, PreflightIssueKind, WorkflowDiagnosticView};
 
 use crate::engine::{provider_bindings, Engine, ProviderBinding, POLICY_REFUSAL_FIX};
 use crate::model_views::is_one_model;
-use crate::reach::{Place, ReachedWorkflows};
+use crate::reach::Place;
+
+/// The rule of a refusal that a new list can change: nothing says which version a rule stands
+/// for.
+pub(crate) const MODELS_NOT_LISTED: &str = "models_not_listed";
+
+/// The rule of a refusal of a model whose name holds an effort it has.
+const EFFORT_IN_THE_MODEL: &str = "effort_in_the_model";
 
 /// Why a run cannot go with a model, and what to do instead. Not a launch issue, which is about
 /// this machine.
@@ -49,7 +56,8 @@ pub(crate) enum ProblemKind {
     /// reviewers with what they must not share.
     Request,
     Policy,
-    /// The provider's, which has not listed what a runner's rule needs.
+    /// The provider's, which has not listed what a runner's rule needs, or lacks the level an
+    /// entry of a list asks for.
     Provider(ProviderId),
 }
 
@@ -221,11 +229,70 @@ impl<'a> Providers<'a> {
         }
     }
 
+    /// What the lists say today of `runner` and of everyone in its line, as `run` defines them.
+    pub(crate) fn versions_of_a_line(
+        &self,
+        run: &RunConfig,
+        runner: &RunnerName,
+    ) -> BTreeMap<RunnerName, RunnerVersions> {
+        let line = run.runners_from([runner]).into_iter().map(|(name, _)| name);
+        let versions = |name: &RunnerName| {
+            let definition = run.definition_of(name)?;
+            Some((name.clone(), self.versions(&definition)))
+        };
+        line.chain([runner]).filter_map(versions).collect()
+    }
+
     /// Whether a model of `provider` takes `level`, where `listed` is what its list says of the
     /// model. One whose levels nobody says takes any that its CLI knows.
     fn takes(&self, provider: &ProviderId, listed: Option<&Model>, level: &str) -> bool {
         let says = listed.and_then(|model| model.takes(level));
         says.unwrap_or_else(|| self.host.knows_effort(provider, level))
+    }
+
+    /// What is wrong with `text`, a model nobody lists, when the rest after its last `:` was
+    /// meant as the effort of a model of `provider`.
+    fn no_such_level(&self, provider: &Provider, text: &str) -> Option<Problem> {
+        let meant = provider.offered.meant_as_level(text)?;
+        let (model, level) = (meant.model, &meant.level);
+        if self.takes(&provider.id, Some(model), level) {
+            return Some(Problem::of_request(
+                EFFORT_IN_THE_MODEL,
+                format!(
+                    "`{text}` is not a model: `{level}` is an effort of {}.",
+                    model.name
+                ),
+                format!(
+                    "Ask for the model `{}` with the effort `{level}`.",
+                    meant.model_as_written
+                ),
+            ));
+        }
+        let levels = provider.levels_of(Some(model));
+        Some(effort_not_offered(&model.name, &levels, level))
+    }
+
+    /// [`Self::no_such_level`] for `entry`, which the list of `holder` has. Of its provider and
+    /// not of a request: the configuration is what to repair. A level that an entry cannot write
+    /// needs a runner of its own.
+    fn no_such_level_in_a_list(
+        &self,
+        holder: &RunnerName,
+        entry: &FallbackModel,
+    ) -> Option<Problem> {
+        let provider = self.get(&entry.provider)?;
+        let problem = self.no_such_level(provider, &entry.model)?;
+        Some(Problem {
+            kind: ProblemKind::Provider(provider.id.clone()),
+            message: format!("{holder} falls back to `{entry}`, and {}", problem.message),
+            fix: match problem.rule {
+                EFFORT_IN_THE_MODEL => {
+                    "Put a runner with that model and that effort in the list.".to_owned()
+                }
+                _ => problem.fix,
+            },
+            ..problem
+        })
     }
 
     fn ids(&self) -> String {
@@ -235,6 +302,29 @@ impl<'a> Providers<'a> {
 }
 
 impl Engine {
+    /// Each entry of a list of `config` whose level is written wrong, for a check that launches
+    /// nothing. A provider that listed no models says nothing of its entries.
+    #[must_use]
+    pub fn levels_written_wrong(&self, config: &Config) -> Vec<WorkflowDiagnosticView> {
+        let providers = self.providers(config);
+        let entries = config.run.runners.iter().flat_map(|(holder, runner)| {
+            let models = runner.fallback_models();
+            models.map(move |entry| (holder, entry))
+        });
+        let wrong =
+            entries.filter_map(|(holder, entry)| providers.no_such_level_in_a_list(holder, entry));
+        wrong
+            .map(|problem| WorkflowDiagnosticView {
+                rule: problem.rule.to_owned(),
+                message: problem.message,
+                fix: problem.fix,
+                line: None,
+                column: None,
+                length: None,
+            })
+            .collect()
+    }
+
     /// The providers `config` can launch, each with the models it offers now.
     pub(crate) fn providers<'a>(&self, config: &'a Config) -> Providers<'a> {
         let host = &config.host;
@@ -603,7 +693,7 @@ impl<'a> Asked<'a> {
             return self.model_of(&provider, model);
         }
         let mut own_first = own.into_iter().chain(&self.providers.all);
-        if let Some(problem) = own_first.find_map(|each| self.no_such_level(each, text)) {
+        if let Some(problem) = own_first.find_map(|each| self.providers.no_such_level(each, text)) {
             return Err(problem);
         }
         if let Some(own) = own {
@@ -641,12 +731,12 @@ impl<'a> Asked<'a> {
         if let Some(model) = found.listed(text) {
             return Ok((found, model.id.clone(), Some(model)));
         }
-        if let Some(problem) = self.no_such_level(found, text) {
+        if let Some(problem) = self.providers.no_such_level(found, text) {
             return Err(problem);
         }
         if says_default(text) {
             return Err(Problem::of_request(
-                "models_not_listed",
+                MODELS_NOT_LISTED,
                 format!("Nothing says which model {} runs by default.", found.name),
                 "Pick a version.",
             ));
@@ -661,7 +751,7 @@ impl<'a> Asked<'a> {
             });
             let example = known.map_or_else(String::new, |id| format!(", for example {id},"));
             return Err(Problem::of_request(
-                "models_not_listed",
+                MODELS_NOT_LISTED,
                 newest_unknown(&found.name, &family),
                 format!("Pick a version{example} or look for new models and try again."),
             ));
@@ -695,30 +785,6 @@ impl<'a> Asked<'a> {
             &provider.levels_of(listed),
             &level,
         ))
-    }
-
-    /// What is wrong with `text`, a model nobody lists, when what stands before its last `:` is a
-    /// model of `provider`: the rest was meant as its effort, and would reach the CLI as part of
-    /// an ID. An agent whose levels nobody says may well have an ID like it.
-    fn no_such_level(&self, provider: &Provider, text: &str) -> Option<Problem> {
-        let (before, level) = text.rsplit_once(':')?;
-        let level = &level.trim().to_lowercase();
-        let model = provider.listed(before)?;
-        if model.efforts.is_none() && provider.offered.cli.is_none() {
-            return None;
-        }
-        if self.providers.takes(&provider.id, Some(model), level) {
-            return Some(Problem::of_request(
-                "effort_in_the_model",
-                format!(
-                    "`{text}` is not a model: `{level}` is an effort of {}.",
-                    model.name
-                ),
-                format!("Ask for the model `{before}` with the effort `{level}`."),
-            ));
-        }
-        let levels = provider.levels_of(Some(model));
-        Some(effort_not_offered(&model.name, &levels, level))
     }
 
     fn refused(&self, policy: &OrgPolicy, pick: &PickedModel) -> Option<Problem> {
@@ -816,18 +882,26 @@ pub(crate) fn runners_picks_define(
 
 /// What a person should know of `line`, the candidates `config` puts there, and does not stop a
 /// run that launches with them: an effort the model lacks, a model its provider does not list.
-/// What a person picked is judged as it is read ([`read`]).
+/// Each sentence once, whoever it is about. What a person picked is judged as it is read
+/// ([`read`]), and what stops a launch is no warning ([`what_stops`]).
 pub(crate) fn runner_warnings<'c>(
     line: impl IntoIterator<Item = &'c Candidate>,
     config: &Config,
     providers: &Providers<'_>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-    let mut seen = Vec::new();
+    let mut warn = |warning: String| {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    };
     for candidate in line {
         let Some(runner) = candidate.definition(config) else {
             continue;
         };
+        if level_written_wrong(candidate, providers).is_some() {
+            continue;
+        }
         // A model takes the level of its runner only when it has it, so only a level the list
         // names can be one it lacks.
         let (whose, asked) = match &candidate.origin {
@@ -839,14 +913,13 @@ pub(crate) fn runner_warnings<'c>(
         let Some(provider) = providers.get(&runner.provider) else {
             continue;
         };
-        if seen.contains(&whose) || !provider.lists_models() {
+        if !provider.lists_models() {
             continue;
         }
-        seen.push(whose.clone());
         let rule = ModelRule::read(runner.model.as_deref(), &provider.offered);
         let Some(model) = provider.offered.today(&rule) else {
             if let ModelRule::Fixed { id, .. } = &rule {
-                warnings.push(unlisted_warning(&provider.name, id));
+                warn(unlisted_warning(&provider.name, id));
             }
             continue;
         };
@@ -858,7 +931,7 @@ pub(crate) fn runner_warnings<'c>(
             continue;
         }
         let at = runs.map_or_else(|| "its own level".to_owned(), effort_name);
-        warnings.push(format!(
+        warn(format!(
             "{whose} asks for {}, which {} does not have. It runs at {at}.",
             effort_name(asked),
             model.name
@@ -867,11 +940,30 @@ pub(crate) fn runner_warnings<'c>(
     warnings
 }
 
+/// Why `candidate` cannot launch when it is a model of a list with a level written wrong, which
+/// would reach its CLI as part of an ID.
+fn level_written_wrong(candidate: &Candidate, providers: &Providers<'_>) -> Option<Problem> {
+    let Origin::Fallback(entry) = &candidate.origin else {
+        return None;
+    };
+    providers.no_such_level_in_a_list(&candidate.runner, entry)
+}
+
+/// Why `candidate` cannot launch as it is written.
+fn stops_a_launch(
+    candidate: &Candidate,
+    providers: &Providers<'_>,
+    policy: Option<&OrgPolicy>,
+) -> Option<Problem> {
+    let wrong = level_written_wrong(candidate, providers);
+    wrong.or_else(|| unknown_version(candidate, providers, policy))
+}
+
 /// Why `candidate` cannot launch as its runner's rule is written: nothing says which version it
 /// stands for, and either its CLI takes only versions, or its provider never listed its models
 /// while `policy` allows only some. The policy has nothing to say of that last one yet, so a
 /// start is told to get the list ([`launches_judged`]).
-pub(crate) fn unknown_version(
+fn unknown_version(
     candidate: &Candidate,
     providers: &Providers<'_>,
     policy: Option<&OrgPolicy>,
@@ -905,20 +997,20 @@ pub(crate) fn unknown_version(
     };
     Some(Problem {
         kind: ProblemKind::Provider(provider.id.clone()),
-        rule: "models_not_listed",
+        rule: MODELS_NOT_LISTED,
         message,
         fix: "Pick a version, or look for new models and try again.".to_owned(),
     })
 }
 
-/// What of `launches`, those of a start, the organization's `policy` can judge: not one that
-/// [`unknown_version`] stops.
+/// What of `launches` the organization's `policy` can judge: not one that cannot launch as it is
+/// written, whose own words say what is wrong with it.
 pub(crate) fn launches_judged(
     mut launches: Vec<Candidate>,
     providers: &Providers<'_>,
     policy: &OrgPolicy,
 ) -> Vec<Candidate> {
-    launches.retain(|launch| unknown_version(launch, providers, Some(policy)).is_none());
+    launches.retain(|launch| stops_a_launch(launch, providers, Some(policy)).is_none());
     launches
 }
 
@@ -1019,16 +1111,6 @@ impl<'a> Reviewers<'a> {
     }
 }
 
-/// [`Reviewers::alike`] for every step in `places`, with what `models` gives each reviewer.
-fn steps_with_reviewers_alike(
-    places: &[Place],
-    config: &Config,
-    models: &RunModels,
-) -> Vec<Problem> {
-    let alike = |place: &Place| Reviewers::of(place, config, models)?.alike(&config.host);
-    places.iter().filter_map(alike).collect()
-}
-
 /// What the start of one request goes with.
 pub(crate) struct StartModels {
     /// The configuration the run freezes: the one in force, and the runners only picks define.
@@ -1060,33 +1142,34 @@ pub(crate) fn of_a_start(asked: &Asked<'_>) -> StartModels {
     }
 }
 
-/// Why sessions of `reached` cannot start with `models`: a version nothing says, or reviewers
-/// that would be alike. Not why a provider cannot launch, which its launch says.
-pub(crate) fn what_stops(
-    reached: &ReachedWorkflows,
+/// Why `launches` and the reviewers of `places` cannot go with `models`: a version nothing says,
+/// a level written wrong in a list, or reviewers that would be alike. Not why a provider cannot
+/// launch, which its launch says.
+///
+/// A start asks it of everything the run reaches, and a live run of what a person gives it
+/// (`Engine::check_to_go_on`).
+pub(crate) fn what_stops<'c>(
+    launches: impl IntoIterator<Item = &'c Candidate>,
+    places: &[Place],
     config: &Config,
     models: &RunModels,
     providers: &Providers<'_>,
     policy: Option<&OrgPolicy>,
 ) -> Vec<Problem> {
-    let sessions = reached.sessions(config, models);
-    let candidates = sessions.iter().flat_map(|session| &session.candidates);
     let mut problems: Vec<Problem> = Vec::new();
-    let unknown = |candidate| unknown_version(candidate, providers, policy);
-    for problem in candidates.filter_map(unknown) {
+    let launches = launches.into_iter();
+    for problem in launches.filter_map(|launch| stops_a_launch(launch, providers, policy)) {
         if !problems.contains(&problem) {
             problems.push(problem);
         }
     }
-    let (places, _) = reached.places(&config.run);
-    problems.extend(steps_with_reviewers_alike(&places, config, models));
+    let alike = |place: &Place| Reviewers::of(place, config, models)?.alike(&config.host);
+    problems.extend(places.iter().filter_map(alike));
     problems
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
 
     use yunta_domain::config::{parse_config, ConfigScope};
@@ -1457,6 +1540,48 @@ runners:
         );
     }
 
+    /// An entry of a list writes the levels a CLI of Yunta has, and no other: the level that only
+    /// an agent of the configuration knows goes in a runner.
+    #[test]
+    fn a_level_an_entry_cannot_write_goes_in_a_runner() {
+        let config = config(
+            "version: 1\nproviders: {local: {acp: [local-agent]}}\nrunners: {builder: {provider: claude, fallback: [\"local/llama3:turbo\", \"local/llama3:trubo\"]}}\n",
+        );
+        let agent = ListedModel {
+            id: "llama3".to_owned(),
+            efforts: Some(vec!["turbo".to_owned()]),
+            ..ListedModel::default()
+        };
+        let providers = Providers::new(&config.host, |_| ProviderModels {
+            models: models(None, vec![agent.clone()]),
+            ..ProviderModels::default()
+        });
+        let holder = name("builder");
+        let entries = config.run.runners[&holder].fallback_models();
+        let wrong = entries.filter_map(|entry| providers.no_such_level_in_a_list(&holder, entry));
+        let said: Vec<_> = wrong
+            .map(|problem| (problem.message, problem.fix))
+            .collect();
+        let said: Vec<_> = said
+            .iter()
+            .map(|(message, fix)| (message.as_str(), fix.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (
+                    "builder falls back to `local/llama3:turbo`, and `llama3:turbo` is not a \
+                     model: `turbo` is an effort of llama3.",
+                    "Put a runner with that model and that effort in the list."
+                ),
+                (
+                    "builder falls back to `local/llama3:trubo`, and llama3 has no Trubo.",
+                    "Use Turbo."
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn a_pick_that_names_nothing_says_what_it_can_name() {
         for (picks, message, fix) in [
@@ -1763,7 +1888,7 @@ runners:
             let mut places = places();
             places[1].distinct = Some(distinct);
             let models = providers.fixed(&config, read.picks);
-            let found = steps_with_reviewers_alike(&places, &config, &models);
+            let found = what_stops([], &places, &config, &models, &providers, None);
             assert!(found
                 .iter()
                 .all(|problem| problem.kind == ProblemKind::Request));

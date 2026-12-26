@@ -21572,6 +21572,13 @@
                       }
                     ],
                     "description": "The step whose seat that runner takes, which is the one the run goes back to. Absent\nwithout a runner, and for a run that goes back to no session."
+                  },
+                  "versions": {
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerVersions"
+                    },
+                    "description": "The versions the run lacked of that runner and of everyone in its line.",
+                    "type": "object"
                   }
                 },
                 "required": [
@@ -21658,8 +21665,11 @@
                     "$ref": "#/$defs/RunnerName"
                   },
                   "versions": {
-                    "$ref": "#/$defs/RunnerVersions",
-                    "description": "What `config` and the models in its list stood for."
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerVersions"
+                    },
+                    "description": "What `config` and the models in its list stood for, and the versions the run lacked of\neveryone else in its line.",
+                    "type": "object"
                   },
                   "warnings": {
                     "description": "What the person was told of `config` when they applied it.",
@@ -53789,6 +53799,13 @@
                       }
                     ],
                     "description": "The step whose seat that runner takes, which is the one the run goes back to. Absent\nwithout a runner, and for a run that goes back to no session."
+                  },
+                  "versions": {
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerVersions"
+                    },
+                    "description": "The versions the run lacked of that runner and of everyone in its line.",
+                    "type": "object"
                   }
                 },
                 "required": [
@@ -53875,8 +53892,11 @@
                     "$ref": "#/$defs/RunnerName"
                   },
                   "versions": {
-                    "$ref": "#/$defs/RunnerVersions",
-                    "description": "What `config` and the models in its list stood for."
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerVersions"
+                    },
+                    "description": "What `config` and the models in its list stood for, and the versions the run lacked of\neveryone else in its line.",
+                    "type": "object"
                   },
                   "warnings": {
                     "description": "What the person was told of `config` when they applied it.",
