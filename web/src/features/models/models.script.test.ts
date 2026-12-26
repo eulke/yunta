@@ -31,6 +31,7 @@ import {
   statusesOf,
 } from "./pickerScript";
 import {
+  FALLBACKS_IN_ORDER,
   type FallbackRow,
   NEW_RUNNER,
   RULE_TABS,
@@ -278,7 +279,7 @@ class Settings extends Screen<RunnerSettings> {
       case "move_fallback_up":
       case "move_fallback_down":
       case "remove_fallback":
-        return this.act({ kind: step.step, at: this.placeOf(step.runner) });
+        return this.act({ kind: step.step, at: this.placeOf(step.entry) });
       case "remove_runner":
         expect(this.row(step.runner).inherited, "another layer writes it").toBe(false);
         return this.act({ kind: "remove_runner", runner: step.runner });
@@ -319,9 +320,11 @@ class Settings extends Screen<RunnerSettings> {
         const shown = {
           title,
           entries: entries.map(shownFallback),
+          moves: entries.length > 1,
           empty,
           add,
           others: others.map(shownFallback),
+          foot: FALLBACKS_IN_ORDER,
         };
         return expect(bare(shown)).toEqual(bare(stated));
       }

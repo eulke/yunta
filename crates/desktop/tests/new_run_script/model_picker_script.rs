@@ -376,26 +376,32 @@ impl Desk {
                 Some((line, problem)) => (line, Some(problem.to_string())),
                 None => (label, None),
             };
-            let (name, model) = match line.split_once(", ") {
-                Some((name, model)) => (name, Some(model_of(model).0)),
-                None => (line, None),
+            // A runner says its name before its model. A model is its own name.
+            let (name, model) = match line.splitn(3, ", ").collect::<Vec<_>>()[..] {
+                [name, model, _] => (Some(name), Some(model)),
+                [model, _] => (None, Some(model)),
+                _ => (Some(line), None),
             };
             ShownFallback {
-                name: name.to_string(),
-                model,
+                name: name.map(str::to_string),
+                model: model.map(str::to_string),
                 problem,
             }
         };
         let entries = self.numbered("fallback-").into_iter();
         let entries = entries.map(|at| read(&at.label)).collect();
-        let painted = self.painted().into_iter();
-        let others = painted.filter(|at| at.id.starts_with("fallback-add-"));
+        let painted = self.painted();
+        let of = |start: &'static str| painted.iter().filter(move |at| at.id.starts_with(start));
+        let moves = of("fallback-up-").next().is_some();
+        let others = of("fallback-add-");
         ShownFallbacks {
             title: self.at("runner-fallbacks").label,
             entries,
+            moves,
             others: others.map(|at| read(&at.label)).collect(),
             empty: self.find("fallbacks-empty").map(|at| at.says().to_string()),
             add: self.at("fallbacks-add").says().to_string(),
+            foot: self.at("fallbacks-order").says().to_string(),
         }
     }
 
@@ -432,12 +438,12 @@ impl Desk {
                 assert!(self.find("runner-fallbacks").is_none(), "Escape closes it");
             }
             PickerStep::AddFallback { runner } => self.click(&format!("fallback-add-{runner}")),
-            PickerStep::MoveFallbackUp { runner } => self.click(&format!("fallback-up-{runner}")),
-            PickerStep::MoveFallbackDown { runner } => {
-                self.click(&format!("fallback-down-{runner}"));
+            PickerStep::MoveFallbackUp { entry } => self.click(&format!("fallback-up-{entry}")),
+            PickerStep::MoveFallbackDown { entry } => {
+                self.click(&format!("fallback-down-{entry}"));
             }
-            PickerStep::RemoveFallback { runner } => {
-                self.click(&format!("fallback-remove-{runner}"));
+            PickerStep::RemoveFallback { entry } => {
+                self.click(&format!("fallback-remove-{entry}"));
             }
             PickerStep::RemoveRunner { runner } => {
                 let button = format!("runner-remove-{runner}");

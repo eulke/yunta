@@ -172,15 +172,16 @@ pub enum Step {
     AddFallback {
         runner: String,
     },
-    /// Moves the entry of `runner` one place up in the open list.
+    /// Moves `entry` one place up in the open list: a runner by its name, or a model by the name
+    /// it has without its level.
     MoveFallbackUp {
-        runner: String,
+        entry: String,
     },
     MoveFallbackDown {
-        runner: String,
+        entry: String,
     },
     RemoveFallback {
-        runner: String,
+        entry: String,
     },
     RemoveRunner {
         runner: String,
@@ -314,6 +315,9 @@ pub struct ShownFallbacks {
     pub title: String,
     #[serde(default)]
     pub entries: Vec<ShownFallback>,
+    /// Whether an entry can be moved up or down.
+    #[serde(default)]
+    pub moves: bool,
     /// What it says in place of the entries when there is none.
     #[serde(default)]
     pub empty: Option<String>,
@@ -321,12 +325,16 @@ pub struct ShownFallbacks {
     pub add: String,
     #[serde(default)]
     pub others: Vec<ShownFallback>,
+    /// Its last line.
+    pub foot: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShownFallback {
-    pub name: String,
+    /// None for a model that takes over by itself: `model` is all it shows.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]

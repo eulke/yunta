@@ -19,7 +19,7 @@ use yunta_render::model_picker::{Dock, ModelsView, PickerAction, Section};
 use yunta_render::next_model::NextModel;
 use yunta_render::runner_settings::{
     FallbackList, FallbackRow, OpenView, RulePicker, RuleState, RunnerRef, RunnerRow,
-    RunnerSettings, RunnersAction, Tab,
+    RunnerSettings, RunnersAction, Tab, FALLBACKS_IN_ORDER,
 };
 use yunta_testkit::model_picker::{
     ListChange, ModelPickerScript, Place, ScriptCase, SettingsPlace, ShownFallback, ShownFallbacks,
@@ -357,9 +357,9 @@ impl<'a> Settings<'a> {
                 let offered = others.into_iter().find(|other| other.name == *runner);
                 RunnersAction::AddFallback(offered.ok_or("the list does not offer it")?.name)
             }
-            Step::MoveFallbackUp { runner } => RunnersAction::MoveFallbackUp(at(runner)?),
-            Step::MoveFallbackDown { runner } => RunnersAction::MoveFallbackDown(at(runner)?),
-            Step::RemoveFallback { runner } => RunnersAction::RemoveFallback(at(runner)?),
+            Step::MoveFallbackUp { entry } => RunnersAction::MoveFallbackUp(at(entry)?),
+            Step::MoveFallbackDown { entry } => RunnersAction::MoveFallbackDown(at(entry)?),
+            Step::RemoveFallback { entry } => RunnersAction::RemoveFallback(at(entry)?),
             Step::RemoveRunner { runner } => {
                 same(&row(runner)?.inherited, &false)?;
                 RunnersAction::RemoveRunner(runner.clone())
@@ -439,10 +439,12 @@ impl Model for Settings<'_> {
                 let rows = |rows: Vec<FallbackRow>| rows.into_iter().map(shown_fallback).collect();
                 let shown = ShownFallbacks {
                     title: list.title,
+                    moves: list.entries.len() > 1,
                     entries: rows(list.entries),
                     empty: list.empty.map(str::to_owned),
                     add: list.add.to_owned(),
                     others: rows(list.others),
+                    foot: FALLBACKS_IN_ORDER.to_owned(),
                 };
                 same(&shown, stated)
             }
@@ -482,7 +484,7 @@ fn shown_runner(row: RunnerRow) -> ShownRunner {
 
 fn shown_fallback(row: FallbackRow) -> ShownFallback {
     ShownFallback {
-        name: row.name,
+        name: Some(row.name),
         model: row.model.map(|model| model.label),
         problem: row.problem,
     }

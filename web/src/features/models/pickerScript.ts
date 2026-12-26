@@ -120,7 +120,8 @@ export interface ShownRunner {
 }
 
 export interface ShownFallback {
-  name: string;
+  /** Absent for a model that takes over by itself: `model` is all it shows. */
+  name?: string;
   model?: string;
   problem?: string;
 }
@@ -136,9 +137,9 @@ export type Step =
   | { step: "open_fallbacks"; runner: string }
   | { step: "close_fallbacks" }
   | { step: "add_fallback"; runner: string }
-  | { step: "move_fallback_up"; runner: string }
-  | { step: "move_fallback_down"; runner: string }
-  | { step: "remove_fallback"; runner: string }
+  | { step: "move_fallback_up"; entry: string }
+  | { step: "move_fallback_down"; entry: string }
+  | { step: "remove_fallback"; entry: string }
   | { step: "remove_runner"; runner: string }
   | { step: "add_runner" }
   | { step: "name_runner"; name: string }
@@ -157,9 +158,12 @@ export type Step =
       step: "fallbacks_show";
       title: string;
       entries?: ShownFallback[];
+      /** Whether an entry can be moved up or down. */
+      moves?: boolean;
       empty?: string;
       add: string;
       others?: ShownFallback[];
+      foot: string;
     }
   | { step: "can_save"; can: boolean }
   | { step: "edits_made"; edits: ConfigEdit[] };
