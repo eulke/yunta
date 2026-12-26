@@ -2351,7 +2351,8 @@ impl Engine {
             .unwrap_or_else(|_| default_provider_factory())
     }
 
-    /// Shows a [`VoiceMessage`] to whoever follows the run live. Keeping it is the turn loop's.
+    /// Shows a [`VoiceMessage`] to whoever follows the run live. Its turn has already heard it, so
+    /// [`Self::run_voice`] can give it back at once.
     pub(crate) fn emit_voice(&self, msg: VoiceMessage) {
         let sink = self.voice_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
@@ -2383,7 +2384,11 @@ impl Engine {
         }
     }
 
+    /// What a session said and did, up to the last thing it told.
     pub fn run_voice(&self, params: &RunVoiceParams) -> Result<Page<VoiceMessage>, ProtocolError> {
+        if let Some(at_work) = self.live_session(&params.run_id, &params.session_id) {
+            at_work.voice.write(&self.store);
+        }
         crate::voice::page(&self.store, params)
     }
 
