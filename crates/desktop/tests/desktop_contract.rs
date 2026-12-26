@@ -7203,7 +7203,6 @@ mod new_run_script {
     use yunta_domain::id::{DecisionId, NodePath, ProjectId, RunId, SessionId, Timestamp};
     use yunta_domain::launch::SandboxBackend;
     use yunta_domain::outline::RouteStopMark;
-    use yunta_domain::session_model::{RelayCause, StandInView, TookOverView};
     use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{
@@ -7227,7 +7226,6 @@ mod new_run_script {
     mod model_picker_script;
     mod picker;
     mod providers;
-    mod relay;
     mod studio;
 
     /// The daemon a fresh desk connects to.
@@ -8311,55 +8309,20 @@ mod new_run_script {
         /// The daemon tells its subscribers that `run` changed, as it does each time a run it
         /// drives moves on, and the window takes it.
         fn push_run(&mut self, run: RunView) {
-            self.push(SubscriptionEvent::RunChanged {
+            let event = SubscriptionEvent::RunChanged {
                 topic: format!("run:{}", run.id.as_str()),
                 change: Box::new(RunChange {
                     run_id: run.id.clone(),
                     revision: run.revision,
                     snapshot: run,
                 }),
-            });
-        }
-
-        fn push(&mut self, event: SubscriptionEvent) {
+            };
             let pushed = self.daemon.pushes.send(EpochNotification {
                 generation: self.daemon.generation.load(Ordering::SeqCst),
                 notification: event.into_notification(),
             });
             assert!(pushed.is_ok(), "the window listens to the daemon");
             self.settle();
-        }
-
-        /// The agent of `session` answers, by its own model or by `stand_in`.
-        fn push_answer(
-            &mut self,
-            run: &RunView,
-            session: &SessionId,
-            seq: u64,
-            text: &str,
-            stand_in: Option<&StandInView>,
-        ) {
-            self.push(SubscriptionEvent::RunVoice {
-                topic: format!("run:{}/voice", run.id),
-                run_id: run.id.clone(),
-                message: VoiceMessage {
-                    run_id: run.id.clone(),
-                    session_id: session.clone(),
-                    seq,
-                    turn: Some(u32::try_from(seq).unwrap()),
-                    kind: "voice".to_string(),
-                    text: text.to_string(),
-                    tool_call: None,
-                    stand_in: stand_in.cloned().map(Box::new),
-                },
-            });
-        }
-
-        /// What the page of a run says of its agent and of the last things said, in order.
-        fn talk_of_run(&mut self) -> Vec<String> {
-            let painted = self.painted().into_iter();
-            let talk = painted.filter(|at| at.id.contains("run-talk-"));
-            talk.map(|at| at.says().to_string()).collect()
         }
 
         /// The runs the screen asked `run.preflight` about since the last look.
@@ -8540,17 +8503,21 @@ mod new_run_script {
                     });
                 }
                 Step::RunStarted { warnings, says } => {
+                    let daemon = Arc::clone(&self.daemon);
                     self.answer_start(|run| {
+                        let run = started(&run.workflow, run.request.as_deref());
+                        // The window of the run reads it, and says the warnings then.
+                        daemon.holds(&run);
                         Ok(json!(RunStartResult {
-                            run: started(&run.workflow, run.request.as_deref()),
+                            run,
                             warnings: warnings.clone(),
                         }))
                     });
-                    let says: Vec<_> = says.iter().map(|it| format!("warning: {it}")).collect();
-                    let said = self.find("status-notice");
-                    let said = said.map(|at| at.says().to_string());
-                    let says = (!says.is_empty()).then(|| says.join("; "));
-                    same(&said, &says, "what the page of the run warns of");
+                    let done = self.painted().into_iter();
+                    let done = done.filter(|at| at.id.starts_with("run-done-"));
+                    let done: Vec<_> = done.map(|at| at.says().to_string()).collect();
+                    let says: Vec<_> = says.iter().map(|words| painted_words(words)).collect();
+                    same(&done, &says, "what the box of the run warns of");
                 }
                 observed => self.observe(observed),
             }
@@ -9879,11 +9846,7 @@ mod new_run_script {
 
         /// Writes "Fix the crash" on a fresh screen and starts it.
         fn start_a_fix(cx: &mut TestAppContext) -> (Self, RunView) {
-            Self::start_a_fix_on(cx, ScriptDaemon::new(script()))
-        }
-
-        fn start_a_fix_on(cx: &mut TestAppContext, daemon: ScriptDaemon) -> (Self, RunView) {
-            let mut desk = Self::on(cx, daemon);
+            let mut desk = Self::open(cx, &script());
             desk.take(json!([
                 step("open"),
                 asked("acme/build"),

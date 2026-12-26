@@ -3,9 +3,10 @@
 
 use yunta_domain::event::{Event, EventBody};
 use yunta_protocol::views::{DecisionSummaryView, NodeRouteView, RunView};
+use yunta_render::relay::{step_agents, StepAgent};
 use yunta_render::run_window::record::{
-    agents_of, at_event, decision_came, failed_attempt, failed_attempts_title, how_it_failed,
-    step_says, steps_in_order, task_says, tasks_title, visits_say, StepAgent,
+    at_event, decision_came, failed_attempt, failed_attempts_title, how_it_failed, step_says,
+    steps_in_order, task_says, tasks_title, visits_say,
 };
 use yunta_render::run_window::{Action, LineTone};
 
@@ -55,10 +56,12 @@ fn one_step(tell: &mut Telling, run: &RunView, node: &NodeRouteView, events: &[E
     }
     let says = step_says(run, node);
     tell.say(&format!("{name}/state"), 0., Voice::Soft, says);
-    for (at, StepAgent { role, cli, model }) in agents_of(run, node).into_iter().enumerate() {
+    let agents = step_agents(&run.sessions, node).into_iter();
+    for (at, StepAgent { role, figure }) in agents.enumerate() {
+        let cli = figure.parts().last().and_then(|(_, part)| part.cli);
         let words = match role {
-            Some(role) => format!("{role}: {model}").into(),
-            None => model.into(),
+            Some(role) => format!("{role}: {figure}").into(),
+            None => figure.to_string().into(),
         };
         let name = format!("{name}/model/{at}");
         tell.put(&name, 0., Piece::Model { cli, words });

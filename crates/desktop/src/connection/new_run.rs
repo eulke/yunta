@@ -23,11 +23,11 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::views::{PreflightReport, ProjectView, ProviderModelsView};
 use yunta_render::new_run::{Action, Call, Question, Reaction, Remedy};
-use yunta_render::plan::goes_on_lines;
 
 use super::{daemon_switched_err, DaemonConnection};
 use crate::new_run::{NewRunPlace, StartAccess};
 use crate::preview;
+use crate::run_window::RunPlace;
 use crate::workspace::{ConnectionState, FactorySection, StatusNotice};
 
 impl DaemonConnection {
@@ -262,18 +262,19 @@ impl DaemonConnection {
         let here = self.is_on_daemon(place, cx);
         let shown = self.store.update(cx, |s, cx| {
             cx.notify();
+            let id = run.id.clone();
+            if here {
+                s.apply_run_update(run);
+            }
             let (waited, new) = s.new_run_started(place, warnings);
+            let began = RunPlace {
+                daemon: place.daemon.clone(),
+                run: id.clone(),
+            };
+            s.run_began_with(began, &new);
             if !here {
                 return false;
             }
-            if !new.is_empty() {
-                s.status_notice = Some(StatusNotice {
-                    message: goes_on_lines(None, &new).join("; "),
-                    is_error: false,
-                });
-            }
-            let id = run.id.clone();
-            s.apply_run_update(run);
             if waited {
                 s.show_run_for_new_run(&id, cx.background_executor().now());
             }

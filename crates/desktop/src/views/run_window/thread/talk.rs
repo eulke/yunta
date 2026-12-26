@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use gpui::SharedString;
 use yunta_domain::id::SessionId;
-use yunta_render::run_window::{Action, Said, ToolGroup, ToolRow};
+use yunta_render::run_window::{Action, Said, TalkLine, ToolGroup, ToolRow};
 use yunta_render::voice::CallStatus;
 
 use super::super::piece::{Does, Piece, Telling, Voice};
@@ -91,7 +91,13 @@ impl Talks {
         }
         let before = before.map(|(_, held)| Rc::clone(held)).unwrap_or_default();
         let mut stretches: Vec<Stretch> = Vec::new();
-        for (at, said) in screen.window.said(session).into_iter().enumerate() {
+        let row = std::slice::from_ref(session);
+        let lines = screen.window.talk(row, session).into_iter();
+        let said = lines.filter_map(|line| match line {
+            TalkLine::Said { said, .. } => Some(said),
+            TalkLine::Relay(..) => None,
+        });
+        for (at, said) in said.enumerate() {
             match said {
                 Said::Prose { seq, text, .. } => {
                     for (part, text) in cut(text.trim()).into_iter().enumerate() {

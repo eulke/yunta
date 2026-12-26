@@ -647,24 +647,32 @@ impl<'a> Driver<'a> {
                 to,
                 granted,
                 picked,
+                warnings,
             } => {
                 let run = daemon.goes_to(to)?;
                 daemon.answer(&[Method::DecisionResolve], |_| {
-                    let mut answered = json!({ "run": run, "rebound": [], "granted": granted });
-                    if let Some(picked) = picked {
-                        answered["picked"] = json!(picked);
-                    }
-                    Ok(answered)
+                    Ok(json!({
+                        "run": run,
+                        "rebound": [],
+                        "granted": granted,
+                        "picked": picked,
+                        "warnings": warnings,
+                    }))
+                })?;
+            }
+            Step::Resumed {
+                to,
+                picked,
+                warnings,
+            } => {
+                let run = daemon.goes_to(to)?;
+                daemon.answer(&[Method::RunResume], |_| {
+                    Ok(json!({ "run": run, "picked": picked, "warnings": warnings }))
                 })?;
             }
             Step::Acted { to } => {
                 let run = daemon.goes_to(to)?;
-                let acts = [
-                    Method::RunStop,
-                    Method::RunClose,
-                    Method::RunResume,
-                    Method::RunSync,
-                ];
+                let acts = [Method::RunStop, Method::RunClose, Method::RunSync];
                 daemon.answer(&acts, |_| Ok(run))?;
             }
             Step::Granted { to, granted } => {
@@ -687,9 +695,10 @@ impl<'a> Driver<'a> {
                     }))
                 })?;
             }
-            Step::Started { run } => {
+            Step::Started { run, warnings } => {
                 let mut started = json!(daemon.served().at.run);
                 started["id"] = json!(run);
+                started["warnings"] = json!(warnings);
                 daemon.answer(&[Method::RunStart], |_| Ok(started))?;
             }
             Step::Keeps { session, voice } => {
@@ -921,7 +930,7 @@ impl<'a> Driver<'a> {
 
     fn opens(&mut self, opens: &ShownOpens) -> Outcome {
         match opens {
-            ShownOpens::Run(run) => {
+            ShownOpens::Run { id: run, .. } => {
                 let active = |s: &yunta_desktop::DesktopStore| s.active_session_id.clone();
                 let shown = self.desk.store.read_with(&self.desk.cx, |s, _| active(s));
                 same(&shown.as_str(), &run.as_str())?;
@@ -1367,9 +1376,13 @@ impl<'a> Driver<'a> {
                 let printed = matches!(expected.get(said.len()), Some(ShownSaid::Output { .. }));
                 let text = at.label.trim().to_string();
                 said.push(if printed {
-                    ShownSaid::Output { text }
+                    ShownSaid::Output { text, along: None }
                 } else {
-                    ShownSaid::Prose { text }
+                    ShownSaid::Prose {
+                        text,
+                        by: None,
+                        along: None,
+                    }
                 });
                 continue;
             }
@@ -1431,6 +1444,7 @@ impl<'a> Driver<'a> {
             summary: summary.map(|summary| summary.label).unwrap_or_default(),
             folded,
             calls: read,
+            along: None,
         })
     }
 
@@ -1460,6 +1474,7 @@ impl<'a> Driver<'a> {
                 about: word(format!("{row}/question/place")),
                 reading: word(format!("{row}/reading")),
                 answer: word(format!("{row}/answer#0")).unwrap_or_default(),
+                by: None,
                 draft: draft.map(ToString::to_string),
                 used: word(format!("{row}/used")),
                 problem: word(format!("{row}/problem#0")),

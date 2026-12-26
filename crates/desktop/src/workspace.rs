@@ -35,7 +35,6 @@ use yunta_protocol::views::{
 };
 use yunta_render::model_picker::ModelLists;
 use yunta_render::project_runners::ProjectRunners;
-use yunta_render::relay::{Entry, Writer};
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::clock::Clock;
@@ -1155,7 +1154,6 @@ pub struct DesktopStore {
     pub migration_plan: Option<MigrationPlanView>,
     pub migration_plan_error: Option<String>,
     pub(crate) new_runs: NewRuns,
-    pub(crate) relays: Relays,
     pub init_preview: Option<ProjectInitView>,
     pub init_preview_loading: bool,
     pub init_submitting: bool,
@@ -1303,7 +1301,6 @@ impl DesktopStore {
             migration_plan: None,
             migration_plan_error: None,
             new_runs: NewRuns::default(),
-            relays: Relays::default(),
             init_preview: None,
             init_preview_loading: false,
             init_submitting: false,

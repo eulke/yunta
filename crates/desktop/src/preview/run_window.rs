@@ -207,6 +207,7 @@ fn an_example(
                     does: StepDoes::Agent,
                     label: session.step.to_string(),
                     by: Some(by.join(" · ")),
+                    model_changed: false,
                     state: if asks.is_some() {
                         StepState::Failed
                     } else {

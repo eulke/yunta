@@ -478,7 +478,6 @@ impl Render for TearOffWindow {
                 this.store.read(cx).persist_geometry();
                 cx.quit();
             }))
-            .children(relay_told)
             .child(header)
             .children(maintenance_banner)
             .child(body)

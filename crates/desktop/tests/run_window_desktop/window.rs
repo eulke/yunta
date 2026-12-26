@@ -8,11 +8,13 @@ use gpui::px;
 use serde_json::json;
 use yunta_desktop::run_window::Evidence;
 use yunta_desktop::WindowOrigin;
-use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::config::KnownCli;
+use yunta_domain::id::{RunId, SessionId, Timestamp};
 use yunta_domain::outline::{RouteStop, RouteStopKind, RouteStopMark};
+use yunta_domain::session_model::{RelayCause, TookOverView};
 use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
-use yunta_protocol::views::{NodeRouteView, Page, TookOverView, VoiceMessage};
+use yunta_protocol::views::{NodeRouteView, Page, SessionView, VoiceMessage};
 use yunta_render::run_window::{Action, Press};
 use yunta_testkit::run_thread::RecordedRun;
 use yunta_testkit::run_window::RunWindowScript;
@@ -883,7 +885,7 @@ fn a_list_resumes_a_run_once_its_window_offers_it() -> Outcome {
 }
 
 /// Record › Steps says the models of each step: the ones it starts with, then the one its agents
-/// run, with why it took over from another.
+/// run, after the one it took over from.
 ///
 /// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/views.rs`
 #[test]
@@ -921,16 +923,24 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
     let run = {
         let mut served = seen.desk.daemon.served();
         let run = &mut served.at.run;
-        let mut review = run.sessions[0].clone();
-        review.node = "review".parse().map_err(|_| "a path")?;
-        review.visit = 1;
-        review.model_name = "GPT 6.2 Sol".to_string();
-        review.effort = Some("medium".to_string());
-        review.took_over = Some(TookOverView {
-            from: "Opus 5.6".to_string(),
-            because: "ran out of quota".to_string(),
-        });
-        run.sessions.push(review);
+        let mut stopped = run.sessions[0].clone();
+        stopped.id = SessionId::from_parts(7, 1);
+        stopped.node = "review".parse().map_err(|_| "a path")?;
+        stopped.visit = 1;
+        stopped.model_name = "Opus 5.6".to_string();
+        let goes_on = SessionView {
+            id: SessionId::from_parts(7, 2),
+            goes_on_from: Some(stopped.id.clone()),
+            provider: "codex".to_string(),
+            cli: Some(KnownCli::Codex),
+            model_name: "GPT 6.2 Sol".to_string(),
+            took_over: Some(TookOverView {
+                from: stopped.model_name.clone(),
+                because: RelayCause::OutOfQuota,
+            }),
+            ..stopped.clone()
+        };
+        run.sessions.extend([stopped, goes_on]);
         let mut nodes = run.route.nodes.iter_mut();
         let review = nodes.find(|node| is_reviewed(node));
         let review = review.expect("the step is there");
@@ -941,7 +951,7 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
     };
     seen.desk.daemon.push_run(&run)?;
     seen.desk.settle()?;
-    let runs = "GPT 6.2 Sol · Medium, because Opus 5.6 ran out of quota";
+    let runs = "Opus 5.6 → GPT 6.2 Sol (out of quota)";
     assert_eq!(models(&mut seen.desk), [runs]);
     Ok(())
 }
@@ -1078,6 +1088,7 @@ fn long_run((lines, said): (usize, u32)) -> Outcome<(usize, Vec<Duration>)> {
             tool_call: None,
             kind: "voice".to_string(),
             text: format!("I read line {at} of the policy and it says what it should."),
+            stand_in: None,
         });
         let page = Page {
             items: items.collect(),
