@@ -25,7 +25,7 @@ use yunta_sandbox::env::{SecretRedactor, StreamingRedactor};
 use yunta_sandbox::process::ProcessMark;
 use yunta_store::side_chat::SideChatCharge;
 
-use super::answerer::{project_of, Answerer, NAME_ANOTHER};
+use super::answerer::{project_of, Answerer};
 use super::brief::{shortened, Brief, DeskFile};
 use super::exchange::{End, Failure};
 use super::files::{file_named_by, Files};
@@ -374,7 +374,7 @@ impl Author {
         let said = self.policy.said_of(self.model.own(), report);
         // What is written so far is not of a model that is turned down.
         if let Some(turned_down) = self.policy.turned_down() {
-            return Err(Failure::new(turned_down.words, NAME_ANOTHER));
+            return Err(Failure::new(turned_down.words, ANOTHER_MODEL));
         }
         self.model.hears(&said);
         Ok(self.model.now().id != wrote)
@@ -741,11 +741,16 @@ fn too_much() -> Failure {
     )
 }
 
+/// What to do when no model may answer a question, though the runner of the side chat works: the
+/// next question can go well, and another model can take this one.
+const ANOTHER_MODEL: &str =
+    "Ask it another way, or name a runner on another model in `side_chat.runner`.";
+
 /// The CLI had no other model to answer with.
 fn flagged() -> Failure {
     Failure::new(
         format!("The model that answers {}.", RelayCause::Flagged.words()),
-        NAME_ANOTHER,
+        ANOTHER_MODEL,
     )
 }
 

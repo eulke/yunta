@@ -1849,8 +1849,41 @@ async fn a_model_the_organization_does_not_allow_answers_no_question() {
         reason.contains("not allowed by organization policy"),
         "{reason}"
     );
-    assert!(fix.contains("`side_chat.runner`"), "{fix}");
+    assert_eq!(fix, ANOTHER_MODEL);
 }
+
+/// A model that does not take a question answers nothing, and the person reads what helps: the
+/// question in other words, or another model.
+///
+/// Reached by: `crates/engine/src/side_chat/session.rs`, `crates/providers/src/port.rs`
+#[tokio::test]
+async fn a_question_no_model_takes_says_what_to_do() {
+    let mut world = World::at_the_gate().await;
+    let me = local();
+    world.asks(&me, "Is it safe?").await;
+    let cli = world.cli().await;
+    let message = "API Error: safeguards flagged this message".to_string();
+    cli.events
+        .send(SessionEvent::TurnEnded {
+            turn_id: "question".to_string(),
+            stop_reason: StopReason::Failed(SessionFailureCause::FlaggedRequest { message }),
+            usage: None,
+            response_text: String::new(),
+        })
+        .await
+        .unwrap();
+    let chat = world.sees_the_end(&me).await;
+    let told = ExchangeState::Failed {
+        reason: "The model that answers does not take requests flagged as unsafe.".to_string(),
+        fix: ANOTHER_MODEL.to_string(),
+    };
+    assert_eq!(last(&chat).state, told);
+}
+
+/// What helps when the model that answers cannot, and naming one of its own CLI would change
+/// nothing.
+const ANOTHER_MODEL: &str =
+    "Ask it another way, or name a runner on another model in `side_chat.runner`.";
 
 /// The box of Linux cannot let a question refresh Codex's login, so there it answers with a key.
 const CODEX_KEY: &str = "
