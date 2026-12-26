@@ -37,7 +37,7 @@ use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    ModelRefresh, PreflightMode, RunPreflightParams, RunRequest, RunStartParams,
+    ModelRefresh, PreflightMode, RunPreflightParams, RunRequest, RunStartParams, RunStartResult,
 };
 use yunta_protocol::views::{ProjectView, RunView};
 use yunta_render::new_run::{ListedProject, PillKind, Question};
@@ -633,14 +633,40 @@ impl<'a> Driver<'a> {
                 let error = error.ok_or("nothing refuses it")?;
                 self.tell(News::StartRunFailed { screen, error });
             }
-            Step::RunStarted { .. } => {
-                let (screen, run) = self.starting.take().ok_or("no start is in flight")?;
-                let run = self.started(&run);
-                self.tell(News::RunStarted { screen, run });
+            Step::RunStarted { warnings, says } => {
+                let (screen, request) = self.starting.take().ok_or("no start is in flight")?;
+                let answer = serde_json::to_value(RunStartResult {
+                    run: self.started(&request),
+                    warnings: warnings.clone(),
+                });
+                let start = Effect::StartRun {
+                    screen,
+                    params: Box::default(),
+                };
+                self.tell(start.decode_response(answer.map_err(|error| error.to_string())?));
+                return self.page_warns_of(says);
             }
             observed => return self.observe(observed),
         }
         Ok(())
+    }
+
+    /// Whether the page of the run warns of `says` and of nothing else.
+    fn page_warns_of(&mut self, says: &[String]) -> Outcome {
+        let edge = self.theme.border_set().top_left;
+        let rows = self.paint_on((WIDE.0, TALL)).rows.into_iter();
+        let said = rows
+            .skip_while(|row| !row.starts_with("warning: "))
+            .take_while(|row| !row.starts_with(edge));
+        let said: Vec<String> = said.collect();
+        let said: Vec<&str> = said.iter().flat_map(|row| row.split_whitespace()).collect();
+        let said = said.join(" ");
+        let said = said
+            .split("warning: ")
+            .skip(1)
+            .map(|words| words.trim_end());
+        let says: Vec<String> = says.iter().map(|words| self.plain(words)).collect();
+        same(&said.map(str::to_string).collect(), &says)
     }
 
     fn choose(&mut self, field: &str, value: &str) -> Outcome {

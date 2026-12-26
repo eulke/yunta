@@ -17,6 +17,8 @@
 //! - `lead_says` reads what stands under the table while the keys are in it.
 //! - `can_save` presses `w` on a copy: a draft that can be saved is checked first.
 //! - `create_runner` is `+`, the key that adds one, on the runner being added.
+//! - `another_model` presses `Enter` on that row of an open list. The arrows of a list pick
+//!   nothing, so while its models are open `pick_model` goes to the model and presses `Enter`.
 //! - The terminal scrolls the table, the models and the fallbacks, so what a case looks at is read
 //!   from a taller grid of the same width, and every key is pressed on the terminal's own.
 
@@ -31,7 +33,7 @@ use yunta_domain::settings::{form, ConfigEdit};
 use yunta_protocol::methods::{ModelRefresh, Role};
 use yunta_protocol::views::ProjectView;
 use yunta_render::model_picker::CHOOSE_A_MODEL;
-use yunta_render::runner_settings::IF_IT_CANNOT_RUN;
+use yunta_render::runner_settings::{ANOTHER_MODEL, IF_IT_CANNOT_RUN};
 use yunta_testkit::model_picker::{
     ListChange, ModelPickerScript, Place, ScriptCase, SettingsPlace, ShownFallback, ShownFallbacks,
     ShownList, ShownRule, ShownRunner, Step,
@@ -80,10 +82,9 @@ fn the_pickers_run_the_whole_script_without_the_glyphs_of_a_rich_terminal() {
 
 fn run_script(size: (u16, u16), theme: &TuiTheme) {
     let script = ModelPickerScript::load().expect("the model picker script parses");
-    // The terminal's list of what takes over from a runner has no row that opens the models.
-    let cases = script.cases.iter();
-    let cases = cases.filter(|case| !case.opens_the_models_of_a_list());
-    let failed: Vec<String> = cases
+    let failed: Vec<String> = script
+        .cases
+        .iter()
         .filter_map(|case| {
             let why = run(&script, case, size, theme).err()?;
             Some(format!("{}: {why}", case.name))
@@ -364,20 +365,78 @@ impl<'a> Driver<'a> {
     }
 
     fn reach_fallback(&mut self, name: &str) -> Outcome {
+        self.reach_in_list(|on| matches!(on, OnRow::Listed(on) if on == name))
+    }
+
+    /// What the keys are on in the open list, which the terminal's own grid shows wherever the
+    /// list scrolls to.
+    fn on_in_list(&mut self) -> Result<OnRow, String> {
+        let on = |seen: Painted| seen.fallbacks.map(|list| list.on);
+        let on_grid = on(self.paint()).ok_or("no list of fallbacks is open")?;
+        let whole = on(self.look()).flatten();
+        same(&on_grid.is_some(), &whole.is_some())?;
+        whole.ok_or_else(|| "the keys are on no row of the list".into())
+    }
+
+    /// Presses the keys that go to the row of the open list `is_it` takes, up first.
+    fn reach_in_list(&mut self, is_it: impl Fn(&OnRow) -> bool) -> Outcome {
         for key in [KeyCode::Up, KeyCode::Down] {
             for _ in 0..MOST_KEYS {
-                let fallbacks = self.paint().fallbacks;
-                let on = fallbacks.ok_or("no list of fallbacks is open")?.on;
-                if on.as_deref() == Some(name) {
+                if self.on_in_list().is_ok_and(|on| is_it(&on)) {
                     return Ok(());
                 }
                 self.press(key);
             }
         }
-        Err("the list has no such runner".into())
+        Err("the list has no such row".into())
+    }
+
+    fn lists_fallbacks(&mut self) -> bool {
+        self.paint().fallbacks.is_some()
+    }
+
+    /// The steps of a picker, about the models of the open list. Its arrows pick nothing, so a
+    /// model is taken with `Enter`.
+    fn take_in_list(&mut self, step: &Step) -> Outcome {
+        match step {
+            Step::PickModel { provider, model } => {
+                let wanted = OnRow::Model(provider.clone(), self.theme.words(model));
+                self.reach_in_list(|on| *on == wanted)?;
+            }
+            Step::FoldOlder { provider } => {
+                let wanted = OnRow::Older(provider.clone());
+                self.reach_in_list(|on| *on == wanted)?;
+            }
+            Step::SearchModels { text } => {
+                self.search_in_list()?;
+                self.write(text);
+                return Ok(());
+            }
+            Step::EnterInSearch {} => self.search_in_list()?,
+            other => return Err(format!("the driver does not run {other:?} in a list")),
+        }
+        self.press(KeyCode::Enter);
+        Ok(())
+    }
+
+    fn search_in_list(&mut self) -> Outcome {
+        if !self.is_writing() {
+            self.press(KeyCode::Char('/'));
+        }
+        same(&self.is_writing(), &true)
     }
 
     fn take(&mut self, step: &Step) -> Outcome {
+        let is_of_models = matches!(
+            step,
+            Step::PickModel { .. }
+                | Step::FoldOlder { .. }
+                | Step::SearchModels { .. }
+                | Step::EnterInSearch {}
+        );
+        if is_of_models && self.lists_fallbacks() {
+            return self.take_in_list(step);
+        }
         match step {
             Step::OpenModels { runner } => match (&self.case.place, runner) {
                 (Place::StoppedRun { .. }, _) => self.press(KeyCode::Char('o')),
@@ -435,6 +494,10 @@ impl<'a> Driver<'a> {
                 self.press(KeyCode::Char('f'));
             }
             Step::OpenFallbacks { runner } => self.open_part(runner, KeyCode::Right)?,
+            Step::AnotherModel {} => {
+                self.reach_in_list(|on| *on == OnRow::AnotherModel)?;
+                self.press(KeyCode::Enter);
+            }
             Step::AddFallback { runner } => {
                 self.reach_fallback(runner)?;
                 self.press(KeyCode::Enter);
@@ -487,7 +550,11 @@ impl<'a> Driver<'a> {
             Step::ModelsAsked { refresh } => same(&self.models_asked.pop_front(), &Some(*refresh)),
             Step::ModelsOpen { open } => same(&self.paint().models.is_some(), open),
             Step::ModelsShow(stated) => {
-                let seen = self.models()?;
+                let seen = if self.lists_fallbacks() {
+                    self.look().models.ok_or("the models are not open")?
+                } else {
+                    self.models()?
+                };
                 let shown = ShownList {
                     sections: seen.sections,
                     no_match: seen.no_match,
@@ -739,10 +806,25 @@ struct PaintedTable {
     on: Option<String>,
 }
 
+/// The row of the open list the keys are on.
+#[derive(Debug, Clone, PartialEq)]
+enum OnRow {
+    /// An entry, or a runner to add.
+    Listed(String),
+    AnotherModel,
+    Search,
+    /// By the provider that heads it.
+    Model(String, String),
+    /// The older versions of a provider.
+    Older(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct PaintedFallbacks {
     shown: ShownFallbacks,
-    on: Option<String>,
+    on: Option<OnRow>,
+    /// The models that can be added, while they are open.
+    models: Option<PaintedPicker>,
 }
 
 /// The screen as a person reads it.
@@ -773,7 +855,9 @@ impl Painted {
         let fallbacks = popup
             .as_ref()
             .filter(|_| models.is_none())
-            .and_then(|popup| PaintedFallbacks::read(grid, popup));
+            .and_then(|popup| PaintedFallbacks::read(grid, popup, writes));
+        let of_list = fallbacks.as_ref().and_then(|list| list.models.clone());
+        let models = models.or(of_list);
         let table = PaintedTable::read(grid, &rows);
         Self {
             rows,
@@ -788,8 +872,8 @@ impl Painted {
 }
 
 impl PaintedFallbacks {
-    fn read(grid: &Grid<'_>, popup: &PaintedPopup) -> Option<Self> {
-        let list = popup.parts.first()?.clone();
+    fn read(grid: &Grid<'_>, popup: &PaintedPopup, writes: bool) -> Option<Self> {
+        let mut list = popup.parts.first()?.clone();
         let foot = popup.parts.last()?.clone();
         let foot = foot.map(|y| grid.text(y, popup.columns.clone()).trim().to_string());
         let mut shown = ShownFallbacks {
@@ -798,8 +882,16 @@ impl PaintedFallbacks {
             ..ShownFallbacks::default()
         };
         let mut on = None;
-        for y in list {
+        let mut models = None;
+        while let Some(y) = list.next() {
             let row = grid.text(y, popup.columns.clone()).trim_end().to_string();
+            let is_on = row.starts_with(grid.theme.cursor_glyph());
+            if row.contains(ANOTHER_MODEL) {
+                on = on.or(is_on.then_some(OnRow::AnotherModel));
+                let columns = popup.columns.start + 2..popup.columns.end;
+                models = PaintedPicker::read_in_list(grid, list, &columns);
+                break;
+            }
             let mut words = grid
                 .words(y, popup.columns.start + 2..popup.columns.end)
                 .into_iter();
@@ -821,9 +913,10 @@ impl PaintedFallbacks {
                     shown.empty = Some(said.unwrap_or_default() + &row);
                 }
             } else if let Some((_, says)) = sign.filter(|_| x == popup.columns.start + 2) {
-                if row.starts_with(grid.theme.cursor_glyph()) {
+                if is_on {
                     let sep = format!(" {} ", grid.theme.sep());
-                    on = says.split(&sep).next().map(str::to_string);
+                    let name = says.split(&sep).next().unwrap_or_default();
+                    on = Some(OnRow::Listed(name.to_string()));
                 }
                 // A model is no name of a runner, and has its provider at the right.
                 let beside = words.next().map(|(_, beside)| beside);
@@ -844,7 +937,18 @@ impl PaintedFallbacks {
                 entry.problem = Some(said.unwrap_or_default() + row.trim());
             }
         }
-        Some(Self { shown, on })
+        let of_models = models.as_ref().filter(|_| on.is_none());
+        let of_models = of_models.and_then(|models| match (&models.on_fold, &models.on_row) {
+            _ if writes => Some(OnRow::Search),
+            (Some(provider), _) => Some(OnRow::Older(provider.clone())),
+            (_, Some((provider, model))) => Some(OnRow::Model(provider.clone(), model.clone())),
+            _ => None,
+        });
+        Some(Self {
+            shown,
+            on: on.or(of_models),
+            models,
+        })
     }
 }
 
