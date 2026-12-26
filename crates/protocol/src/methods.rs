@@ -2344,7 +2344,8 @@ pub struct TokenView {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStopParams {
     /// When `true`, refuse shutdown with `Conflict` (`daemon_busy`) unless the daemon is
-    /// atomically idle (`live_runs == 0`, `active_clients <= 1`, and no active local web sessions).
+    /// atomically idle (`live_runs == 0`, `active_clients <= 1`, no other request under way, and
+    /// no active local web sessions).
     #[serde(default)]
     pub only_if_idle: bool,
 }

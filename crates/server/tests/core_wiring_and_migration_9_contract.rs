@@ -8958,30 +8958,26 @@ nodes:
         "in-flight starting schedule firing must queue overlapping Queue slot before RunCreated: {overlap_queue:?}"
     );
 
-    // Simulate daemon crash recovery: `tick_schedules_at` drains the durable queue slot,
-    // starts the EXACT reserved `reserved_run_id`, and never starts a duplicate on the next tick.
-    let recovered_count = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 5_000).await;
-    assert!(
-        recovered_count >= 1,
-        "schedule tick must recover the crash-interrupted reserved firing (count={recovered_count})"
-    );
-    let reserved_events = engine
-        .events_for_run(&RunId::parse(&reserved_run_id).unwrap())
-        .unwrap();
-    assert!(
-        !reserved_events.is_empty(),
-        "recovered reserved run `{reserved_run_id}` must exist in the event log"
-    );
-    let runs_after_first_tick = engine.store_arc().list_runs().unwrap().len();
-    let second_tick_count = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 10_000).await;
+    // Simulate daemon crash recovery: `tick_schedules_at` starts the EXACT reserved
+    // `reserved_run_id`, the queued slot starts once no run is in its way, and no later tick
+    // within the same minute starts either again.
+    let runs_before = engine.store_arc().list_runs().unwrap().len();
+    let mut started = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 5_000).await;
+    let reserved_run = RunId::parse(&reserved_run_id).unwrap();
+    until("the recovered run ending", || {
+        engine
+            .get_run(&reserved_run)
+            .is_ok_and(|run| run.status.is_final())
+    })
+    .await;
+    started += disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 10_000).await;
+    assert_eq!(started, 2);
     assert_eq!(
-        second_tick_count, 0,
-        "second tick within the same minute must not re-fire already-recovered reserved run"
+        disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 15_000).await,
+        0
     );
-    assert_eq!(
-        engine.store_arc().list_runs().unwrap().len(),
-        runs_after_first_tick
-    );
+    let runs_now = engine.store_arc().list_runs().unwrap().len();
+    assert_eq!(runs_now - runs_before, 2);
 
     // F1. Explicit `worker.claim(Some(finished_run_id))` fails closed with `run_already_final`
     //     and commits ZERO active leases.

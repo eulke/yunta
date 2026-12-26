@@ -60,15 +60,22 @@ yunta-sandbox.workspace = true
 yunta-store.workspace = true
 yunta-workspace.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["poll"] }
+
 [dev-dependencies]
 aws-lc-rs.workspace = true
 rcgen.workspace = true
 rusqlite = { workspace = true, features = ["bundled"] }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 yunta-client = { workspace = true, features = ["socket", "https"] }
 yunta-testkit.workspace = true
 yunta-worker.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true

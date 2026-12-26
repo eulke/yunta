@@ -35,6 +35,7 @@ use yunta_protocol::views::{PreflightReport, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::gateway::{GatewayConfig, GatewayState, RunTokenClaims};
 use yunta_server::http::RemoteServer;
+use yunta_testkit::parity::until;
 
 const ORG_CFG: &str = r#"version: 1
 runners:
@@ -374,6 +375,14 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         .unwrap()
         .run;
     assert_eq!(replayed.revision, finished.revision);
+    let receipt = finished.receipt.expect("a finished run has a receipt");
+    until("the check of the receipt reaching the pull request", || {
+        let checks = forge.checks_for(pr.number);
+        checks
+            .iter()
+            .any(|check| check.receipt_digest == receipt.as_str())
+    })
+    .await;
     let checks = forge.checks_for(pr.number);
     assert_eq!(checks.len(), 1, "expected yunta/verified check on PR");
     assert_eq!(checks[0].context, "yunta/verified");

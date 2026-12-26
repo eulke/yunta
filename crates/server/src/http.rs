@@ -1595,7 +1595,7 @@ async fn handle_rpc(
             // In a task of its own: the server drops what runs here when the caller hangs up, and
             // what the daemon was doing for it would end halfway.
             let service = Arc::clone(&state.service);
-            carry_out(req.id.clone(), async move {
+            carry_out(state.service.requests(), req, |req| async move {
                 service.handle_with_auth(req, surface, &auth).await
             })
             .await

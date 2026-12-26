@@ -4,8 +4,9 @@
 //! stops answers it first. What says who the client is and what it follows is taken in order.
 //!
 //! The request that takes long is a start that waits for its run, whose agent works only once the
-//! test lets it ([`OpenHold`]). So a test knows what came before what without a clock, and each of
-//! its waits is bounded, which fails a test that would hang.
+//! test lets it ([`OpenHold`]), or a command that reads from a pipe until the test closes it. So a
+//! test knows what came before what without a clock, and each of its waits is bounded, which fails
+//! a test that would hang.
 
 #![cfg(unix)]
 #![allow(
@@ -15,7 +16,9 @@
     clippy::indexing_slicing
 )]
 
+use std::fs::{File, OpenOptions};
 use std::future::Future;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,14 +35,17 @@ use yunta_domain::id::Timestamp;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose, PROTOCOL_VERSION};
+use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_server::socket::LocalDaemon;
 use yunta_testkit::agent_double::OpenHold;
+use yunta_testkit::parity::until;
 
 /// How long a test waits for a frame or for the agent to open its session before it fails: each
 /// takes well under a second, so only a wait that would never end reaches it on a loaded machine.
-const WAIT_BOUND: Duration = Duration::from_secs(20);
+/// It is shorter than the 20 s a chat waits for news, which a daemon that stops cuts short.
+const WAIT_BOUND: Duration = Duration::from_secs(15);
 
 const PROJECT_CONFIG: &str =
     "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n";
@@ -75,6 +81,7 @@ enum Over {
 struct World {
     tmp: TempDir,
     engine: Arc<Engine>,
+    disp: Arc<Dispatcher>,
     hold: OpenHold,
     daemon: LocalDaemon,
     remote: RemoteServer,
@@ -134,10 +141,11 @@ impl World {
         let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&disp))
             .await
             .unwrap();
-        let daemon = LocalDaemon::bind(socket, disp).await.unwrap();
+        let daemon = LocalDaemon::bind(socket, Arc::clone(&disp)).await.unwrap();
         Self {
             tmp,
             engine,
+            disp,
             hold,
             daemon,
             remote,
@@ -159,22 +167,55 @@ impl World {
                 }
             }
             Over::WebSocket => {
-                let url = format!("ws://{}/ws", self.remote.local_addr());
-                let mut upgrade = url.into_client_request().unwrap();
-                let bearer = format!("Bearer {}", self.token).parse().unwrap();
-                upgrade.headers_mut().insert("Authorization", bearer);
-                let (stream, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
-                Line::WebSocket(Box::new(stream))
+                let bearer = format!("Bearer {}", self.token);
+                self.upgrades(&[("Authorization", bearer)]).await
             }
         }
+    }
+
+    /// A WebSocket that says with `headers` who opens it.
+    async fn upgrades(&self, headers: &[(&'static str, String)]) -> Line {
+        let url = format!("ws://{}/ws", self.remote.local_addr());
+        let mut upgrade = url.into_client_request().unwrap();
+        for (name, value) in headers {
+            upgrade.headers_mut().insert(*name, value.parse().unwrap());
+        }
+        let (stream, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+        Line::WebSocket(Box::new(stream))
+    }
+
+    /// A connection that said who it is.
+    async fn says_hello(&self, over: Over) -> Line {
+        let mut line = self.connects(over).await;
+        line.asks(1, "initialize", hello()).await;
+        line.until_answered(1).await;
+        line
+    }
+
+    /// Asks as request `id` for a command that is under way until the pipe it reads from closes,
+    /// which happens when the test drops it.
+    async fn runs_a_command(&self, line: &mut Line, id: u32) -> File {
+        let pipe = self.tmp.path().join(format!("pipe-{id}"));
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let reads = json!({ "command": ["cat", pipe] });
+        line.asks(id, "box.run", reads).await;
+        // A pipe that nobody reads refuses its writer, who does not wait.
+        let mut writes = OpenOptions::new();
+        writes.write(true);
+        writes.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+        let mut opened = None;
+        until("the command reading its pipe", || {
+            opened = writes.open(&pipe).ok();
+            opened.is_some()
+        })
+        .await;
+        opened.unwrap()
     }
 
     /// A connection that said who it is, follows the runs, and waits as request 3 for a run whose
     /// agent works until [`World::hold`] is released.
     async fn waits_for_a_run(&self, over: Over) -> Line {
-        let mut line = self.connects(over).await;
-        line.asks(1, "initialize", hello()).await;
-        line.until_answered(1).await;
+        let mut line = self.says_hello(over).await;
         line.asks(2, "subscribe", json!({ "topic": "runs" })).await;
         line.until_answered(2).await;
         line.asks(3, "run.start", json!({ "workflow": "held" }))
@@ -298,10 +339,11 @@ async fn a_run_goes_on_when_the_client_that_waits_for_it_hangs_up() {
     for over in [Over::Socket, Over::WebSocket] {
         let world = World::opens().await;
         drop(world.waits_for_a_run(over).await);
-        // Another client is answered, so the daemon had its turn to see that the first is gone.
-        let mut other = world.connects(over).await;
-        other.asks(1, "initialize", hello()).await;
-        other.until_answered(1).await;
+        until("the daemon seeing that its client is gone", || {
+            world.disp.active_clients() == 0
+        })
+        .await;
+        let mut other = world.says_hello(over).await;
         let topic = json!({ "topic": "runs" });
         other.asks(2, "subscribe", topic).await;
         other.until_answered(2).await;
@@ -317,25 +359,105 @@ async fn a_run_goes_on_when_the_client_that_waits_for_it_hangs_up() {
     }
 }
 
-/// A daemon that is told to stop says that it will, answers what it was asked before that, and
-/// then closes the connection.
+/// A daemon that does something for somebody is not idle, also when the one it does it for is who
+/// asks it to stop if it is. Once that is done, it stops.
+///
+/// Reached by: `crates/server/src/requests.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_daemon_with_a_request_under_way_is_not_idle() {
+    for over in [Over::Socket, Over::WebSocket] {
+        let world = World::opens().await;
+        let mut line = world.says_hello(over).await;
+        let pipe = world.runs_a_command(&mut line, 2).await;
+        let if_idle = json!({ "only_if_idle": true });
+        line.asks(3, "daemon.stop", if_idle.clone()).await;
+        let refused = line.until_answered(3).await;
+        let rule = &refused["error"]["data"]["rule"];
+        assert_eq!(rule, "daemon_busy", "{over:?}: {refused:#}");
+
+        drop(pipe);
+        line.until_answered(2).await;
+        line.asks(4, "daemon.stop", if_idle).await;
+        let told = line.until_answered(4).await;
+        assert_eq!(told["result"]["ok"], true, "{over:?}: {told:#}");
+    }
+}
+
+/// A daemon that is told to stop says that it will, answers what it was asked before that while
+/// it stops, and then closes the connection.
 ///
 /// Reached by: `crates/server/src/requests.rs`, `crates/server/src/socket.rs`, `crates/server/src/ws.rs`
 #[tokio::test]
 async fn a_daemon_that_stops_answers_what_it_was_asked() {
     for over in [Over::Socket, Over::WebSocket] {
         let world = World::opens().await;
-        let mut line = world.waits_for_a_run(over).await;
-        line.asks(4, "daemon.stop", json!({})).await;
-        let told = line.until_answered(4).await;
+        let mut line = world.says_hello(over).await;
+        let pipe = world.runs_a_command(&mut line, 2).await;
+        line.asks(3, "daemon.stop", json!({})).await;
+        let told = line.until_answered(3).await;
         assert_eq!(told["result"]["ok"], true, "{over:?}: {told:#}");
 
-        world.hold.release.notify_one();
-        let run = &world.engine.list_runs().unwrap()[0].id;
-        let left = line.until_answered(3).await;
-        assert_eq!(left["result"]["id"], json!(run), "{over:?}: {left:#}");
+        let stops = tokio::spawn(world.daemon.stop());
+        drop(pipe);
+        let left = line.until_answered(2).await;
+        assert_eq!(left["result"]["exit_code"], 0, "{over:?}: {left:#}");
         assert_eq!(line.hears().await, None, "{over:?}");
+        within("the daemon stopping", stops).await.unwrap();
     }
+}
+
+/// Who waits for the news of their chat about a run reads the chat as it is when the daemon
+/// stops, which nothing they wait for holds up.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/side_chat/chat.rs`
+#[tokio::test]
+async fn a_wait_for_news_ends_when_the_daemon_stops() {
+    for over in [Over::Socket, Over::WebSocket] {
+        let world = World::opens().await;
+        let mut line = world.waits_for_a_run(over).await;
+        let run = &world.engine.list_runs().unwrap()[0].id;
+        line.asks(4, "side_chat.get", json!({ "run_id": run }))
+            .await;
+        let chat = line.until_answered(4).await;
+        let mark = &chat["result"]["mark"];
+        let news = json!({ "run_id": run, "after": mark });
+        line.asks(5, "side_chat.get", news).await;
+        line.asks(6, "daemon.stop", json!({})).await;
+        let read = line.until_answered(5).await;
+        assert_eq!(read["result"]["mark"], *mark, "{over:?}: {read:#}");
+    }
+}
+
+/// A browser whose session ends while the daemon stops hears nothing more, not even the answer it
+/// was waiting for.
+///
+/// Reached by: `crates/server/src/ws.rs`
+#[tokio::test]
+async fn a_session_that_ends_while_the_daemon_stops_is_answered_no_more() {
+    let world = World::opens().await;
+    let session = world
+        .disp
+        .web_sessions()
+        .create_session(
+            AuthContext::remote_principal("ana".to_string(), Role::Admin, None),
+            jiff::Timestamp::now().as_millisecond(),
+        )
+        .unwrap();
+    let origin = format!("http://{}", world.remote.local_addr());
+    let cookie = format!("{WEB_SESSION_COOKIE_NAME}={session}");
+    let mut line = world
+        .upgrades(&[("Origin", origin), ("Cookie", cookie)])
+        .await;
+    line.asks(1, "initialize", hello()).await;
+    line.until_answered(1).await;
+    let pipe = world.runs_a_command(&mut line, 2).await;
+    line.asks(3, "daemon.stop", json!({})).await;
+    line.until_answered(3).await;
+
+    let ended = world.disp.web_sessions().revoke_session_id(&session);
+    assert!(ended.unwrap().is_some());
+    drop(pipe);
+    assert_eq!(line.hears().await, None);
 }
 
 /// Who the client is and what it follows count for every request sent after them, also by a client
@@ -358,6 +480,7 @@ async fn what_a_client_says_of_itself_counts_for_what_it_asks_next() {
     assert_eq!(rule, "unregistered_project_root", "{refused:#}");
 
     for over in [Over::Socket, Over::WebSocket] {
+        let world = World::opens().await;
         let mut line = world.connects(over).await;
         line.asks(1, "initialize", hello()).await;
         line.asks(2, "subscribe", json!({ "topic": "runs" })).await;
@@ -373,6 +496,5 @@ async fn what_a_client_says_of_itself_counts_for_what_it_asks_next() {
             .filter_map(|frame| frame["id"].as_u64())
             .collect();
         assert_eq!(answered[..2], [1, 2], "{over:?}: {heard:#?}");
-        world.hold.release.notify_one();
     }
 }

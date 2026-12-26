@@ -7403,6 +7403,7 @@ dependencies = [
  "jsonwebtoken",
  "lol_html",
  "mime_guess",
+ "nix 0.32.0",
  "prometheus-client",
  "rcgen",
  "reqwest",

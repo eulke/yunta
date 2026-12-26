@@ -37,6 +37,7 @@ mod unix_live_subscriptions {
     };
     use yunta_server::dispatch::Dispatcher;
     use yunta_server::socket::LocalDaemon;
+    use yunta_testkit::parity::until;
     use yunta_tui::{
         DaemonPerformer, Effect, InitialView, News, ScreenId, SettingsScope, TuiApp, TuiTransport,
     };
@@ -316,7 +317,7 @@ nodes:
     }
 
     /// While the side chat waits for its answer, the person reads the rest of the run and hears what
-    /// it does, and the terminal keeps the one subscription it had.
+    /// it does, over the one connection and the one subscription their terminal had.
     ///
     /// Reached by: `crates/server/src/requests.rs`, `crates/server/src/socket.rs`, `crates/server/src/dispatch.rs`, `crates/tui/src/runtime.rs`, `crates/tui/src/state/run.rs`
     #[tokio::test]
@@ -345,6 +346,10 @@ nodes:
             told,
             "the record came once the chat had stopped waiting"
         );
+        until("the terminal having one connection", || {
+            daemon.service().active_clients() == 1
+        })
+        .await;
         person.presses(KeyCode::Esc);
         person.presses(KeyCode::Char('a'));
         person.reads(&["It waits for you to answer.", "Stop"]).await;
@@ -369,7 +374,8 @@ nodes:
     /// Reached by: `crates/server/src/requests.rs`, `crates/server/src/socket.rs`, `crates/tui/src/runtime.rs`
     #[tokio::test]
     async fn a_cli_that_does_not_say_its_models_leaves_the_terminal_live() {
-        use nix::{sys::signal::kill, unistd::Pid};
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new().unwrap();
@@ -384,12 +390,9 @@ nodes:
         std::fs::write(&claude, silent).unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         let silent_cli = || {
-            let pid = std::fs::read_to_string(&started)
-                .ok()?
-                .trim()
-                .parse()
-                .ok()?;
-            kill(Pid::from_raw(pid), None).ok()
+            let wrote = std::fs::read_to_string(&started).ok()?;
+            let pid = Pid::from_raw(wrote.trim().parse().ok()?);
+            kill(pid, None).is_ok().then_some(pid)
         };
 
         starts(&daemon, "demo/gated", "Go on without the list").await;
@@ -408,15 +411,14 @@ nodes:
         person.presses(KeyCode::Char('1'));
         person.signs("Proceed").await;
         person.reads(&["Finished without changes"]).await;
-        assert!(
-            silent_cli().is_some(),
-            "the run waited for the daemon to give the CLI up"
-        );
+        let still_asked = silent_cli();
+        let cli = still_asked.expect("the run waited for the daemon to give the CLI up");
+        kill(cli, Signal::SIGKILL).unwrap();
         daemon.stop().await;
     }
 
-    /// Whoever refreshes a pull request that lets its run go on sees what the run does next, and
-    /// can stop it.
+    /// Whoever refreshes a pull request that lets its run go on is answered while the run's agent
+    /// works, sees what the run does next, and can stop it.
     ///
     /// Reached by: `crates/server/src/requests.rs`, `crates/server/src/socket.rs`, `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/tui/src/runtime.rs`
     #[tokio::test]
@@ -438,6 +440,10 @@ nodes:
             .unwrap();
         person.takes_key('y', "Refresh pull request").await;
         person.reads(&["It waits for you to answer."]).await;
+        until("the refresh being answered", || {
+            answered(&daemon, "run.sync") == 1
+        })
+        .await;
         person.takes_key('x', "Stop run").await;
         person.signs("Stop run").await;
         person.reads(&["This run is stopped."]).await;

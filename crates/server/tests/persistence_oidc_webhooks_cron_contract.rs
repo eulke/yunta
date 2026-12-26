@@ -2364,6 +2364,12 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
         ActorKind::Schedule,
         "scheduled run must record ActorKind::Schedule"
     );
+    until("the scheduled run ending", || {
+        disp.engine()
+            .get_run(&runs[0].id)
+            .is_ok_and(|run| run.status.is_final())
+    })
+    .await;
 
     // 4. `daemon.restart` leaves interrupted `Running` runs intact (not `Stopped`), and
     //    reopening a fresh Dispatcher + `resume_interrupted_runs` drives them to `Finished`.

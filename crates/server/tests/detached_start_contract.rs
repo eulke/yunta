@@ -25,7 +25,8 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -33,14 +34,17 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
-use yunta_domain::event::{RunStatus, StopReason, Surface};
-use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::event::{DecisionResolutionHow, EventBody, RunStatus, StopReason, Surface};
+use yunta_domain::id::{OptionId, RunId, Timestamp};
 use yunta_domain::initiative::{InitiativeSpec, InitiativeStageSpec};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::trust::DaemonCaBundle;
-use yunta_forge::port::{InMemoryForge, PullRequestState};
+use yunta_forge::port::{
+    CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestRecord, PullRequestSpec,
+    PullRequestState,
+};
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
+use yunta_protocol::methods::{PreflightMode, Role, RunPreflightParams, RunRequest};
 use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
 use yunta_protocol::views::{PreflightIssueKind, PreflightReport, RunView, SubscriptionEvent};
 use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
@@ -48,17 +52,19 @@ use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_server::outbox::WebhookWorkerConfig;
 use yunta_testkit::agent_double::OpenHold;
+use yunta_testkit::parity::until;
 
 /// How long a test waits for a call to answer, a session to open or a run to settle before it
 /// fails: a drive of these workflows takes well under a second, so only a wait that would never
 /// end reaches it on a loaded machine.
 const WAIT_BOUND: Duration = Duration::from_secs(60);
 
-/// The instant the engine of a [`Fixture`] writes every event at, long before the wall clock the
-/// daemon's own rounds read.
+/// The instant the engine of a [`Fixture`] writes events at until a test moves its clock, long
+/// before the wall clock the daemon's own rounds read.
 const NOW_MS: i64 = 1_780_000_000_000;
 
-/// A minute after [`NOW_MS`], when the gate of [`EXPIRES_WORKFLOW`] answers itself.
+/// A minute after [`NOW_MS`], when the gates of [`EXPIRES_WORKFLOW`] and [`SHIPS_WORKFLOW`] answer
+/// themselves.
 const DEADLINE_MS: i64 = NOW_MS + 60_000;
 
 /// The repository's `.yunta/config.yaml`: the runner `builder` on `claude`, and `places` runs at a
@@ -111,8 +117,8 @@ nodes:
     script: "true"
 "#;
 
-/// A change, its pull request, the gate that waits for the forge's answer, and the agent node
-/// that follows an approval.
+/// A change, its pull request, the gate that waits a minute for the forge's answer, and the agent
+/// node that follows it.
 const SHIPS_WORKFLOW: &str = r#"version: 1
 defaults:
   runner: builder
@@ -131,6 +137,8 @@ nodes:
     kind: gate
     after: [open-pr]
     external: pull_request
+    expires: 1m
+    on_expiry: closed
     options:
       - { id: approved, label: Approved }
       - { id: merged, label: Merged }
@@ -141,6 +149,42 @@ nodes:
     prompt: Say what changed
     outputs:
       summary: text
+"#;
+
+/// A change, its pull request, and two gates that wait for the forge, one after the other. The
+/// first closes itself after a minute.
+const REVIEWS_WORKFLOW: &str = r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  change:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: "printf 'ready\n' > README.md"
+  open-pr:
+    kind: pull_request
+    after: [change]
+    title: Ready to ship
+  first:
+    kind: gate
+    after: [open-pr]
+    external: pull_request
+    expires: 1m
+    on_expiry: closed
+    options:
+      - { id: approved, label: Approved }
+      - { id: merged, label: Merged }
+      - { id: closed, label: Closed }
+  second:
+    kind: gate
+    after: [first]
+    external: pull_request
+    options:
+      - { id: approved, label: Approved }
+      - { id: merged, label: Merged }
+      - { id: closed, label: Closed }
 "#;
 
 /// A gate that answers itself after a minute, and the agent node that follows.
@@ -166,15 +210,83 @@ nodes:
       summary: text
 "#;
 
-/// A repository with the workflows `held`, `calls`, `leaf`, `ships` and `expires`, served by a
-/// dispatcher that owns itself as a daemon's does, and whose agent sessions open as
+/// What a test holds until it sends word, once.
+type Held = Mutex<Option<mpsc::Receiver<()>>>;
+
+/// Holds the next one that comes to `held`.
+fn holds_the_next(held: &Held) -> mpsc::Sender<()> {
+    let (lets_it, waits) = mpsc::channel();
+    *held.lock().unwrap() = Some(waits);
+    lets_it
+}
+
+/// Waits for the test's word when it holds this one.
+fn waits_if(held: &Held) -> Result<(), ForgeError> {
+    let waits = held.lock().unwrap().take();
+    waits.map_or(Ok(()), |waits| {
+        (waits.recv_timeout(WAIT_BOUND))
+            .map_err(|_| ForgeError::Transport("nobody let this one go".into()))
+    })
+}
+
+/// A forge whose next answer about a pull request a test can hold on its way, and whose next
+/// check it can keep waiting. It counts the checks it took.
+struct SlowForge {
+    forge: Arc<InMemoryForge>,
+    answer: Held,
+    check: Held,
+    receipts_checked: Mutex<Vec<String>>,
+}
+
+impl ForgePort for SlowForge {
+    fn open_pull_request(
+        &self,
+        spec: &PullRequestSpec,
+        head_sha: &str,
+    ) -> Result<PullRequestRecord, ForgeError> {
+        self.forge.open_pull_request(spec, head_sha)
+    }
+
+    fn update_pull_request(
+        &self,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        head_sha: Option<&str>,
+    ) -> Result<PullRequestRecord, ForgeError> {
+        self.forge
+            .update_pull_request(number, title, body, head_sha)
+    }
+
+    fn get_pull_request(&self, number: u64) -> Result<PullRequestRecord, ForgeError> {
+        let answer = self.forge.get_pull_request(number);
+        waits_if(&self.answer)?;
+        answer
+    }
+
+    fn post_comment(&self, number: u64, body: &str) -> Result<(), ForgeError> {
+        self.forge.post_comment(number, body)
+    }
+
+    fn publish_commit_check(&self, number: u64, spec: &CommitCheckSpec) -> Result<(), ForgeError> {
+        waits_if(&self.check)?;
+        let mut checked = self.receipts_checked.lock().unwrap();
+        checked.push(spec.receipt_digest.clone());
+        self.forge.publish_commit_check(number, spec)
+    }
+}
+
+/// A repository with the workflows `held`, `calls`, `leaf`, `ships`, `reviews` and `expires`,
+/// served by a dispatcher that owns itself as a daemon's does, and whose agent sessions open as
 /// [`Fixture::hold`] lets them.
 struct Fixture {
     tmp: TempDir,
     engine: Arc<Engine>,
     disp: Arc<Dispatcher>,
     forge: Arc<InMemoryForge>,
+    slow_forge: Arc<SlowForge>,
     hold: OpenHold,
+    now: Arc<AtomicI64>,
 }
 
 /// A fixture with one place for a run at a time, so a second run of one key would be refused for
@@ -197,6 +309,7 @@ fn fixture_with_places(places: u32) -> Fixture {
         ("calls", CALLS_WORKFLOW),
         ("leaf", LEAF_WORKFLOW),
         ("ships", SHIPS_WORKFLOW),
+        ("reviews", REVIEWS_WORKFLOW),
         ("expires", EXPIRES_WORKFLOW),
     ] {
         std::fs::write(repo.join(format!(".yunta/workflows/{name}.yaml")), text).unwrap();
@@ -210,14 +323,22 @@ fn fixture_with_places(places: u32) -> Fixture {
     git.run(&repo, &["add", "."]).unwrap();
     git.run(&repo, &["commit", "-m", "initial"]).unwrap();
 
-    let clock: Clock = Arc::new(|| Timestamp::from_millis(NOW_MS));
+    let now = Arc::new(AtomicI64::new(NOW_MS));
+    let reads = Arc::clone(&now);
+    let clock: Clock = Arc::new(move || Timestamp::from_millis(reads.load(Ordering::SeqCst)));
     let forge = Arc::new(InMemoryForge::new());
+    let slow_forge = Arc::new(SlowForge {
+        forge: Arc::clone(&forge),
+        answer: Held::default(),
+        check: Held::default(),
+        receipts_checked: Mutex::default(),
+    });
     let engine = Arc::new(
         Engine::open(
             repo,
             person,
             data,
-            Arc::<InMemoryForge>::clone(&forge),
+            Arc::<SlowForge>::clone(&slow_forge),
             clock,
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -232,7 +353,9 @@ fn fixture_with_places(places: u32) -> Fixture {
         engine,
         disp,
         forge,
+        slow_forge,
         hold,
+        now,
     }
 }
 
@@ -245,12 +368,26 @@ fn serves(engine: &Arc<Engine>, dir: &Path) -> Arc<Dispatcher> {
 }
 
 async fn rpc(disp: &Dispatcher, method: &str, params: Value) -> Result<Value, ProtocolError> {
-    let auth = AuthContext::local_admin("local-admin".to_string());
+    rpc_of(
+        &AuthContext::local_admin("local-admin".to_string()),
+        disp,
+        method,
+        params,
+    )
+    .await
+}
+
+async fn rpc_of(
+    who: &AuthContext,
+    disp: &Dispatcher,
+    method: &str,
+    params: Value,
+) -> Result<Value, ProtocolError> {
     let resp = disp
         .handle_with_auth(
             RpcRequest::new(RpcId::Number(1), method, params),
             Surface::Cli,
-            &auth,
+            who,
         )
         .await;
     match resp.error {
@@ -782,6 +919,82 @@ async fn an_approval_moves_its_run_without_the_round_waiting_for_it() {
     goes_on_to_its_end(&fx, &waiting.id).await;
 }
 
+/// A gate whose deadline passed takes the option of `on_expiry`, also when the forge's approval is
+/// the first of the two to be looked at, whether a round asks the forge or a person does.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_deadline_that_passed_counts_before_what_the_forge_says() {
+    for a_person_asks in [false, true] {
+        let fx = fixture();
+        let waiting = start(&fx.disp, json!({"workflow": "ships"})).await.unwrap();
+        let opened_pr = waiting.pull_request.expect("the run opened a pull request");
+        fx.forge
+            .set_state(opened_pr.number, PullRequestState::Approved)
+            .unwrap();
+        fx.now.store(DEADLINE_MS, Ordering::SeqCst);
+        if a_person_asks {
+            let params = json!({"run_id": waiting.id, "return_after_commit": true});
+            rpc(&fx.disp, "run.sync", params).await.unwrap();
+        } else {
+            assert_eq!(fx.disp.tick_external_forge_gates().await, 1);
+        }
+        let answers: Vec<_> = fx
+            .engine
+            .events_for_run(&waiting.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.body {
+                EventBody::DecisionResolved { option, how, .. } => Some((option, how)),
+                _ => None,
+            })
+            .collect();
+        let closed = OptionId::parse("closed").unwrap();
+        assert_eq!(answers, [(closed, DecisionResolutionHow::Expiry)]);
+        goes_on_to_its_end(&fx, &waiting.id).await;
+    }
+}
+
+/// An answer of the forge counts for the gate that waited for it when it was asked. One that is
+/// still on its way when the run goes on to its next gate, because a deadline answered the first,
+/// does not answer that one too: the approval may be gone by then.
+///
+/// Reached by: `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn an_approval_that_comes_late_does_not_answer_the_next_gate() {
+    let fx = fixture();
+    let waiting = start(&fx.disp, json!({"workflow": "reviews"}))
+        .await
+        .unwrap();
+    let opened_pr = waiting.pull_request.expect("the run opened a pull request");
+    fx.forge
+        .set_state(opened_pr.number, PullRequestState::Approved)
+        .unwrap();
+    let lets_it = holds_the_next(&fx.slow_forge.answer);
+    let disp = Arc::clone(&fx.disp);
+    let asking = tokio::spawn(async move { disp.tick_external_forge_gates().await });
+    until("the forge being asked", || {
+        fx.slow_forge.answer.lock().unwrap().is_none()
+    })
+    .await;
+
+    fx.forge
+        .set_state(opened_pr.number, PullRequestState::Open)
+        .unwrap();
+    assert_eq!(fx.disp.tick_expired_decisions_at(DEADLINE_MS).await, 1);
+    let waits_at = |node: &str| {
+        let run = fx.engine.get_run(&waiting.id).unwrap();
+        let mut open = run.decisions.into_iter().filter(|decision| decision.open);
+        open.any(|decision| decision.node.to_string() == node)
+    };
+    until("the run coming to its second gate", || waits_at("second")).await;
+    lets_it.send(()).unwrap();
+    within("the round that asked the forge", asking)
+        .await
+        .unwrap();
+    assert!(waits_at("second"));
+}
+
 /// Each kind of round comes round on its own: while the round of the initiatives waits for the
 /// run of a stage, whose agent is held, another run's gate is answered at its deadline. Every
 /// kind ends when the daemon shuts down.
@@ -837,29 +1050,90 @@ async fn a_round_that_waits_for_its_run_holds_no_other_kind_of_round() {
 }
 
 /// A daemon that has just started has told nobody of the gates it found open, and still tells
-/// who follows the open decisions that one closed when the forge answers it.
+/// who follows the open decisions that one closed, while the agent after it is held: when the
+/// forge answers it and when a person does, whether or not the call waits for the run.
 ///
 /// Reached by: `crates/server/src/dispatch.rs`
 #[tokio::test]
-async fn a_sync_after_a_restart_tells_that_its_gate_closed() {
+async fn an_answer_after_a_restart_tells_that_its_gate_closed() {
+    for (workflow, early) in [
+        ("ships", true),
+        ("ships", false),
+        ("expires", true),
+        ("expires", false),
+    ] {
+        let fx = fixture();
+        let waiting = start(&fx.disp, json!({"workflow": workflow}))
+            .await
+            .unwrap();
+        let (method, params) = match waiting.pull_request {
+            Some(opened_pr) => {
+                fx.forge
+                    .set_state(opened_pr.number, PullRequestState::Approved)
+                    .unwrap();
+                let params = json!({"run_id": waiting.id, "return_after_commit": early});
+                ("run.sync", params)
+            }
+            None => {
+                let answer = json!({
+                    "run_id": waiting.id,
+                    "decision_id": waiting.decisions[0].id,
+                    "option": "full",
+                    "return_after_commit": early,
+                });
+                ("decision.resolve", answer)
+            }
+        };
+        let restarted = serves(&fx.engine, fx.tmp.path());
+        let mut told = restarted.subscribe_notifications();
+        let answers = tokio::spawn(async move { rpc(&restarted, method, params).await });
+        nothing_waits(&mut told, &waiting.id).await;
+        opened(&fx.hold).await;
+        fx.hold.release.notify_one();
+        let finished = settled(&mut told, &waiting.id).await;
+        assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+        within("the call answering", answers)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// Nobody waits for the check that a team's daemon puts on the pull request of a finished run:
+/// the call that finds the run finished answers while the forge has not taken the check yet, and
+/// the check is there once it does. Asking about the run again puts no second one.
+///
+/// Reached by: `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn nobody_waits_for_the_check_on_a_pull_request() {
     let fx = fixture();
     let waiting = start(&fx.disp, json!({"workflow": "ships"})).await.unwrap();
     let opened_pr = waiting.pull_request.expect("the run opened a pull request");
     fx.forge
         .set_state(opened_pr.number, PullRequestState::Approved)
         .unwrap();
-    let restarted = serves(&fx.engine, fx.tmp.path());
-    let mut told = restarted.subscribe_notifications();
-    rpc(
-        &restarted,
-        "run.sync",
-        json!({"run_id": waiting.id, "return_after_commit": true}),
-    )
-    .await
-    .unwrap();
-    nothing_waits(&mut told, &waiting.id).await;
-    opened(&fx.hold).await;
-    fx.hold.release.notify_one();
-    let finished = settled(&mut told, &waiting.id).await;
-    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+    fx.disp.tick_external_forge_gates().await;
+    goes_on_to_its_end(&fx, &waiting.id).await;
+
+    let lets_it = holds_the_next(&fx.slow_forge.check);
+    let ana = AuthContext::remote_principal("ana".to_string(), Role::Admin, None);
+    let params = json!({"run_id": waiting.id});
+    let asks = || rpc_of(&ana, &fx.disp, "run.sync", params.clone());
+    let found = asks().await.unwrap();
+    assert_eq!(found["status"], json!(RunStatus::Finished), "{found:#}");
+    asks().await.unwrap();
+    lets_it
+        .send(())
+        .expect("the call answers before the forge takes the check");
+    let of_the_receipt = || {
+        let checked = fx.slow_forge.receipts_checked.lock().unwrap();
+        let of_it = checked.iter().filter(|one| found["receipt"] == json!(one));
+        of_it.count()
+    };
+    until("the check of the receipt reaching the pull request", || {
+        of_the_receipt() > 0
+    })
+    .await;
+    asks().await.unwrap();
+    assert_eq!(of_the_receipt(), 1);
 }

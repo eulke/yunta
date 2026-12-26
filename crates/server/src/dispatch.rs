@@ -43,10 +43,10 @@ use tokio::sync::broadcast;
 use yunta_domain::check::CheckProfile;
 use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
-use yunta_domain::id::{DecisionId, RunId, RunRef};
+use yunta_domain::id::{DecisionId, Digest, RunId, RunRef};
 use yunta_engine::engine::Admission;
 use yunta_engine::follow::FollowedRun;
-use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
+use yunta_forge::port::{CommitCheckSpec, PullRequestSpec, PullRequestState};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
@@ -140,6 +140,20 @@ struct PublishedRunEntry {
     order_seq: u64,
 }
 
+impl PublishedRunEntry {
+    /// Whether `run` was read before what was told. At one revision that shows only in its pull
+    /// request, which goes on no further once it merged.
+    fn is_newer_than(&self, run: &yunta_protocol::views::RunView) -> bool {
+        let merged = |seen: &Option<yunta_protocol::views::PullRequestView>| {
+            (seen.as_ref()).is_some_and(|seen| seen.state == PullRequestState::Merged.name())
+        };
+        self.run_rev > run.revision
+            || (self.run_rev == run.revision
+                && merged(&self.pull_request)
+                && !merged(&run.pull_request))
+    }
+}
+
 #[derive(Debug, Default)]
 struct PublishedRunState {
     entries: BTreeMap<RunId, PublishedRunEntry>,
@@ -149,6 +163,22 @@ struct PublishedRunState {
 impl PublishedRunState {
     fn remove(&mut self, run_id: &RunId) {
         self.entries.remove(run_id);
+    }
+
+    /// Lets nothing more be told of a run that was deleted. Whoever read it before may still come
+    /// with that view, and a subscriber would put the run back on their list.
+    fn bury(&mut self, run_id: &RunId) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let gone = PublishedRunEntry {
+            run_rev: u64::MAX,
+            pull_request: None,
+            decisions_rev: Some(u64::MAX),
+            open_decisions: Vec::new(),
+            is_final: true,
+            order_seq: self.next_seq,
+        };
+        self.entries.insert(run_id.clone(), gone);
+        self.evict_finished_if_over_cap();
     }
 
     fn evict_finished_if_over_cap(&mut self) {
@@ -338,6 +368,8 @@ pub struct Dispatcher {
     socket_path: PathBuf,
     actor_id: String,
     last_published_rev: Arc<Mutex<PublishedRunState>>,
+    /// The receipt each run's check on its pull request was put for.
+    checks_put: Arc<Mutex<BTreeMap<RunId, Digest>>>,
 }
 
 impl Dispatcher {
@@ -644,6 +676,7 @@ impl Dispatcher {
             socket_path,
             actor_id,
             last_published_rev,
+            checks_put: Arc::default(),
         })
     }
 
@@ -1282,7 +1315,10 @@ impl Dispatcher {
         self.voice.clear(run_id);
         self.gateway.evict_run(run_id.as_str());
         if let Ok(mut tracker) = self.last_published_rev.lock() {
-            tracker.remove(run_id);
+            tracker.bury(run_id);
+        }
+        if let Ok(mut checks) = self.checks_put.lock() {
+            checks.remove(run_id);
         }
         let notif = yunta_protocol::views::SubscriptionEvent::RunDeleted {
             topic: format!("run:{run_id}"),
@@ -2944,12 +2980,10 @@ impl Dispatcher {
                 let p: RunSyncParams = parse_params(params)?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "sync run")?;
                 let run = if eng.hear_from_the_forge(&p.run_id).await? {
+                    self.publish_decisions_change(&eng.get_run(&p.run_id)?);
                     let early = p.return_after_commit;
-                    let run = self
-                        .drive_on(&eng, &p.run_id, actor, auth.remote, early)
-                        .await?;
-                    self.publish_decisions_change(&run);
-                    run
+                    self.drive_on(&eng, &p.run_id, actor, auth.remote, early)
+                        .await?
                 } else {
                     let run = eng.get_run(&p.run_id)?;
                     self.tell_after_a_drive(&run, auth.remote);
@@ -3061,10 +3095,14 @@ impl Dispatcher {
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
                 let reader = self.side_chat_reader(&catalog, auth, &p.run_id);
-                to_val(
-                    eng.side_chat(&p.run_id, &reader, p.after.as_deref())
-                        .await?,
-                )
+                // Who waits for news reads the chat as it is once the daemon stops.
+                let mut stops = self.subscribe_shutdown();
+                let after = p.after.as_deref().filter(|_| !self.is_shutting_down());
+                let chat = tokio::select! {
+                    chat = eng.side_chat(&p.run_id, &reader, after) => chat,
+                    _ = stops.recv() => eng.side_chat(&p.run_id, &reader, None).await,
+                };
+                to_val(chat?)
             }
             "side_chat.ask" => {
                 let p: SideChatAskParams = parse_params(params)?;
@@ -3348,6 +3386,9 @@ impl Dispatcher {
                     auth.remote,
                 )?;
                 let applied = eng.decision_applied(&p.run_id, &p.decision_id)?;
+                let answered = eng.get_run(&p.run_id)?;
+                self.outbox.notify_deliveries();
+                self.publish_decisions_change(&answered);
                 let run = if continue_run {
                     self.drive_on(
                         &eng,
@@ -3358,10 +3399,8 @@ impl Dispatcher {
                     )
                     .await?
                 } else {
-                    eng.get_run(&p.run_id)?
+                    answered
                 };
-                self.outbox.notify_deliveries();
-                self.publish_decisions_change(&run);
                 to_val(yunta_protocol::methods::DecisionResolveResult {
                     run,
                     rebound: applied.rebound,
@@ -4912,13 +4951,13 @@ impl Dispatcher {
                 let p: DaemonStopParams = parse_params(params)?;
                 if p.only_if_idle
                     && (self.live_running_count() != 0
-                        || self.active_clients() > 1
-                        || self.has_active_web_sessions())
+                        || self.shared.is_in_use(self.has_active_web_sessions()))
                 {
                     return Err(ProtocolError::new(
                         ErrorCode::Conflict,
                         Some("daemon_busy"),
-                        "daemon has active runs, connected clients, or an active local web session",
+                        "daemon has active runs, connected clients, requests under way or an \
+                         active local web session",
                     ));
                 }
                 self.request_shutdown();
@@ -6327,52 +6366,44 @@ impl Dispatcher {
         )))
     }
 
-    fn maybe_publish_verified_check(&self, run: &yunta_protocol::views::RunView) {
-        if run.status != RunStatus::Finished {
+    /// Puts the `yunta/verified` check of a finished run on its pull request, once for each
+    /// receipt. The forge answers when it can, so this is done on a thread of its own: neither
+    /// the call that drove the run nor any other request waits for it. A check the forge did not
+    /// take is put again the next time the run is told of.
+    fn publish_verified_check(&self, run: &yunta_protocol::views::RunView) {
+        if run.status != RunStatus::Finished || run.head_commit.is_empty() {
             return;
         }
-        let Some(pr) = &run.pull_request else {
+        let (Some(pull_request), Some(receipt)) = (&run.pull_request, &run.receipt) else {
             return;
         };
-        let Some(receipt_digest) = &run.receipt else {
+        let Ok(engine) = self.engine_for_run(&run.id) else {
             return;
         };
-        let Ok(eng) = self.engine_for_run(&run.id) else {
-            return;
-        };
-        let workflow_digest = eng
-            .events_for_run(&run.id)
-            .ok()
-            .and_then(|events| {
-                events.into_iter().find_map(|ev| match ev.body {
-                    EventBody::RunCreated {
-                        workflow_digest, ..
-                    } => Some(workflow_digest.as_str().to_string()),
-                    _ => None,
-                })
-            })
-            .unwrap_or_default();
-        let head_sha = run.head_commit.clone();
-        if head_sha.is_empty()
-            || !eng
-                .forge()
-                .get_pull_request(pr.number)
-                .is_ok_and(|pr| pr.head_sha == head_sha)
-        {
+        let is_new = self.checks_put.lock().is_ok_and(|mut checks| {
+            checks.insert(run.id.clone(), receipt.clone()).as_ref() != Some(receipt)
+        });
+        if !is_new {
             return;
         }
-        // best-effort: publish `yunta/verified` status check tied to exact commit, workflow, and receipt.
-        let _ = eng.forge().publish_commit_check(
-            pr.number,
-            &CommitCheckSpec {
-                sha: head_sha,
-                context: "yunta/verified".to_string(),
-                state: "success".to_string(),
-                description: format!("Verified receipt {} for {}", receipt_digest, run.workflow),
-                workflow_digest,
-                receipt_digest: receipt_digest.as_str().to_string(),
-            },
-        );
+        let (run_id, number) = (run.id.clone(), pull_request.number);
+        let check = CommitCheckSpec {
+            sha: run.head_commit.clone(),
+            context: "yunta/verified".to_string(),
+            state: "success".to_string(),
+            description: format!("Verified receipt {receipt} for {}", run.workflow),
+            workflow_digest: String::new(),
+            receipt_digest: receipt.as_str().to_string(),
+        };
+        let checks_put = Arc::clone(&self.checks_put);
+        tokio::task::spawn_blocking(move || {
+            if put_verified_check(&engine, &run_id, number, check) {
+                return;
+            }
+            if let Ok(mut checks) = checks_put.lock() {
+                checks.remove(&run_id);
+            }
+        });
     }
 
     async fn try_load_remote_workflow_draft_view(
@@ -9234,7 +9265,7 @@ self.engine.person_root(),
     /// left, and the change every subscriber hears.
     fn tell_after_a_drive(&self, run: &yunta_protocol::views::RunView, remote: bool) {
         if remote {
-            self.maybe_publish_verified_check(run);
+            self.publish_verified_check(run);
         }
         self.outbox.notify_deliveries();
         self.publish_run_change(run);
@@ -9246,6 +9277,36 @@ self.engine.person_root(),
 
     pub(crate) fn publish_decisions_change(&self, run: &yunta_protocol::views::RunView) {
         broadcast_run_change(&self.shared.events_tx, &self.last_published_rev, run, true);
+    }
+}
+
+/// Puts `check` on the pull request `number` of `run_id` while the commit it speaks of is the one
+/// there, and says whether the forge took it.
+fn put_verified_check(
+    engine: &yunta_engine::engine::Engine,
+    run_id: &RunId,
+    number: u64,
+    mut check: CommitCheckSpec,
+) -> bool {
+    let forge = engine.forge();
+    let there = forge.get_pull_request(number);
+    if !there.is_ok_and(|there| there.head_sha == check.sha) {
+        return false;
+    }
+    let digest_of = |event: yunta_domain::event::Event| match event.body {
+        EventBody::RunCreated {
+            workflow_digest, ..
+        } => Some(workflow_digest.as_str().to_string()),
+        _ => None,
+    };
+    let events = engine.events_for_run(run_id).unwrap_or_default();
+    check.workflow_digest = (events.into_iter().find_map(digest_of)).unwrap_or_default();
+    match forge.publish_commit_check(number, &check) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(run = %run_id, %error, "Cannot put a run's check on its pull request");
+            false
+        }
     }
 }
 
@@ -9376,7 +9437,7 @@ fn broadcast_run_change(
         return;
     };
     let prev = tracker.entries.get(&run.id);
-    if let Some(newest) = prev.filter(|p| p.run_rev > run.revision) {
+    if let Some(newest) = prev.filter(|told| told.is_newer_than(run)) {
         if force_decisions && newest.decisions_rev != Some(newest.run_rev) {
             let (revision, decisions) = (newest.run_rev, newest.open_decisions.clone());
             if let Some(entry) = tracker.entries.get_mut(&run.id) {
@@ -10415,7 +10476,7 @@ mod run_change_tests {
 
     /// The pull request of a finished run goes on after its last event, so whoever follows the
     /// run hears that it merged, or that the forge stopped answering, once, at the revision the
-    /// run ended with.
+    /// run ended with. A merge is its end: who read the run before it takes nothing back.
     #[test]
     fn a_pull_request_that_goes_on_after_the_run_is_told_at_the_same_revision() {
         let (tx, mut rx) = broadcast::channel(16);
@@ -10441,10 +10502,26 @@ mod run_change_tests {
             ("open", false, vec!["run at 9"]),
             ("merged", false, vec!["run at 9"]),
             ("merged", false, vec![]),
+            ("open", false, vec![]),
         ] {
             broadcast_run_change(&tx, &tracker, &finished(state, stale), false);
             assert_eq!(told(&mut rx), tells, "{state} {stale}");
         }
+    }
+
+    /// Nothing is told of a deleted run, also when the task that drove it comes with the run as
+    /// it left it.
+    #[test]
+    fn a_deleted_run_is_not_told_of_again() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let tracker = Mutex::new(PublishedRunState::default());
+        broadcast_run_change(&tx, &tracker, &run_at(3, true), false);
+        assert_eq!(told(&mut rx), ["run at 3", "1 open at 3"]);
+
+        tracker.lock().unwrap().bury(&RunId::example());
+        broadcast_run_change(&tx, &tracker, &run_at(4, false), false);
+        broadcast_run_change(&tx, &tracker, &run_at(4, false), true);
+        assert_eq!(told(&mut rx), Vec::<String>::new());
     }
 
     /// Nobody is told an empty list when a run is first seen, so a forced call tells it. Forced

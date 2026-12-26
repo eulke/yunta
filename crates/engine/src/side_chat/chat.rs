@@ -50,7 +50,7 @@ impl Engine {
         loop {
             let looked = self.what_a_chat_shows(run, reader)?;
             let now = tokio::time::Instant::now();
-            let over = after.is_none() || now >= until || self.is_shutting_down();
+            let over = after.is_none() || now >= until;
             if over || seen.as_ref() != Some(&looked) {
                 let chat = self.read_side_chat(run, reader).await?;
                 if over || after != Some(chat.mark.as_str()) {

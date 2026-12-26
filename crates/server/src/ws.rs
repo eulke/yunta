@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast;
 use yunta_domain::event::Surface;
@@ -58,7 +57,7 @@ pub async fn serve_axum_ws(
     session_check.tick().await;
     let mut subscribed: HashSet<String> = HashSet::new();
     let mut surface = Surface::Web;
-    let mut requests = Requests::default();
+    let mut requests = Requests::among(service.requests());
 
     let close_policy = |reason: &'static str| {
         Message::Close(Some(CloseFrame {
@@ -84,17 +83,13 @@ pub async fn serve_axum_ws(
         }
     }
 
+    // Once the daemon stops, nothing more is read or told: what was asked is answered, unless the
+    // session ends before, and the connection closes.
+    let mut stops = service.is_shutting_down();
     loop {
-        if service.is_shutting_down() {
-            answer_and_close(requests, &mut ws_tx).await;
-            break;
-        }
         tokio::select! {
             biased;
-            _ = conn_shutdown.recv() => {
-                answer_and_close(requests, &mut ws_tx).await;
-                break;
-            }
+            _ = conn_shutdown.recv(), if !stops => stops = true,
             revoked = revoked_rx.recv(), if session_guard.is_some() => {
                 let Some(ref guard) = session_guard else {
                     continue;
@@ -129,13 +124,18 @@ pub async fn serve_axum_ws(
                     }
                 }
             }
-            Some(answer) = requests.next_answer() => {
+            answer = requests.next_answer(), if stops || !requests.is_empty() => {
+                let Some(answer) = answer else {
+                    // best-effort: notify client cleanly on daemon shutdown.
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                };
                 let encoded = serde_json::to_string(&answer).unwrap_or_default();
                 if ws_tx.send(Message::Text(encoded.into())).await.is_err() {
                     break;
                 }
             }
-            incoming = ws_rx.next(), if requests.has_room() => {
+            incoming = ws_rx.next(), if !stops && requests.has_room() => {
                 let Some(frame_res) = incoming else {
                     break;
                 };
@@ -181,7 +181,7 @@ pub async fn serve_axum_ws(
                         let resp = match parse_frame(trimmed.as_bytes()) {
                             Ok(RpcFrame::Request(req)) if !changes_its_connection(&req.method) => {
                                 let (service, auth) = (Arc::clone(&service), auth.clone());
-                                requests.start(req.id.clone(), async move {
+                                requests.start(req, move |req| async move {
                                     service.handle_with_auth(req, surface, &auth).await
                                 });
                                 continue;
@@ -236,7 +236,7 @@ pub async fn serve_axum_ws(
                     }
                 }
             }
-            pushed = notif_rx.recv() => {
+            pushed = notif_rx.recv(), if !stops => {
                 match pushed {
                     Ok(notif) => {
                         if let Some(filtered) =
@@ -264,7 +264,7 @@ pub async fn serve_axum_ws(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            voice_pushed = voice_rx.recv() => {
+            voice_pushed = voice_rx.recv(), if !stops => {
                 match voice_pushed {
                     Ok(notif) => {
                         if let Some(filtered) =
@@ -290,15 +290,4 @@ pub async fn serve_axum_ws(
             }
         }
     }
-}
-
-/// Answers what was asked before the daemon began to stop, and tells the client that it goes.
-async fn answer_and_close(mut requests: Requests, ws_tx: &mut SplitSink<WebSocket, Message>) {
-    while let Some(answer) = requests.next_answer().await {
-        let encoded = serde_json::to_string(&answer).unwrap_or_default();
-        // best-effort: whoever hung up hears no answer.
-        let _ = ws_tx.send(Message::Text(encoded.into())).await;
-    }
-    // best-effort: notify client cleanly on daemon shutdown.
-    let _ = ws_tx.send(Message::Close(None)).await;
 }
