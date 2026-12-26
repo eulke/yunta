@@ -26,6 +26,7 @@ use yunta_domain::event::{
 use yunta_domain::id::{OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp, WorkerId};
 use yunta_domain::model::{models, ExactModel, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
+use yunta_domain::relay::conversations;
 use yunta_domain::session_model::{ModelSaid, RelayCause, StandInView};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
@@ -55,6 +56,7 @@ runners:
   reviewer: { provider: claude, model: opus }
   reviewer-alt: { provider: codex, model: gpt-astra }
   spare: { provider: codex, model: gpt-astra }
+  listed: { provider: claude, model: opus, fallback: [codex/gpt-6.2-sol:high] }
   gpt-backed: { provider: codex, model: gpt-astra, fallback: [plain] }
 ";
 
@@ -234,6 +236,27 @@ async fn answer(
         expected_revision: None,
     };
     engine.resolve_decision(&params, alice()).await
+}
+
+/// Answers what `ProtocolTestMode::AskQuestions` asks.
+async fn answer_the_questions(engine: &Engine, run: &RunView) -> RunView {
+    let question = run.decisions.iter().find(|asked| asked.open).unwrap();
+    assert_eq!(question.kind, DecisionKind::Questions);
+    let params = DecisionResolveParams {
+        run_id: run.id.clone(),
+        decision_id: question.id.clone(),
+        option: OptionId::parse("answer").unwrap(),
+        text: None,
+        answers: BTreeMap::from([
+            ("q-bool".to_owned(), true.into()),
+            ("q-choice".to_owned(), "strict".into()),
+            ("q-text".to_owned(), "none".into()),
+        ]),
+        model: None,
+        delegated_actor: None,
+        expected_revision: None,
+    };
+    engine.resolve_decision(&params, alice()).await.unwrap()
 }
 
 async fn resume(
@@ -543,7 +566,7 @@ async fn a_list_keeps_its_versions_until_its_runner_is_rebound() {
     assert_eq!(change.from, Some(format!("{opus} Latest GPT Astra · High")));
     assert_eq!(
         change.to,
-        format!("{opus} Latest GPT Astra · Low, then claude")
+        format!("{opus} Latest GPT Astra · Low, then Claude Code default")
     );
     let run = answer(&engine, &run, "rebind", None).await.unwrap();
     assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
@@ -653,6 +676,123 @@ runners:
     );
     let run = start(&engine, "review", &[]).await;
     assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+
+    apart(
+        &engine,
+        ProtocolTestMode::AlwaysQuotaExhausted,
+        saying("codex", vec![answers("gpt-6.3-astra")]),
+    );
+    let run = start(&engine, "review", &["@builder=codex/gpt-6.3-astra"]).await;
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+    let stopped = failure(&engine, &run).stopped_on.unwrap();
+    assert_eq!(stopped.runner.as_str(), "reviewer");
+    let mut reviews = ran(&run).split_off(1);
+    reviews.sort();
+    assert_eq!(
+        reviews,
+        [
+            "review reviewer-alt: GPT 6.3 Astra medium",
+            "review reviewer: Opus 5.6 medium",
+        ]
+    );
+}
+
+/// The name of a provider in a list stands for the model it runs by default: the run keeps its
+/// version, a report says it before the start, and the organization judges it, as any other model
+/// of a list.
+///
+/// Reached by: `crates/domain/src/config.rs`, `crates/domain/src/model.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/launches.rs`
+#[tokio::test]
+async fn a_provider_in_a_list_is_the_model_it_runs_by_default() {
+    let project = Project::new(&[("build", BUILD)]);
+    project.configure(
+        "version: 1
+runners:
+  builder:
+    provider: claude
+    model: opus
+    effort: high
+    fallback: [codex, codex/gpt-6.3-astra:default]
+",
+    );
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    only(&engine, &[OPUS, ASTRA]);
+    let report = preflight(&engine, &request("build", &[]));
+    assert!(report.ok(), "{report:#?}");
+    let next = report.execution.runners[0].fallback.iter();
+    let next: Vec<_> = next
+        .map(|each| match each {
+            ExecutionFallback::Runner { name } => format!("a runner, {name}"),
+            ExecutionFallback::Model { rule, model, .. } => {
+                let model = model.as_ref().map(ToString::to_string);
+                format!("{rule}: {}", model.unwrap_or_default())
+            }
+        })
+        .collect();
+    let astra = "GPT 6.3 Astra · Medium";
+    assert_eq!(
+        next,
+        [
+            format!("Codex default: {astra}"),
+            format!("GPT 6.3 Astra: {astra}")
+        ]
+    );
+    apart(
+        &engine,
+        ProtocolTestMode::AlwaysQuotaExhausted,
+        ProtocolTestMode::AlwaysQuotaExhausted,
+    );
+    let run = start(&engine, "build", &[]).await;
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+    assert_eq!(
+        ran(&run),
+        [
+            "build builder: Opus 5.6 high",
+            "build builder: GPT 6.3 Astra medium",
+        ],
+        "the two entries are one model, which is tried once"
+    );
+}
+
+/// A rebind is judged by what the run still launches, as a start is: a model the organization
+/// forbids withholds it when a session would launch with it, and not in the list of a reviewer
+/// that must differ, which is never used.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launches.rs`, `crates/engine/src/reach.rs`
+#[tokio::test]
+async fn a_rebind_is_judged_by_what_the_run_still_launches() {
+    let project = Project::new(&[("reviewed", REVIEWED)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    only(&engine, &[OPUS, ASTRA, SOL]);
+    let reviews = |codex: ProtocolTestMode| {
+        apart(&engine, saying("claude", vec![answers(OPUS)]), codex);
+    };
+    reviews(ProtocolTestMode::AlwaysQuotaExhausted);
+    let run = start(&engine, "reviewed", &[]).await;
+    let stopped = failure(&engine, &run).stopped_on.unwrap();
+    assert_eq!(stopped.runner.as_str(), "reviewer-alt");
+    let configure = |reviewer: &str| {
+        let was = "reviewer-alt: { provider: codex, model: gpt-astra }";
+        let is = format!("reviewer-alt: {reviewer}");
+        project.configure(&RUNNERS.replace(was, &is));
+    };
+
+    configure("{ provider: claude, model: haiku }");
+    let refused = answer(&engine, &run, "rebind", None).await.unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("policy_model_denied"));
+
+    configure("{ provider: codex, model: gpt-sol, fallback: [claude/haiku, codex/gpt-9-astra] }");
+    reviews(saying("codex", vec![answers(SOL)]));
+    let run = answer(&engine, &run, "rebind", None).await.unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    let last = ran(&run).pop().unwrap();
+    assert_eq!(last, "review reviewer-alt: GPT 6.2 Sol medium");
+    let events = events(&engine, &run);
+    let warned = events.iter().find_map(|event| match &event.body {
+        EventBody::RunnerRebound { warnings, .. } => Some(warnings.clone()),
+        _ => None,
+    });
+    assert_eq!(warned.unwrap(), [""; 0], "of a list that is never used");
 }
 
 /// A session says that its reviewer must differ from the others, inside a called workflow too, so
@@ -1184,27 +1324,37 @@ async fn the_one_that_asked_goes_on_with_the_answer() {
     let took_over = ["build: claude-opus-5-6", "build: gpt-6.3-astra"];
     assert_eq!(asked_of_the_clis(&engine, &run), took_over);
 
-    let question = run.decisions.iter().find(|asked| asked.open).unwrap();
-    assert_eq!(question.kind, DecisionKind::Questions);
-    let params = DecisionResolveParams {
-        run_id: run.id.clone(),
-        decision_id: question.id.clone(),
-        option: OptionId::parse("answer").unwrap(),
-        text: None,
-        answers: BTreeMap::from([
-            ("q-bool".to_owned(), true.into()),
-            ("q-choice".to_owned(), "strict".into()),
-            ("q-text".to_owned(), "none".into()),
-        ]),
-        model: None,
-        delegated_actor: None,
-        expected_revision: None,
-    };
-    let run = engine.resolve_decision(&params, alice()).await.unwrap();
+    let run = answer_the_questions(&engine, &run).await;
     assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
     let since = asked_of_the_clis(&engine, &run).split_off(took_over.len());
     assert_eq!(since, ["build: gpt-6.3-astra"]);
     assert_eq!(links(&run), [None, Some(0), Some(1)]);
+}
+
+/// A person can give another model to a step that waits for their answer. The answer goes to that
+/// one, which goes on with the same work and is their pick from there on, so a run never says that
+/// a model took over where a person changed it.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/launches.rs`,
+/// `crates/domain/src/relay.rs`
+#[tokio::test]
+async fn an_answer_goes_to_the_model_a_person_gave_meanwhile() {
+    let project = Project::new(&[("build", BUILD)]);
+    let engine = project.engine(ProtocolTestMode::AskQuestions);
+    let run = start(&engine, "build", &[]).await;
+    let given = Some("codex/gpt-6.3-astra");
+    let run = resume(&engine, &run, None, given).await.unwrap();
+    assert_eq!(run.sessions.len(), 1, "the question still waits");
+
+    let run = answer_the_questions(&engine, &run).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    let asked = ["build: claude-opus-5-6", "build: gpt-6.3-astra"];
+    assert_eq!(asked_of_the_clis(&engine, &run), asked);
+    assert_eq!(links(&run), [None, Some(0)]);
+    assert_eq!(takeovers(&run), [None, None]);
+    let read = conversations(&run.sessions);
+    let read: Vec<_> = read.iter().map(|it| it.figure().to_string()).collect();
+    assert_eq!(read, ["Opus 5.6 → GPT 6.3 Astra (changed by a person)"]);
 }
 
 /// A worker sends many events at once, and the one turn it reports of a session can come before or
@@ -2226,11 +2376,21 @@ async fn a_flagged_request_goes_to_the_next_one_of_the_line() {
         "build plain: Opus 5.6 medium",
     ];
     let flagged = RelayCause::Flagged;
+    let listed_next = [
+        "build listed: Opus 5.6 medium",
+        "build listed: GPT 6.2 Sol high",
+    ];
     for (runner, mode, sessions, from) in [
         (
             "backed",
             flags("claude", Some(HAIKU)),
             claude_first,
+            "Opus 5.6",
+        ),
+        (
+            "listed",
+            flags("claude", Some(HAIKU)),
+            listed_next,
             "Opus 5.6",
         ),
         (

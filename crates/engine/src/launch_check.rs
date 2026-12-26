@@ -370,9 +370,8 @@ fn command_secrets<'w>(declared: &'w RunConfig, name: &CommandName) -> &'w [Secr
 /// The providers a session of `runner` would try, in order: the runner's and its fallbacks'.
 #[must_use]
 pub(crate) fn runner_providers(config: &Config, runner: &RunnerName) -> Vec<ProviderId> {
-    let run = &config.run;
-    let candidates = RunModels::default().candidates_without_picks(run, run.default_loads, runner);
-    launchable_providers(config, &candidates)
+    let line = RunModels::default().line_of_a_runner(config, config.run.default_loads, runner);
+    launchable_providers(config, &line)
 }
 
 /// The providers `candidates` of one session launch on. The first one counts when the

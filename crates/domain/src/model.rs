@@ -5,8 +5,8 @@
 //! newest version of a family, or one version. A run turns every rule into an [`ExactModel`] when
 //! it starts and keeps it until it ends, so a version that comes out meanwhile changes nothing of
 //! it. A person can also pick exact models for one run ([`ModelPick`]), when it starts or while
-//! it lives. [`RunModels::candidates`] is the one reading of both: every check, plan and launch
-//! asks it what a session runs with.
+//! it lives. [`RunModels::line`] is the one reading of both: every check, plan and launch asks it
+//! what a session runs with, and what takes over.
 //!
 //! What a provider runs by default depends on the settings a session reads, and a person's own
 //! can name another model. So a version stands for it only in the sessions that read what the
@@ -35,7 +35,7 @@
 //! written, and the CLI answers for it.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use yunta_provider_catalog::KnownCli;
 
-use crate::config::{LoadsPolicy, RunConfig, RunnerConfig};
+use crate::config::{Config, HostConfig, LoadsPolicy, RunConfig, RunnerConfig};
 use crate::id::{IdError, NodePath, ProviderId, RunnerName};
 use crate::workflow::Seat;
 
@@ -53,6 +53,9 @@ pub const ADAPTIVE: &str = "adaptive";
 
 /// What a pick says for the level the model uses when none is asked for.
 pub const OWN_EFFORT: &str = "default";
+
+/// What a `model:` says to leave the model to its provider.
+const PROVIDER_DEFAULT: &str = "auto";
 
 /// The levels [`ADAPTIVE`] chooses among: a model that lacks one cannot follow it.
 const ADAPTIVE_LEVELS: [&str; 3] = ["low", "medium", "high"];
@@ -193,8 +196,7 @@ pub struct PickedModel {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 pub enum Fallback {
-    /// Another runner, with the model it stands for. One the configuration does not define is
-    /// the provider of that name.
+    /// Another runner, with the model it stands for and its own list.
     Runner(RunnerName),
     /// One model in the runner's own place: `codex/gpt-6.3-astra:high`.
     Model(FallbackModel),
@@ -290,21 +292,22 @@ impl Candidate {
         }
     }
 
-    /// Whether a session launched with either is asked for the same.
-    fn launches_like(&self, other: &Self) -> bool {
-        let asked = |of: &Self| (of.provider.clone(), of.model.clone(), of.effort.clone());
-        asked(self) == asked(other)
+    /// Whether a session launched with either asks the same of the same provider of `host`,
+    /// which a configuration can call by more than one name.
+    fn launches_like(&self, other: &Self, host: &HostConfig) -> bool {
+        (&self.model, &self.effort) == (&other.model, &other.effort)
+            && host.launches_as(&self.provider) == host.launches_as(&other.provider)
     }
 
-    /// What `run` defines this candidate with, for what judges a definition. `None` for one a
-    /// person picked, and for a runner `run` does not define.
+    /// What `config` defines this candidate with, for what judges a definition. `None` for one a
+    /// person picked, and for a runner `config` does not define.
     #[must_use]
-    pub fn definition(&self, run: &RunConfig) -> Option<RunnerConfig> {
-        let runner = run.runners.get(&self.runner)?;
+    pub fn definition(&self, config: &Config) -> Option<RunnerConfig> {
+        let runner = config.run.runners.get(&self.runner)?;
         match &self.origin {
             Origin::Pick => None,
             Origin::Runner => Some(runner.clone()),
-            Origin::Fallback(model) => Some(model.in_place_of(runner)),
+            Origin::Fallback(model) => Some(model.in_place_of(runner, &config.host)),
         }
     }
 }
@@ -512,6 +515,16 @@ impl From<FallbackModel> for String {
 }
 
 impl FallbackModel {
+    /// What `provider` runs when nobody says which model, at its own level.
+    #[must_use]
+    pub fn default_of(provider: ProviderId) -> Self {
+        Self {
+            provider,
+            model: PROVIDER_DEFAULT.to_owned(),
+            effort: Some(OWN_EFFORT.to_owned()),
+        }
+    }
+
     /// The level it names. `None` when it runs at the model's own or at the one of its holder.
     #[must_use]
     pub fn level(&self) -> Option<&str> {
@@ -519,14 +532,16 @@ impl FallbackModel {
     }
 
     /// The runner this model is while it takes over from `holder`, whose list has it: at its own
-    /// level or else at the holder's, and with no list.
+    /// level or else at the holder's, when the CLI `host` runs it on has that one, and with no
+    /// list.
     #[must_use]
-    pub fn in_place_of(&self, holder: &RunnerConfig) -> RunnerConfig {
+    pub fn in_place_of(&self, holder: &RunnerConfig, host: &HostConfig) -> RunnerConfig {
+        let is_known = |level: &String| host.knows_effort(&self.provider, level);
         RunnerConfig {
             provider: self.provider.clone(),
             model: Some(self.model.clone()).filter(|text| !says_default(text)),
             effort: match self.effort {
-                None => holder.effort.clone(),
+                None => holder.effort.clone().filter(is_known),
                 Some(_) => self.level().map(str::to_owned),
             },
             fallback: Vec::new(),
@@ -535,11 +550,11 @@ impl FallbackModel {
 }
 
 impl RunnerConfig {
-    /// The models in its list, each as the runner it is in this one's place.
-    pub fn fallback_models(&self) -> impl Iterator<Item = (&FallbackModel, RunnerConfig)> {
+    /// The models in its list.
+    pub fn fallback_models(&self) -> impl Iterator<Item = &FallbackModel> {
         self.fallback.iter().filter_map(|each| match each {
             Fallback::Runner(_) => None,
-            Fallback::Model(model) => Some((model, model.in_place_of(self))),
+            Fallback::Model(model) => Some(model),
         })
     }
 
@@ -556,30 +571,6 @@ impl RunnerVersions {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.own.is_none() && self.fallback.is_empty()
-    }
-}
-
-/// What a session tries next: a runner of a list, or a model of it in the place of its holder.
-enum Next<'a> {
-    Runner(&'a RunnerName),
-    Model {
-        holder: &'a RunnerName,
-        definition: &'a RunnerConfig,
-        model: &'a FallbackModel,
-    },
-}
-
-impl<'a> Next<'a> {
-    /// What the list of `definition` has, in order, where `holder` is the name it goes by.
-    fn of(holder: &'a RunnerName, definition: &'a RunnerConfig) -> impl Iterator<Item = Self> + 'a {
-        definition.fallback.iter().map(move |each| match each {
-            Fallback::Runner(runner) => Self::Runner(runner),
-            Fallback::Model(model) => Self::Model {
-                holder,
-                definition,
-                model,
-            },
-        })
     }
 }
 
@@ -786,92 +777,96 @@ impl RunModels {
         exact.filter(|_| loads == run.default_loads || !says_default(&model.model))
     }
 
-    /// What a session in `seat` of `step` that loads `loads` can launch with, in order: the model
-    /// a person picked or the one its runner stands for, then what the runner's list has. No two
-    /// launch the same. `run` is the configuration the run froze. A runner it does not define is
-    /// the provider of that name, whose default runs.
+    /// What a session in `seat` of `step` that loads `loads` starts with: the model a person
+    /// picked, or the one its runner stands for. `run` is the configuration the run froze. `None`
+    /// when nobody picked one for a runner that `run` does not define and no provider can be
+    /// called like.
     #[must_use]
-    pub fn candidates(
+    pub fn start(
         &self,
         run: &RunConfig,
         loads: LoadsPolicy,
         step: &NodePath,
         seat: &Seat,
-    ) -> Vec<Candidate> {
-        self.candidates_of(run, loads, step, std::slice::from_ref(seat))
+    ) -> Option<Candidate> {
+        let picked = self.picked_for(step, seat);
+        let picked = picked.map(|model| Candidate::of(&seat.runner, model, Origin::Pick));
+        picked.or_else(|| self.of_a_runner(run, loads, &seat.runner))
     }
 
-    /// [`Self::candidates`] of a session that can start from the runner of any of `seats`, the
-    /// first one before the others and all of them before their fallbacks: a resume puts the
-    /// runner it names ahead of the step's own.
+    /// What the session of [`Self::start`] can launch with, in order: what it starts with, then
+    /// what takes over from it.
     #[must_use]
-    pub fn candidates_of(
+    pub fn line(
         &self,
-        run: &RunConfig,
+        config: &Config,
         loads: LoadsPolicy,
         step: &NodePath,
-        seats: &[Seat],
+        seat: &Seat,
     ) -> Vec<Candidate> {
-        let first = seats.iter().map(|seat| &seat.runner);
-        self.chain(run, loads, first, |name| {
-            let seat = seats.iter().find(|seat| seat.runner == *name)?;
-            self.picked_for(step, seat)
-        })
+        let start = self.start(&config.run, loads, step, seat);
+        self.line_from(config, loads, &seat.runner, start)
     }
 
-    /// What a session that starts from `runner` can launch with, in order, when nobody picked a
-    /// model for it.
+    /// [`Self::line`] of a session that starts from `runner` when nobody picked a model for it.
     #[must_use]
-    pub fn candidates_without_picks(
+    pub fn line_of_a_runner(
         &self,
-        run: &RunConfig,
+        config: &Config,
         loads: LoadsPolicy,
         runner: &RunnerName,
     ) -> Vec<Candidate> {
-        self.chain(run, loads, std::iter::once(runner), |_| None)
+        let start = self.of_a_runner(&config.run, loads, runner);
+        self.line_from(config, loads, runner, start)
     }
 
-    /// The line of a session that starts from the runners of `first`: the whole list of a runner
-    /// goes before the lists of the runners in it. No two of a line launch the same, because what
-    /// refused the first one refuses the second too.
-    fn chain<'a>(
-        &'a self,
-        run: &'a RunConfig,
+    /// `start`, what a session of `runner` starts with, and what takes over from it: the whole
+    /// list of a runner goes before the lists of the runners in it. No two of a line launch the
+    /// same, because what refused the first one refuses the second too.
+    fn line_from(
+        &self,
+        config: &Config,
         loads: LoadsPolicy,
-        first: impl Iterator<Item = &'a RunnerName>,
-        picked: impl Fn(&RunnerName) -> Option<&'a ExactModel>,
+        runner: &RunnerName,
+        start: Option<Candidate>,
     ) -> Vec<Candidate> {
-        let mut seen = BTreeSet::new();
-        let mut queue: VecDeque<Next<'a>> = first.map(Next::Runner).collect();
-        let mut line: Vec<Candidate> = Vec::new();
-        while let Some(next) = queue.pop_front() {
-            let candidate = match next {
-                Next::Runner(name) if !seen.insert(name) => continue,
-                Next::Runner(name) => {
-                    if let Some(definition) = run.runners.get(name) {
-                        queue.extend(Next::of(name, definition));
-                    }
-                    picked(name)
-                        .map(|model| Candidate::of(name, model, Origin::Pick))
-                        .or_else(|| self.of_a_runner(run, loads, name))
+        let mut line = Vec::from_iter(start);
+        for (holder, definition) in config.run.runners_from([runner]) {
+            let next = definition.fallback.iter().filter_map(|each| match each {
+                Fallback::Runner(name) if name == runner => None,
+                Fallback::Runner(name) => self.of_a_runner(&config.run, loads, name),
+                Fallback::Model(model) => {
+                    Some(self.of_a_list(config, loads, (holder, definition), model))
                 }
-                Next::Model {
-                    holder,
-                    definition,
-                    model,
-                } => {
-                    let origin = Origin::Fallback(model.clone());
-                    Some(match self.fixed_in_list(run, loads, holder, model) {
-                        Some(exact) => Candidate::of(holder, exact, origin),
-                        None => Candidate::written(holder, model.in_place_of(definition), origin),
-                    })
+            });
+            for next in next {
+                if !line
+                    .iter()
+                    .any(|tried| next.launches_like(tried, &config.host))
+                {
+                    line.push(next);
                 }
-            };
-            let is_new = |each: &Candidate| !line.iter().any(|tried| tried.launches_like(each));
-            let candidate = candidate.filter(is_new);
-            line.extend(candidate);
+            }
         }
         line
+    }
+
+    /// What `model` launches in the place of `holder`, whose definition lists it.
+    fn of_a_list(
+        &self,
+        config: &Config,
+        loads: LoadsPolicy,
+        (holder, definition): (&RunnerName, &RunnerConfig),
+        model: &FallbackModel,
+    ) -> Candidate {
+        let origin = Origin::Fallback(model.clone());
+        match self.fixed_in_list(&config.run, loads, holder, model) {
+            Some(exact) => Candidate::of(holder, exact, origin),
+            None => {
+                let runs = model.in_place_of(definition, &config.host);
+                Candidate::written(holder, runs, origin)
+            }
+        }
     }
 
     /// What the runner called `name` launches while nobody picks a model for it. `None` when the
@@ -1078,7 +1073,7 @@ pub fn at_effort(name: &str, effort: Option<&str>) -> String {
 /// Whether `text`, a runner's `model:`, leaves the model to the provider.
 #[must_use]
 pub fn says_default(text: &str) -> bool {
-    text.is_empty() || text.eq_ignore_ascii_case("auto")
+    text.is_empty() || text.eq_ignore_ascii_case(PROVIDER_DEFAULT)
 }
 
 /// The name `model` goes by: the CLI's, with its hyphens read as spaces, else the ID's. One that
@@ -1463,10 +1458,14 @@ mod tests {
         }
     }
 
-    fn configured(runners: BTreeMap<RunnerName, RunnerConfig>) -> RunConfig {
-        RunConfig {
+    fn configured(runners: BTreeMap<RunnerName, RunnerConfig>) -> Config {
+        let run = RunConfig {
             runners,
             ..RunConfig::default()
+        };
+        Config {
+            run,
+            ..Config::default()
         }
     }
 
@@ -1889,7 +1888,8 @@ mod tests {
     }
 
     /// A pick replaces the model of the runner the step asks for and never a fallback's, so the
-    /// run goes on with the fallback when the picked model cannot run.
+    /// run goes on with the fallback when the picked model cannot run. A list that names the
+    /// runner it takes over from does not bring back the model the person changed.
     #[test]
     fn a_session_falls_from_its_pick_to_the_fallbacks_of_its_runner() {
         let runners = BTreeMap::from([
@@ -1907,7 +1907,7 @@ mod tests {
         };
         let builder = seat("builder", "builder");
         let launches = |run: &RunModels| -> Vec<(String, Option<String>, Option<String>, bool)> {
-            run.candidates(&config, config.default_loads, &step("build"), &builder)
+            run.line(&config, config.run.default_loads, &step("build"), &builder)
                 .into_iter()
                 .map(|each| {
                     let runner = each.runner.as_str().to_owned();
@@ -1948,11 +1948,11 @@ mod tests {
             picks: Vec::new(),
         };
         let models = |run: &RunModels, loads| -> Vec<Option<String>> {
-            let candidates = run.candidates(&config, loads, &step("build"), &seat("any", "any"));
-            candidates.into_iter().map(|each| each.model).collect()
+            let line = run.line(&config, loads, &step("build"), &seat("any", "any"));
+            line.into_iter().map(|each| each.model).collect()
         };
         let [opus, haiku] = fixed.map(|(_, id)| Some(id.to_owned()));
-        assert_eq!(config.default_loads, LoadsPolicy::Run);
+        assert_eq!(config.run.default_loads, LoadsPolicy::Run);
         assert_eq!(models(&run, LoadsPolicy::Run), [opus, haiku.clone()]);
         assert_eq!(models(&run, LoadsPolicy::Person), [None, haiku]);
 
@@ -2033,18 +2033,21 @@ mod tests {
         );
     }
 
-    /// The run `runners`, the lines under `runners:`, freeze.
-    fn frozen(runners: &str) -> RunConfig {
-        let yaml = format!("version: 1\nrunners:\n{runners}");
-        let layer = parse_config(&yaml, ConfigScope::Project);
-        resolve_layers(&[layer.unwrap_or_else(|why| panic!("{yaml}\n{why:?}"))]).run
+    /// The configuration of `runners`, the lines under `runners:`.
+    fn frozen(runners: &str) -> Config {
+        of_yaml(&format!("version: 1\nrunners:\n{runners}"))
+    }
+
+    fn of_yaml(yaml: &str) -> Config {
+        let layer = parse_config(yaml, ConfigScope::Person);
+        resolve_layers(&[layer.unwrap_or_else(|why| panic!("{yaml}\n{why:?}"))])
     }
 
     /// What a session of `builder` launches with in a run of `config`, in order:
     /// `builder: claude opus high`.
-    fn line(config: &RunConfig, run: &RunModels) -> Vec<String> {
+    fn line(config: &Config, run: &RunModels) -> Vec<String> {
         let seat = seat("builder", "builder");
-        let launches = run.candidates(config, config.default_loads, &step("build"), &seat);
+        let launches = run.line(config, config.run.default_loads, &step("build"), &seat);
         let said = |each: &Candidate| {
             let words = [each.model.as_deref(), each.effort.as_deref()];
             let launch: Vec<&str> = words.into_iter().flatten().collect();
@@ -2085,10 +2088,58 @@ mod tests {
         }
     }
 
+    /// The level a model takes from its runner is one its own CLI can be asked for, whichever
+    /// provider it is of.
+    #[test]
+    fn a_model_takes_the_level_of_its_runner_when_its_cli_has_it() {
+        let config = of_yaml(
+            "version: 1
+providers:
+  corp-agy: { cli: antigravity }
+  mine: { acp: [mine] }
+runners:
+  builder:
+    provider: claude
+    effort: max
+    fallback: [antigravity/gemini-neon, corp-agy/gemini-neon, claude/haiku, mine/large]
+",
+        );
+        assert_eq!(
+            line(&config, &RunModels::default()),
+            [
+                "builder: claude max",
+                "builder: antigravity gemini-neon",
+                "builder: corp-agy gemini-neon",
+                "builder: claude haiku max",
+                "builder: mine large max",
+            ]
+        );
+    }
+
     /// No two of a line launch the same, whether a list has them as roles or as models: what
     /// refused the first one refuses the second. A role left out still brings its own list.
     #[test]
     fn no_two_of_a_line_launch_the_same() {
+        let one_provider = of_yaml(
+            "version: 1
+providers:
+  corp: { cli: codex, gateway: \"https://gw.example.com\" }
+runners:
+  builder:
+    provider: antigravity
+    model: gemini-neon
+    fallback: [agy/gemini-neon, codex/gpt-astra, corp/gpt-astra, agy, antigravity/auto:default]
+",
+        );
+        assert_eq!(
+            line(&one_provider, &RunModels::default()),
+            [
+                "builder: antigravity gemini-neon",
+                "builder: codex gpt-astra",
+                "builder: agy ",
+            ],
+            "a provider is one by any of its names"
+        );
         let config = frozen(
             "  builder: { provider: claude, model: opus, effort: high, \
              fallback: [twin, codex/gpt-astra] }
@@ -2145,7 +2196,7 @@ mod tests {
         );
 
         let builder = seat("builder", "builder");
-        let person = run.candidates(&config, LoadsPolicy::Person, &step("build"), &builder);
+        let person = run.line(&config, LoadsPolicy::Person, &step("build"), &builder);
         let asked: Vec<_> = person.iter().map(|each| each.model.as_deref()).collect();
         let (opus, haiku) = (Some("claude-opus-5-6"), Some("claude-haiku-5-5"));
         assert_eq!(asked, [opus, haiku, None]);
@@ -2184,30 +2235,44 @@ mod tests {
         );
     }
 
+    /// The name of a provider runs its default: as a runner that nobody defines, and in a list,
+    /// where the run keeps the version it stands for as it does for any model.
     #[test]
-    fn a_runner_nobody_defines_is_the_provider_of_its_name() {
-        let runners = BTreeMap::from([(name("builder"), runner(None, None, &["codex"]))]);
-        let config = configured(runners);
+    fn a_provider_named_alone_runs_its_default() {
+        let config = frozen("  builder: { provider: claude, effort: high, fallback: [codex] }");
         let run = RunModels::default();
-        let providers = |seats: &[Seat]| -> Vec<String> {
-            let build = step("build");
-            let candidates = run.candidates_of(&config, config.default_loads, &build, seats);
-            let said = |each: &Candidate| format!("{} on {}", each.runner, each.provider);
-            candidates.iter().map(said).collect()
-        };
-        let builder = seat("builder", "builder");
         assert_eq!(
-            providers(std::slice::from_ref(&builder)),
-            ["builder on claude", "codex on codex"]
+            line(&config, &run),
+            ["builder: claude high", "builder: codex "]
+        );
+        let nobodys = run.start(
+            &config.run,
+            LoadsPolicy::Run,
+            &step("build"),
+            &seat("agy", "agy"),
+        );
+        let nobodys = nobodys.map(|start| (start.provider, start.model, start.effort));
+        assert_eq!(
+            nobodys,
+            Some((ProviderId::parse("agy").unwrap(), None, None))
+        );
+
+        let default = FallbackModel::default_of(ProviderId::parse("codex").unwrap());
+        let astra = ExactModel {
+            provider: default.provider.clone(),
+            ..exact("gpt-6.3-astra")
+        };
+        let mut run = run;
+        run.rebind(
+            &name("builder"),
+            RunnerVersions {
+                own: None,
+                fallback: BTreeMap::from([(default, astra)]),
+            },
         );
         assert_eq!(
-            providers(&[seat("antigravity", "antigravity"), builder]),
-            [
-                "antigravity on antigravity",
-                "builder on claude",
-                "codex on codex"
-            ],
-            "the runner a resume names goes ahead of the step's own"
+            line(&config, &run),
+            ["builder: claude high", "builder: codex gpt-6.3-astra"]
         );
     }
 }

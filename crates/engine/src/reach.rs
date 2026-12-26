@@ -79,8 +79,8 @@ pub(crate) struct Place {
 impl Place {
     /// What its session in `seat` can launch with, in order. Nothing takes over from a reviewer
     /// that must differ from the others: it could be what another one runs.
-    fn line(&self, config: &RunConfig, models: &RunModels, seat: &Seat) -> Vec<Candidate> {
-        let mut line = models.candidates(config, self.loads, &self.path, seat);
+    pub(crate) fn line(&self, config: &Config, models: &RunModels, seat: &Seat) -> Vec<Candidate> {
+        let mut line = models.line(config, self.loads, &self.path, seat);
         if self.distinct.is_some() {
             line.truncate(1);
         }
@@ -272,7 +272,7 @@ impl ReachedWorkflows {
                 sessions.extend(place.seats.iter().map(|seat| ReachedSession {
                     step: place.path.clone(),
                     loads: place.loads,
-                    candidates: place.line(&config.run, models, seat),
+                    candidates: place.line(config, models, seat),
                 }));
             }
         }

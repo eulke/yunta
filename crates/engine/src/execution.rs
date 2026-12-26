@@ -135,7 +135,7 @@ pub(crate) fn plan(
     for (name, runner) in &cfg.run.runners {
         let refused_by_policy = |loads| {
             let org = request.policy?;
-            let mut launches = (request.models).candidates_without_picks(&cfg.run, loads, name);
+            let mut launches = (request.models).line_of_a_runner(cfg, loads, name);
             if !falls_back(&plan.steps, name, Some(loads)) {
                 launches.truncate(1);
             }
@@ -157,7 +157,7 @@ pub(crate) fn plan(
         let takes_over = |each: &Fallback| match each {
             Fallback::Runner(name) => ExecutionFallback::Runner { name: name.clone() },
             Fallback::Model(model) => {
-                let runs = model.in_place_of(runner);
+                let runs = model.in_place_of(runner, &cfg.host);
                 let exact = versions.and_then(|versions| versions.fallback.get(model));
                 ExecutionFallback::Model {
                     provider: cfg.host.launches_as(&runs.provider),

@@ -16,13 +16,12 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 use yunta_domain::config::{
-    provider_name, validate_runner_effort, Config, HostConfig, KnownCli, ProviderLookupError,
-    RunnerConfig,
+    provider_name, Config, HostConfig, KnownCli, ProviderLookupError, RunnerConfig,
 };
 use yunta_domain::id::{NodePath, ProviderId, RunnerName};
 use yunta_domain::model::{
-    effort_name, name_of, says_default, Candidate, ExactModel, Model, ModelPick, ModelRule, Origin,
-    PickedModel, ProviderModels, RunModels, RunnerVersions, OWN_EFFORT,
+    effort_name, name_of, says_default, Candidate, ExactModel, FallbackModel, Model, ModelPick,
+    ModelRule, Origin, PickedModel, ProviderModels, RunModels, RunnerVersions, OWN_EFFORT,
 };
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Seat;
@@ -200,12 +199,13 @@ impl<'a> Providers<'a> {
 
     /// What the lists say today of `runner` and of the models in its list.
     pub(crate) fn versions(&self, runner: &RunnerConfig) -> RunnerVersions {
-        let listed = runner.fallback_models();
+        let exact = |model: &FallbackModel| {
+            let exact = self.exact(&model.in_place_of(runner, self.host))?;
+            Some((model.clone(), exact))
+        };
         RunnerVersions {
             own: self.exact(runner),
-            fallback: listed
-                .filter_map(|(model, runs)| Some((model.clone(), self.exact(&runs)?)))
-                .collect(),
+            fallback: runner.fallback_models().filter_map(exact).collect(),
         }
     }
 
@@ -225,11 +225,7 @@ impl<'a> Providers<'a> {
     /// model. One whose levels nobody says takes any that its CLI knows.
     fn takes(&self, provider: &ProviderId, listed: Option<&Model>, level: &str) -> bool {
         let says = listed.and_then(|model| model.takes(level));
-        says.unwrap_or_else(|| {
-            let bound = self.host.resolve_provider_config(provider).ok().flatten();
-            let profile = bound.map(|(_, profile)| profile);
-            validate_runner_effort(provider.as_str(), profile, level).is_ok()
-        })
+        says.unwrap_or_else(|| self.host.knows_effort(provider, level))
     }
 
     fn ids(&self) -> String {
@@ -829,7 +825,7 @@ pub(crate) fn runner_warnings<'c>(
     let mut warnings = Vec::new();
     let mut seen = Vec::new();
     for candidate in line {
-        let Some(runner) = candidate.definition(&config.run) else {
+        let Some(runner) = candidate.definition(config) else {
             continue;
         };
         // A model takes the level of its runner only when it has it, so only a level the list
@@ -938,8 +934,8 @@ impl<'a> Reviewers<'a> {
     /// Those of `place`, with what `models` gives each one. `None` when they may be alike.
     pub(crate) fn of(place: &'a Place, config: &Config, models: &RunModels) -> Option<Self> {
         let start = |seat: &'a Seat| {
-            let candidates = models.candidates(&config.run, place.loads, &place.path, seat);
-            let Some(start) = candidates.into_iter().next() else {
+            let start = models.start(&config.run, place.loads, &place.path, seat);
+            let Some(start) = start else {
                 return Vec::new();
             };
             let Some(ran) = place.reviewed.get(&seat.role) else {
@@ -1625,9 +1621,8 @@ runners:
             let config = config(yaml);
             let providers = Providers::new(&config.host, offered);
             let models = providers.fixed(&config, Vec::new());
-            let (run, loads) = (&config.run, config.run.default_loads);
-            let candidates = models.candidates_without_picks(run, loads, &name(runner));
-            runner_warnings(&candidates, &config, &providers)
+            let line = models.line_of_a_runner(&config, config.run.default_loads, &name(runner));
+            runner_warnings(&line, &config, &providers)
         };
         assert_eq!(
             warnings(CONFIG, "triage"),
@@ -1685,9 +1680,8 @@ runners:
                 Providers::new(&config.host, nothing)
             };
             let models = providers.fixed(&config, Vec::new());
-            let (run, loads) = (&config.run, config.run.default_loads);
-            let candidates = models.candidates_without_picks(run, loads, &name(runner));
-            unknown_version(&candidates[0], &providers, None).map(|problem| problem.message)
+            let line = models.line_of_a_runner(&config, config.run.default_loads, &name(runner));
+            unknown_version(&line[0], &providers, None).map(|problem| problem.message)
         };
         assert_eq!(
             said("a", false).as_deref(),
@@ -1732,13 +1726,12 @@ runners:
             };
             let providers = Providers::new(&config.host, list);
             let models = providers.fixed(&config, Vec::new());
-            let (run, loads) = (&config.run, config.run.default_loads);
-            let candidates = models.candidates_without_picks(run, loads, &name(runner));
-            let problem = unknown_version(&candidates[0], &providers, Some(&policy));
+            let line = models.line_of_a_runner(&config, config.run.default_loads, &name(runner));
+            let problem = unknown_version(&line[0], &providers, Some(&policy));
             let rule = problem.map(|problem| problem.rule);
             let expected = waits.then_some("models_not_listed");
             assert_eq!(rule, expected, "{allowed} for {runner}, listed {listed}");
-            let judged = launches_judged(candidates, &providers, &policy);
+            let judged = launches_judged(line, &providers, &policy);
             assert_eq!(judged.is_empty(), waits, "{allowed} for {runner}");
         }
     }

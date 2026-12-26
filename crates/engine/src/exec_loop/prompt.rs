@@ -8,18 +8,16 @@ use std::time::Duration;
 
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::{
-    validate_runner_effort, Config, KnownCli, LoadsPolicy, ProviderLookupError, RunConfig,
-};
+use yunta_domain::config::{Config, KnownCli, ProviderLookupError, RunConfig};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
 use yunta_domain::event::{Event, EventBody, NoteKey};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{GateId, NodePath, OptionId, ProviderId, RunId, SessionId, TaskId};
-use yunta_domain::model::{Candidate, RunModels};
+use yunta_domain::model::Candidate;
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{
-    Node, NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec, Seat,
+    Node, NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec,
     SkillRef, Workflow,
 };
 use yunta_exec::command::run_confined_command;
@@ -39,7 +37,7 @@ use crate::exec_loop::{
     DEFAULT_INLINE_LIMIT_BYTES, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::projection::decision_diff_files;
-use crate::reach::{loads, seats};
+use crate::reach::place;
 use crate::tools::session_handler::{CarriedNoteInfo, PlanDraft};
 use crate::tools::validate::is_safe_tree_relative_path;
 use crate::workflows::WorkflowStore;
@@ -83,32 +81,21 @@ pub(crate) fn line_of_the_step(
     node: &Node,
     workflow: &Workflow,
 ) -> Result<Vec<ResolvedRunner>, ProtocolError> {
-    let defaults = &workflow.defaults;
-    let loads = loads(node, defaults, &state.config);
-    let seats = seats(
-        path,
-        node,
-        defaults,
-        &state.config,
-        state.taken_seat.as_ref(),
-    );
-    let line = seats.first();
-    let line = line.map(|seat| resolve_runner_chain(config, &state.models, path, loads, seat));
-    line.unwrap_or_else(|| Ok(Vec::new()))
+    let taken = state.taken_seat.as_ref();
+    let place = place(path.clone(), node, workflow, &state.config, taken);
+    let line = place.and_then(|place| {
+        let seat = place.seats.first()?;
+        Some(place.line(config, &state.models, seat))
+    });
+    resolve_line(&line.unwrap_or_default(), config)
 }
 
-/// The models that the session in `seat` of `node`, which loads `loads`, tries, in order.
-pub(crate) fn resolve_runner_chain(
+/// What a session needs to launch each model of `line`.
+pub(crate) fn resolve_line(
+    line: &[Candidate],
     config: &Config,
-    models: &RunModels,
-    node: &NodePath,
-    loads: LoadsPolicy,
-    seat: &Seat,
 ) -> Result<Vec<ResolvedRunner>, ProtocolError> {
-    let candidates = models.candidates(&config.run, loads, node, seat);
-    let resolved = candidates
-        .iter()
-        .map(|next| resolve_single_runner(next, config));
+    let resolved = line.iter().map(|next| resolve_single_runner(next, config));
     resolved.collect()
 }
 
@@ -139,9 +126,6 @@ fn resolve_single_runner(
     let decl = ProviderDeclaration::resolve_checked(canonical_id.as_str(), pcfg)
         .map_err(|msg| ProtocolError::invalid("unknown_provider", msg))?;
     let kind = decl.kind;
-    // A model of a list no provider listed takes the level of its runner, which its own CLI may
-    // not know.
-    let known = |level: &String| validate_runner_effort(provider_id.as_str(), pcfg, level).is_ok();
     Ok(ResolvedRunner {
         name: candidate.runner.to_string(),
         provider_id: canonical_id,
@@ -149,7 +133,7 @@ fn resolve_single_runner(
         declaration: decl,
         model: candidate.model.clone(),
         model_name: candidate.name.clone(),
-        effort: candidate.effort.clone().filter(known),
+        effort: candidate.effort.clone(),
     })
 }
 
@@ -3089,6 +3073,7 @@ mod tests {
     use super::*;
     use yunta_domain::config::ProviderConfig;
     use yunta_domain::id::{DecisionId, RunnerName};
+    use yunta_domain::model::RunModels;
 
     #[test]
     fn task_context_preserves_dependencies_without_copying_every_assignment() {
@@ -3147,11 +3132,10 @@ runners:
         )
         .unwrap();
         let models = RunModels::default();
-        let node = NodePath::parse("build").unwrap();
         let chain = |runner: &str| {
-            let seat = Seat::alone(RunnerName::parse(runner).unwrap());
-            let loads = config.run.default_loads;
-            resolve_runner_chain(&config, &models, &node, loads, &seat).unwrap()
+            let runner = RunnerName::parse(runner).unwrap();
+            let line = models.line_of_a_runner(&config, config.run.default_loads, &runner);
+            resolve_line(&line, &config).unwrap()
         };
         let mut simple = TasksDocument::example().tasks[0].clone();
         simple.invariants.clear();
@@ -3247,9 +3231,8 @@ nodes:
                 assert_eq!(runner.effort.as_deref(), Some("Custom"));
                 let dev = RunnerName::parse("dev").unwrap();
                 let models = RunModels::default();
-                let candidates =
-                    models.candidates_without_picks(&cfg.run, cfg.run.default_loads, &dev);
-                let resolved = resolve_single_runner(&candidates[0], &cfg).unwrap();
+                let line = models.line_of_a_runner(&cfg, cfg.run.default_loads, &dev);
+                let resolved = resolve_single_runner(&line[0], &cfg).unwrap();
                 assert_eq!(resolved.model.as_deref(), Some("haiku"));
                 assert_eq!(resolved.kind, ProviderKind::Acp);
                 assert_eq!(resolved.declaration.builtin, None);
@@ -3281,8 +3264,8 @@ nodes:
         );
         let runner = RunnerName::parse("my-acp").unwrap();
         let models = RunModels::default();
-        let candidates = models.candidates_without_picks(&cfg.run, cfg.run.default_loads, &runner);
-        let resolved = resolve_single_runner(&candidates[0], &cfg).unwrap();
+        let line = models.line_of_a_runner(&cfg, cfg.run.default_loads, &runner);
+        let resolved = resolve_single_runner(&line[0], &cfg).unwrap();
         assert_eq!(resolved.kind, ProviderKind::Acp);
         assert_eq!(resolved.declaration.id, "my-acp");
         assert_eq!(resolved.declaration.binary, "my-agent");

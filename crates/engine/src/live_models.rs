@@ -342,11 +342,8 @@ impl Engine {
         for place in changed {
             let reviewed = |seat: &&Seat| place.reviewed.contains_key(&seat.role);
             for seat in place.seats.iter().filter(|seat| !reviewed(seat)) {
-                let candidates = models.candidates(&config.run, place.loads, &place.path, seat);
-                let Some(start) = candidates
-                    .first()
-                    .filter(|start| start.origin == Origin::Pick)
-                else {
+                let start = models.start(&config.run, place.loads, &place.path, seat);
+                let Some(start) = start.filter(|start| start.origin == Origin::Pick) else {
                     continue;
                 };
                 let issues = check.issues(&start.provider, place.loads);
@@ -355,11 +352,11 @@ impl Engine {
                 }
                 yunta_domain::config::validate_effective_config_gateways(
                     &config,
-                    Some(std::slice::from_ref(start)),
+                    Some(std::slice::from_ref(&start)),
                 )
                 .map_err(gateway_issue_to_protocol_error)?;
                 if let Some(policy) = &policy {
-                    validate_candidate_against_policy(start, &config, policy, remote)?;
+                    validate_candidate_against_policy(&start, &config, policy, remote)?;
                 }
             }
         }

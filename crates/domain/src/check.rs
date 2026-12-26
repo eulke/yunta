@@ -1744,25 +1744,16 @@ fn check_known_names<const WITH_CALLEES: bool>(
             }
             // Validate effort across the primary runner and everything its transitive `fallback:`
             // lists reach, so cross-layer provider `cli:` declarations cannot hide an invalid one.
-            let mut seen = BTreeSet::new();
-            let mut queue = std::collections::VecDeque::from([r.clone()]);
-            while let Some(cur_name) = queue.pop_front() {
-                if !seen.insert(cur_name.clone()) {
-                    continue;
-                }
-                let Some(runner) = config.runners.get(&cur_name) else {
-                    continue;
-                };
-                queue.extend(runner.fallback_runners().cloned());
-                let Some(host) = host else {
-                    continue;
-                };
+            let Some(host) = host else {
+                return;
+            };
+            for (name, runner) in config.runners_from([r]) {
                 for (message, fix) in runner.level_mistakes(&host.providers) {
                     d.push(CheckDiagnostic {
                         rule: CheckRule::KnownNames,
                         span,
                         node: Some(id.clone()),
-                        message: format!("runner `{cur_name}`: {message}"),
+                        message: format!("runner `{name}`: {message}"),
                         fix,
                     });
                 }

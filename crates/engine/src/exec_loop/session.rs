@@ -68,7 +68,7 @@ use crate::exec_loop::prompt::{
     build_compiled_visit_prompt, build_handover_digest, build_resumed_turn_prompt,
     build_system_rules, collect_carried_notes, collect_recommended_gate_menus,
     collect_resolved_parked_context, line_of_the_step, load_and_render_prompt, load_node_skills,
-    resolve_context_reads, resolve_runner_chain, resolve_scope_patterns, ResolvedRunner,
+    resolve_context_reads, resolve_line, resolve_scope_patterns, ResolvedRunner,
 };
 use crate::exec_loop::witness::{CertificateCheck, LoginChange, LoginWatch};
 use crate::exec_loop::{
@@ -591,34 +591,29 @@ pub async fn execute_run_agent(
         if !ensure_candidate()? {
             return Ok(false);
         }
-        let defaults = &checked.workflow.defaults;
-        let taken = state.taken_seat.as_ref();
-        let seats = crate::reach::seats(&node, wf_node, defaults, &state.config, taken);
-        if seats.len() != agent_node.runners.len() {
+        let (workflow, taken) = (&checked.workflow, state.taken_seat.as_ref());
+        let place = crate::reach::place(node.clone(), wf_node, workflow, &state.config, taken);
+        let is_whole = |place: &Place| place.seats.len() == agent_node.runners.len();
+        let Some(mut place) = place.filter(is_whole) else {
             return Err(ProtocolError::invalid(
                 "review_role",
                 "Cannot assign all review roles",
             ));
-        }
-        let distinct = crate::reach::distinct(&wf_node.kind);
+        };
         let mut pending = Vec::new();
-        for seat in &seats {
-            let mut chain =
-                resolve_runner_chain(&launch_config, &state.models, &node, loads, seat)?;
-            if distinct.is_some() {
-                // A fallback may share another role's identity.
-                chain.truncate(1);
-            }
+        for seat in &place.seats {
+            let line = place.line(&launch_config, &state.models, seat);
+            let chain = resolve_line(&line, &launch_config)?;
             let work = Work {
                 step: &node,
                 task: None,
                 role: Some(&seat.role),
             };
             let cut = CutSession::find(events, work, &chain);
-            pending.push((&seat.role, chain, cut));
+            pending.push((seat.role.clone(), chain, cut));
         }
-        let mut reviewed = reviews_done(events, state, &node, distinct).models();
-        let to_launch = (pending.iter()).filter(|(role, ..)| !reviewed.contains_key(*role));
+        place.reviewed = reviews_done(events, state, &node, place.distinct).models();
+        let to_launch = (pending.iter()).filter(|(role, ..)| !place.reviewed.contains_key(role));
         let knowledge = match SessionKnowledge::prepare(
             engine,
             run_id,
@@ -673,22 +668,17 @@ pub async fn execute_run_agent(
                     && *review.contract == contract
                     && review_evidence_exists(engine, &declared_outputs, review.outputs)
             });
-            Reviews::that_count(reviews, distinct)
+            Reviews::that_count(reviews, place.distinct)
         };
         let counted = reviews_that_count(events).counted.into_iter();
         let mut reports: BTreeMap<_, _> = counted
             .map(|review| (review.role.clone(), review.outputs.clone()))
             .collect();
-        pending.retain(|(role, ..)| !reports.contains_key(*role));
+        pending.retain(|(role, ..)| !reports.contains_key(role));
         // A review made on other inputs is made again, with the model its reviewer has now.
-        reviewed.retain(|role, _| reports.contains_key(role));
-        let workflow = &checked.workflow;
-        let place = crate::reach::place(node.clone(), wf_node, workflow, &state.config, taken);
-        let alike = place.and_then(|place| {
-            let place = Place { reviewed, ..place };
-            Reviewers::of(&place, &launch_config, &state.models)?.alike(&launch_config.host)
-        });
-        if let Some(problem) = alike {
+        place.reviewed.retain(|role, _| reports.contains_key(role));
+        let reviewers = Reviewers::of(&place, &launch_config, &state.models);
+        if let Some(problem) = reviewers.and_then(|them| them.alike(&launch_config.host)) {
             engine.append_next_event(
                 run_id,
                 Actor::engine(),
@@ -737,7 +727,7 @@ pub async fn execute_run_agent(
             }
             let (batch, rest) = pending.split_at(slots);
             pending = rest;
-            let futs = batch.iter().map(|(runner_name, chain, cut)| {
+            let futs = batch.iter().map(|(role, chain, cut)| {
                 let inv = SessionInvocation {
                     run_id: run_id.clone(),
                     state: state.clone(),
@@ -792,7 +782,7 @@ pub async fn execute_run_agent(
                     node_attributes: node_attributes.clone(),
                     allows_protected_proposal: allows_protected_proposal.clone(),
                 };
-                let role = (*runner_name).clone();
+                let role = role.clone();
                 let review = ReviewAssignment {
                     role: role.clone(),
                     contract: contract.clone(),
@@ -846,7 +836,7 @@ pub async fn execute_run_agent(
             return Ok(false);
         }
         let mut merged_outputs = BTreeMap::new();
-        for seat in &seats {
+        for seat in &place.seats {
             if let Some(outputs) = reports.remove(&seat.role) {
                 merged_outputs.extend(outputs);
             }

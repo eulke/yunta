@@ -103,14 +103,14 @@ impl Engine {
         given: &ToGoOn,
         config: &Config,
     ) -> Result<Vec<Candidate>, ProtocolError> {
-        let (run, models) = (&config.run, &state.models);
+        let models = &state.models;
         if let Some(TakenSeat { step, runner }) = &given.seat {
             let events = self.events_for_run(&params.run_id)?;
             let loads = self.loads_of_step(&params.run_id, &events, state, step);
-            return Ok(models.candidates(run, loads, step, &Seat::alone(runner.clone())));
+            return Ok(models.line(config, loads, step, &Seat::alone(runner.clone())));
         }
         if let Some(runner) = &params.runner_override {
-            return Ok(models.candidates_without_picks(run, run.default_loads, runner));
+            return Ok(models.line_of_a_runner(config, config.run.default_loads, runner));
         }
         if !given.picks.is_empty() {
             let picks = given.picks.iter();

@@ -4,7 +4,7 @@
 //! fields of the workflow's own, options, nothing at all, and a model this machine cannot launch.
 //! A pick or an answer shows in the report as the daemon's does.
 
-use yunta_domain::config::{LoadsPolicy, RunnerConfig};
+use yunta_domain::config::{HostConfig, LoadsPolicy, RunnerConfig};
 use yunta_domain::id::{NodePath, ProjectId, ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{Fallback, ModelPick};
 use yunta_domain::outline::{
@@ -417,7 +417,7 @@ fn execution(run: &RunRequest) -> ExecutionPlan {
         let next = |each: &Fallback| match each {
             Fallback::Runner(name) => ExecutionFallback::Runner { name: name.clone() },
             Fallback::Model(model) => {
-                let runs = model.in_place_of(runner);
+                let runs = model.in_place_of(runner, &HostConfig::default());
                 ExecutionFallback::Model {
                     rule: models::rule_of(&runs),
                     model: models::today(&runs),

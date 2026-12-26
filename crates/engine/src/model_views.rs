@@ -247,8 +247,7 @@ fn start_of(
     if let Some(exact) = picked.or_else(|| models.fixed(config, loads, &seat.runner)) {
         return Some((exact.clone(), picked.is_some()));
     }
-    let candidates = models.candidates(config, loads, step, seat);
-    let first = candidates.into_iter().next()?;
+    let first = models.start(config, loads, step, seat)?;
     let cli = KnownCli::lookup(first.provider.as_str());
     let model = by_its_rule(&first.provider, cli, first.model.as_deref(), first.effort);
     Some((model, false))
@@ -563,8 +562,7 @@ pub(crate) fn stopped_on(
         .find(|seat| role.map_or_else(|| is_owed(&seat.role), |role| seat.role == *role))
         .or(seats.first())?;
     let start = |seat: &Seat| Some(by_its_list(host, &start_of(step, loads, seat, state)?.0));
-    let candidates = state.models.candidates(&state.config, loads, step, seat);
-    let first = candidates.first()?;
+    let first = state.models.start(&state.config, loads, step, seat)?;
     let provider = host.launches_as(&first.provider);
     // Its CLI said what it is when it ran, which the run may not know in any other way.
     let is_the_first = |ran: &&Ran<'_>| {

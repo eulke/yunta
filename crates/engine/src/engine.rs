@@ -252,6 +252,9 @@ struct StartConfig {
 pub(crate) struct LiveDrift {
     /// The runner definitions `rebind` applies, each with the name the run knows it by.
     pub(crate) change: BTreeMap<RunnerName, RunnerConfig>,
+    /// What the sessions the run still has to open launch with on those definitions, and on the
+    /// runners of their lists.
+    pub(crate) launches: Vec<Candidate>,
     /// Why `rebind` applies nothing now: no change, or a change the checks refuse.
     pub(crate) refusal: Option<ProtocolError>,
     /// Keys of the frozen configuration, and `workflow`, that a start now freezes differently.
@@ -9578,27 +9581,30 @@ impl Engine {
             if let Some(refusal) = drift.refusal {
                 return Err(refusal);
             }
-            let before = self.run_launch_config(&state)?;
-            let mut now = before.clone();
+            let mut now = self.run_launch_config(&state)?;
             now.run.runners.extend(drift.change.clone());
             let providers = self.providers(&now);
-            let in_line = |config: &Config, runner: &RunnerName| {
-                let (run, models) = (&config.run, RunModels::default());
-                models.candidates_without_picks(run, run.default_loads, runner)
-            };
-            let rebound = |(runner, config)| {
-                let had = in_line(&before, &runner);
-                let mut has = in_line(&now, &runner);
-                let is_new = |next: &Candidate| had.iter().all(|tried| tried.runner != next.runner);
-                has.retain(|next| next.runner == runner || is_new(next));
+            let rebound = |(runner, config): (&RunnerName, &RunnerConfig)| {
+                let had = state.config.runners_from([runner]);
+                let has = now.run.runners_from([runner]);
+                let is_in = |runners: &[(&RunnerName, _)], launch: &Candidate| {
+                    runners.iter().any(|(name, _)| **name == launch.runner)
+                };
+                let brought = |launch: &&Candidate| {
+                    launch.runner == *runner || (is_in(&has, launch) && !is_in(&had, launch))
+                };
                 EventBody::RunnerRebound {
-                    versions: providers.versions(&config),
-                    warnings: runner_warnings(&has, &now, &providers),
-                    runner,
-                    config,
+                    versions: providers.versions(config),
+                    warnings: runner_warnings(
+                        drift.launches.iter().filter(brought),
+                        &now,
+                        &providers,
+                    ),
+                    runner: runner.clone(),
+                    config: config.clone(),
                 }
             };
-            drift.change.into_iter().map(rebound).collect()
+            drift.change.iter().map(rebound).collect()
         } else {
             Vec::new()
         };
@@ -10937,6 +10943,7 @@ impl Engine {
             Err(refusal) => {
                 return LiveDrift {
                     change: BTreeMap::new(),
+                    launches: Vec::new(),
                     refusal: Some(refusal),
                     frozen: Vec::new(),
                     defined_in: None,
@@ -10956,11 +10963,11 @@ impl Engine {
             frozen.push("workflow".to_string());
             frozen.sort();
         }
-        let (change, refusal) =
+        let (change, launches) =
             match yunta_domain::drift::runner_change(&state.config, &now.config.run, &roots) {
                 Ok(change) => {
-                    let refusal = self.check_runner_change(state, &now.config, &change).err();
-                    (change, refusal)
+                    let launches = self.launches_of_a_change(run_id, state, &now.config, &change);
+                    (change, launches)
                 }
                 Err(none) => {
                     let rule = match none {
@@ -10971,16 +10978,21 @@ impl Engine {
                     };
                     (
                         BTreeMap::new(),
-                        Some(ProtocolError::refused(rule, none.to_string())),
+                        Err(ProtocolError::refused(rule, none.to_string())),
                     )
                 }
             };
+        let (launches, refusal) = match launches {
+            Ok(launches) => (launches, None),
+            Err(refusal) => (Vec::new(), Some(refusal)),
+        };
         let defined_in = change
             .keys()
             .next()
             .and_then(|runner| self.layer_defining_runner(runner, &now.report, allow_person));
         LiveDrift {
             change,
+            launches,
             refusal,
             frozen,
             defined_in,
@@ -11001,41 +11013,37 @@ impl Engine {
         now.as_ref() != state.workflow_digest.as_ref()
     }
 
-    /// The checks a runner a start or a resume names must pass, applied to the run's launch
-    /// configuration with `change` in place: the providers resolve under the run's host
-    /// configuration, the gateways hold, and the organization policy allows each definition.
-    /// The gateway check resolves every provider the changed runners and their fallbacks name
-    /// and refuses any that does not resolve; the check before it only words the one case a
-    /// person meets after editing the project file: a provider the file declares now that the
-    /// run's start did not know.
-    fn check_runner_change(
+    /// What the run of `state` still launches of `change` and of the runners in its lists, once
+    /// it passes the checks a runner that a start or a resume names must pass: the providers
+    /// resolve under the run's host configuration, the gateways hold, and the organization policy
+    /// allows each launch. The gateway check refuses any provider that does not resolve; the
+    /// check before it only words the one case a person meets after editing the project file: a
+    /// provider the file declares now that the run's start did not know.
+    fn launches_of_a_change(
         &self,
+        run_id: &RunId,
         state: &RunState,
         now: &Config,
         change: &BTreeMap<RunnerName, RunnerConfig>,
-    ) -> Result<(), ProtocolError> {
-        let mut run = state.config.clone();
-        run.runners.extend(
-            change
-                .iter()
-                .map(|(name, config)| (name.clone(), config.clone())),
-        );
-        let candidate = Config {
-            run,
-            host: self.run_host_config(state)?,
-        };
-        let named = change.values().flat_map(|config| {
-            let listed = config.fallback_models().map(|(_, model)| model.provider);
-            std::iter::once(config.provider.clone()).chain(listed)
-        });
-        for provider in named {
+    ) -> Result<Vec<Candidate>, ProtocolError> {
+        let mut rebound = state.clone();
+        rebound.config.runners.extend(change.clone());
+        let candidate = self.run_launch_config(&rebound)?;
+        let providers = self.providers(&candidate);
+        for (runner, config) in change {
+            rebound.models.rebind(runner, providers.versions(config));
+        }
+        let changed = candidate.run.runners_from(change.keys());
+        let mut launches = self.launches_to_come(run_id, &rebound, &candidate)?;
+        launches.retain(|launch| changed.iter().any(|(name, _)| **name == launch.runner));
+        for Candidate { provider, .. } in &launches {
             let unknown_to_run = matches!(
-                candidate.host.resolve_provider_config(&provider),
+                candidate.host.resolve_provider_config(provider),
                 Err(yunta_domain::config::ProviderLookupError::UnknownProvider(
                     _
                 ))
             );
-            if unknown_to_run && now.host.resolve_provider_config(&provider).is_ok() {
+            if unknown_to_run && now.host.resolve_provider_config(provider).is_ok() {
                 return Err(ProtocolError::refused(
                     "rebind_provider_not_frozen",
                     format!(
@@ -11053,22 +11061,13 @@ impl Engine {
                 ));
             }
         }
-        let providers = self.providers(&candidate);
-        let mut models = state.models.clone();
-        for (runner, config) in change {
-            models.rebind(runner, providers.versions(config));
-        }
-        let (run, loads) = (&candidate.run, candidate.run.default_loads);
-        let launches: Vec<Candidate> = (change.keys())
-            .flat_map(|runner| models.candidates_without_picks(run, loads, runner))
-            .collect();
         yunta_domain::config::validate_effective_config_gateways(&candidate, Some(&launches))
             .map_err(gateway_issue_to_protocol_error)?;
         if let Some(policy) = self.active_policy() {
             let remote = self.is_remote_mode();
             validate_launches_against_policy(&launches, &candidate, &policy, remote)?;
         }
-        Ok(())
+        Ok(launches)
     }
 
     /// The layer whose file defines `runner` now, when the project file or the person's file
@@ -19963,10 +19962,8 @@ pub(crate) fn launches_of_unused_overrides(
         firsts.any(|first| first.runner == *runner)
     };
     let unused = overrides.values().filter(|runner| !takes(runner));
-    let (run, loads) = (&cfg.run, cfg.run.default_loads);
-    unused
-        .flat_map(|runner| models.candidates_without_picks(run, loads, runner))
-        .collect()
+    let line = |runner| models.line_of_a_runner(cfg, cfg.run.default_loads, runner);
+    unused.flat_map(line).collect()
 }
 
 /// Whether `policy` lets a session launch with each of `launches` under `cfg`.
@@ -20099,7 +20096,7 @@ fn runner_change_view(
             let next = config.fallback.iter().map(|each| match each {
                 Fallback::Runner(name) => name.to_string(),
                 Fallback::Model(model) => {
-                    let runs = model.in_place_of(config);
+                    let runs = model.in_place_of(config, host);
                     rule_in_words(&runs, host.cli_of(&runs.provider))
                 }
             });

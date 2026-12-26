@@ -17,7 +17,7 @@
 //! the option labels, and the view carries them, so every screen paints the same words instead
 //! of each building them from keys and layers.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::config::{ConfigScope, RunConfig, RunnerConfig};
@@ -100,30 +100,18 @@ pub fn runner_change(
     now: &RunConfig,
     roots: &[RunnerName],
 ) -> Result<BTreeMap<RunnerName, RunnerConfig>, NoRunnerChange> {
-    let mut queue: VecDeque<RunnerName> = if roots.is_empty() {
-        frozen.runners.keys().take(1).cloned().collect()
-    } else {
-        roots.iter().cloned().collect()
-    };
-    if let Some(runner) = queue.iter().find(|r| !now.runners.contains_key(*r)) {
+    let first = frozen.runners.keys().take(usize::from(roots.is_empty()));
+    let roots: Vec<&RunnerName> = roots.iter().chain(first).collect();
+    if let Some(runner) = roots.iter().find(|r| !now.runners.contains_key(**r)) {
         return Err(NoRunnerChange::Undefined {
-            runner: runner.clone(),
+            runner: (*runner).clone(),
         });
     }
-    let mut seen = BTreeSet::new();
-    let mut change = BTreeMap::new();
-    while let Some(runner) = queue.pop_front() {
-        if !seen.insert(runner.clone()) {
-            continue;
-        }
-        let Some(definition) = now.runners.get(&runner) else {
-            continue;
-        };
-        queue.extend(definition.fallback_runners().cloned());
-        if frozen.runners.get(&runner) != Some(definition) {
-            change.insert(runner, definition.clone());
-        }
-    }
+    let reached = now.runners_from(roots).into_iter();
+    let changed = reached.filter(|(name, now)| frozen.runners.get(*name) != Some(*now));
+    let change: BTreeMap<RunnerName, RunnerConfig> = changed
+        .map(|(name, now)| (name.clone(), now.clone()))
+        .collect();
     if change.is_empty() {
         return Err(NoRunnerChange::Unchanged);
     }
