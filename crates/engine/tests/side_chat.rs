@@ -974,7 +974,7 @@ async fn whatever_takes_a_run_away_ends_its_answers_first() {
 
     world.asks(&local(), "What did it cost?").await;
     let cli = world.cli().await;
-    world.daemon.shutdown_async().await;
+    world.daemon.let_go_of_the_runs().await;
     assert!(cli.is_closed());
     let other = world.another_daemon();
     let chat = world.sees(&other, &local(), |_| true).await;

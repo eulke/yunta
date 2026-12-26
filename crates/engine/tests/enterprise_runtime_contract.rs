@@ -4269,7 +4269,7 @@ async fn a_login_replaced_while_the_daemon_stops_fails_the_node_after_a_restart(
         .await
         .expect("the session reaches its turn")
         .expect("the voice sink stays open");
-    engine.shutdown_async().await;
+    engine.let_go_of_the_runs().await;
     // best-effort: a stopping daemon ends the drive with or without an error.
     let _ = tokio::time::timeout(STOPPING_DAEMON_WAIT, driving)
         .await
@@ -4304,7 +4304,7 @@ async fn a_close_refused_by_a_stopping_daemon_still_records_the_replaced_login()
     tokio::time::timeout(STOPPING_DAEMON_WAIT, hold.closing.notified())
         .await
         .expect("the engine starts closing the session");
-    engine.shutdown_async().await;
+    engine.let_go_of_the_runs().await;
     hold.release.notify_one();
     // best-effort: a stopping daemon ends the drive with or without an error.
     let _ = tokio::time::timeout(STOPPING_DAEMON_WAIT, driving)

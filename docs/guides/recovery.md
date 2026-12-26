@@ -82,6 +82,8 @@ yunta resume <run-id>
 
 `yunta resume <run-id>` goes on as the run was. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to continue the interrupted visit on another runner of your configuration, with its fallbacks. Use one or the other. Either way the worktree stays as it is, the tasks that are done stay done, and the new session reads a Handover Digest of what happened.
 
+A run at work goes on as it is: `yunta resume` records nothing in it, and is refused (`run_not_stopped`) when it names another model or runner. Stop the run first.
+
 ### Multiple open decisions and binary Git conflicts
 
 - **Multiple open decisions:** Each answer resolves one decision. The box of the run then shows the next one, and `yunta decide <run-id> --json` lists those still open. Parallel tasks keep isolated worktrees while waiting.

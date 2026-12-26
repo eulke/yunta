@@ -4401,7 +4401,7 @@ nodes:
         ));
         let second = engine.start_run(&req, actor).await.unwrap();
         assert!(integration_interrupted(&engine, &second.id).is_none());
-        engine.shutdown_async().await;
+        engine.let_go_of_the_runs().await;
         assert!(matches!(
             integration_interrupted(&engine, &second.id),
             Some(Ok(true))

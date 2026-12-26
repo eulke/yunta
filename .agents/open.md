@@ -21,9 +21,14 @@ Paths: `crates/server/src/cluster_runtime.rs`, `crates/engine/src/engine.rs`
 `run_drivers` says who drives a run inside one process. A control plane that loses the lead while it still runs stops its rounds and keeps the drives it has, and the one that takes the lead resumes the same `Running` runs (`resume_interrupted_runs`), so two agents can work on one step. A drive ends with the lead once the store fences its events by the term of the leader, as `lease_epoch` fences those of a worker.
 
 ### A retried start key lives only in memory
-Paths: `crates/engine/src/engine.rs`
+Paths: `crates/engine/src/engine.rs`, `crates/engine/src/merge_queue.rs`, `crates/server/src/dispatch/initiative_ops.rs`
 
-The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. The key outlives the daemon once a store keeps it with its run.
+The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. That includes the keys of the daemon itself: one that ends after it created the run of a stage or of a merge repair, and before it bound the run to its stage or queue item, starts another. The key outlives the daemon once a store keeps it with its run.
+
+### Two workspaces that send one ticket share its first run
+Paths: `crates/server/src/dispatch/work.rs`
+
+A ticket that arrives again joins the run it started, whichever workspace sends it. When a second workspace of the same project sends it, `link_ingestion` refuses the link after the run took the ticket, so the audit gets an allowed row and a denied one. Each workspace gets a run of its own, or the second is refused before anything is recorded, once the product says which.
 
 ### Quota, credential and rate-limit causes come from the CLI's text
 Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`

@@ -966,6 +966,10 @@ const MS_PER_SECOND: i64 = 1_000;
 /// Four attempts absorb racing checkpoints while bounding a contended worker transition.
 const MAX_WORKER_TRANSITION_RETRIES: usize = 4;
 
+/// How often a write looks at its run before it gives up. It looks again only when another write
+/// was recorded first, so as many as this can arrive at once and each of them gets its turn.
+const LOOKS_AT_A_RUN: usize = 64;
+
 /// Thirty seconds tolerates six missed heartbeats at the default worker cadence.
 pub const DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
 
@@ -3131,11 +3135,11 @@ impl Engine {
         yunta_workspace::git::RemoteGitAuth::from_ambient(https_token, token_hosts)
     }
 
-    /// Gracefully marks the engine as shutting down (freezing in-flight run loops so no
-    /// spurious failure events or verdicts are appended during restart), concurrently
-    /// interrupts and closes all live provider sessions, tears down active Compose and
-    /// Kubernetes environments, stops the background forge worker, and checkpoints WAL.
-    pub async fn shutdown_async(&self) {
+    /// Marks the engine as shutting down, which freezes the runs under way so that nothing is
+    /// recorded as their failure, and closes every live provider session and side chat. Whoever
+    /// waits for a run is answered with the run as it stands, and the next daemon goes on with
+    /// it.
+    pub async fn let_go_of_the_runs(&self) {
         /// Per-session interrupt timeout in seconds before proceeding to force-close.
         const SESSION_INTERRUPT_TIMEOUT_SECS: u64 = 2;
         /// Per-session close timeout in seconds during graceful daemon shutdown.
@@ -3172,13 +3176,23 @@ impl Engine {
             .await;
         }))
         .await;
+    }
+
+    /// Takes down what an engine whose runs are let go holds outside its process: its Compose and
+    /// Kubernetes environments, the forge's worker and the journal of its store.
+    pub async fn tear_down(&self) {
+        /// 2 s: the worker of a forge that answers ends at once. One that waits for a silent forge
+        /// ends when its own request gives up, which the locks of the store do not wait for.
+        const FORGE_ENDS_WITHIN: Duration = Duration::from_secs(2);
+
         // best-effort: tear down active Compose environments provisioned by this engine.
         let _ = self.compose_envs.release_all_async().await;
         // best-effort: tear down active Kubernetes environments provisioned by this engine.
         let _ = self.k8s_envs.release_all_async().await;
         let forge = Arc::clone(&self.forge);
+        let joined = tokio::task::spawn_blocking(move || forge.shutdown_blocking());
         // best-effort: join the background forge HTTP worker thread off the Tokio runtime.
-        let _ = tokio::task::spawn_blocking(move || forge.shutdown_blocking()).await;
+        let _ = tokio::time::timeout(FORGE_ENDS_WITHIN, joined).await;
         self.flush_storage();
     }
 
@@ -7774,7 +7788,7 @@ impl Engine {
         run: &RunId,
         state: &RunState,
         batch: Vec<(Actor, EventBody)>,
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<Written, ProtocolError> {
         let admission = self.decision_admission(state, &batch);
         match self.store.append_decision_batch(
             run,
@@ -7787,14 +7801,12 @@ impl Engine {
         ) {
             Ok(Some(_)) => {
                 self.emit_run_event(run);
-                Ok(true)
+                Ok(Written::Yes)
             }
-            Ok(None)
-            | Err(
-                StoreError::SequenceMismatch { .. }
-                | StoreError::RunFinalized { .. }
-                | StoreError::ParallelRuns,
-            ) => Ok(false),
+            Err(StoreError::SequenceMismatch { .. }) => Ok(Written::Overtaken),
+            Ok(None) | Err(StoreError::RunFinalized { .. } | StoreError::ParallelRuns) => {
+                Ok(Written::Nothing)
+            }
             Err(err) => Err(store_err(err)),
         }
     }
@@ -7805,7 +7817,7 @@ impl Engine {
         state: &RunState,
         open: &yunta_domain::fold::OpenDecision,
         option: Option<&OptionId>,
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<Written, ProtocolError> {
         let mut batch = Vec::new();
         if !open.expiry_spent {
             batch.push((
@@ -7832,7 +7844,7 @@ impl Engine {
             batch.extend(Self::gate_completion(state, open, option, "gate_expiry"));
         }
         if batch.is_empty() {
-            return Ok(false);
+            return Ok(Written::Nothing);
         }
         self.commit_automatic_decision(run, state, batch)
     }
@@ -8266,8 +8278,10 @@ impl Engine {
                         decision, option, ..
                     } => {
                         if let Some(open) = state.open_decisions.get(&decision) {
-                            if !self.commit_expiry(run_id, &state, open, Some(&option))? {
-                                return Ok(());
+                            match self.commit_expiry(run_id, &state, open, Some(&option))? {
+                                Written::Yes => {}
+                                Written::Overtaken => break_to_outer = true,
+                                Written::Nothing => return Ok(()),
                             }
                         }
                     }
@@ -8313,11 +8327,11 @@ impl Engine {
                                     how: DecisionResolutionHow::Fit,
                                 },
                             ));
-                        } else {
-                            waited = true;
                         }
-                        if !self.commit_automatic_decision(run_id, &state, batch)? {
-                            return Ok(());
+                        match self.commit_automatic_decision(run_id, &state, batch)? {
+                            Written::Yes => waited = !auto_by_fit,
+                            Written::Overtaken => break_to_outer = true,
+                            Written::Nothing => return Ok(()),
                         }
                     }
                     Step::RouteFailure {
@@ -9934,13 +9948,26 @@ impl Engine {
                     format!("failed to query forge PR #{num}: {e}"),
                 )
             })?;
+        self.until_written(run_id, || {
+            self.write_forge_answer(run_id, &pr, &asked_about)
+        })
+    }
+
+    /// Writes what the forge answered about the pull request `pr` on the run as it stands now, for
+    /// the first gate it matches of the ones it was `asked_about`.
+    fn write_forge_answer(
+        &self,
+        run_id: &RunId,
+        pr: &yunta_forge::port::PullRequestRecord,
+        asked_about: &[DecisionId],
+    ) -> Result<Written, ProtocolError> {
         let (_, state) = self.existing_run(run_id)?;
         if state.status.is_final() {
-            self.keep_forge_answer(run_id, &pr)?;
-            return Ok(false);
+            self.keep_forge_answer(run_id, pr)?;
+            return Ok(Written::Nothing);
         }
         let Some(opt_name) = pr.state.gate_option_name() else {
-            return Ok(false);
+            return Ok(Written::Nothing);
         };
         let matching_gate = asked_about.iter().find_map(|gate| {
             let d = state.open_decisions.get(gate)?;
@@ -9951,7 +9978,7 @@ impl Engine {
             Some((d, &chosen.id))
         });
         let Some((dec, option)) = matching_gate else {
-            return Ok(false);
+            return Ok(Written::Nothing);
         };
         if deadline_passed(&state, dec, self.now().as_millis()) {
             let plan = self.checked_workflow_of_gate(run_id, &state, dec);
@@ -9959,6 +9986,10 @@ impl Engine {
                 .as_ref()
                 .and_then(|plan| yunta_domain::scheduler::expiry_option(dec, plan));
             if expires_to.is_some() {
+                // A stopped run takes what its deadline says once it goes on.
+                if state.status == RunStatus::Stopped {
+                    return Ok(Written::Nothing);
+                }
                 return self.commit_expiry(run_id, &state, dec, expires_to);
             }
         }
@@ -9968,7 +9999,7 @@ impl Engine {
             (
                 Actor::engine(),
                 EventBody::PullRequestChanged {
-                    number: num,
+                    number: pr.number,
                     state: opt_name.to_string(),
                     receipt: None,
                     reviewer: None,
@@ -10295,18 +10326,41 @@ impl Engine {
         Ok((events, state))
     }
 
-    /// Records what `decide` makes of the run as it stands, within `parallel_runs` when that sets
-    /// the run going. When something else is recorded first, `decide` looks at the run again, so
-    /// what it checked is true of the run it is written on.
+    /// Has `look` look at the run and write on it, again each time something else is written
+    /// first, so what it decided is true of the run it is written on. Returns whether it wrote.
+    fn until_written(
+        &self,
+        run_id: &RunId,
+        mut look: impl FnMut() -> Result<Written, ProtocolError>,
+    ) -> Result<bool, ProtocolError> {
+        for _ in 0..LOOKS_AT_A_RUN {
+            match look()? {
+                Written::Yes => return Ok(true),
+                Written::Nothing => return Ok(false),
+                Written::Overtaken => {}
+            }
+        }
+        Err(ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("concurrent_run_event"),
+            format!("run `{run_id}` changes faster than this can be recorded on it; try again"),
+        ))
+    }
+
+    /// Records what `decide` makes of the run as it stands, nothing when it makes nothing of it,
+    /// and within `parallel_runs` when that sets the run going.
     fn record_checked(
         &self,
         run_id: &RunId,
         parallel_runs: Option<u32>,
         decide: impl Fn(&[Event], &RunState) -> Result<Vec<(Actor, EventBody)>, ProtocolError>,
     ) -> Result<(), ProtocolError> {
-        loop {
+        let written = self.until_written(run_id, || {
             let (events, state) = self.existing_run(run_id)?;
             let batch = decide(&events, &state)?;
+            if batch.is_empty() {
+                return Ok(Written::Nothing);
+            }
             let (seq, now) = (state.last_seq, (self.clock)());
             let recorded = match parallel_runs {
                 Some(limit) => (self.store).append_admitted_batch(run_id, seq, now, batch, limit),
@@ -10315,13 +10369,14 @@ impl Engine {
             match recorded {
                 Ok(Some(_)) => {
                     self.emit_run_event(run_id);
-                    return Ok(());
+                    Ok(Written::Yes)
                 }
-                Ok(None) => return Err(ProtocolError::not_found("run", run_id.as_str())),
-                Err(StoreError::SequenceMismatch { .. }) => {}
-                Err(error) => return Err(store_err(error)),
+                Ok(None) => Err(ProtocolError::not_found("run", run_id.as_str())),
+                Err(StoreError::SequenceMismatch { .. }) => Ok(Written::Overtaken),
+                Err(error) => Err(store_err(error)),
             }
-        }
+        });
+        written.map(|_| ())
     }
 
     pub(crate) fn load_existing_run_state(
@@ -11030,14 +11085,14 @@ impl Engine {
         self.checked_resume(params, &events, &state).map(|_| ())
     }
 
-    /// What `params` resumes the run of `events` and `state` with, its picked models among them,
-    /// once nothing refuses it.
+    /// The models `params` picks for the run of `events` and `state` to go on with, once nothing
+    /// refuses the resume. `None` when the run goes on as it is, so there is nothing to record.
     fn checked_resume(
         &self,
         params: &RunResumeParams,
         events: &[Event],
         state: &RunState,
-    ) -> Result<Vec<PickedModel>, ProtocolError> {
+    ) -> Result<Option<Vec<PickedModel>>, ProtocolError> {
         let picks = self.picks_of_a_resume(params, state)?;
         let launch_config = self.run_launch_config(state)?;
         let resumed = || self.launches_resumed(params, state, &picks, &launch_config);
@@ -11053,7 +11108,55 @@ impl Engine {
         if let Some(amount) = params.grant_tokens {
             self.check_grant(&params.run_id, state, events, CapKind::Tokens, amount, None)?;
         }
-        Ok(picks)
+        Ok(self.sets_going(params, events, state)?.then_some(picks))
+    }
+
+    /// Whether `params` sets the run of `events` and `state` going, so its resume is recorded. A
+    /// run that already goes on takes a plain resume without a trace: sent twice, or sent by two
+    /// people at once, it counts once. It refuses a resume that would also raise a limit, which
+    /// would count again each time it is sent, or that would change who works, while they work.
+    fn sets_going(
+        &self,
+        params: &RunResumeParams,
+        events: &[Event],
+        state: &RunState,
+    ) -> Result<bool, ProtocolError> {
+        if !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
+            return Ok(true);
+        }
+        let run_id = &params.run_id;
+        let leased = self.store.get_worker_lease(run_id.as_str());
+        let at_work = self.is_driven(run_id) || leased.map_err(store_err)?.is_some();
+        if !at_work && yunta_domain::cluster::waits_for_a_worker(events) {
+            return Ok(true);
+        }
+        let raises_a_limit = params.grant_tokens.is_some();
+        let changes_who_works = params.runner_override.is_some() || params.model.is_some();
+        let sets_going = !at_work
+            && match state.status {
+                RunStatus::Waiting => changes_who_works && !raises_a_limit,
+                _ => state.has_work_under_way(),
+            };
+        if sets_going || !(raises_a_limit || changes_who_works) {
+            return Ok(sets_going);
+        }
+        let instead = if raises_a_limit {
+            format!("grant it more with `yunta grant {run_id}`")
+        } else {
+            "stop it first, and resume it with another runner or model".to_owned()
+        };
+        Err(ProtocolError::refused(
+            "run_not_stopped",
+            format!("run `{run_id}` is not stopped, so it goes on as it is; {instead}"),
+        ))
+    }
+
+    /// Whether this process drives the run, or is about to.
+    fn is_driven(&self, run_id: &RunId) -> bool {
+        let drivers = self.run_drivers.lock().unwrap_or_else(|e| e.into_inner());
+        drivers
+            .get(run_id)
+            .is_some_and(|driver| driver.strong_count() > 0)
     }
 
     /// Validates the grant's amount, its scope, the run and node it names, and the organization
@@ -11398,7 +11501,8 @@ impl Engine {
             let Some(open) = state.open_decisions.get(&row.decision) else {
                 continue;
             };
-            if !deadline_passed(&state, open, now_ms) {
+            let goes_on = matches!(state.status, RunStatus::Waiting | RunStatus::Running);
+            if !goes_on || !deadline_passed(&state, open, now_ms) {
                 continue;
             }
             let Some(plan) = self.checked_workflow_of_gate(&row.run, &state, open) else {
@@ -11406,11 +11510,12 @@ impl Engine {
             };
             let option = yunta_domain::scheduler::expiry_option(open, &plan);
             match self.commit_expiry(&row.run, &state, open, option) {
-                Ok(true) => expired.push(ExpiredDecision {
+                Ok(Written::Yes) => expired.push(ExpiredDecision {
                     run: row.run,
                     answered: option.is_some(),
                 }),
-                Ok(false) => {}
+                // The next round looks at the run again.
+                Ok(Written::Overtaken | Written::Nothing) => {}
                 Err(err) => tracing::warn!(run=%row.run,error=%err,"cannot apply gate expiry"),
             }
         }
@@ -11429,7 +11534,8 @@ impl Engine {
     }
 
     /// Records that a stopped run goes on, optionally granting tokens, overriding the runner or
-    /// picking the model its next sessions run on. The caller drives it.
+    /// picking the model its next sessions run on, and nothing for a run that goes on already.
+    /// The caller drives it.
     pub fn commit_resume(
         &self,
         params: &RunResumeParams,
@@ -11437,7 +11543,9 @@ impl Engine {
     ) -> Result<(), ProtocolError> {
         let parallel_runs = self.load_config().run.limits.parallel_runs;
         self.record_checked(&params.run_id, Some(parallel_runs), |events, state| {
-            let picks = self.checked_resume(params, events, state)?;
+            let Some(picks) = self.checked_resume(params, events, state)? else {
+                return Ok(Vec::new());
+            };
             let mut batch = Vec::new();
             if let Some(amount) = params.grant_tokens {
                 batch.push((
@@ -11595,6 +11703,30 @@ impl Engine {
             amount,
             ..offered.clone()
         })
+    }
+
+    /// Whether the merge queue judged `sha`, a commit of the pull request `number` of `run_id`. It
+    /// records that before it puts its own check on the commit.
+    pub fn merge_queue_judged(
+        &self,
+        run_id: &RunId,
+        number: u64,
+        sha: &str,
+    ) -> Result<bool, ProtocolError> {
+        use yunta_domain::merge_queue::MergeQueueEventKind;
+        let run = run_id.as_str();
+        let project = self.store.get_run_project(run).map_err(store_err)?;
+        let project = project.as_deref().unwrap_or("default");
+        let item = (self.store)
+            .find_merge_queue_item_for_run_strict(project, run, Some(number))
+            .map_err(store_err)?;
+        let Some(item) = item else {
+            return Ok(false);
+        };
+        let events = self.store.list_merge_queue_events(&item.item_id);
+        Ok(events.map_err(store_err)?.iter().any(|event| {
+            event.kind == MergeQueueEventKind::Rejudged && event.sha.as_deref() == Some(sha)
+        }))
     }
 
     /// Closes a run permanently without finishing, terminating live sessions, releasing
@@ -12659,13 +12791,7 @@ impl Engine {
         for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
             let state = self.fold_run_state(run_id)?;
             if !matches!(state.status, RunStatus::Running | RunStatus::Waiting)
-                || self
-                    .run_drivers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(run_id)
-                    .and_then(|driver| driver.upgrade())
-                    .is_some()
+                || self.is_driven(run_id)
             {
                 return Ok(());
             }
@@ -12690,8 +12816,7 @@ impl Engine {
                     self.validate_run_continuation_or_fault(run_id, &state, &org)?;
                 }
 
-                if !state.active_sessions.is_empty() || state.nodes.values().any(|ns| ns.in_flight)
-                {
+                if state.has_work_under_way() {
                     vec![(
                         actor.clone(),
                         EventBody::RunResumed {
@@ -14048,26 +14173,25 @@ impl Engine {
                     let Ok(child_id) = RunId::parse(&child_id_str) else {
                         continue;
                     };
-                    let child_proj = self
-                        .store
-                        .get_run_project(child_id.as_str())
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| "default".to_string());
-                    if child_proj != cur_item.project_id {
-                        continue;
-                    }
-                    let Ok(child_state) = self.fold_run_state(&child_id) else {
-                        continue;
+                    let child_state = match self.load_existing_run_state(&child_id) {
+                        Ok(state) => {
+                            let project = self.store.get_run_project(child_id.as_str());
+                            let project = project.ok().flatten();
+                            let of_the_item = project.as_deref().unwrap_or("default")
+                                == cur_item.project_id
+                                && state.merge_repair_item_id.as_deref()
+                                    == Some(cur_item.item_id.as_str());
+                            let goes_on =
+                                matches!(state.status, RunStatus::Running | RunStatus::Waiting);
+                            if !of_the_item || goes_on {
+                                continue;
+                            }
+                            state
+                        }
+                        // A repair that was deleted delivers nothing.
+                        Err(error) if error.code == ErrorCode::NotFound => RunState::default(),
+                        Err(_) => continue,
                     };
-                    if child_state.merge_repair_item_id.as_deref()
-                        != Some(cur_item.item_id.as_str())
-                    {
-                        continue;
-                    }
-                    if matches!(child_state.status, RunStatus::Running | RunStatus::Waiting) {
-                        continue;
-                    }
                     let expected_sha = cur_item
                         .repair_expected_sha
                         .as_deref()
@@ -15358,13 +15482,9 @@ impl Engine {
                     |_| std::future::ready(Ok(())),
                 )
                 .await;
-            let repair = match admission {
-                Ok(Admission::Created(run_id)) => {
-                    // The caller drives it, whatever becomes of the item from here on.
-                    news.repair = Some(run_id.clone());
-                    run_id
-                }
-                Ok(Admission::AlreadyStarted(run)) => run.id,
+            let (repair, created) = match admission {
+                Ok(Admission::Created(run_id)) => (run_id, true),
+                Ok(Admission::AlreadyStarted(run)) => (run.id, false),
                 Err(err)
                     if (err.code == ErrorCode::Refused
                         && !matches!(
@@ -15421,20 +15541,29 @@ impl Engine {
                     return Err(err);
                 }
             };
-            if !still_owned(cur_rev)? {
-                return Ok(None);
-            }
             let mut repairing = item;
             repairing.state = yunta_domain::merge_queue::MergeQueueItemState::Repairing;
             repairing.repair_count = repairing.repair_count.saturating_add(1);
             repairing.repair_run_id = Some(repair.as_str().to_string());
             repairing.repair_expected_sha = Some(repairing.pr_head_sha.clone());
             repairing.updated_at_ms = crate::merge_queue::next_updated_at_ms(cur_rev, now);
-            if !store
-                .cas_upsert_merge_queue_item(&repairing, cur_rev, Some(expected_state))
-                .map_err(store_err)?
-            {
-                return Ok(None);
+            let bound = still_owned(cur_rev).and_then(|owned| {
+                let bind =
+                    || store.cas_upsert_merge_queue_item(&repairing, cur_rev, Some(expected_state));
+                Ok(owned && bind().map_err(store_err)?)
+            });
+            if !matches!(bound, Ok(true)) {
+                // The item moved while its repair was made. Nothing leads to that run any more,
+                // so it ends here instead of taking a place.
+                if created {
+                    if let Err(error) = self.close_run(&repair, Actor::engine()).await {
+                        tracing::warn!(run = %repair, %error, "cannot close a repair nobody waits for");
+                    }
+                }
+                return bound.map(|_| None);
+            }
+            if created {
+                news.repair = Some(repair.clone());
             }
             store
                 .append_merge_queue_event(
@@ -19355,6 +19484,17 @@ pub enum Admission {
     AlreadyStarted(Box<RunView>),
 }
 
+/// What became of something the engine writes on a run, decided on the run as it stood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Written {
+    Yes,
+    /// Something else was written first, so what was decided may not hold any more: whoever
+    /// decided looks at the run again.
+    Overtaken,
+    /// There was nothing to write, the run ended, or it finds no place to go on yet.
+    Nothing,
+}
+
 /// What `params` grants in the cap's base unit, read from the text a person wrote in the cap's
 /// notation.
 fn amount_to_grant(params: &RunGrantParams) -> Result<u64, ProtocolError> {
@@ -19363,9 +19503,9 @@ fn amount_to_grant(params: &RunGrantParams) -> Result<u64, ProtocolError> {
 }
 
 /// Whether the deadline of `open` passed by `now_ms` and what it asks for is still to be done.
+/// A deadline passes for a stopped run too, which does what it asks for once it goes on.
 fn deadline_passed(state: &RunState, open: &yunta_domain::fold::OpenDecision, now_ms: i64) -> bool {
     open.expires_at.is_some_and(|at| at.as_millis() <= now_ms)
-        && matches!(state.status, RunStatus::Waiting | RunStatus::Running)
         && !state.has_unknown_event
         && (state.expired_decisions.contains(&open.decision)
             || state.deadlines.contains_key(&open.opened_at_seq))

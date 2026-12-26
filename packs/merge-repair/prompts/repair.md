@@ -1,6 +1,8 @@
 # Apply Minimal Merge or Guard Repair
 
-Apply the minimal repair on branch `${inputs.branch-name}` against baseline `${inputs.guard-baseline-sha}` while preserving every inherited criterion and restoring all guards to green.
+Apply the minimal repair to the pull request of branch `${inputs.branch-name}` against baseline `${inputs.guard-baseline-sha}` while preserving every inherited criterion and restoring all guards to green.
+
+Work in the checkout this step starts in, which holds the pull request's commit. The merge queue pushes what this run delivers to `${inputs.branch-name}`: never switch to that branch, move it, or push.
 
 ## Procedure
 

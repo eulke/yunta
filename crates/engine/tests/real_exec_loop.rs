@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -3224,46 +3224,12 @@ nodes:
     // 2. Read-only command (`Shared` lease) followed by writable command (`Exclusive` upgrade)
     //    completes cleanly and commits, then a standing gate whose `fits` becomes false AFTER
     //    the tree changed (`auto_by_fit: false`) must WAIT for a person with populated menu!
-    let wf_reopen = r#"
-version: 1
-description: Shared to exclusive lease upgrade plus fits reopen after tree changes
-defaults:
-  runner: builder
-  on_failure: { "*": ask }
-nodes:
-  mode:
-    kind: gate
-    options:
-      - { id: small, label: Small change, fits: 'coalesce(nodes.measure.size?, "small") == "small"' }
-      - { id: full, label: Full change }
-  inspect:
-    kind: command
-    after: [mode]
-    script: "cat README.md > /dev/null"
-  mutate:
-    kind: command
-    after: [inspect]
-    permissions: edit
-    scope: tree
-    script: "printf 'mutated\n' > README.md"
-  measure:
-    kind: agent
-    after: [mutate]
-    prompt: Report size
-    outputs:
-      size: text
-  extra:
-    kind: command
-    when: 'gates.mode == "full"'
-    after: [measure]
-    script: "true"
-"#;
     engine
         .workflows()
         .save(
             "lease-and-reopen",
             &WorkflowPlace::Project,
-            wf_reopen,
+            OPENS_ITS_GATE_AGAIN,
             &ExpectedRevision::Absent,
         )
         .unwrap();
@@ -7680,9 +7646,95 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
     );
 }
 
+/// What `measure` reports makes the answer of `mode` stop fitting once the tree changed, so its
+/// gate opens again and asks.
+const OPENS_ITS_GATE_AGAIN: &str = r#"
+version: 1
+description: Shared to exclusive lease upgrade plus fits reopen after tree changes
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  mode:
+    kind: gate
+    options:
+      - { id: small, label: Small change, fits: 'coalesce(nodes.measure.size?, "small") == "small"' }
+      - { id: full, label: Full change }
+  inspect:
+    kind: command
+    after: [mode]
+    script: "ls > /dev/null"
+  mutate:
+    kind: command
+    after: [inspect]
+    permissions: edit
+    scope: tree
+    script: "echo changed > changed.txt"
+  measure:
+    kind: agent
+    after: [mutate]
+    prompt: Report size
+    outputs:
+      size: text
+  extra:
+    kind: command
+    when: 'gates.mode == "full"'
+    after: [measure]
+    script: "true"
+"#;
+
+/// Waits for an answer and does nothing after it.
+const WAITS_AT_A_GATE: &str = r#"
+version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  ask:
+    kind: gate
+    options:
+      - { id: go, label: Go }
+"#;
+
+/// Room to grant tokens, and for every run a test starts.
+const LIMITED: &str = "version: 1
+limits: { weighted_tokens_per_run: 100000, parallel_runs: 100 }
+runners:
+  builder: { provider: claude, model: sonnet }
+";
+
 /// An engine over a fresh repository whose `.yunta/config.yaml` holds `config` and whose project
 /// workflows are `workflows`, by name and source.
 fn engine_with(tmp: &TempDir, config: &str, workflows: &[(&str, &str)]) -> Engine {
+    engine_at(tmp, config, workflows, fixed_clock())
+}
+
+/// An engine like [`engine_with`]'s on which `meanwhile` is done each time somebody asks it the
+/// time. A write asks the time once it looked at its run, so this comes between the two.
+fn engine_interrupted_by(
+    tmp: &TempDir,
+    config: &str,
+    workflows: &[(&str, &str)],
+    meanwhile: impl Fn(&Engine) + Send + Sync + 'static,
+) -> Arc<Engine> {
+    let found = Arc::new(OnceLock::<Weak<Engine>>::new());
+    let of_the_clock = Arc::clone(&found);
+    let at_it = AtomicBool::new(false);
+    let clock = move || {
+        let engine = of_the_clock.get().and_then(Weak::upgrade);
+        if let Some(engine) = engine {
+            if !at_it.swap(true, Ordering::SeqCst) {
+                meanwhile(&engine);
+                at_it.store(false, Ordering::SeqCst);
+            }
+        }
+        Timestamp::from_millis(1_750_000_000_000)
+    };
+    let engine = Arc::new(engine_at(tmp, config, workflows, Arc::new(clock)));
+    found.set(Arc::downgrade(&engine)).unwrap();
+    engine
+}
+
+fn engine_at(tmp: &TempDir, config: &str, workflows: &[(&str, &str)], clock: Clock) -> Engine {
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(repo.join(".yunta")).unwrap();
     std::fs::write(repo.join("lib.rs"), "pub fn x() {}\n").unwrap();
@@ -7693,7 +7745,7 @@ fn engine_with(tmp: &TempDir, config: &str, workflows: &[(&str, &str)]) -> Engin
         tmp.path().join("person"),
         tmp.path().join("data"),
         Arc::new(InMemoryForge::new()),
-        fixed_clock(),
+        clock,
         true,
         yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
@@ -8282,85 +8334,207 @@ async fn a_grant_of_a_cap_the_run_does_not_limit_is_refused() {
         .any(|e| matches!(e.body, EventBody::GrantRecorded { .. })));
 }
 
+/// What `ask` answers each of eight people who ask at the same time.
+fn answers_at_once<T: Send>(ask: impl Fn() -> T + Sync) -> Vec<T> {
+    const PEOPLE: usize = 8;
+    let all_there = std::sync::Barrier::new(PEOPLE);
+    let asks = || {
+        all_there.wait();
+        ask()
+    };
+    std::thread::scope(|scope| {
+        let asked: Vec<_> = (0..PEOPLE).map(|_| scope.spawn(asks)).collect();
+        asked.into_iter().map(|one| one.join().unwrap()).collect()
+    })
+}
+
+/// How many events of `run` are what `counts` looks for.
+fn how_many(
+    engine: &Engine,
+    run: &yunta_domain::id::RunId,
+    counts: impl Fn(&EventBody) -> bool,
+) -> usize {
+    let events = engine.events_for_run(run).unwrap();
+    events.iter().filter(|event| counts(&event.body)).count()
+}
+
+fn is_a_grant(body: &EventBody) -> bool {
+    matches!(body, EventBody::GrantRecorded { .. })
+}
+
+/// A grant of 500 more tokens to `run`.
+fn more_tokens(run: &yunta_domain::id::RunId) -> yunta_protocol::methods::RunGrantParams {
+    yunta_protocol::methods::RunGrantParams {
+        run_id: run.clone(),
+        cap: yunta_domain::event::CapKind::Tokens,
+        amount: "500".into(),
+        node: None,
+        delegated_actor: None,
+    }
+}
+
 /// Each token grant is checked against the run the grants before it left, also when they arrive
 /// together: with room for one more under the organization's ceiling, one is recorded and the
-/// others are refused, whether `run.grant` or `run.resume` brings them.
+/// others are refused.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/backend.rs`
 #[tokio::test]
 async fn grants_that_arrive_together_stay_under_the_ceiling() {
-    use yunta_domain::event::CapKind;
-    use yunta_domain::id::RunId;
-    use yunta_protocol::methods::{RunGrantParams, RunResumeParams};
-    const GRANT: u64 = 500;
-    const ROUNDS: u64 = 20;
-    const AT_ONCE: usize = 8;
+    const ROUNDS: usize = 20;
     let tmp = TempDir::new().unwrap();
-    let engine = engine_with(
-        &tmp,
-        "version: 1\nlimits:\n  weighted_tokens_per_run: 1000\n  parallel_runs: 100\nrunners:\n  w: { provider: claude, model: sonnet }\n",
-        &[(
-            "gated",
-            "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ask:\n    kind: gate\n    options:\n      - id: go\n        label: Go\n",
-        )],
-    );
+    let engine = engine_with(&tmp, LIMITED, &[("gated", WAITS_AT_A_GATE)]);
     let actor = Actor::person("alice", Surface::Cli);
     let gated = RunRequest {
         workflow: "gated".into(),
         ..Default::default()
     };
-    let grants = |run: &RunId| {
-        let granted = |event: &yunta_domain::event::Event| match &event.body {
-            EventBody::GrantRecorded { amount, .. } => Some(*amount),
-            _ => None,
-        };
-        let events = engine.events_for_run(run).unwrap();
-        events.iter().filter_map(granted).collect::<Vec<_>>()
+    let run = engine.start_run(&gated, actor.clone()).await.unwrap().id;
+    let grant = more_tokens(&run);
+    for round in 1..=ROUNDS {
+        let granted = 500 * u64::try_from(round).unwrap();
+        engine.set_active_policy(Some(yunta_domain::policy::OrgPolicy {
+            max_tokens_per_run: Some(100_000 + granted),
+            ..yunta_domain::policy::OrgPolicy::default()
+        }));
+        let answers = answers_at_once(|| engine.grant_run(&grant, actor.clone()).map(drop));
+        let refused: Vec<_> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
+        assert_eq!(refused.len(), answers.len() - 1, "{round}: {answers:?}");
+        for refusal in refused {
+            let rule = refusal.rule.as_deref();
+            assert_eq!(rule, Some("policy_max_tokens_per_run"), "{refusal:?}");
+        }
+        assert_eq!(how_many(&engine, &run, is_a_grant), round);
+    }
+}
+
+/// A resume counts once, however many people send it at the same time: the first sets the run
+/// going and the others find it going on. A plain one is answered all the same. One that would
+/// raise the tokens once more is refused.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/backend.rs`
+#[tokio::test]
+async fn resumes_that_arrive_together_count_once() {
+    const ROUNDS: usize = 20;
+    let tmp = TempDir::new().unwrap();
+    let engine = engine_with(&tmp, LIMITED, &[("gated", WAITS_AT_A_GATE)]);
+    let actor = Actor::person("alice", Surface::Cli);
+    let gated = RunRequest {
+        workflow: "gated".into(),
+        ..Default::default()
     };
-    for resumes in [false, true] {
+    for more in [None, Some(500)] {
         let run = engine.start_run(&gated, actor.clone()).await.unwrap().id;
-        let grant = RunGrantParams {
-            run_id: run.clone(),
-            cap: CapKind::Tokens,
-            amount: GRANT.to_string(),
-            node: None,
-            delegated_actor: None,
-        };
         let resume = RunResumeParams {
             run_id: run.clone(),
             runner_override: None,
-            grant_tokens: Some(GRANT),
+            grant_tokens: more,
             model: None,
             delegated_actor: None,
         };
         for round in 1..=ROUNDS {
-            engine.set_active_policy(Some(yunta_domain::policy::OrgPolicy {
-                max_tokens_per_run: Some(1_000 + GRANT * round),
-                ..yunta_domain::policy::OrgPolicy::default()
-            }));
-            let all_there = std::sync::Barrier::new(AT_ONCE);
-            let asks = || {
-                all_there.wait();
-                if resumes {
-                    engine.commit_resume(&resume, actor.clone())
-                } else {
-                    engine.grant_run(&grant, actor.clone()).map(drop)
-                }
-            };
-            let answers: Vec<_> = std::thread::scope(|scope| {
-                let asked: Vec<_> = (0..AT_ONCE).map(|_| scope.spawn(asks)).collect();
-                asked.into_iter().map(|one| one.join().unwrap()).collect()
-            });
+            engine.stop_run(&run, actor.clone()).await.unwrap();
+            let answers = answers_at_once(|| engine.commit_resume(&resume, actor.clone()));
             let refused: Vec<_> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
-            assert_eq!(refused.len(), AT_ONCE - 1, "round {round}: {answers:?}");
+            let turned_down = more.map_or(0, |_| answers.len() - 1);
+            assert_eq!(refused.len(), turned_down, "{round}: {answers:?}");
             for refusal in refused {
                 let rule = refusal.rule.as_deref();
-                assert_eq!(rule, Some("policy_max_tokens_per_run"), "{refusal:?}");
+                assert_eq!(rule, Some("run_not_stopped"), "{refusal:?}");
             }
-            let recorded = u64::try_from(grants(&run).len()).unwrap();
-            assert_eq!(recorded, round, "{:?}", grants(&run));
+            let resumed = |body: &EventBody| matches!(body, EventBody::RunResumed { .. });
+            assert_eq!(how_many(&engine, &run, resumed), round);
+            let grants = more.map_or(0, |_| round);
+            assert_eq!(how_many(&engine, &run, is_a_grant), grants);
         }
     }
+}
+
+/// What is written on a run that others write on at the same time looks at it again each time,
+/// and gives up on one that never stands still instead of keeping its caller for ever.
+#[tokio::test]
+async fn a_write_looks_again_at_a_run_that_moved_and_gives_up_on_one_that_never_stands_still() {
+    let tmp = TempDir::new().unwrap();
+    let others = Arc::new(AtomicUsize::new(0));
+    let run = Arc::new(OnceLock::<yunta_domain::id::RunId>::new());
+    let actor = Actor::person("alice", Surface::Cli);
+    let (still, on, ben) = (Arc::clone(&others), Arc::clone(&run), actor.clone());
+    let engine = engine_interrupted_by(
+        &tmp,
+        LIMITED,
+        &[("gated", WAITS_AT_A_GATE)],
+        move |engine| {
+            let one_less = |left: usize| left.checked_sub(1);
+            if let Some(run) = on.get() {
+                let more = still.try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+                if more.is_ok() {
+                    engine.grant_run(&more_tokens(run), ben.clone()).unwrap();
+                }
+            }
+        },
+    );
+    let gated = RunRequest {
+        workflow: "gated".into(),
+        ..Default::default()
+    };
+    let started = engine.start_run(&gated, actor.clone()).await.unwrap();
+    let grant = more_tokens(run.get_or_init(|| started.id));
+
+    others.store(10, Ordering::SeqCst);
+    engine.grant_run(&grant, actor.clone()).unwrap();
+    assert_eq!(others.load(Ordering::SeqCst), 0);
+    assert_eq!(how_many(&engine, &grant.run_id, is_a_grant), 11);
+
+    others.store(1_000, Ordering::SeqCst);
+    let refused = engine.grant_run(&grant, actor).unwrap_err();
+    assert_eq!(refused.code, yunta_protocol::error::ErrorCode::Conflict);
+    assert_eq!(refused.rule.as_deref(), Some("concurrent_run_event"));
+}
+
+/// A grant written at the instant a gate opens again leaves the run with who drives it, so the
+/// gate asks all the same.
+#[tokio::test]
+async fn a_gate_that_opens_again_asks_though_somebody_grants_more_at_that_instant() {
+    let tmp = TempDir::new().unwrap();
+    let grants = Arc::new(AtomicUsize::new(0));
+    let run = Arc::new(OnceLock::<yunta_domain::id::RunId>::new());
+    let actor = Actor::person("alice", Surface::Cli);
+    let (granted, on, ben) = (Arc::clone(&grants), Arc::clone(&run), actor.clone());
+    let engine = engine_interrupted_by(
+        &tmp,
+        LIMITED,
+        &[("measured", OPENS_ITS_GATE_AGAIN)],
+        move |engine| {
+            let Some(run) = on.get() else { return };
+            let measured = |body: &EventBody| matches!(body, EventBody::NodeFinished { node, .. } if node.as_str() == "measure");
+            let about_to_ask = how_many(engine, run, measured) > 0
+                && !engine
+                    .get_run(run)
+                    .unwrap()
+                    .decisions
+                    .iter()
+                    .any(|d| d.open);
+            if about_to_ask && granted.load(Ordering::SeqCst) < 8 {
+                granted.fetch_add(1, Ordering::SeqCst);
+                engine.grant_run(&more_tokens(run), ben.clone()).unwrap();
+            }
+        },
+    );
+    engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
+    let mode = GateId::parse("mode").unwrap();
+    let measured = RunRequest {
+        workflow: "measured".into(),
+        gates: BTreeMap::from([(mode, OptionId::parse("small").unwrap())]),
+        ..Default::default()
+    };
+    engine.set_run_event_sink(Arc::new(move |started| {
+        run.get_or_init(|| started.clone());
+    }));
+    let measured = engine.start_run(&measured, actor).await.unwrap();
+
+    assert_eq!(grants.load(Ordering::SeqCst), 8, "{measured:?}");
+    let asks = measured.decisions.iter().find(|d| d.open);
+    let kind = asks.map(|decision| decision.kind);
+    assert_eq!(kind, Some(yunta_domain::event::DecisionKind::Reopen));
 }
 
 #[tokio::test]

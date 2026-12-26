@@ -803,10 +803,11 @@ impl DaemonService {
         }
     }
 
-    /// Stops the background workers, the on-demand loopback web listener and the runs, lets what
-    /// the daemon was asked come to its end, and flushes durable audit logs and the SQLite WAL.
+    /// Stops the background workers and lets go of the runs, so whoever waits for one is answered.
+    /// Then what the daemon was asked comes to its end, and the pages hear their answers. Only
+    /// after that it takes down what the engines hold, and flushes durable audit logs and the
+    /// SQLite WAL.
     pub async fn shutdown_and_flush_async(&self) {
-        self.stop_local_web().await;
         let workers = self
             .worker_handles
             .lock()
@@ -820,12 +821,14 @@ impl DaemonService {
         let ready = self.ready_dispatcher();
         if let Some(disp) = &ready {
             disp.audit().flush_async().await;
-            disp.shutdown_async().await;
+            disp.let_go_of_the_runs().await;
         }
         self.requests().close();
+        let ends = tokio::time::timeout(REQUESTS_END_WITHIN, self.requests().wait());
         // best-effort: what takes longer ends with the process, as in a crash.
-        let _ = tokio::time::timeout(REQUESTS_END_WITHIN, self.requests().wait()).await;
+        let _ = tokio::join!(ends, self.stop_local_web());
         if let Some(disp) = &ready {
+            disp.tear_down().await;
             disp.audit().flush_async().await;
             disp.engine().flush_storage();
         }
@@ -916,12 +919,8 @@ impl DaemonService {
             interval.tick().await;
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.recv() => {
-                        if let Some(svc) = service_weak.upgrade() {
-                            svc.stop_local_web().await;
-                        }
-                        break;
-                    }
+                    // A daemon that stops closes it itself, once whoever waits is answered.
+                    _ = shutdown_rx.recv() => break,
                     _ = interval.tick() => {
                         let Some(svc) = service_weak.upgrade() else {
                             break;

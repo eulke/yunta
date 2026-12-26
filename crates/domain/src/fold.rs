@@ -298,6 +298,16 @@ impl RunState {
         !self.head_commit.is_empty() && self.head_commit != self.base_sha
     }
 
+    /// Whether the log leaves a session or a step of the run under way. With nobody driving the
+    /// run they were cut, and [`EventBody::RunResumed`] lets go of them. A call alone does not
+    /// count: it is under way between the steps it calls, with nothing to cut.
+    #[must_use]
+    pub fn has_work_under_way(&self) -> bool {
+        let steps = self.nodes.iter();
+        let mut steps = steps.filter(|(path, _)| !self.active_calls.contains_key(*path));
+        !self.active_sessions.is_empty() || steps.any(|(_, step)| step.in_flight)
+    }
+
     /// Whether a decision currently has an open parked session holding the tree lock.
     pub fn has_parked_session(&self) -> bool {
         !self.parked_sessions.is_empty()

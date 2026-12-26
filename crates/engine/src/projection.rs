@@ -700,12 +700,17 @@ pub fn project_run_view(
         delivery: deliveries,
         pull_request: pr_view,
         receipt: state.receipt,
-        worker_recovery: lost_worker.map(|lost| yunta_protocol::views::WorkerRecoveryView {
-            lost_worker: lost,
-            resumed_worker: resumed_worker.unwrap_or_else(|| "pending".to_string()),
-            checkpoint_digest: checkpoint_digest.unwrap_or_else(|| "none".to_string()),
-            interrupted_non_repeatable,
-        }),
+        // Whoever resumed the run took it on without waiting for another worker.
+        worker_recovery: lost_worker
+            .filter(|_| {
+                resumed_worker.is_some() || yunta_domain::cluster::waits_for_a_worker(events)
+            })
+            .map(|lost| yunta_protocol::views::WorkerRecoveryView {
+                lost_worker: lost,
+                resumed_worker: resumed_worker.unwrap_or_else(|| "pending".to_string()),
+                checkpoint_digest: checkpoint_digest.unwrap_or_else(|| "none".to_string()),
+                interrupted_non_repeatable,
+            }),
         work_item_fingerprint: state.work_item_fingerprint,
         project: state
             .target

@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -125,7 +126,8 @@ const MAX_EPHEMERAL_REDACTION_SECRETS: usize = 1_024;
 /// Fallback TTL in milliseconds (`24` hours) for ephemeral redaction secrets without explicit expiry.
 const DEFAULT_EPHEMERAL_SECRET_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 
-/// Maximum finished-run revision entries retained in `last_published_rev` before oldest-first eviction.
+/// Maximum finished runs remembered in `last_published_rev`, and in `checks_put`, before
+/// oldest-first eviction.
 const MAX_FINISHED_PUBLISHED_RUNS: usize = 256;
 
 #[derive(Debug, Clone)]
@@ -707,23 +709,34 @@ impl Dispatcher {
         self.is_remote_server.load(Ordering::Acquire)
     }
 
-    /// Gracefully shuts down all live sessions, Compose/K8s environments, forge workers,
-    /// and SQLite WAL across the default engine and all cached peer/local-root engines.
-    pub async fn shutdown_async(&self) {
-        let mut engines: Vec<Arc<yunta_engine::engine::Engine>> = vec![Arc::clone(&self.engine)];
-        if let Ok(mut map) = self.project_engines.lock() {
-            engines.extend(std::mem::take(&mut *map).into_values());
+    /// Every engine this dispatcher built, each once: the default one, and one for each project
+    /// and each local repository somebody asked about.
+    fn engines(&self) -> Vec<Arc<yunta_engine::engine::Engine>> {
+        let mut engines = BTreeMap::new();
+        let mut add = |engine: &Arc<yunta_engine::engine::Engine>| {
+            engines.insert(Arc::as_ptr(engine) as usize, Arc::clone(engine));
+        };
+        add(&self.engine);
+        if let Ok(of_projects) = self.project_engines.lock() {
+            of_projects.values().for_each(&mut add);
         }
-        if let Ok(mut map) = self.local_root_engines.lock() {
-            engines.extend(std::mem::take(&mut *map).into_values());
+        if let Ok(of_roots) = self.local_root_engines.lock() {
+            of_roots.values().for_each(&mut add);
         }
-        let mut seen = std::collections::BTreeSet::new();
-        for eng in engines {
-            let ptr = Arc::as_ptr(&eng) as usize;
-            if seen.insert(ptr) {
-                eng.shutdown_async().await;
-            }
-        }
+        engines.into_values().collect()
+    }
+
+    /// Lets go of the runs of every engine at the same time, so whoever waits for one is answered.
+    pub async fn let_go_of_the_runs(&self) {
+        let engines = self.engines();
+        join_all(engines.iter().map(|engine| engine.let_go_of_the_runs())).await;
+    }
+
+    /// Takes down what every engine holds outside this process, at the same time. The runs are
+    /// let go before ([`Self::let_go_of_the_runs`]).
+    pub async fn tear_down(&self) {
+        let engines = self.engines();
+        join_all(engines.iter().map(|engine| engine.tear_down())).await;
     }
 
     /// Attaches the live model-gateway session token hook to the engine using `server_base_url`
@@ -4950,9 +4963,11 @@ impl Dispatcher {
             }
             "daemon.stop" => {
                 let p: DaemonStopParams = parse_params(params)?;
+                // The runs are counted last. A request that starts one is under way until the run
+                // is there to count, so at least one of the two is seen.
                 if p.only_if_idle
-                    && (self.live_running_count() != 0
-                        || self.shared.is_in_use(self.has_active_web_sessions()))
+                    && (self.shared.is_in_use(self.has_active_web_sessions())
+                        || self.live_running_count() != 0)
                 {
                     return Err(ProtocolError::new(
                         ErrorCode::Conflict,
@@ -5860,7 +5875,6 @@ impl Dispatcher {
                         p.work_item.as_deref(),
                     )
                     .await?;
-                self.publish_initiative_change(&view.id, view.state);
                 to_val(view)
             }
             "initiative.get" => {
@@ -5895,6 +5909,8 @@ impl Dispatcher {
                     &p.id,
                     "pause initiative for project",
                 )?;
+                let lock = self.initiative_mutex(&p.id);
+                let _guard = lock.lock().await;
                 let view = self.engine.initiative_pause(&p.id)?;
                 self.publish_initiative_change(&view.id, view.state);
                 to_val(view)
@@ -5918,10 +5934,10 @@ impl Dispatcher {
                     self.prepare_initiative_resume(&spec, &current, auth)?;
                 }
                 let view = self.engine.initiative_resume(&p.id)?;
+                self.publish_initiative_change(&view.id, view.state);
                 let view = self
                     .spawn_running_initiative_stage_runs(&spec, view, actor, auth.remote)
                     .await?;
-                self.publish_initiative_change(&view.id, view.state);
                 to_val(view)
             }
             "initiative.abort" => {
@@ -5931,6 +5947,9 @@ impl Dispatcher {
                     &p.id,
                     "abort initiative for project",
                 )?;
+                // The answer names the runs that go on, so a start under way finishes first.
+                let lock = self.initiative_mutex(&p.id);
+                let _guard = lock.lock().await;
                 let view = self.engine.initiative_abort(&p.id)?;
                 self.publish_initiative_change(&view.initiative.id, view.initiative.state);
                 to_val(view)
@@ -6379,7 +6398,12 @@ impl Dispatcher {
             return;
         };
         let is_new = self.checks_put.lock().is_ok_and(|mut checks| {
-            checks.insert(run.id.clone(), receipt.clone()).as_ref() != Some(receipt)
+            let put_before = checks.insert(run.id.clone(), receipt.clone());
+            // The id of a run begins with its time, so the first of them is the oldest run.
+            if checks.len() > MAX_FINISHED_PUBLISHED_RUNS {
+                checks.pop_first();
+            }
+            put_before.as_ref() != Some(receipt)
         });
         if !is_new {
             return;
@@ -7509,9 +7533,7 @@ impl Dispatcher {
             .filter(|s| !s.is_empty())
             .unwrap_or("default");
         let finish_err = |err: ProtocolError| -> ProtocolError {
-            let transient_refusal = err.code == ErrorCode::Refused
-                && matches!(err.rule.as_deref(), Some("parallel_runs" | "rate_limited"));
-            let permanent = !transient_refusal
+            let permanent = !finds_no_place_yet(&err)
                 && matches!(
                     err.code,
                     ErrorCode::NotFound
@@ -8153,6 +8175,7 @@ impl Dispatcher {
         let _guard = lock.lock().await;
         self.admit_initiative(&spec, auth, workspace, work_item)?;
         let view = self.engine.initiative_start(id)?;
+        self.publish_initiative_change(&view.id, view.state);
         self.spawn_running_initiative_stage_runs(&spec, view, actor, auth.remote)
             .await
     }
@@ -8230,28 +8253,8 @@ impl Dispatcher {
                         .await
                     {
                         Ok(Some(updated_view)) => {
-                            let next_view = match self
-                                .spawn_running_initiative_stage_runs(
-                                    &spec,
-                                    updated_view.clone(),
-                                    Actor::engine(),
-                                    is_remote,
-                                )
-                                .await
-                            {
-                                Ok(next) => next,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        initiative = %spec.id,
-                                        stage = %stage_rt.id,
-                                        code = ?err.code,
-                                        error = %err,
-                                        "failed to spawn downstream stages after operation completion"
-                                    );
-                                    updated_view
-                                }
-                            };
-                            self.publish_initiative_change(&next_view.id, next_view.state);
+                            self.start_what_follows(&spec, updated_view, is_remote)
+                                .await;
                             advanced += 1;
                         }
                         Ok(None) => {}
@@ -8297,28 +8300,8 @@ impl Dispatcher {
                         completion,
                     ) {
                         Ok((updated_view, _)) => {
-                            let next_view = match self
-                                .spawn_running_initiative_stage_runs(
-                                    &spec,
-                                    updated_view.clone(),
-                                    Actor::engine(),
-                                    is_remote,
-                                )
-                                .await
-                            {
-                                Ok(next) => next,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        initiative = %spec.id,
-                                        stage = %stage_rt.id,
-                                        code = ?err.code,
-                                        error = %err,
-                                        "failed to spawn downstream stages after no_changes completion"
-                                    );
-                                    updated_view
-                                }
-                            };
-                            self.publish_initiative_change(&next_view.id, next_view.state);
+                            self.start_what_follows(&spec, updated_view, is_remote)
+                                .await;
                             advanced += 1;
                         }
                         Err(err) => {
@@ -8400,28 +8383,8 @@ impl Dispatcher {
                         completion,
                     ) {
                         Ok((updated_view, _)) => {
-                            let next_view = match self
-                                .spawn_running_initiative_stage_runs(
-                                    &spec,
-                                    updated_view.clone(),
-                                    Actor::engine(),
-                                    is_remote,
-                                )
-                                .await
-                            {
-                                Ok(next) => next,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        initiative = %spec.id,
-                                        stage = %stage_rt.id,
-                                        code = ?err.code,
-                                        error = %err,
-                                        "failed to spawn downstream stages after stage completion"
-                                    );
-                                    updated_view
-                                }
-                            };
-                            self.publish_initiative_change(&next_view.id, next_view.state);
+                            self.start_what_follows(&spec, updated_view, is_remote)
+                                .await;
                             advanced += 1;
                         }
                         Err(err) => {
@@ -8463,6 +8426,28 @@ impl Dispatcher {
             }
         }
         advanced
+    }
+
+    /// Tells how `view` stands once a stage of `spec` came to its end, and starts what that stage
+    /// held back. What cannot start now is tried again in the next round.
+    async fn start_what_follows(
+        &self,
+        spec: &yunta_domain::initiative::InitiativeSpec,
+        view: yunta_domain::initiative::InitiativeView,
+        remote: bool,
+    ) {
+        self.publish_initiative_change(&view.id, view.state);
+        let started = self
+            .spawn_running_initiative_stage_runs(spec, view, Actor::engine(), remote)
+            .await;
+        if let Err(error) = started {
+            tracing::warn!(
+                initiative = %spec.id,
+                code = ?error.code,
+                %error,
+                "Cannot start the stages that follow the one that ended"
+            );
+        }
     }
 
     fn evict_local_root_cache(&self, root: &Path) {
@@ -9075,7 +9060,9 @@ self.engine.person_root(),
 
     /// Starts the run of every stage of `view` that is `Running` and has none yet, and answers
     /// with the initiative that names them. Each run goes on in a task of its own, so the stages
-    /// that depend on nothing pending work at the same time.
+    /// that depend on nothing pending work at the same time. A stage that finds no place under
+    /// `parallel_runs` waits for a later round, and one that cannot start holds up no other: they
+    /// all start before the first error is returned.
     async fn spawn_running_initiative_stage_runs(
         &self,
         spec: &yunta_domain::initiative::InitiativeSpec,
@@ -9100,136 +9087,161 @@ self.engine.person_root(),
             })
             .collect();
 
-        for (stage_id, stage_attempt) in to_spawn {
+        let mut failed = None;
+        for (stage_id, attempt) in to_spawn {
             let Some(stage_spec) = spec.stages.iter().find(|s| s.id == stage_id) else {
                 continue;
             };
-            if stage_spec.operation.is_some() {
-                self.dispatch_initiative_operation_stage(spec, &mut view, stage_spec, remote)?;
-                continue;
+            let started = self
+                .start_initiative_stage(spec, &mut view, stage_spec, attempt, &actor, remote)
+                .await;
+            match started {
+                Err(error) if !finds_no_place_yet(&error) => {
+                    failed.get_or_insert(error);
+                }
+                Ok(()) | Err(_) => {}
             }
-            let target_engine = if stage_spec.project_id == "default" {
-                let default_eng = self.active_default_engine();
-                if default_eng
-                    .workflows()
-                    .get_with_path_scoped(&stage_spec.workflow, None, !remote)
-                    .is_err()
-                {
-                    continue;
-                }
-                default_eng
-            } else {
-                let Ok(Some(root)) = self.engine.store_arc().get_project(&stage_spec.project_id)
-                else {
-                    // Symbolic unregistered project in dry/unit test fixtures: stay Running until completed.
-                    continue;
-                };
-                if !Path::new(&root).exists() {
-                    continue;
-                }
-                self.engine_for_project(&stage_spec.project_id)?
-            };
+        }
+        failed.map_or(Ok(view), Err)
+    }
 
-            let rendered_inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, &view)
-                .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
-            let request_text = rendered_inputs.get("request").cloned();
-            let idem_key = if stage_attempt <= yunta_domain::initiative::INITIAL_STAGE_ATTEMPT {
-                format!("initiative:{}:{}", spec.id, stage_spec.id)
-            } else {
-                format!("initiative:{}:{}:{}", spec.id, stage_spec.id, stage_attempt)
+    /// Starts `attempt` of the stage `stage_spec`: asks another team for its operation, or sets
+    /// its run going and records it on `view`. Whoever follows the initiatives hears of each.
+    async fn start_initiative_stage(
+        &self,
+        spec: &yunta_domain::initiative::InitiativeSpec,
+        view: &mut yunta_domain::initiative::InitiativeView,
+        stage_spec: &yunta_domain::initiative::InitiativeStageSpec,
+        attempt: u32,
+        actor: &Actor,
+        remote: bool,
+    ) -> Result<(), ProtocolError> {
+        if stage_spec.operation.is_some() {
+            self.dispatch_initiative_operation_stage(spec, view, stage_spec, remote)?;
+            self.publish_initiative_change(&view.id, view.state);
+            return Ok(());
+        }
+        let target_engine = if stage_spec.project_id == "default" {
+            let default_eng = self.active_default_engine();
+            if default_eng
+                .workflows()
+                .get_with_path_scoped(&stage_spec.workflow, None, !remote)
+                .is_err()
+            {
+                return Ok(());
+            }
+            default_eng
+        } else {
+            let Ok(Some(root)) = self.engine.store_arc().get_project(&stage_spec.project_id) else {
+                // Symbolic unregistered project in dry/unit test fixtures: stay Running until completed.
+                return Ok(());
             };
-            let mut req = RunRequest {
-                workspace: None,
-                work_item: None,
-                workflow: stage_spec.workflow.clone(),
-                request: request_text,
-                inputs: rendered_inputs,
-                gates: BTreeMap::new(),
-                ask_always: false,
-                runners: BTreeMap::new(),
-                models: Vec::new(),
-                base: None,
-                with_changes: false,
-                idempotency_key: Some(idem_key),
-                project: Some(stage_spec.project_id.clone()),
-            };
-            self.check_unattended_start(
-                &stage_spec.project_id,
-                &target_engine,
-                &target_engine.load_config(),
-                &req,
-                !remote,
-                remote,
+            if !Path::new(&root).exists() {
+                return Ok(());
+            }
+            self.engine_for_project(&stage_spec.project_id)?
+        };
+
+        let rendered_inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, view)
+            .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
+        let request_text = rendered_inputs.get("request").cloned();
+        let idem_key = if attempt <= yunta_domain::initiative::INITIAL_STAGE_ATTEMPT {
+            format!("initiative:{}:{}", spec.id, stage_spec.id)
+        } else {
+            format!("initiative:{}:{}:{attempt}", spec.id, stage_spec.id)
+        };
+        let mut req = RunRequest {
+            workspace: None,
+            work_item: None,
+            workflow: stage_spec.workflow.clone(),
+            request: request_text,
+            inputs: rendered_inputs,
+            gates: BTreeMap::new(),
+            ask_always: false,
+            runners: BTreeMap::new(),
+            models: Vec::new(),
+            base: None,
+            with_changes: false,
+            idempotency_key: Some(idem_key),
+            project: Some(stage_spec.project_id.clone()),
+        };
+        self.check_unattended_start(
+            &stage_spec.project_id,
+            &target_engine,
+            &target_engine.load_config(),
+            &req,
+            !remote,
+            remote,
+        )
+        .await?;
+        let mut stage_actor = actor.clone();
+        let reserved =
+            self.stage_admission(spec, &stage_spec.id, attempt, &mut req, &mut stage_actor)?;
+        let params = RunStartParams {
+            run: req,
+            ..RunStartParams::default()
+        };
+        let admission = target_engine
+            .admit_run_for_project_scoped(
+                &params,
+                Some(&stage_spec.project_id),
+                stage_actor.clone(),
+                !remote && reserved.is_none(),
+                reserved,
+                |_| std::future::ready(Ok(())),
             )
             .await?;
-            let mut stage_actor = actor.clone();
-            let reserved =
-                self.stage_admission(spec, &stage_id, stage_attempt, &mut req, &mut stage_actor)?;
-            let params = RunStartParams {
-                run: req,
-                ..RunStartParams::default()
-            };
-            let admission = target_engine
-                .admit_run_for_project_scoped(
-                    &params,
-                    Some(&stage_spec.project_id),
-                    stage_actor.clone(),
-                    !remote && reserved.is_none(),
-                    reserved,
-                    |_| std::future::ready(Ok(())),
-                )
-                .await?;
-            // The run goes on before the initiative records it: when that fails, the next round
-            // finds the run under its key and takes it for one that is under way.
-            let child_run = match admission {
-                Admission::Created(run_id) => {
-                    self.drive_on(&target_engine, &run_id, stage_actor, remote, true)
-                        .await?
-                }
-                Admission::AlreadyStarted(run) => {
-                    self.publish_run_change(&run);
-                    *run
-                }
-            };
-            let catalog = self.catalog()?;
-            if catalog.revision > 0 {
-                let relation = if stage_attempt > yunta_domain::initiative::INITIAL_STAGE_ATTEMPT {
-                    "retry"
-                } else {
-                    "initiative_stage"
-                };
-                self.append_parent_initiative_event(
-                    &spec.id,
-                    initiative_ops::ParentInitiativeEvent {
-                        status: yunta_domain::workspaces::WorkStatus::Running,
-                        kind: "stage_started",
-                        stage_id: Some(stage_spec.id.clone()),
-                        attempt: Some(stage_attempt),
-                        operation: None,
-                        run_link: Some(work::RelatedRunLink {
-                            run_id: child_run.id.clone(),
-                            project: stage_spec.project_id.clone(),
-                            workflow: stage_spec.workflow.clone(),
-                            relation: relation.to_string(),
-                            stage_id: Some(stage_spec.id.clone()),
-                            attempt: Some(stage_attempt),
-                            audience: work::HistoryAudience::Requester,
-                        }),
-                        summary: Some(format!(
-                            "Started stage `{}` in `{}` (attempt {stage_attempt}).",
-                            stage_spec.id, stage_spec.project_id
-                        )),
-                        catalog_revision: catalog.revision,
-                    },
-                )?;
+        // The run goes on before the initiative records it: when that fails, the next round
+        // finds the run under its key and takes it for one that is under way.
+        let child_run = match admission {
+            Admission::Created(run_id) => {
+                self.drive_on(&target_engine, &run_id, stage_actor, remote, true)
+                    .await?
             }
-            view = self.engine.initiative_set_stage_run(
+            Admission::AlreadyStarted(run) => {
+                self.publish_run_change(&run);
+                *run
+            }
+        };
+        let catalog = self.catalog()?;
+        if catalog.revision > 0 {
+            let relation = if attempt > yunta_domain::initiative::INITIAL_STAGE_ATTEMPT {
+                "retry"
+            } else {
+                "initiative_stage"
+            };
+            self.append_parent_initiative_event(
                 &spec.id,
-                &stage_spec.id,
-                child_run.id.as_str(),
+                initiative_ops::ParentInitiativeEvent {
+                    status: yunta_domain::workspaces::WorkStatus::Running,
+                    kind: "stage_started",
+                    stage_id: Some(stage_spec.id.clone()),
+                    attempt: Some(attempt),
+                    operation: None,
+                    run_link: Some(work::RelatedRunLink {
+                        run_id: child_run.id.clone(),
+                        project: stage_spec.project_id.clone(),
+                        workflow: stage_spec.workflow.clone(),
+                        relation: relation.to_string(),
+                        stage_id: Some(stage_spec.id.clone()),
+                        attempt: Some(attempt),
+                        audience: work::HistoryAudience::Requester,
+                    }),
+                    summary: Some(format!(
+                        "Started stage `{}` in `{}` (attempt {attempt}).",
+                        stage_spec.id, stage_spec.project_id
+                    )),
+                    catalog_revision: catalog.revision,
+                },
             )?;
         }
-        Ok(view)
+        *view = self.engine.initiative_set_stage_run(
+            &spec.id,
+            &stage_spec.id,
+            child_run.id.as_str(),
+        )?;
+        self.publish_initiative_change(&view.id, view.state);
+        Ok(())
     }
 
     /// Drives `run_id` on once `engine` recorded what moves it, for a start, a resume, an answer
@@ -9307,7 +9319,8 @@ self.engine.person_root(),
 }
 
 /// Puts `check` on the pull request `number` of `run_id` while the commit it speaks of is the one
-/// there, and says whether the forge took it.
+/// there, and says whether that is settled: the forge took it, or the merge queue judged the commit
+/// since, whose check of it says more than the run's.
 fn put_verified_check(
     engine: &yunta_engine::engine::Engine,
     run_id: &RunId,
@@ -9318,6 +9331,11 @@ fn put_verified_check(
     let there = forge.get_pull_request(number);
     if !there.is_ok_and(|there| there.head_sha == check.sha) {
         return false;
+    }
+    match engine.merge_queue_judged(run_id, number, &check.sha) {
+        Ok(false) => {}
+        Ok(true) => return true,
+        Err(_) => return false,
     }
     let digest_of = |event: yunta_domain::event::Event| match event.body {
         EventBody::RunCreated {
@@ -9357,6 +9375,15 @@ fn drive_detached(
             dispatcher.tell_after_a_drive(&run, remote);
         }
     });
+}
+
+/// Whether a start is refused only because it finds no place yet, so a later round tries it again.
+fn finds_no_place_yet(error: &ProtocolError) -> bool {
+    error.code == ErrorCode::Refused
+        && matches!(
+            error.rule.as_deref(),
+            Some("parallel_runs" | "rate_limited")
+        )
 }
 
 fn sanitize_local_project_slug(path: &Path) -> String {

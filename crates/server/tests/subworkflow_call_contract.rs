@@ -3800,7 +3800,7 @@ nodes:
 
     let restarted = build_dispatcher(&repo, &data, &person);
     // Begin daemon shutdown BEFORE the queued `drive_run` enters `drive_run_inner`.
-    restarted.engine().shutdown_async().await;
+    restarted.engine().let_go_of_the_runs().await;
     restarted
         .engine()
         .drive_run(&paused.id, yunta_domain::event::Actor::engine())

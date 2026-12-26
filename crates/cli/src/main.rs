@@ -3205,6 +3205,9 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             service.request_shutdown();
         }
     }
+    // Whoever waits for a run is answered over the listeners, so the runs are let go before those
+    // stop, and before another pod may take the lead and drive them.
+    dispatcher.let_go_of_the_runs().await;
     if let Some(srv) = remote {
         srv.stop().await;
     }

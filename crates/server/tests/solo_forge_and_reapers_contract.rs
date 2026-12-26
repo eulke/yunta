@@ -367,9 +367,10 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         "policy.save must lazily persist signing.key"
     );
 
-    // 5. `Dispatcher::shutdown_async` interrupts & closes in-flight live sessions, freezes
+    // 5. `Dispatcher::let_go_of_the_runs` interrupts & closes in-flight live sessions, freezes
     //    active runs (preventing durable NodeFailed/SessionLost/RunStopped/TurnFinished writes
-    //    even when the provider emits `TurnEnded(Interrupted)`), and tears down Compose stacks.
+    //    even when the provider emits `TurnEnded(Interrupted)`). `tear_down` then ends the
+    //    Compose stacks.
     std::fs::write(
         project.join(".yunta/config.yaml"),
         "version: 1\ncommands:\n  ok: \"true\"\nrunners:\n  worker:\n    provider: claude\n    model: sonnet\n",
@@ -442,7 +443,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         .provision("run-shutdown-test", &env_spec, &["ghcr.io".into()])
         .unwrap();
     assert_eq!(engine.compose_envs().active_count(), 1);
-    disp.shutdown_async().await;
+    disp.let_go_of_the_runs().await;
     let start_resp = tokio::time::timeout(Duration::from_secs(10), start_handle)
         .await
         .expect("in-flight run.start must exit promptly during graceful shutdown")
@@ -454,12 +455,13 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     );
     assert!(
         interrupted.load(Ordering::SeqCst),
-        "shutdown_async must interrupt live provider sessions"
+        "a daemon that stops must interrupt live provider sessions"
     );
     assert!(
         closed.load(Ordering::SeqCst),
-        "shutdown_async must close live provider sessions"
+        "a daemon that stops must close live provider sessions"
     );
+    disp.tear_down().await;
     assert_eq!(
         engine.compose_envs().active_count(),
         0,

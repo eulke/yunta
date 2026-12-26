@@ -418,7 +418,7 @@ async fn the_last_words_of_a_turn_are_kept_however_it_ends() {
                 }));
                 stage.puppet.events.send(died).await.unwrap();
             }
-            _ => within(stage.engine.shutdown_async()).await,
+            _ => within(stage.engine.let_go_of_the_runs()).await,
         }
         if ending != "done" {
             within(&mut stage.drive).await.unwrap().unwrap();

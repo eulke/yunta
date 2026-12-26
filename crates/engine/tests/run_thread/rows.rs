@@ -1135,11 +1135,13 @@ async fn an_open_question_says_what_deserves_a_look_and_an_answered_one_what_the
     );
 }
 
-#[tokio::test]
-async fn a_run_whose_worker_is_lost_says_so_and_says_when_another_takes_it() {
-    let mut at = project();
-    let run = at.runs("wording", None).await;
-    let worker = |nth: u8| format!("01JABCDEFGHJKMNPQRSTVWXY0{nth}");
+/// The identity of the `nth` worker of a project.
+fn worker(nth: u8) -> String {
+    format!("01JABCDEFGHJKMNPQRSTVWXY0{nth}")
+}
+
+/// Has the first of two workers take `run`. Returns the epoch of its lease.
+fn a_worker_takes(at: &Project, run: &RunId) -> u64 {
     for nth in [1, 2] {
         let known = yunta_protocol::methods::WorkerRegisterParams {
             worker_id: worker(nth),
@@ -1163,7 +1165,7 @@ async fn a_run_whose_worker_is_lost_says_so_and_says_when_another_takes_it() {
     };
     let priority = yunta_domain::cluster::QueuePriority::High;
     at.engine
-        .worker_enqueue_run(&run, "payments-api", "default", priority, false, Some(work))
+        .worker_enqueue_run(run, "payments-api", "default", priority, false, Some(work))
         .unwrap();
     let claim = WorkerClaimParams {
         run_id: Some(run.clone()),
@@ -1171,7 +1173,14 @@ async fn a_run_whose_worker_is_lost_says_so_and_says_when_another_takes_it() {
         pool: None,
     };
     let lease = at.engine.worker_claim(&claim).unwrap();
-    let epoch = lease.lease.lease_epoch;
+    lease.lease.lease_epoch
+}
+
+#[tokio::test]
+async fn a_run_whose_worker_is_lost_says_so_and_says_when_another_takes_it() {
+    let mut at = project();
+    let run = at.runs("wording", None).await;
+    let epoch = a_worker_takes(&at, &run);
     at.engine
         .worker_mark_lost_and_redispatch(&run, &worker(1), epoch, "heartbeat_timeout", &worker(2))
         .unwrap();
@@ -1183,6 +1192,31 @@ async fn a_run_whose_worker_is_lost_says_so_and_says_when_another_takes_it() {
             "good: Another worker went on with the run",
         ]
     );
+}
+
+/// A run whose worker was lost waits for another one, or for somebody who resumes it. Once
+/// somebody did, no screen offers to resume it again.
+#[tokio::test]
+async fn a_run_resumed_after_its_worker_was_lost_waits_for_no_worker() {
+    let mut at = project();
+    let run = at.runs("wording", None).await;
+    a_worker_takes(&at, &run);
+    let lost = at.engine.worker_reap_stale_leases(i64::MAX, 0).unwrap();
+    assert_eq!(lost.len(), 1);
+    let waits = at.view(&run).worker_recovery.unwrap();
+    assert_eq!(waits.resumed_worker, "pending");
+
+    let resume = RunResumeParams {
+        run_id: run.clone(),
+        grant_tokens: None,
+        runner_override: None,
+        model: None,
+        delegated_actor: None,
+    };
+    at.engine.resume_run(&resume, ana()).await.unwrap();
+    assert_eq!(at.view(&run).worker_recovery, None);
+    let told = lines(&at.thread(&run));
+    assert_eq!(told[3], "good: You resumed the run", "{told:#?}");
 }
 
 #[tokio::test]

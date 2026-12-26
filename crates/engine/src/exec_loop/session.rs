@@ -1655,7 +1655,7 @@ impl OpenTaskSession {
             metrics.uncertain = turn_usage.uncertain || !counters_reported || metrics.unsettled;
             metrics.reasoning = turn_usage.reasoning.map(|n| n.min(turn_usage.output));
             // Re-check graceful daemon shutdown right after the turn stream ends so an
-            // in-flight `shutdown_async` interrupt/close never writes `TurnFinished`,
+            // in-flight `let_go_of_the_runs` interrupt/close never writes `TurnFinished`,
             // `NodeFailed`, `SessionLost`, or loops into a steering turn.
             if engine.is_shutting_down() {
                 return Ok(SessionExit::Visit(VisitOutcome::Parked));

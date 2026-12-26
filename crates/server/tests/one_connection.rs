@@ -25,7 +25,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, UnixStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -39,7 +39,9 @@ use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_server::socket::LocalDaemon;
-use yunta_testkit::agent_double::OpenHold;
+use yunta_testkit::agent_double::{
+    OpenHold, ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+};
 use yunta_testkit::parity::until;
 
 /// How long a test waits for a frame or for the agent to open its session before it fails: each
@@ -397,13 +399,67 @@ async fn a_daemon_that_stops_answers_what_it_was_asked() {
         let told = line.until_answered(3).await;
         assert_eq!(told["result"]["ok"], true, "{over:?}: {told:#}");
 
+        let socket = world.daemon.socket_path().to_path_buf();
         let stops = tokio::spawn(world.daemon.stop());
+        // By then the daemon said that it stops to whoever asked, and takes nobody new.
+        until("the daemon leaving its socket", || !socket.exists()).await;
         drop(pipe);
         let left = line.until_answered(2).await;
         assert_eq!(left["result"]["exit_code"], 0, "{over:?}: {left:#}");
         assert_eq!(line.hears().await, None, "{over:?}");
         within("the daemon stopping", stops).await.unwrap();
     }
+}
+
+/// A page that waits for its run, at the address the daemon opens for the web, is told how far the
+/// run came when the daemon stops while an agent works.
+///
+/// Reached by: `crates/server/src/maintenance.rs`, `crates/server/src/http.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_page_hears_how_far_its_run_came_when_the_daemon_stops() {
+    let world = World::opens().await;
+    let works_until_told = ProtocolTestMode::WaitForSteerOrInterrupt;
+    let agent = ProtocolTestProvider::factory(works_until_told, TestProviderTrace::new());
+    world.engine.set_provider_factory(agent);
+    let mut words = world.daemon.service().subscribe_voice();
+    let opened = world.daemon.service().ensure_local_web_listener().await;
+    let at = opened.unwrap().unwrap();
+    let session = world
+        .disp
+        .web_sessions()
+        .create_session(
+            AuthContext::local_admin("ana".to_string()),
+            jiff::Timestamp::now().as_millisecond(),
+        )
+        .unwrap();
+    let asks = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "run.start",
+        "params": { "workflow": "held" },
+    })
+    .to_string();
+    let mut page = TcpStream::connect(at).await.unwrap();
+    let request = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {at}\r\nOrigin: http://{at}\r\n\
+         Cookie: {WEB_SESSION_COOKIE_NAME}={session}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{asks}",
+        asks.len()
+    );
+    page.write_all(request.as_bytes()).await.unwrap();
+    within("the agent at work", words.recv()).await.unwrap();
+
+    within("the daemon stopping", world.daemon.stop()).await;
+    let mut answered = String::new();
+    within(
+        "the page being answered",
+        page.read_to_string(&mut answered),
+    )
+    .await
+    .unwrap();
+    let (_, body) = answered.split_once("\r\n\r\n").unwrap_or_default();
+    let answer: Value = serde_json::from_str(body).unwrap_or_default();
+    assert_eq!(answer["result"]["status"], "running", "{answered}");
 }
 
 /// Who waits for the news of their chat about a run reads the chat as it is when the daemon
@@ -422,7 +478,10 @@ async fn a_wait_for_news_ends_when_the_daemon_stops() {
         let mark = &chat["result"]["mark"];
         let news = json!({ "run_id": run, "after": mark });
         line.asks(5, "side_chat.get", news).await;
-        line.asks(6, "daemon.stop", json!({})).await;
+        // A request sent after it is answered, so the wait is under way.
+        line.asks(6, "run.list", json!({})).await;
+        line.until_answered(6).await;
+        line.asks(7, "daemon.stop", json!({})).await;
         let read = line.until_answered(5).await;
         assert_eq!(read["result"]["mark"], *mark, "{over:?}: {read:#}");
     }

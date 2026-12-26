@@ -76,7 +76,9 @@ const TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
 /// Maximum wait time in seconds to read HTTP/1.1 request headers before closing an idle socket.
 const HTTP_HEADER_READ_TIMEOUT_SECS: u64 = 15;
 
-/// Graceful drain ceiling in seconds before forcing remaining HTTP connections closed on stop.
+/// Graceful drain ceiling in seconds before forcing remaining HTTP connections closed on stop. It
+/// counts from [`RemoteServer::stop`], which comes once the runs are let go, so a page that waits
+/// for its run is answered first.
 const GRACEFUL_SHUTDOWN_SECS: u64 = 2;
 
 /// IPv4 loopback prefix length (`/8`) trusted by default for local reverse-proxy `X-Forwarded-Proto`.
@@ -404,8 +406,7 @@ impl RemoteServer {
         let mut shutdown_rx = service.subscribe_shutdown();
         let shutdown_task = tokio::spawn(async move {
             if shutdown_rx.recv().await.is_ok() {
-                shutdown_handle
-                    .graceful_shutdown(Some(Duration::from_secs(GRACEFUL_SHUTDOWN_SECS)));
+                shutdown_handle.graceful_shutdown(None);
             }
         });
 
@@ -484,14 +485,17 @@ impl RemoteServer {
     /// Stops the HTTP accept loop, gracefully drains active keep-alive connections,
     /// and flushes buffered audit entries to the control store.
     pub async fn stop(mut self) {
-        self.handle
-            .graceful_shutdown(Some(Duration::from_secs(GRACEFUL_SHUTDOWN_SECS)));
+        self.handle.graceful_shutdown(None);
         if let Some(h) = self.shutdown_task.take() {
             h.abort();
         }
-        if let Some(h) = self.task.take() {
-            // best-effort: wait for graceful listener drain bounded by GRACEFUL_SHUTDOWN_SECS.
-            let _ = h.await;
+        if let Some(mut h) = self.task.take() {
+            let drains = Duration::from_secs(GRACEFUL_SHUTDOWN_SECS);
+            if tokio::time::timeout(drains, &mut h).await.is_err() {
+                self.handle.shutdown();
+                // best-effort: a server whose connections were cut ends at once.
+                let _ = h.await;
+            }
         }
         if let Some(disp) = self.service.ready_dispatcher() {
             disp.audit().flush_async().await;

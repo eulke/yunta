@@ -1440,6 +1440,116 @@ fn daemon_install_json_server_refusal_and_listen_lock_conflict_contract() {
     );
 }
 
+/// A CLI of agents that says a word at its first turn and works until it is told to stop.
+const WORKS_UNTIL_TOLD: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"init-1","response":{}}}\n' ;;
+    *'"type":"user"'*)
+      printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"At work"}}}\n' ;;
+  esac
+done
+"#;
+
+/// Whoever waits for their run from another machine is told how far it came when the daemon stops
+/// while an agent works.
+///
+/// Reached by: `crates/cli/src/main.rs`, `crates/server/src/http.rs`
+#[tokio::test]
+async fn whoever_waits_over_the_network_hears_from_a_daemon_that_stops() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, _data, sock) = init_temp_repo(tmp.path());
+    let _cleanup = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+    let agent = tmp.path().join("claude");
+    std::fs::write(&agent, WORKS_UNTIL_TOLD).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = format!(
+        "version: 1\nproviders:\n  claude: {{ cli: claude, command: [\"{}\"] }}\n\
+         runners:\n  builder: {{ provider: claude, model: sonnet }}\n",
+        agent.display()
+    );
+    std::fs::write(repo.join(".yunta/config.yaml"), config).unwrap();
+    let workflow = "version: 1\ndefaults: { runner: builder, on_failure: { \"*\": ask } }\n\
+                    nodes:\n  talk: { kind: agent, prompt: Talk, outputs: { said: text } }\n";
+    std::fs::write(repo.join(".yunta/workflows/talks.yaml"), workflow).unwrap();
+    let nobodys = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = nobodys.local_addr().unwrap();
+    drop(nobodys);
+    let mut daemon = Command::new(yunta_bin())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .args(["--listen", &at.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start a daemon");
+    wait_for_daemon_ready(&sock, &mut daemon, "the daemon of a team").await;
+    let here = UnixSocketClient::connect(&sock, "test", "0.1.0", Surface::Cli)
+        .await
+        .unwrap();
+    let ana = json!({ "name": "ana", "role": "admin", "purpose": "service" });
+    let made = here.call_raw(Method::TokenCreate.name(), ana).await;
+    let token = made.unwrap()["token"].as_str().unwrap().to_owned();
+
+    let mut there = tokio::net::TcpStream::connect(at).await.unwrap();
+    let asks = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": Method::RunStart.name(),
+        "params": { "workflow": "talks" },
+    })
+    .to_string();
+    let request = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {at}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{asks}",
+        asks.len()
+    );
+    there.write_all(request.as_bytes()).await.unwrap();
+    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    let speaks = async {
+        let reads = |method: Method, params| here.call_raw(method.name(), params);
+        loop {
+            tick.tick().await;
+            let runs = reads(Method::RunList, json!({})).await.unwrap();
+            let run = &runs["items"][0];
+            let session = &run["sessions"][0]["id"];
+            if session.is_null() {
+                continue;
+            }
+            let of_it = json!({ "run_id": run["id"], "session_id": session });
+            let said = reads(Method::RunVoice, of_it).await.unwrap();
+            if said.to_string().contains("At work") {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(INTERRUPT_WAIT_BOUND, speaks)
+        .await
+        .expect("the agent at work");
+
+    here.call_raw(Method::DaemonStop.name(), json!({}))
+        .await
+        .unwrap();
+    let mut answered = String::new();
+    tokio::time::timeout(INTERRUPT_WAIT_BOUND, there.read_to_string(&mut answered))
+        .await
+        .expect("an answer over the network")
+        .unwrap();
+    let (_, body) = answered.split_once("\r\n\r\n").unwrap_or_default();
+    let answer: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    assert_eq!(answer["result"]["status"], "running", "{answered}");
+    assert!(daemon.wait().unwrap().success());
+}
+
 /// The terminal looks for a daemon that went away. While nobody starts one its looks start none,
 /// so a person can stop theirs with a terminal open, and it reaches the next one that starts.
 #[tokio::test]

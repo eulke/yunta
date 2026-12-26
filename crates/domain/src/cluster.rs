@@ -304,6 +304,21 @@ pub fn worker_step_history(events: &[crate::event::Event]) -> WorkerStepHistory<
     step
 }
 
+/// Whether the worker that held the run was lost and nobody took the run on since, neither
+/// another worker nor whoever resumed it. Not a run its worker gave back or finished.
+#[must_use]
+pub fn waits_for_a_worker(events: &[crate::event::Event]) -> bool {
+    use crate::event::EventBody;
+    let mut latest_first = events.iter().rev();
+    latest_first
+        .find_map(|event| match &event.body {
+            EventBody::WorkerLost { .. } => Some(true),
+            EventBody::WorkerLeased { .. } | EventBody::RunResumed { .. } => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// Derives a strictly one-use [`WorkerRetryAuthorization`] from the immutable run event log
 /// when an explicit Control-Plane [`crate::event::EventBody::WorkerInterruptionRecorded`] binding
 /// matching `checkpoint_digest` (including `None` for checkpoint-free interruptions or an older
