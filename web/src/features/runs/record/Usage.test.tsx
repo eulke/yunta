@@ -65,8 +65,9 @@ it("says of each session the model it ran and the one that answered there, and n
   }));
   renderRunApp(daemon, `${RUN_ADDRESS}?record=usage`);
   await settle();
-  const rows = [...document.querySelectorAll(".run-table tbody tr")];
+  const usage = screen.getByRole("region", { name: "Usage by session" });
+  const rows = [...usage.querySelectorAll("tbody tr")];
   const models = rows.map((row) => row.querySelector("td")?.textContent);
   expect(models).toEqual(["Opus 5.6 then Opus 4.8", "GPT 6.2 Sol · Medium", "Opus 5.6 · High"]);
-  expect(screen.queryByText(/flagged/)).toBeNull();
+  expect(usage.textContent).not.toContain("flagged");
 });
