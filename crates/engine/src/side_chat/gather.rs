@@ -166,7 +166,7 @@ impl Engine {
             node: node.clone(),
             round: u32::try_from(round).unwrap_or(u32::MAX),
             document: document.clone(),
-            plan: self.run_plan(run, document).ok()?,
+            plan: self.run_plan(run, document).ok(),
         })
     }
 

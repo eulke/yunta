@@ -18,7 +18,7 @@ use crate::sqlite::SqliteStore;
 use crate::traits::StoreError;
 use crate::voice::{from_column, to_column};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SideChatKey {
     pub run: RunId,
     /// Who asks, as the engine names them. No method lets a caller choose it.

@@ -95,13 +95,14 @@ impl Engine {
     ) -> Result<SideChat, ProtocolError> {
         let chats = [reader.chat_about(run)];
         self.cut_side_chats(&chats, &End::Stopped);
-        self.side_sessions().stop(&chats);
+        self.side_sessions().stop(|chat| chats.contains(chat));
         self.read_side_chat(run, reader).await
     }
 
     /// Ends every open exchange about `run`, whoever asked and whichever daemon answers, and
     /// tells this daemon's to go. For whatever takes the run away.
     pub(crate) fn end_side_chats_of(&self, run: &RunId) -> Stopping {
+        // best-effort: one the store cannot name reads as lost once its time is over.
         let chats = self.store_arc().open_side_chats(run).unwrap_or_default();
         self.cut_side_chats(
             &chats,
@@ -110,12 +111,12 @@ impl Engine {
                 "Ask it again.",
             )),
         );
-        self.side_sessions().stop(&chats)
+        self.side_sessions().stop(|chat| chat.run == *run)
     }
 
     /// Ends the answers this daemon is giving, before it stops.
     pub(crate) fn end_own_side_chats(&self) -> Stopping {
-        let chats = self.side_sessions().chats(None);
+        let chats = self.side_sessions().chats();
         self.cut_side_chats(
             &chats,
             &End::Failed(Failure::new(
@@ -123,7 +124,7 @@ impl Engine {
                 "Ask it again.",
             )),
         );
-        self.side_sessions().stop(&chats)
+        self.side_sessions().stop(|_| true)
     }
 
     /// Whether `ledger` is what Yunta's gateway counts an open question under.

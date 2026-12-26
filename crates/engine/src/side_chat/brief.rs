@@ -93,7 +93,8 @@ pub(super) struct StandingPlan {
     pub(super) node: NodePath,
     pub(super) round: u32,
     pub(super) document: Digest,
-    pub(super) plan: RunPlan,
+    /// `None` when what the step wrote cannot be read.
+    pub(super) plan: Option<RunPlan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -592,22 +593,25 @@ impl Writer<'_> {
 
     fn plan(&mut self) {
         let record = self.record;
+        self.heading("The plan");
         let Some(standing) = &record.plan else {
-            self.heading("The plan");
             self.line("No plan is written.");
             return;
         };
-        self.heading("The plan");
-        let plan = &standing.plan.plan;
         let mark = self.mark("plan", self.rows.plan(&standing.document));
+        let by = step_name(&standing.node);
+        let Some(told) = &standing.plan else {
+            self.line(&format!("`{by}` wrote one, and it cannot be read. {mark}"));
+            return;
+        };
+        let plan = &told.plan;
         let round = if standing.round > 1 {
             format!(" This is round {}.", standing.round)
         } else {
             String::new()
         };
         self.line(&format!(
-            "Written by `{}`: {} and {}.{round} {mark}",
-            step_name(&standing.node),
+            "Written by `{by}`: {} and {}.{round} {mark}",
             counted(plan.tasks.len(), "task"),
             counted(plan.choices.len(), "choice"),
         ));
@@ -627,7 +631,7 @@ impl Writer<'_> {
             self.choice(&standing.document, choice);
         }
         for task in &plan.tasks {
-            self.task(standing, task);
+            self.task(&standing.document, told, task);
         }
         for (what, items) in [
             ("Risks it names", &plan.risks),
@@ -667,9 +671,9 @@ impl Writer<'_> {
         }
     }
 
-    fn task(&mut self, standing: &StandingPlan, task: &TaskItem) {
+    fn task(&mut self, document: &Digest, told: &RunPlan, task: &TaskItem) {
         let record = self.record;
-        let mark = self.task_mark(&standing.document, &task.id);
+        let mark = self.task_mark(document, &task.id);
         let state = record
             .view
             .tasks
@@ -699,8 +703,7 @@ impl Writer<'_> {
                 self.quotes.start_of(&change.what, LONG_TEXT)
             ));
         }
-        let checks: Vec<&BaseCriterionView> = standing
-            .plan
+        let checks: Vec<&BaseCriterionView> = told
             .base_criteria
             .iter()
             .filter(|check| check.task_id == task.id.as_str())
@@ -817,7 +820,7 @@ impl Writer<'_> {
             return self.mark(label, Some(row));
         }
         let built = self.record.plan.as_ref().and_then(|standing| {
-            let tasks = &standing.plan.plan.tasks;
+            let tasks = &standing.plan.as_ref()?.plan.tasks;
             let built = tasks.iter().find(|known| Some(known.id.as_str()) == task)?;
             Some((&standing.document, &built.id))
         });

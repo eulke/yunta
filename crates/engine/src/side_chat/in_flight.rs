@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::watch;
-use yunta_domain::id::RunId;
 use yunta_store::side_chat::SideChatKey;
 
 use super::scratch::remove_left_behind;
@@ -18,7 +17,8 @@ use super::scratch::remove_left_behind;
 /// longer to end.
 const CLOSES_WITHIN: Duration = Duration::from_secs(10);
 
-type Key = (RunId, String, u64);
+/// A question by its chat and its number there.
+type Key = (SideChatKey, u64);
 
 #[derive(Default)]
 pub(crate) struct SideSessions {
@@ -55,7 +55,7 @@ impl SideSessions {
     ) -> Answering {
         self.swept.call_once(|| remove_left_behind(data_dir));
         let (sender, stop) = watch::channel(false);
-        let key = (chat.run.clone(), chat.person.clone(), id);
+        let key = (chat.clone(), id);
         self.lock().insert(key.clone(), Arc::new(sender));
         Answering {
             key,
@@ -64,27 +64,16 @@ impl SideSessions {
         }
     }
 
-    pub(super) fn chats(&self, run: Option<&RunId>) -> Vec<SideChatKey> {
-        self.lock()
-            .keys()
-            .filter(|(of, ..)| run.is_none_or(|run| run == of))
-            .map(|(run, person, _)| SideChatKey {
-                run: run.clone(),
-                person: person.clone(),
-            })
-            .collect()
+    pub(super) fn chats(&self) -> Vec<SideChatKey> {
+        self.lock().keys().map(|(chat, _)| chat.clone()).collect()
     }
 
     /// Whoever calls it wrote in the store why they did.
-    pub(super) fn stop(&self, chats: &[SideChatKey]) -> Stopping {
+    pub(super) fn stop(&self, whose: impl Fn(&SideChatKey) -> bool) -> Stopping {
         let told: Vec<_> = self
             .lock()
             .iter()
-            .filter(|((run, person, _), _)| {
-                chats
-                    .iter()
-                    .any(|chat| chat.run == *run && chat.person == *person)
-            })
+            .filter(|((chat, _), _)| whose(chat))
             .map(|(_, sender)| Arc::clone(sender))
             .collect();
         for sender in &told {

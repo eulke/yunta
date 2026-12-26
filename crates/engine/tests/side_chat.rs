@@ -16,7 +16,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use yunta_domain::config::{HostConfig, KnownCli};
-use yunta_domain::document::{PlanChoice, TaskChange, TaskCriterion, TaskItem, TasksDocument};
+use yunta_domain::document::{
+    DocumentKind, PlanChoice, TaskChange, TaskCriterion, TaskItem, TasksDocument,
+};
 use yunta_domain::event::{Actor, Event, EventBody, Failure, RunStatus, Surface};
 use yunta_domain::id::{NodePath, OptionId, ProviderId, RunId, TaskId, Timestamp};
 use yunta_domain::launch::GatewaySource;
@@ -47,7 +49,7 @@ use yunta_sandbox::process::ConfinedChild;
 use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::postgres::PostgresConfig;
-use yunta_store::traits::EventStore as _;
+use yunta_store::traits::{BlobStore as _, EventStore as _};
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 use yunta_workspace::git::HermeticGit;
 
@@ -1515,6 +1517,28 @@ async fn a_failed_check_is_told_with_what_it_printed() {
     let chat = world.sees_the_end(&local()).await;
     assert_eq!(last(&chat).answer, "The check ended with exit 3.");
     assert_eq!(last(&chat).cites.len(), 1);
+}
+
+/// A plan whose text is lost is told as one nobody can read, not as a run without a plan.
+#[tokio::test]
+async fn a_plan_that_cannot_be_read_is_not_told_as_none() {
+    let mut world = World::at_the_gate().await;
+    let events = world.driver.events_for_run(world.id()).unwrap();
+    let plan = events.iter().find_map(|event| match &event.body {
+        EventBody::DocumentAccepted {
+            doc_kind: DocumentKind::Tasks,
+            digest,
+            ..
+        } => Some(digest),
+        _ => None,
+    });
+    let objects = LocalBlobStore::open(world.root.path().join("data/objects")).unwrap();
+    assert!(objects.delete(plan.expect("a plan")).unwrap());
+
+    let page = world.page().await;
+    let told = section(&page, "The plan");
+    assert!(told.contains("`plan` wrote one"), "{told}");
+    assert!(told.contains("cannot be read"), "{told}");
 }
 
 /// The page says what each answer of a gate does, with how many more times it can send work back.
