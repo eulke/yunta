@@ -1554,16 +1554,18 @@ fi
             .unwrap(),
         );
         let trace = yunta_testkit::agent_double::TestProviderTrace::new();
+        let read = Arc::new(tokio::sync::Notify::new());
         engine.set_provider_factory(yunta_testkit::agent_double::ProtocolTestProvider::factory(
-            yunta_testkit::agent_double::ProtocolTestMode::WaitForSteerOrInterrupt,
+            yunta_testkit::agent_double::ProtocolTestMode::WaitThenTalk {
+                read: Arc::clone(&read),
+            },
             trace,
         ));
         let dispatcher =
             Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
         let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
 
-        // Start the run in a background task because `WaitForSteerOrInterrupt` intentionally
-        // holds turn 1 open while streaming live voice until steered/interrupted.
+        // The run starts in a task of its own: its agent works until somebody interrupts it.
         let engine_start = Arc::clone(&engine);
         let run_task = tokio::spawn(async move {
             engine_start
@@ -1676,6 +1678,10 @@ fi
             let _ = stage2_tx.send(());
             pty.wait_for("what the agent says", |scr| {
                 scr.contents().contains("executing turn")
+            });
+            read.notify_one();
+            pty.wait_for("the plan that waits for an answer", |scr| {
+                scr.contents().contains("Decision on plan-gate")
             });
 
             pty.leaves_the_run();
