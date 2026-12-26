@@ -940,6 +940,24 @@ pub(super) fn state_at(
     }
 }
 
+/// The workflow `path` belongs to, as the log recorded it up to the end of `history`.
+pub(crate) fn recorded_plan(
+    blobs: &impl yunta_store::traits::BlobStore,
+    workflow: &yunta_domain::workflow::Workflow,
+    path: &yunta_domain::id::NodePath,
+    state: &yunta_domain::fold::RunState,
+    history: &[Event],
+) -> Result<yunta_domain::check::CheckedWorkflow, String> {
+    let mut ctx = yunta_domain::check::CheckContext {
+        call_path_prefix: path.parent(),
+        call_depth: u32::try_from(path.depth().saturating_sub(1)).unwrap_or(u32::MAX),
+        ..Default::default()
+    };
+    crate::engine::Engine::restore_call_definitions(blobs, history, &mut ctx)?;
+    yunta_domain::check::recorded_plan(workflow, &state.config, &ctx)
+        .map_err(|_| format!("Cannot reconstruct the workflow of {path}"))
+}
+
 /// Resolve the same reads for presentation and delivery against the facts
 /// available when the decision opens, even after the candidate changes.
 pub(crate) fn gate_outputs(
@@ -966,18 +984,15 @@ pub(crate) fn gate_outputs(
     });
     let env = if conditional {
         let state = state_at(history, path.parent().as_ref())?;
-        Some(if let Some(plan) = checked {
-            yunta_domain::scheduler::value_env_from_state(&state, plan)
-        } else {
-            let mut ctx = yunta_domain::check::CheckContext {
-                call_path_prefix: path.parent(),
-                call_depth: u32::try_from(path.depth().saturating_sub(1)).unwrap_or(u32::MAX),
-                ..Default::default()
-            };
-            crate::engine::Engine::restore_call_definitions(blobs, history, &mut ctx)?;
-            yunta_domain::check::recorded_values(workflow, &state, &ctx)
-                .map_err(|_| format!("Cannot reconstruct gate inputs for {path}"))?
-        })
+        let recorded;
+        let plan = match checked {
+            Some(plan) => plan,
+            None => {
+                recorded = recorded_plan(blobs, workflow, path, &state, history)?;
+                &recorded
+            }
+        };
+        Some(yunta_domain::scheduler::value_env_from_state(&state, plan))
     } else {
         None
     };
@@ -1228,12 +1243,14 @@ pub(crate) fn compute_run_changed_paths_with_git(
 
 /// Live handle registered for an open session so `steer_session` queues steering messages
 /// into an ordered inbox consumed strictly at turn boundaries without racing active turns,
-/// and `stop_run` / `close_run` can cleanly terminate all active sessions for a run.
+/// `run_voice` reads all that the session said, and `stop_run` / `close_run` can cleanly
+/// terminate all active sessions for a run.
 #[derive(Clone)]
 pub(crate) struct LiveSessionHandle {
     pub(crate) run_id: RunId,
     pub(crate) control: Arc<dyn SessionControl>,
     pub(crate) steer_inbox: Arc<Mutex<VecDeque<(String, Digest, bool)>>>,
+    pub(crate) voice: crate::voice::Voice,
 }
 
 /// Factory opening a [`ProviderRuntime`] for a [`ProviderKind`].
@@ -1242,7 +1259,7 @@ pub(crate) struct LiveSessionHandle {
 /// protocol/UI parity without invoking external CLIs may install a custom double.
 pub type ProviderFactory = Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync>;
 
-/// Callback receiving ephemeral live voice and tool-activity frames from running sessions.
+/// Callback receiving each voice and tool-activity frame of a running session as it happens.
 pub type VoiceSink = Arc<dyn Fn(VoiceMessage) + Send + Sync>;
 
 /// Callback notified whenever a durable run event is appended to the event log.
@@ -1263,7 +1280,7 @@ pub struct EngineRuntimeHandle {
     pub data_dir: PathBuf,
     pub store: Arc<ControlStore>,
     pub blobs: Arc<BlobBackend>,
-    pub active_policy: Arc<Mutex<Option<yunta_domain::policy::OrgPolicy>>>,
+    pub active_policy: Arc<yunta_blocking::Mutex<Option<yunta_domain::policy::OrgPolicy>>>,
     pub cached_resolved_secrets: Arc<Mutex<std::collections::VecDeque<String>>>,
     pub extra_redaction_secrets: Arc<Mutex<Option<crate::engine::ExtraSecretsHook>>>,
     pub workspace: WorktreeManager,

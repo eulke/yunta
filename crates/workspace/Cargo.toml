@@ -20,10 +20,12 @@ tempfile.workspace = true
 thiserror.workspace = true
 unidiff.workspace = true
 walkdir.workspace = true
+yunta-blocking.workspace = true
 yunta-domain.workspace = true
 yunta-sandbox.workspace = true
 
 [dev-dependencies]
+tokio.workspace = true
 yunta-testkit.workspace = true
 
 [lints]

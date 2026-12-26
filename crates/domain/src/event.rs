@@ -70,6 +70,32 @@ pub enum RunOutcome {
     NoChanges,
 }
 
+/// The earlier run a run follows, and whose change that leaves in its start, as its event says.
+/// Not a call, whose workflow is part of the run that calls it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunFollows {
+    /// The run the person followed.
+    pub run: RunId,
+    /// The run whose change the first commit holds while no base of the project a run could start
+    /// from has it, so what this one delivers holds both: `run`, or the one `run` started from
+    /// when it left no change of its own. Absent when such a base has the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub includes: Option<RunId>,
+}
+
+/// What the gate and the pull request say of a run that started from the change of another: the
+/// gate's diff leaves that change out, and what a person approves there delivers both.
+#[must_use]
+pub fn included_change(events: &[Event]) -> Option<String> {
+    events.iter().find_map(|event| match &event.body {
+        EventBody::RunFollows {
+            includes: Some(run),
+            ..
+        } => Some(format!("Includes the change of {}", run.short_id())),
+        _ => None,
+    })
+}
+
 /// Who initiated an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -595,6 +621,14 @@ pub enum CriterionVerdict {
     Skipped { reason: String },
 }
 
+impl CriterionVerdict {
+    /// A check that did not apply is no failure.
+    #[must_use]
+    pub const fn passed(&self) -> bool {
+        matches!(self, Self::Green | Self::Skipped { .. })
+    }
+}
+
 /// Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CriterionJudgment {
@@ -899,9 +933,12 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         remote_caller: bool,
     },
-    /// The new run checks a correction to a stopped run in this project.
-    RunCorrectionLinked {
-        original: RunId,
+    /// The run follows an earlier one of its project and workflow: a correction of one that
+    /// stopped, or the next request after one that finished.
+    RunFollows {
+        run: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        includes: Option<RunId>,
     },
     RunStopped {
         reason: StopReason,
@@ -1047,6 +1084,9 @@ pub enum EventBody {
         session: SessionId,
         text: Digest,
         interrupt: bool,
+        /// What its sender calls it, so that sending it again records nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
     TurnFinished {
         session: SessionId,
@@ -1375,6 +1415,8 @@ pub enum EventBody {
         number: u64,
         url: String,
         receipt: Digest,
+        head_branch: String,
+        base_branch: String,
     },
     PullRequestChanged {
         number: u64,
@@ -1419,7 +1461,7 @@ impl EventBody {
     pub fn kind_name(&self) -> &str {
         match self {
             Self::RunCreated { .. } => "run_created",
-            Self::RunCorrectionLinked { .. } => "run_correction_linked",
+            Self::RunFollows { .. } => "run_follows",
             Self::RunStopped { .. } => "run_stopped",
             Self::RunResumed { .. } => "run_resumed",
             Self::RunFinished { .. } => "run_finished",

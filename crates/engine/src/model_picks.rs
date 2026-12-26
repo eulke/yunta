@@ -183,6 +183,19 @@ impl<'a> Providers<'a> {
         Some(ExactModel { effort, ..exact })
     }
 
+    /// The lowest level a session of `provider` can ask of `model`. `None` when nobody knows one.
+    pub(crate) fn least_effort(
+        &self,
+        provider: &ProviderId,
+        model: Option<&str>,
+    ) -> Option<&'static str> {
+        let known = self.host.cli_of(provider)?.profile().efforts;
+        let listed = self.get(provider).zip(model);
+        let listed = listed.and_then(|(provider, model)| provider.listed(model));
+        let mut levels = known.iter().copied();
+        levels.find(|level| self.takes(provider, listed, level))
+    }
+
     /// What `runner` asks for, in words: `Latest Opus`, or `Codex default`.
     pub(crate) fn rule_of(&self, runner: &RunnerConfig) -> String {
         let cli = self.host.cli_of(&runner.provider);

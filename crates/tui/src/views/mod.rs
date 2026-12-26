@@ -3,12 +3,10 @@
 mod migrations;
 mod model_picker;
 mod new_run;
-mod next_model;
 mod palette;
-mod plan_review;
 mod popup;
 mod rail;
-mod run_map;
+mod run;
 mod runners;
 mod runs;
 mod secondary;
@@ -34,8 +32,7 @@ use yunta_render::views::{
 };
 
 use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
-use crate::plan_review_state::{MIN_FULL_COLS, MIN_FULL_ROWS};
-use crate::state::{ScreenId, TuiApp, WorkTab};
+use crate::state::{ScreenId, TuiApp, WorkTab, MIN_FULL_COLS, MIN_FULL_ROWS};
 use crate::theme::TuiTheme;
 
 pub(crate) use palette::keymap_max_scroll;
@@ -90,10 +87,8 @@ pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {
     }
 
     match app.screen {
-        ScreenId::PlanReview => plan_review::render_plan_review(frame, area, app, theme),
         ScreenId::NewRun => new_run::render_new_run(frame, area, app, theme),
-        ScreenId::RunMap => run_map::render_run_map(frame, area, app, theme),
-        ScreenId::LiveSession => run_map::render_live_session(frame, area, app, theme),
+        ScreenId::Run => run::render_run(frame, area, app, theme),
         ScreenId::Health => secondary::render_health(frame, area, app, theme),
         ScreenId::Knowledge => secondary::render_knowledge(frame, area, app, theme),
         ScreenId::Packs => secondary::render_packs(frame, area, app, theme),
@@ -367,9 +362,9 @@ pub(crate) fn cell_at(area: Rect, column: usize, row: usize) -> Position {
     )
 }
 
-/// Renders the bottom row of a screen a person writes in: the mode, then each key and what it
-/// does, in two tones so the keys read apart from the words. A narrow row leaves out its last keys
-/// whole, so the first ones a person needs go first.
+/// Renders the bottom row of a screen a person writes in: the mode when it has one, then each key
+/// and what it does, in two tones so the keys read apart from the words. A narrow row leaves out
+/// its last keys whole, so the first ones a person needs go first.
 pub(crate) fn render_key_bar(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -377,7 +372,11 @@ pub(crate) fn render_key_bar(
     hints: &[(&str, &str)],
     theme: &TuiTheme,
 ) {
-    let mode = format!(" {mode} ");
+    let mode = if mode.is_empty() {
+        String::new()
+    } else {
+        format!(" {mode} ")
+    };
     let mut room = usize::from(area.width).saturating_sub(display_width(&mode));
     let mut spans = vec![Span::styled(mode, theme.selected())];
     for (key, words) in hints {
@@ -402,15 +401,6 @@ pub(crate) fn render_key_bar(
 }
 
 fn render_space_which_key(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
-    let waiting = app
-        .selected_run()
-        .is_some_and(|r| r.status == yunta_domain::event::RunStatus::Waiting);
-    let active = app.selected_run().is_some_and(|r| {
-        matches!(
-            r.status,
-            yunta_domain::event::RunStatus::Running | yunta_domain::event::RunStatus::Waiting
-        )
-    });
     let grantable = app.selected_run().is_some_and(|r| {
         !matches!(
             r.status,
@@ -418,13 +408,7 @@ fn render_space_which_key(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme
         )
     });
 
-    let mut entries = vec!["m  Run map".to_string()];
-    if active {
-        entries.push("v  Live voice".to_string());
-    }
-    if waiting {
-        entries.push("p  Review waiting plan".to_string());
-    }
+    let mut entries = Vec::new();
     if grantable {
         entries.push(format!("g  {}", crate::state::quick_grant_hint()));
     }
@@ -531,10 +515,7 @@ fn render_too_small_guard(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme
         .collect();
     if app.lifecycle_confirm.is_some()
         || app.migrations.confirm.is_some()
-        || app
-            .plan_review
-            .as_ref()
-            .is_some_and(|p| p.confirm.is_some())
+        || (app.run_screens.shown()).is_some_and(|screen| screen.confirmation().is_some())
     {
         lines.push(Line::from(Span::styled(
             truncate_to_width(

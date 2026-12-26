@@ -1,7 +1,8 @@
-//! Foreground `$VISUAL`/`$EDITOR` controller for unsent notes and lossless YAML edits.
+//! Foreground `$VISUAL`/`$EDITOR` controller for the text a person writes to a run, the files of
+//! its working copy, and lossless YAML edits.
 //!
 //! This module is the sole subprocess-spawning boundary inside `yunta-tui`.
-//! It stages the current text into an owner-only temporary file, splits
+//! It stages a text into an owner-only temporary file, splits
 //! `$VISUAL`/`$EDITOR` without invoking a shell, runs the editor directly while
 //! [`surco_tty::RawTerminal::with_released_terminal`] holds the paused reader
 //! and cooked terminal, and reads edited bytes back verbatim so comments,
@@ -169,11 +170,28 @@ fn editor_argv() -> Vec<String> {
     resolve_editor_argv(visual.as_deref(), editor.as_deref())
 }
 
-pub(crate) fn edit_note(initial: &str) -> Result<String, (String, String)> {
-    edit_text(initial, ".txt", None, &editor_argv())
+/// Edits a text no file holds. An error comes with what the text was when it happened.
+pub(crate) fn edit_text(initial: &str) -> Result<String, (String, String)> {
+    edit_staged(initial, ".txt", None, &editor_argv())
 }
 
-fn edit_text(
+/// Opens a file where it is, at `line` when the editor takes one.
+pub(crate) fn open_file(path: &Path, line: Option<u32>) -> Result<(), String> {
+    let mut argv = editor_argv();
+    let line = line.and_then(|line| usize::try_from(line).ok());
+    append_editor_target_args(&mut argv, path, line);
+    let (program, args) = argv
+        .split_first()
+        .ok_or("No editor command configured ($VISUAL or $EDITOR).")?;
+    let status = Command::new(program).args(args).status();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => Err(format!("Editor `{program}` did not end well.")),
+        Err(error) => Err(format!("Could not launch editor `{program}`: {error}")),
+    }
+}
+
+fn edit_staged(
     initial: &str,
     suffix: &str,
     jump_line: Option<usize>,
@@ -216,7 +234,7 @@ fn edit_text(
 /// Executes an explicit pre-split `argv` against a staged temporary file.
 #[must_use]
 pub fn run_external_editor_with_argv(req: &EditorRequest, base_argv: &[String]) -> EditorOutcome {
-    let edited = match edit_text(&req.initial_source, ".yaml", req.jump_line, base_argv) {
+    let edited = match edit_staged(&req.initial_source, ".yaml", req.jump_line, base_argv) {
         Ok(text) => text,
         Err((source, message)) => {
             return EditorOutcome::Failed {

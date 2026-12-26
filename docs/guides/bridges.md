@@ -16,7 +16,7 @@ Assume the team connects the project, installs the starter pack, and authorizes 
 
 ## Check an unconfirmed request
 
-If the channel gives no confirmation, check **Delivery → Work items → History** before repeating a workspace request. The history links the request to its runs and receipts. You can also use `yunta work show <work-id>`. If a correction starts a separate run, its history identifies the stopped run it corrects.
+If the channel gives no confirmation, check **Delivery → Work items → History** before repeating a workspace request. The history links the request to its runs and receipts. You can also use `yunta work show <work-id>`. If a run follows another one, its history names that run.
 
 In Slack, use `/yunta status <work-id>` in the original channel. The private reply points you to **Inbox** for a stopped run or to the request history if you cannot inspect the run. A timeout can leave the result unknown. Check whether Yunta already lists the request before you send it again.
 
@@ -121,7 +121,7 @@ Check the run revision on a decision notification and open the linked review for
 - Use `/yunta note <address> <text>` for a review note. A note stays attached to the selected passage. If several decisions are open, use `--decision` with the ID the bridge lists.
 - Read the available options before using `/yunta decide <option>`. The same workflow checks apply to every client. A bridge cannot accept a change while the engine offers only retry and stop. A bridge's answer to a decision, the Slack modal's included, does not say what a `rebind` or a `grant` applied; read it in the run's events (`yunta events <run-id>`) or on a screen.
 - Go on with a stopped run with `/yunta resume`, and with a failed step with `/yunta decide retry`. Add `--model codex/gpt-6.3-astra:high` to either for another model, written [as in the shell](../reference/cli-and-config.md#pick-the-models-of-one-run). `resume` also takes `--runner <name>` for another configured runner. A wrong model gets the same answer the shell gives, and nothing changes.
-- Raise a cap with `/yunta grant <amount> [--cap <cap>] [--node <path>]`, in the notation `yunta grant` takes. In Slack, the slash command's reply says what the engine granted, such as `granted the run 5 more node visits`.
+- Raise a cap with `/yunta grant <amount> [--cap <cap>] [--node <path>]`, in the notation `yunta grant` takes. In Slack, the slash command's reply says what the engine granted, such as `Granted the run 5 more visits`.
 
 ## Connect a bridge to a team server
 

@@ -1,6 +1,3 @@
-import type { SemanticTone } from "../components/ui";
-import type { RunStatus } from "../protocol/generated";
-
 /** Minimum hold time (ms) before Step 2 confirmation buttons arm. */
 export const CONFIRM_ARM_DELAY_MS = 400;
 
@@ -19,19 +16,9 @@ export function isTypingOrDialogOpen(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
-export function runStatusTone(status: RunStatus): SemanticTone {
-  switch (status) {
-    case "waiting":
-      return "warning";
-    case "running":
-      return "info";
-    case "stopped":
-      return "danger";
-    case "finished":
-      return "success";
-    case "closed":
-      return "neutral";
-  }
+/** Whether a person can see `element`. What covers it on a narrow screen takes it out of sight. */
+export function isShown(element: Element | null): boolean {
+  return element?.checkVisibility?.({ visibilityProperty: true }) ?? true;
 }
 
 /** Whether a person asked for less motion, here or in their system. */
@@ -40,4 +27,17 @@ export function isMotionReduced(): boolean {
     document.documentElement.dataset.reducedMotion === "true" ||
     (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false)
   );
+}
+
+/**
+ * Copies `text`. `false` when the browser refuses, or has nothing to copy with: a page that is
+ * neither on https nor on this machine.
+ */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
 }

@@ -727,19 +727,29 @@
           "type": "object"
         },
         {
-          "description": "The new run checks a correction to a stopped run in this project.",
+          "description": "The run follows an earlier one of its project and workflow: a correction of one that\nstopped, or the next request after one that finished.",
           "properties": {
+            "includes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "kind": {
-              "const": "run_correction_linked",
+              "const": "run_follows",
               "type": "string"
             },
-            "original": {
+            "run": {
               "$ref": "#/$defs/RunId"
             }
           },
           "required": [
             "kind",
-            "original"
+            "run"
           ],
           "type": "object"
         },
@@ -1304,6 +1314,13 @@
         },
         {
           "properties": {
+            "idempotency_key": {
+              "description": "What its sender calls it, so that sending it again records nothing.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "interrupt": {
               "type": "boolean"
             },
@@ -2771,6 +2788,12 @@
         },
         {
           "properties": {
+            "base_branch": {
+              "type": "string"
+            },
+            "head_branch": {
+              "type": "string"
+            },
             "kind": {
               "const": "pull_request_opened",
               "type": "string"
@@ -2791,7 +2814,9 @@
             "kind",
             "number",
             "url",
-            "receipt"
+            "receipt",
+            "head_branch",
+            "base_branch"
           ],
           "type": "object"
         },
@@ -4495,6 +4520,19 @@
       "description": "Closed set of addressable parts of a document or gate `shows` item.",
       "oneOf": [
         {
+          "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+          "properties": {
+            "kind": {
+              "const": "decision",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "kind": {
               "const": "plan",
@@ -4980,6 +5018,23 @@
             "kind",
             "provider",
             "binary"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The launch is a person's private question about a run, and the provider's CLI keeps every\nconversation where another agent of this machine can read it.",
+          "properties": {
+            "kind": {
+              "const": "keeps_conversations",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider"
           ],
           "type": "object"
         },

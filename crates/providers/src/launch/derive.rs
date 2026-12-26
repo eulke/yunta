@@ -8,7 +8,7 @@ use serde_json::Value;
 use yunta_domain::config::{KnownCli, LoadsPolicy};
 use yunta_domain::launch::SandboxBackend;
 use yunta_domain::launch::{CliHome, CredentialSource, ProviderIssue};
-use yunta_provider_catalog::{BaseUrlSetting, PersonalSwitch};
+use yunta_provider_catalog::{BaseUrlSetting, PersonalSwitch, UnkeptConversation};
 use yunta_sandbox::confinement::{canonicalize_best_effort, Confinement, ReplaceableFile};
 
 use super::{ResolvedProvider, ResolvedProviderGateway, StateAccess};
@@ -128,8 +128,10 @@ const GLOB_CHARS: [char; 6] = ['*', '?', '[', ']', '{', '}'];
 /// Derives one launch of `resolved`: the CLI's home and grants, its personal switch, the
 /// withheld logins, and the gateway's base URL and credential, added to the caller's box. A
 /// launch that writes no CLI state ([`StateAccess::ReadOnly`]) reads the catalog's writable and
-/// replaceable entries instead of writing them. Reads the file system only to tell an existing
-/// regular login file (protected) from a symlink or an absent one.
+/// replaceable entries instead of writing them, and one that writes the login alone
+/// ([`StateAccess::LoginOnly`]) finds the rest of what the CLI keeps hidden. Reads the file
+/// system only to tell an existing regular login file (protected) from a symlink or an absent
+/// one.
 ///
 /// # Errors
 ///
@@ -174,15 +176,11 @@ pub fn derive_launch(
                 }
                 match &built.login {
                     None => files.extend(unlinked_login(cli, &dir)),
-                    Some(login) => match resolved.state_access {
-                        StateAccess::ReadWrite => {
-                            confinement.replaceable.push(login.file.clone());
-                            confinement.writable.extend(login.locks.iter().cloned());
-                        }
-                        StateAccess::ReadOnly => {
-                            confinement.readable.push(login.file.target.clone());
-                        }
-                    },
+                    Some(login) if resolved.state_access.refreshes_login() => {
+                        confinement.replaceable.push(login.file.clone());
+                        confinement.writable.extend(login.locks.iter().cloned());
+                    }
+                    Some(login) => confinement.readable.push(login.file.target.clone()),
                 }
             }
             for entry in declaration.state.iter().chain(&declaration.readable) {
@@ -204,6 +202,11 @@ pub fn derive_launch(
     }
     if let (CliHome::InPlace, Some(PersonalSwitch::Flags(flags))) =
         (resolved.cli_home, cli.map(|c| c.profile().switch))
+    {
+        trailing_args.extend(flags.iter().map(|flag| (*flag).to_string()));
+    }
+    if let (StateAccess::LoginOnly, Some(Some(UnkeptConversation::Flags(flags)))) =
+        (resolved.state_access, cli.map(|c| c.profile().unkept))
     {
         trailing_args.extend(flags.iter().map(|flag| (*flag).to_string()));
     }
@@ -282,24 +285,32 @@ pub fn derive_launch(
 }
 
 /// The CLI's own home, granted in place: its state written (or read, for a launch that writes
-/// none), the files it replaces through a sibling temporary (granted writable on a sandbox that
-/// cannot let a rename land), its read-only carve-outs, and what it reads. A grant of a path
-/// the box's default credential rules hide lifts that rule for this path alone.
+/// none; or hidden with all it reads but for the login, for a private question), the files it replaces
+/// through a sibling temporary (granted writable on a sandbox that cannot let a rename land), its
+/// read-only carve-outs, and what it reads. A grant of a path the box's default credential rules
+/// hide lifts that rule for this path alone.
 fn grant_declaration(resolved: &ResolvedProvider, confinement: &mut Confinement) {
     let declaration = &resolved.declaration;
     let host_paths = &resolved.host_paths;
-    let writes = resolved.state_access == StateAccess::ReadWrite;
+    let access = resolved.state_access;
+    let shows = |entry: &&String| access != StateAccess::LoginOnly || declaration.is_login(entry);
+    let (mut opened, mut hidden): (Vec<&String>, Vec<&String>) =
+        declaration.readable.iter().partition(shows);
     for entry in &declaration.state {
-        let path = host_paths.under_home(entry);
-        if writes {
-            confinement.writable.push(path);
-        } else {
-            confinement.readable.push(path);
+        if !shows(&entry) {
+            hidden.push(entry);
+            continue;
         }
+        let path = host_paths.under_home(entry);
+        match access {
+            StateAccess::ReadWrite | StateAccess::LoginOnly => confinement.writable.push(path),
+            StateAccess::ReadOnly => confinement.readable.push(path),
+        }
+        opened.push(entry);
     }
     for file in &declaration.replaceable {
         let target = host_paths.home.join(&file.target);
-        match (writes, resolved.backend.replaces_files()) {
+        match (access.refreshes_login(), resolved.backend.replaces_files()) {
             (true, true) => confinement.replaceable.push(ReplaceableFile {
                 target,
                 temporary: host_paths.home.join(&file.temporary),
@@ -311,9 +322,11 @@ fn grant_declaration(resolved: &ResolvedProvider, confinement: &mut Confinement)
     for entry in &declaration.protected {
         confinement.protected.push(host_paths.under_home(entry));
     }
-    for entry in declaration.readable.iter().chain(&declaration.state) {
+    for entry in opened {
         grant_readable(confinement, host_paths.under_home(entry));
     }
+    let hidden = hidden.into_iter().map(|entry| host_paths.under_home(entry));
+    confinement.unreadable.extend(hidden);
 }
 
 /// Grants `path` readable, lifting a rule of the box that hides that very path (a default

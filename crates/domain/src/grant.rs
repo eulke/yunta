@@ -104,16 +104,34 @@ impl CapKind {
         }
     }
 
-    /// The words after an amount of this cap that say what it counts, where its number alone
-    /// does not: `weighted tokens`, `of wall time`, `on disk`.
-    const fn unit_words(self) -> &'static str {
+    /// What it limits, by name: `its limit of wall time`.
+    #[must_use]
+    pub const fn noun(self) -> &'static str {
         match self {
-            Self::Tokens | Self::SessionTokens => "weighted tokens",
-            Self::WallTime => "of wall time",
-            Self::Visits => "node visits",
-            Self::Memory => "of memory",
+            Self::Tokens => "weighted tokens",
+            Self::SessionTokens => "weighted tokens in one session",
+            Self::WallTime => "wall time",
+            Self::Visits => "step visits",
+            Self::Memory => "memory",
             Self::Processes => "processes",
-            Self::Disk => "on disk",
+            Self::Disk => "disk space",
+        }
+    }
+
+    /// What `amount` of this cap is, after its number: `visits`, `of wall time`, `on disk`. One
+    /// of what is counted is singular.
+    #[must_use]
+    pub const fn unit(self, amount: u64) -> &'static str {
+        match (self, amount) {
+            (Self::Tokens | Self::SessionTokens, 1) => "token",
+            (Self::Tokens | Self::SessionTokens, _) => "tokens",
+            (Self::WallTime, _) => "of wall time",
+            (Self::Visits, 1) => "visit",
+            (Self::Visits, _) => "visits",
+            (Self::Memory, _) => "of memory",
+            (Self::Processes, 1) => "process",
+            (Self::Processes, _) => "processes",
+            (Self::Disk, _) => "on disk",
         }
     }
 }
@@ -351,26 +369,35 @@ impl GrantProposal {
         }
     }
 
-    /// The option's words: `grant this node 7m 30s more` or `grant the run 20,000 more`.
+    /// The option's words, which say what it gives: `Grant 1 more visit`, `Grant 7m 30s more`. The
+    /// step that stopped is the one the decision is about, so a limit of the whole run alone says
+    /// whose it is: `Grant the run 20,000 more tokens`.
     #[must_use]
     pub fn label(&self) -> String {
-        let scope = if self.node.is_some() {
-            "this node"
-        } else {
-            "the run"
-        };
-        format!(
-            "grant {scope} {} more",
-            self.cap.notation().reading(self.amount)
-        )
+        let whose = if self.node.is_some() { "" } else { "the run " };
+        let amount = self.cap.notation().reading(self.amount);
+        // `7m 30s` says what it is an amount of, and a bare number does not.
+        match self.cap.notation() {
+            Notation::Count => {
+                let unit = self.cap.unit(self.amount);
+                format!("Grant {whose}{amount} more {unit}")
+            }
+            Notation::Duration | Notation::Size => format!("Grant {whose}{amount} more"),
+        }
     }
 }
 
 /// What stopped `node` at a cap, as every screen reads it:
-/// `sort stopped: 30m 1s of wall time, over its cap of 30m`. The measured amount rounds up to the
-/// cap's grain, so a node over its cap reads over it.
+/// `sort stopped: 30m 1s of wall time, over its limit of 30m`.
 #[must_use]
 pub fn cap_stop(node: &NodePath, cap: CapKind, used: u64, allowed: u64) -> String {
+    format!("{node} stopped: {}", at_cap(cap, used, allowed))
+}
+
+/// `3 visits, at its limit of 3`. The measured amount rounds up to the cap's grain, so a step over
+/// its limit reads over it.
+#[must_use]
+pub fn at_cap(cap: CapKind, used: u64, allowed: u64) -> String {
     let notation = cap.notation();
     let relation = if used > allowed { "over" } else { "at" };
     let whose = if cap.belongs_to_run() {
@@ -378,35 +405,45 @@ pub fn cap_stop(node: &NodePath, cap: CapKind, used: u64, allowed: u64) -> Strin
     } else {
         "its"
     };
+    let used = notation.round_up(used);
+    // What the run weighs of them, which is no count of a provider's.
+    let weighted = if matches!(cap, CapKind::Tokens | CapKind::SessionTokens) {
+        "weighted "
+    } else {
+        ""
+    };
     format!(
-        "{node} stopped: {} {}, {relation} {whose} cap of {}",
-        notation.reading(notation.round_up(used)),
-        cap.unit_words(),
+        "{} {weighted}{}, {relation} {whose} limit of {}",
+        notation.reading(used),
+        cap.unit(used),
         notation.reading(allowed)
     )
 }
 
-/// What a recorded grant raised, as a person reads it once it is granted:
-/// `granted node sort 7m 30s more of wall time`, `granted the run 20,000 more weighted tokens`.
+/// What a recorded grant raised, as a person reads it once it is granted: `Granted sort 1 more
+/// visit`, `Granted the run 20,000 more tokens`.
 #[must_use]
 pub fn granted(cap: CapKind, amount: u64, node: Option<&NodePath>) -> String {
-    raised("granted", cap, amount, node)
+    format!("Granted {}", raised(cap, amount, node))
 }
 
 /// What a grant a screen offers outside a decision raises, in the words `granted` answers it
-/// with: `grant the run 500,000 more weighted tokens`. Not a cap decision's option: that one is
-/// [`GrantProposal::label`], which names the node that stopped as `this node`.
+/// with: `Grant the run 500,000 more tokens`. Not a cap decision's option: that one is
+/// [`GrantProposal::label`], which leaves out the step that stopped.
 #[must_use]
 pub fn offer(cap: CapKind, amount: u64, node: Option<&NodePath>) -> String {
-    raised("grant", cap, amount, node)
+    format!("Grant {}", raised(cap, amount, node))
 }
 
-fn raised(verb: &str, cap: CapKind, amount: u64, node: Option<&NodePath>) -> String {
-    let scope = node.map_or_else(|| "the run".to_string(), |node| format!("node {node}"));
+/// Whom a grant is for and what it gives, after the verb of the sentence that says it: `sort 7m
+/// 30s more of wall time`.
+#[must_use]
+pub fn raised(cap: CapKind, amount: u64, node: Option<&NodePath>) -> String {
+    let whose = node.map_or_else(|| "the run".to_string(), ToString::to_string);
     format!(
-        "{verb} {scope} {} more {}",
+        "{whose} {} more {}",
         cap.notation().reading(amount),
-        cap.unit_words()
+        cap.unit(amount)
     )
 }
 
@@ -439,56 +476,56 @@ mod tests {
                 CapKind::Tokens,
                 82_063,
                 80_000,
-                "sort stopped: 82,063 weighted tokens, over the run's cap of 80,000",
-                "grant the run 20,000 more",
+                "sort stopped: 82,063 weighted tokens, over the run's limit of 80,000",
+                "Grant the run 20,000 more tokens",
                 "20000",
             ),
             (
                 CapKind::SessionTokens,
                 82_063,
                 80_000,
-                "sort stopped: 82,063 weighted tokens, over its cap of 80,000",
-                "grant this node 20,000 more",
+                "sort stopped: 82,063 weighted tokens, over its limit of 80,000",
+                "Grant 20,000 more tokens",
                 "20000",
             ),
             (
                 CapKind::WallTime,
                 1_800_400,
                 1_800_000,
-                "sort stopped: 30m 1s of wall time, over its cap of 30m",
-                "grant this node 7m 30s more",
+                "sort stopped: 30m 1s of wall time, over its limit of 30m",
+                "Grant 7m 30s more",
                 "7m 30s",
             ),
             (
                 CapKind::Visits,
                 13,
                 12,
-                "sort stopped: 13 node visits, over its cap of 12",
-                "grant this node 3 more",
+                "sort stopped: 13 visits, over its limit of 12",
+                "Grant 3 more visits",
                 "3",
             ),
             (
                 CapKind::Memory,
                 2 * GIB + 1,
                 2 * GIB,
-                "sort stopped: 2049MiB of memory, over its cap of 2GiB",
-                "grant this node 512MiB more",
+                "sort stopped: 2049MiB of memory, over its limit of 2GiB",
+                "Grant 512MiB more",
                 "512MiB",
             ),
             (
                 CapKind::Processes,
                 9,
                 8,
-                "sort stopped: 9 processes, over its cap of 8",
-                "grant this node 2 more",
+                "sort stopped: 9 processes, over its limit of 8",
+                "Grant 2 more processes",
                 "2",
             ),
             (
                 CapKind::Disk,
                 5 * GIB + 300 * KIB,
                 5 * GIB,
-                "sort stopped: 5121MiB on disk, over its cap of 5GiB",
-                "grant this node 1280MiB more",
+                "sort stopped: 5121MiB on disk, over its limit of 5GiB",
+                "Grant 1280MiB more",
                 "1280MiB",
             ),
         ];
@@ -509,12 +546,9 @@ mod tests {
     fn a_proposal_covers_a_quarter_or_the_overrun_in_whole_grains() {
         let sort = NodePath::parse("sort").unwrap();
         let wall = GrantProposal::for_cap(CapKind::WallTime, 13_300, 10_000, &sort);
-        assert_eq!(
-            (wall.amount, wall.label()),
-            (4_000, "grant this node 4s more".into())
-        );
+        assert_eq!((wall.amount, wall.label()), (4_000, "Grant 4s more".into()));
         let memory = GrantProposal::for_cap(CapKind::Memory, GIB + 300 * MIB + 5, GIB, &sort);
-        assert_eq!(memory.label(), "grant this node 301MiB more");
+        assert_eq!(memory.label(), "Grant 301MiB more");
         assert_eq!(
             GrantProposal::for_cap(CapKind::Visits, 9, 4, &sort).amount,
             5
@@ -525,7 +559,7 @@ mod tests {
         );
         assert_eq!(
             GrantProposal::for_cap(CapKind::Disk, 0, 0, &sort).label(),
-            "grant this node 1MiB more"
+            "Grant 1MiB more"
         );
         assert_eq!(
             GrantProposal::for_cap(CapKind::Tokens, 82_063, 80_000, &sort).node,
@@ -633,19 +667,35 @@ mod tests {
         let sort = NodePath::parse("sort").unwrap();
         assert_eq!(
             granted(CapKind::WallTime, 450_000, Some(&sort)),
-            "granted node sort 7m 30s more of wall time"
+            "Granted sort 7m 30s more of wall time"
         );
         assert_eq!(
             granted(CapKind::Tokens, 20_000, None),
-            "granted the run 20,000 more weighted tokens"
+            "Granted the run 20,000 more tokens"
         );
         assert_eq!(
             offer(CapKind::Tokens, 500_000, None),
-            "grant the run 500,000 more weighted tokens"
+            "Grant the run 500,000 more tokens"
         );
         assert_eq!(
             offer(CapKind::Memory, 512 * MIB, Some(&sort)),
-            "grant node sort 512MiB more of memory"
+            "Grant sort 512MiB more of memory"
+        );
+    }
+
+    #[test]
+    fn one_visit_is_singular_wherever_it_is_said() {
+        let sort = NodePath::parse("sort").unwrap();
+        let proposal = GrantProposal::for_cap(CapKind::Visits, 1, 1, &sort);
+        assert_eq!(proposal.label(), "Grant 1 more visit");
+        assert_eq!(
+            granted(CapKind::Visits, 1, Some(&sort)),
+            "Granted sort 1 more visit"
+        );
+        assert_eq!(at_cap(CapKind::Visits, 1, 1), "1 visit, at its limit of 1");
+        assert_eq!(
+            cap_stop(&sort, CapKind::Visits, 3, 3),
+            "sort stopped: 3 visits, at its limit of 3"
         );
     }
 

@@ -11,6 +11,8 @@
 //! side it fits better and leaves it at its own height: this one also says how tall it may be,
 //! so a long list scrolls inside instead of leaving the window.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -60,6 +62,9 @@ pub(crate) struct Room {
     pub(crate) control: Bounds<Pixels>,
 }
 
+/// Where the left of an open panel stands, see [`Beside::stays_at`].
+pub(crate) type PanelLeft = Rc<Cell<Option<Pixels>>>;
+
 type PaintPanel = Box<dyn FnOnce(Room, &mut Window, &mut App) -> AnyElement>;
 
 /// A control and the panel it opened: below it while there is room, above it when there is not,
@@ -67,6 +72,7 @@ type PaintPanel = Box<dyn FnOnce(Room, &mut Window, &mut App) -> AnyElement>;
 pub(crate) struct Beside {
     control: AnyElement,
     least: Option<Pixels>,
+    left: Option<PanelLeft>,
     panel: Option<(usize, PaintPanel)>,
 }
 
@@ -74,6 +80,7 @@ pub(crate) fn beside(control: impl IntoElement) -> Beside {
     Beside {
         control: control.into_any_element(),
         least: None,
+        left: None,
         panel: None,
     }
 }
@@ -93,6 +100,14 @@ impl Beside {
     /// and covers it when there is less there too. It keeps its side while its rows change.
     pub(crate) fn at_least(mut self, least: Pixels) -> Self {
         self.least = Some(least);
+        self
+    }
+
+    /// The panel stays at the `left` it opened at. A control that stands at the right of its row
+    /// and says what is picked moves with its words, and what a person picks from does not. The
+    /// owner empties `left` when the panel opens.
+    pub(crate) fn stays_at(mut self, left: PanelLeft) -> Self {
+        self.left = Some(left);
         self
     }
 }
@@ -156,10 +171,12 @@ impl Element for Beside {
             window,
             cx,
         );
-        let x = control
-            .left()
-            .min(view.width - natural.width - MARGIN)
-            .max(MARGIN);
+        let left = self.left.as_ref().map_or(control.left(), |left| {
+            let opened = left.get().unwrap_or(control.left());
+            left.set(Some(opened));
+            opened
+        });
+        let x = left.min(view.width - natural.width - MARGIN).max(MARGIN);
         let short = self.least.is_none() && natural.height <= below;
         let y = if stays_below || short {
             control.bottom() + GAP

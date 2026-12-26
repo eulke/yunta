@@ -11,10 +11,9 @@ import {
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { use } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DecisionDeskPage } from "../features/decision/DecisionDeskPage";
 import { InboxPage } from "../features/inbox/InboxPage";
 import { KnowledgePage } from "../features/knowledge/KnowledgePage";
-import { RunDetailPage } from "../features/runs/RunDetailPage";
+import { RunWindowPage } from "../features/runs/RunWindowPage";
 import { InitiativesTab } from "../features/work/InitiativesTab";
 import { MergeQueueTab } from "../features/work/MergeQueueTab";
 import { ActiveProjectProvider } from "../lib/project";
@@ -297,8 +296,11 @@ describe("AppShell maintenance gating and auth retry", () => {
       path: "/probe",
       component: () => (
         <div>
-          <RunDetailPage runId="01JTESTRUN0000000000000001" tab="map" />
-          <DecisionDeskPage runId="01JTESTRUN0000000000000001" decisionId="D-1" search={{}} />
+          <RunWindowPage
+            runId="01JTESTRUN0000000000000001"
+            decisionId="D-1"
+            search={{ record: "receipt" }}
+          />
           <KnowledgePage search={{ tab: "search", q: "audit" }} />
           <MergeQueueTab />
           <InitiativesTab />
@@ -344,6 +346,8 @@ describe("AppShell maintenance gating and auth retry", () => {
     // None of the gated deep-link/background RPCs may be called in Maintenance Mode.
     for (const blockedMethod of [
       "run.get",
+      "run.thread",
+      "run.receipt",
       "decision.get",
       "knowledge.search",
       "merge_queue.status",
@@ -455,6 +459,7 @@ describe("AppShell maintenance gating and auth retry", () => {
         return {
           id: "gate",
           run: "shop",
+          revision: 1,
           node: "release",
           open: true,
           kind: "gate",

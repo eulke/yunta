@@ -1,0 +1,34 @@
+ yunta / Runs / ECB43W                                                                              Connected
+      Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
+      Delivered  Pull request #1 is open                                           r Record  a Side chat
+      ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Record 2 of 5                                                                            Esc Close
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+     ▸The run’s own record, in order. The thread is drawn from it. Side chat questions never enter it.
+
+      Events  [Receipt]  Usage  Steps  Details
+
+      Verified receipt
+      Commit 60d4c8be6577327bf7d8ce5b05266abda2804edd · through event 109 · 2026-08-07 10:06:12 UTC
+      Verifying compares what it recorded with the history of the run up to that event.
+
+      Copy digest
+      Copy JSON
+      Save it in this folder
+
+      Paths it audited
+      · docs/webhooks.md
+      · src/attempt.rs
+      · src/retry.rs
+      · tests/attempt_64_stays_bounded.sh
+      · tests/caps_at_thirty_seconds.sh
+      · tests/guide_names_the_cap.sh
+
+      Its digest and its JSON
+      sha256:bed6feb1a33733ebb10cc5fd0561f5d346c1e5ab29d29d4b36dc97bf2ef20687
+      {
+        "run": "01KZDTMM80HZSMF1BSKSECB43W",
+        "through": 109,
+      15 more below
+  ↑↓ Move  ] → Next  Esc Close  ? Keys

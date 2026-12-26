@@ -1988,6 +1988,7 @@ async fn pass_gate(
                 option: yunta_domain::id::OptionId::parse("go").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -2127,6 +2128,7 @@ async fn retry(
                 option: yunta_domain::id::OptionId::parse("retry").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -2553,6 +2555,7 @@ async fn a_refused_launch_opens_the_failure_decision_and_retries(
                 option: yunta_domain::id::OptionId::parse("retry").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -2844,8 +2847,8 @@ async fn a_step_shows_the_runner_a_request_puts_in_its_place() {
     }
 }
 
-/// The stops of a run follow it: a gate that waits, a step whose launch is refused and waits for a
-/// person, and every step done once the retry finishes.
+/// The stops of a run follow it: a gate that waits, a step whose launch is refused, which is
+/// failed until a person answers, and every step done once the retry finishes.
 ///
 /// Reached by: `crates/domain/src/outline.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
@@ -2879,8 +2882,8 @@ async fn the_stops_of_a_run_move_as_it_goes() {
     assert_eq!(
         stops(),
         vec![
-            at("entry: Go", RouteStopMark::Done),
-            at("work", RouteStopMark::Waiting)
+            at("entry", RouteStopMark::Done),
+            at("work", RouteStopMark::Failed)
         ]
     );
 
@@ -2900,6 +2903,7 @@ async fn the_stops_of_a_run_move_as_it_goes() {
                 option: yunta_domain::id::OptionId::parse("retry").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -2911,7 +2915,7 @@ async fn the_stops_of_a_run_move_as_it_goes() {
     assert_eq!(
         stops(),
         vec![
-            at("entry: Go", RouteStopMark::Done),
+            at("entry", RouteStopMark::Done),
             at("work", RouteStopMark::Done)
         ]
     );
@@ -3351,6 +3355,7 @@ async fn a_refused_launch_fails_its_step_and_retries(
                 option: yunta_domain::id::OptionId::parse(option).unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -4264,7 +4269,7 @@ async fn a_login_replaced_while_the_daemon_stops_fails_the_node_after_a_restart(
         .await
         .expect("the session reaches its turn")
         .expect("the voice sink stays open");
-    engine.shutdown_async().await;
+    engine.let_go_of_the_runs().await;
     // best-effort: a stopping daemon ends the drive with or without an error.
     let _ = tokio::time::timeout(STOPPING_DAEMON_WAIT, driving)
         .await
@@ -4299,7 +4304,7 @@ async fn a_close_refused_by_a_stopping_daemon_still_records_the_replaced_login()
     tokio::time::timeout(STOPPING_DAEMON_WAIT, hold.closing.notified())
         .await
         .expect("the engine starts closing the session");
-    engine.shutdown_async().await;
+    engine.let_go_of_the_runs().await;
     hold.release.notify_one();
     // best-effort: a stopping daemon ends the drive with or without an error.
     let _ = tokio::time::timeout(STOPPING_DAEMON_WAIT, driving)

@@ -82,6 +82,9 @@ pub const DEFAULT_SCOPE_REQUEST_MAX_FILES: u32 = 5;
 pub const DEFAULT_FORGE_POLL_SECS: u64 = 60;
 /// Default hook step timeout in seconds.
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 60;
+/// Half of what a run may spend: about a hundred questions a day, which leaves the account to the
+/// runs.
+pub const DEFAULT_SIDE_CHAT_WEIGHTED_TOKENS_PER_DAY: u64 = 1_000_000;
 /// Default weighted tokens corresponding to one USD cent when `pricing:` is not configured.
 pub const DEFAULT_WEIGHTED_TOKENS_PER_CENT: u64 = 1_000;
 /// Scale factor for per-model `pricing.models` rates (USD cents per one million weighted tokens).
@@ -961,6 +964,30 @@ impl RunConfig {
     }
 }
 
+/// The side chat, where a person asks about a run: whether it answers, what answers and what a
+/// person may spend on it. Not one of a run's `limits`, which a run freezes and a question never
+/// counts in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SideChatConfig {
+    pub enabled: bool,
+    /// The runner that answers. Without it, the provider the run already uses, on its light
+    /// choice, so what the run holds reaches no other provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<RunnerName>,
+    /// What one person may spend over the last 24 hours, in all runs. Zero is no ceiling.
+    pub weighted_tokens_per_day: u64,
+}
+
+impl Default for SideChatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            runner: None,
+            weighted_tokens_per_day: DEFAULT_SIDE_CHAT_WEIGHTED_TOKENS_PER_DAY,
+        }
+    }
+}
+
 /// How this machine reaches a provider and what its processes may read. Never frozen: resolved
 /// each time something launches, from the live trusted layers and the project file the run
 /// started with.
@@ -985,6 +1012,8 @@ pub struct HostConfig {
     pub read: ReadPermissions,
     #[serde(default)]
     pub sandbox_external: bool,
+    #[serde(default)]
+    pub side_chat: SideChatConfig,
 }
 
 impl HostConfig {
@@ -1279,6 +1308,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         "merge_queue",
         "adoption",
         "metrics",
+        "side_chat",
     ];
     reject_unknown_keys(map, ROOT_KEYS, "config")?;
 
@@ -1589,6 +1619,10 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
 
     if let Some((_, metrics)) = map.get("metrics") {
         parse_metrics_config(metrics, &mut layer)?;
+    }
+
+    if let Some((_, side_chat)) = map.get("side_chat") {
+        parse_side_chat_config(side_chat, scope, &mut layer)?;
     }
 
     if let Some((_, mq)) = map.get("merge_queue") {
@@ -3077,6 +3111,47 @@ fn parse_metrics_config(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), 
     if let Some((_, enabled)) = map.get("enabled") {
         layer.config.run.metrics_enabled = enabled.as_bool("metrics.enabled")?;
         layer.explicit_metrics_enabled = true;
+    }
+    Ok(())
+}
+
+const SIDE_CHAT_DAY_KEY: &str = "side_chat.weighted_tokens_per_day";
+
+fn parse_side_chat_config(
+    node: &YamlNode,
+    scope: ConfigScope,
+    layer: &mut ConfigLayer,
+) -> Result<(), YamlError> {
+    let map = node.as_mapping("side_chat")?;
+    reject_unknown_keys(
+        map,
+        &["enabled", "runner", "weighted_tokens_per_day"],
+        "side_chat",
+    )?;
+    let side_chat = &mut layer.config.host.side_chat;
+    if let Some((_, enabled)) = map.get("enabled") {
+        side_chat.enabled = enabled.as_bool("side_chat.enabled")?;
+    }
+    if let Some((key_span, runner)) = map.get("runner") {
+        if scope == ConfigScope::Project {
+            return Err(YamlError::at(
+                "config_project_side_chat_runner",
+                *key_span,
+                "project configuration cannot set `side_chat.runner`",
+                Some(
+                    "name the runner that answers in machine, organization, or person config instead"
+                        .to_string(),
+                ),
+            ));
+        }
+        side_chat.runner = Some(
+            RunnerName::parse(runner.as_str("side_chat.runner")?)
+                .map_err(|e| YamlError::at("invalid-id", runner.span, e.to_string(), None))?,
+        );
+    }
+    if let Some((_, tokens)) = map.get("weighted_tokens_per_day") {
+        side_chat.weighted_tokens_per_day = tokens.as_u64(SIDE_CHAT_DAY_KEY)?;
+        layer.explicit_limits.insert(SIDE_CHAT_DAY_KEY.to_string());
     }
     Ok(())
 }
@@ -4738,6 +4813,21 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         if layer.explicit_metrics_enabled {
             out.run.metrics_enabled = c.run.metrics_enabled;
         }
+
+        // A layer says no for every layer under it, and none under it can say yes again.
+        out.host.side_chat.enabled &= c.host.side_chat.enabled;
+        if !is_project_layer && c.host.side_chat.runner.is_some() {
+            out.host.side_chat.runner = c.host.side_chat.runner.clone();
+        }
+        merge_u64_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            SIDE_CHAT_DAY_KEY,
+            &mut out.host.side_chat.weighted_tokens_per_day,
+            c.host.side_chat.weighted_tokens_per_day,
+            ZeroLimitSemantics::ZeroIsUnbounded,
+            is_project_layer,
+        );
         if layer.explicit_merge_queue_fields.contains("mode") {
             out.run.merge_queue.mode = c.run.merge_queue.mode;
         }
@@ -5192,6 +5282,65 @@ mod tests {
         assert_eq!(proj_err.rule, "knowledge-local-project");
         let person_err = parse_config(local_in_proj, ConfigScope::Person).unwrap_err();
         assert_eq!(person_err.rule, "unsupported-feature");
+    }
+
+    #[test]
+    fn a_nearer_layer_only_lowers_what_the_side_chat_may_spend_or_turns_it_off() {
+        let resolved = |layers: &[(ConfigScope, &str)]| {
+            let layers: Vec<_> = layers
+                .iter()
+                .map(|(scope, keys)| {
+                    parse_config(&format!("version: 1\nside_chat: {keys}\n"), *scope).unwrap()
+                })
+                .collect();
+            resolve_layers(&layers).host.side_chat
+        };
+        use ConfigScope::{Organization, Person, Project};
+
+        assert_eq!(resolved(&[]), SideChatConfig::default());
+        let day = |layers: &[(ConfigScope, &str)]| resolved(layers).weighted_tokens_per_day;
+        let (low, high) = (
+            "{weighted_tokens_per_day: 200000}",
+            "{weighted_tokens_per_day: 3000000}",
+        );
+        assert_eq!(day(&[(Organization, low), (Person, high)]), 200_000);
+        assert_eq!(day(&[(Organization, high), (Person, low)]), 200_000);
+        assert_eq!(day(&[(Person, high)]), 3_000_000);
+        assert_eq!(
+            day(&[(Project, high)]),
+            DEFAULT_SIDE_CHAT_WEIGHTED_TOKENS_PER_DAY,
+            "a repository cannot raise what a person never raised"
+        );
+        assert_eq!(day(&[(Project, low)]), 200_000);
+
+        let enabled = |layers: &[(ConfigScope, &str)]| resolved(layers).enabled;
+        let (on, off) = ("{enabled: true}", "{enabled: false}");
+        assert!(!enabled(&[
+            (Organization, off),
+            (Person, on),
+            (Project, on)
+        ]));
+        assert!(!enabled(&[(Person, on), (Project, off)]));
+    }
+
+    #[test]
+    fn the_project_file_cannot_name_what_answers_the_side_chat() {
+        let named = "version: 1\nside_chat: {runner: peer}\n";
+        let refused = parse_config(named, ConfigScope::Project).unwrap_err();
+        assert_eq!(refused.rule, "config_project_side_chat_runner");
+        let fix = refused.fix.unwrap();
+        assert!(fix.contains("person config"), "{fix}");
+
+        let trusted = [ConfigScope::Organization, ConfigScope::Person]
+            .into_iter()
+            .zip(["shared", "mine"])
+            .map(|(scope, runner)| {
+                let keys = format!("version: 1\nside_chat: {{runner: {runner}}}\n");
+                parse_config(&keys, scope).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let runner = resolve_layers(&trusted).host.side_chat.runner;
+        assert_eq!(runner, Some(RunnerName::parse("mine").unwrap()));
     }
 
     #[test]

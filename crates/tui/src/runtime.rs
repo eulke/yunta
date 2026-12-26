@@ -8,7 +8,8 @@
 //! over [`surco_tty::RawTerminal`] with pauseable [`surco_tty::Reader`] support
 //! for clean `Ctrl+Z` suspend/resume.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,12 +26,12 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{DaemonStatusView, RunView, RunViewSurface};
-use yunta_render::plan::{format_plan_review_message, PlanReviewMessage};
 
 use crate::backend::SurcoTtyBackend;
-use crate::editor::run_external_editor;
+use crate::editor::{edit_text, open_file, run_external_editor};
 use crate::intent::{decode_push_notification, Effect, News, PushOutcome};
-use crate::state::{InitialView, TuiApp, TuiExit};
+use crate::questions::Questions;
+use crate::state::{Foreground, InitialView, TuiApp, TuiExit};
 use crate::theme::TuiTheme;
 use crate::views::render_frame;
 
@@ -45,6 +46,14 @@ const ENTER_REPEAT_GUARD_MS: u64 = 600;
 /// Background polling interval in milliseconds while the daemon reports Maintenance Mode
 /// so recovery triggered from another client clears the TUI automatically.
 const MAINTENANCE_POLL_INTERVAL_MS: u64 = 5_000;
+
+/// How long the terminal waits between two looks for a daemon that went away: soon enough to be
+/// back when a person returns to it after starting one. A look costs one failed connect.
+const LOOKS_EVERY: Duration = Duration::from_secs(1);
+
+/// Why the terminal still says it is behind, after a read of the resync failed.
+const RESYNC_INCOMPLETE: &str =
+    "Some of what changed could not be read. Press r in a list to read it again.";
 
 /// Connection lifecycle and push notification events delivered by a [`TuiTransport`].
 #[derive(Debug, Clone)]
@@ -137,6 +146,12 @@ pub trait TuiTransport: Send + Sync {
         None
     }
 
+    /// Reaches the daemon again if it is there, which [`TransportEvent::Reconnected`] then tells.
+    /// Starts none: a person who stopped theirs has it stopped.
+    fn reconnect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// Returns the authenticated RBAC role negotiated during `initialize`, when known.
     fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
         None
@@ -154,8 +169,6 @@ struct WatchRequest {
     since_revision: Option<u64>,
 }
 
-type WatchedDecision = Arc<Mutex<Option<(String, String)>>>;
-
 /// Bridges [`Effect`] values to any [`TuiTransport`] and pumps live daemon push
 /// notifications into a tokio [`mpsc::UnboundedSender<News>`].
 pub struct DaemonPerformer<T: TuiTransport + 'static> {
@@ -163,7 +176,9 @@ pub struct DaemonPerformer<T: TuiTransport + 'static> {
     runtime: tokio::runtime::Handle,
     pump_started: AtomicBool,
     watched_run: Arc<Mutex<Option<String>>>,
-    watched_decision: WatchedDecision,
+    /// The wait for the next answer of the side chat. A new one takes its place.
+    chat_wait: Mutex<Option<tokio::task::AbortHandle>>,
+    questions: Questions,
     watch_tx: mpsc::UnboundedSender<WatchRequest>,
     resync_needed: Arc<AtomicBool>,
     disconnect_epoch: Arc<AtomicU64>,
@@ -176,7 +191,6 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
     #[must_use]
     pub fn new(transport: Arc<T>, runtime: tokio::runtime::Handle) -> Self {
         let watched_run = Arc::new(Mutex::new(None));
-        let watched_decision = Arc::new(Mutex::new(None));
         let resync_needed = Arc::new(AtomicBool::new(false));
         let disconnect_epoch = Arc::new(AtomicU64::new(0));
         let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -219,7 +233,8 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
             runtime,
             pump_started: AtomicBool::new(false),
             watched_run,
-            watched_decision,
+            chat_wait: Mutex::new(None),
+            questions: Questions::default(),
             watch_tx,
             resync_needed,
             disconnect_epoch,
@@ -250,11 +265,11 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
 
         let tx = Arc::clone(&self.transport);
         let watched = Arc::clone(&self.watched_run);
-        let watched_decision = Arc::clone(&self.watched_decision);
         let resync_needed = Arc::clone(&self.resync_needed);
         let disconnect_epoch = Arc::clone(&self.disconnect_epoch);
         let resync_lock = Arc::clone(&self.resync_lock);
         let last_role = Arc::clone(&self.last_emitted_role);
+        let questions = self.questions.clone();
         let mail = news_tx.clone();
         self.runtime.spawn(async move {
             subscribe_global_topics(tx.as_ref()).await;
@@ -263,20 +278,36 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                 ClientCore::new("yunta-tui", env!("CARGO_PKG_VERSION"), RunViewSurface::Tui);
 
             if let Some(mut rx) = events_rx {
+                let mut away = false;
                 loop {
-                    match rx.recv().await {
+                    let heard = tokio::select! {
+                        heard = rx.recv() => heard,
+                        () = tokio::time::sleep(LOOKS_EVERY), if away => {
+                            tx.reconnect().await;
+                            continue;
+                        }
+                    };
+                    match heard {
                         Ok(TransportEvent::Notification(notif)) => {
-                            if forward_notification(tx.as_ref(), &mut core, &mail, notif).await {
+                            if forward_notification(
+                                tx.as_ref(),
+                                &mut core,
+                                &questions,
+                                &mail,
+                                notif,
+                            )
+                            .await
+                            {
                                 resync_after_lag_inner(
                                     tx.as_ref(),
                                     &watched,
-                                    Some(&watched_decision),
                                     &resync_needed,
                                     &disconnect_epoch,
                                     &resync_lock,
                                     &last_role,
                                     true,
                                     false,
+                                    &questions,
                                     &mail,
                                 )
                                 .await;
@@ -286,18 +317,19 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                             resync_after_lag_inner(
                                 tx.as_ref(),
                                 &watched,
-                                Some(&watched_decision),
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
                                 &last_role,
                                 true,
                                 false,
+                                &questions,
                                 &mail,
                             )
                             .await;
                         }
                         Ok(TransportEvent::Disconnected(reason)) => {
+                            away = true;
                             disconnect_epoch.fetch_add(1, Ordering::AcqRel);
                             resync_needed.store(true, Ordering::Release);
                             // best-effort: surface offline state cleanly if receiver is still live.
@@ -308,19 +340,20 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                             });
                         }
                         Ok(TransportEvent::Reconnected) => {
+                            away = false;
                             subscribe_global_topics(tx.as_ref()).await;
                             emit_connected_role_if_changed(tx.as_ref(), &last_role, &mail);
                             resubscribe_watched_run(tx.as_ref(), &watched).await;
                             resync_after_lag_inner(
                                 tx.as_ref(),
                                 &watched,
-                                Some(&watched_decision),
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
                                 &last_role,
                                 true,
                                 false,
+                                &questions,
                                 &mail,
                             )
                             .await;
@@ -329,13 +362,13 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                             resync_after_lag_inner(
                                 tx.as_ref(),
                                 &watched,
-                                Some(&watched_decision),
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
                                 &last_role,
                                 true,
                                 false,
+                                &questions,
                                 &mail,
                             )
                             .await;
@@ -357,17 +390,25 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                 loop {
                     match rx.recv().await {
                         Ok(notif) => {
-                            if forward_notification(tx.as_ref(), &mut core, &mail, notif).await {
+                            if forward_notification(
+                                tx.as_ref(),
+                                &mut core,
+                                &questions,
+                                &mail,
+                                notif,
+                            )
+                            .await
+                            {
                                 resync_after_lag_inner(
                                     tx.as_ref(),
                                     &watched,
-                                    Some(&watched_decision),
                                     &resync_needed,
                                     &disconnect_epoch,
                                     &resync_lock,
                                     &last_role,
                                     true,
                                     false,
+                                    &questions,
                                     &mail,
                                 )
                                 .await;
@@ -377,13 +418,13 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                             resync_after_lag_inner(
                                 tx.as_ref(),
                                 &watched,
-                                Some(&watched_decision),
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
                                 &last_role,
                                 true,
                                 false,
+                                &questions,
                                 &mail,
                             )
                             .await;
@@ -420,25 +461,6 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         if let Some(run_id) = effect.target_run_id() {
             self.watch_run_topics(run_id.as_str().to_string(), None);
         }
-        match &effect {
-            Effect::GetDecision {
-                run_id,
-                decision_id,
-            }
-            | Effect::MarkDecisionOpened {
-                run_id,
-                decision_id,
-                ..
-            } => {
-                if let Ok(mut guard) = self.watched_decision.lock() {
-                    *guard = Some((
-                        run_id.as_str().to_string(),
-                        decision_id.as_str().to_string(),
-                    ));
-                }
-            }
-            _ => {}
-        }
         if matches!(
             effect,
             Effect::ListRuns { all: true } | Effect::GetDaemonStatus
@@ -446,46 +468,46 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         {
             let tx = Arc::clone(&self.transport);
             let watched = Arc::clone(&self.watched_run);
-            let watched_decision = Arc::clone(&self.watched_decision);
             let resync_needed = Arc::clone(&self.resync_needed);
             let disconnect_epoch = Arc::clone(&self.disconnect_epoch);
             let resync_lock = Arc::clone(&self.resync_lock);
             let last_role = Arc::clone(&self.last_emitted_role);
+            let questions = self.questions.clone();
             let mail = news_tx.clone();
             self.runtime.spawn(async move {
                 resync_after_lag_inner(
                     tx.as_ref(),
                     &watched,
-                    Some(&watched_decision),
                     &resync_needed,
                     &disconnect_epoch,
                     &resync_lock,
                     &last_role,
                     false,
                     true,
+                    &questions,
                     &mail,
                 )
                 .await;
             });
             return;
         }
+        let waits = matches!(&effect, Effect::Run { call, .. } if call.waits());
         let tx = Arc::clone(&self.transport);
-        let watch_tx = self.watch_tx.clone();
         let last_role = Arc::clone(&self.last_emitted_role);
+        let question = self.questions.asks();
         let mail = news_tx.clone();
-        self.runtime.spawn(async move {
+        let task = self.runtime.spawn(async move {
             let news = execute_effect(tx.as_ref(), effect).await;
             emit_connected_role_if_changed(tx.as_ref(), &last_role, &mail);
-            if let News::RunStarted { ref run, .. } | News::RunLoaded(ref run) = news {
-                // best-effort: route newly started/loaded run through serialized topic actor.
-                let _ = watch_tx.send(WatchRequest {
-                    run_id: run.id.as_str().to_string(),
-                    since_revision: Some(run.revision),
-                });
-            }
-            // best-effort: receiver may already be closed during shutdown.
-            let _ = mail.send(news);
+            question.answered(&mail, news);
         });
+        if waits {
+            if let Ok(mut held) = self.chat_wait.lock() {
+                if let Some(before) = held.replace(task.abort_handle()) {
+                    before.abort();
+                }
+            }
+        }
     }
 
     /// Dispatches a batch of effects in order.
@@ -547,13 +569,13 @@ async fn resync_after_lag(
     resync_after_lag_inner(
         tx,
         watched_run,
-        None,
         resync_needed,
         disconnect_epoch,
         resync_lock,
         last_role,
         emit_connected_progress,
         false,
+        &Questions::default(),
         mail,
     )
     .await;
@@ -563,13 +585,13 @@ async fn resync_after_lag(
 async fn resync_after_lag_inner(
     tx: &dyn TuiTransport,
     watched_run: &Arc<Mutex<Option<String>>>,
-    watched_decision: Option<&WatchedDecision>,
     resync_needed: &Arc<AtomicBool>,
     disconnect_epoch: &Arc<AtomicU64>,
     resync_lock: &Arc<tokio::sync::Mutex<()>>,
     last_role: &Arc<Mutex<Option<Role>>>,
     emit_connected_progress: bool,
     only_if_needed: bool,
+    questions: &Questions,
     mail: &mpsc::UnboundedSender<News>,
 ) {
     let _serial_guard = resync_lock.lock().await;
@@ -630,9 +652,7 @@ async fn resync_after_lag_inner(
                     let _ = mail.send(News::ConnectionChanged {
                         connected: true,
                         resyncing: true,
-                        detail: Some(format_plan_review_message(
-                            PlanReviewMessage::ResyncIncomplete,
-                        )),
+                        detail: Some(RESYNC_INCOMPLETE.to_string()),
                     });
                 }
                 return;
@@ -640,6 +660,7 @@ async fn resync_after_lag_inner(
         }
     }
 
+    let question = questions.asks();
     match tx.invoke(Method::RunList, json!({ "all": true })).await {
         Ok(val) => {
             if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
@@ -648,14 +669,12 @@ async fn resync_after_lag_inner(
             }
             emit_connected_role_if_changed(tx, last_role, mail);
             let news = Effect::ListRuns { all: true }.decode_response(val);
-            if matches!(news, News::Error(_)) {
+            let unreadable = matches!(news, News::Error(_));
+            question.answered(mail, news);
+            if unreadable {
                 resync_needed.store(true, Ordering::Release);
-                // best-effort: surface decode failure and stay in resyncing state.
-                let _ = mail.send(news);
                 return;
             }
-            // best-effort: receiver may close during shutdown.
-            let _ = mail.send(news);
         }
         Err(err)
             if err.code == ErrorCode::Unavailable
@@ -691,9 +710,7 @@ async fn resync_after_lag_inner(
                 let _ = mail.send(News::ConnectionChanged {
                     connected: true,
                     resyncing: true,
-                    detail: Some(format_plan_review_message(
-                        PlanReviewMessage::ResyncIncomplete,
-                    )),
+                    detail: Some(RESYNC_INCOMPLETE.to_string()),
                 });
             }
             return;
@@ -718,6 +735,7 @@ async fn resync_after_lag_inner(
     }
 
     let mut all_ok = true;
+    let question = questions.asks();
     match tx.invoke(Method::MergeQueueStatus, json!({})).await {
         Ok(val) => {
             if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
@@ -728,8 +746,7 @@ async fn resync_after_lag_inner(
             if matches!(news, News::Error(_)) {
                 all_ok = false;
             }
-            // best-effort: receiver may close during shutdown.
-            let _ = mail.send(news);
+            question.answered(mail, news);
         }
         Err(err) => {
             if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
@@ -742,6 +759,7 @@ async fn resync_after_lag_inner(
         }
     }
 
+    let question = questions.asks();
     match tx.invoke(Method::InitiativeList, json!({})).await {
         Ok(val) => {
             if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
@@ -752,8 +770,7 @@ async fn resync_after_lag_inner(
             if matches!(news, News::Error(_)) {
                 all_ok = false;
             }
-            // best-effort: refresh initiatives alongside runs and merge queue on lag recovery.
-            let _ = mail.send(news);
+            question.answered(mail, news);
         }
         Err(err) => {
             if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
@@ -770,6 +787,7 @@ async fn resync_after_lag_inner(
 
     let watched = watched_run.lock().ok().and_then(|g| g.clone());
     if let Some(run_id_str) = watched {
+        let question = questions.asks();
         match tx
             .invoke(Method::RunGet, json!({ "run_id": run_id_str }))
             .await
@@ -780,46 +798,7 @@ async fn resync_after_lag_inner(
                     return;
                 }
                 match serde_json::from_value::<RunView>(val) {
-                    Ok(run) => {
-                        let open_dec_id = watched_decision
-                            .and_then(|wd| wd.lock().ok().and_then(|g| g.clone()))
-                            .filter(|(wr, _)| wr == run.id.as_str())
-                            .and_then(|(_, wd)| {
-                                run.decisions
-                                    .iter()
-                                    .find(|d| d.id.as_str() == wd.as_str())
-                                    .map(|d| d.id.clone())
-                            })
-                            .or_else(|| {
-                                run.decisions.iter().find(|d| d.open).map(|d| d.id.clone())
-                            });
-                        let rid = run.id.clone();
-                        // best-effort: refresh active_run after lag recovery.
-                        let _ = mail.send(News::RunUpdated(run));
-                        if let Some(dec_id) = open_dec_id {
-                            let dec_news = execute_effect(
-                                tx,
-                                Effect::GetDecision {
-                                    run_id: rid,
-                                    decision_id: dec_id,
-                                },
-                            )
-                            .await;
-                            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
-                                resync_needed.store(true, Ordering::Release);
-                                return;
-                            }
-                            // Only actual RPC/decode errors keep global resync active; a moving run
-                            // whose decision snapshot returned `revision: None` keeps Plan Review
-                            // fail-closed without blocking lifecycle confirmations on other runs.
-                            if matches!(dec_news, News::Error(_) | News::DecisionReadFailed { .. })
-                            {
-                                all_ok = false;
-                            }
-                            // best-effort: refresh open plan_review BEFORE clearing resyncing guard.
-                            let _ = mail.send(dec_news);
-                        }
-                    }
+                    Ok(run) => question.answered(mail, News::RunUpdated(run)),
                     Err(err) => {
                         all_ok = false;
                         // best-effort: report decode failure and keep resyncing active.
@@ -851,8 +830,9 @@ async fn resync_after_lag_inner(
         return;
     }
 
-    // Clear `resyncing` ONLY AFTER run list, merge queue, watched run, and open decision
-    // refresh calls have ALL succeeded and been enqueued on the ordered FIFO channel.
+    // Clear `resyncing` ONLY AFTER run list, merge queue, and watched run refresh calls have ALL
+    // succeeded and been enqueued on the ordered FIFO channel. The window of a run reads its
+    // thread, its decisions and its talk again when it hears so.
     if all_ok {
         resync_needed.store(false, Ordering::Release);
         // best-effort: receiver may close during shutdown.
@@ -867,9 +847,7 @@ async fn resync_after_lag_inner(
         let _ = mail.send(News::ConnectionChanged {
             connected: true,
             resyncing: true,
-            detail: Some(format_plan_review_message(
-                PlanReviewMessage::ResyncIncomplete,
-            )),
+            detail: Some(RESYNC_INCOMPLETE.to_string()),
         });
     }
 }
@@ -879,6 +857,7 @@ async fn resync_after_lag_inner(
 async fn forward_notification(
     transport: &dyn TuiTransport,
     core: &mut ClientCore,
+    questions: &Questions,
     news_tx: &mpsc::UnboundedSender<News>,
     notif: RpcNotification,
 ) -> bool {
@@ -887,17 +866,18 @@ async fn forward_notification(
     };
     match outcome {
         PushOutcome::Deliver(news) => {
-            // best-effort: receiver may close during shutdown.
-            let _ = news_tx.send(*news);
+            questions.tells(news_tx, *news);
             false
         }
         PushOutcome::RefreshRun { run_id, fallback } => {
-            let run = match transport
-                .invoke(Method::RunGet, json!({ "run_id": run_id.as_str() }))
-                .await
-                .ok()
-                .and_then(|v| serde_json::from_value::<RunView>(v).ok())
-            {
+            let read = transport.invoke(Method::RunGet, json!({ "run_id": run_id.as_str() }));
+            let read = read.await;
+            // It was deleted since, which the daemon tells by itself.
+            if (read.as_ref()).is_err_and(|error| error.code == ErrorCode::NotFound) {
+                return false;
+            }
+            let read = read.ok();
+            let run = match read.and_then(|v| serde_json::from_value::<RunView>(v).ok()) {
                 Some(fresh) => {
                     // best-effort: refresh revision baseline after recovery snapshot.
                     let _ = core.record_revision(fresh.id.as_str(), fresh.revision);
@@ -905,8 +885,7 @@ async fn forward_notification(
                 }
                 None => *fallback,
             };
-            // best-effort: receiver may close during shutdown.
-            let _ = news_tx.send(News::RunUpdated(run));
+            questions.tells(news_tx, News::RunUpdated(run));
             false
         }
         PushOutcome::ResyncAll => true,
@@ -925,140 +904,56 @@ async fn fetch_run_revision(
         .map(|r| r.revision)
 }
 
-/// Maximum snapshot-consistency retries when reading a decision alongside its run revision.
-const MAX_DECISION_SNAPSHOT_ATTEMPTS: usize = 2;
+/// Maximum snapshot-consistency retries when reading a workflow's map alongside its run revision.
+const MAX_SNAPSHOT_ATTEMPTS: usize = 2;
 
 /// Executes one [`Effect`] asynchronously against `transport` and decodes its
 /// protocol response into [`News`].
 pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> News {
     // Snapshot-bound revision fetches guarantee out-of-order replies can never be stamped
     // with a newer run revision than the payload they actually contain.
-    match &effect {
-        Effect::GetDecision {
-            run_id,
-            decision_id,
-        } => {
-            let params = effect.to_rpc_params();
-            let mut last_dec: Option<(yunta_protocol::views::DecisionView, Option<u64>)> = None;
-            for _ in 0..MAX_DECISION_SNAPSHOT_ATTEMPTS {
-                let rev_before = fetch_run_revision(transport, run_id).await;
-                let val = match transport.invoke(Method::DecisionGet, params.clone()).await {
-                    Ok(v) => v,
-                    Err(error) => {
-                        return News::DecisionReadFailed {
-                            decision_id: decision_id.clone(),
-                            error,
-                        }
-                    }
-                };
-                let dec: yunta_protocol::views::DecisionView = match serde_json::from_value(val) {
-                    Ok(d) => d,
-                    Err(err) => {
-                        return News::DecisionReadFailed {
-                            decision_id: decision_id.clone(),
-                            error: ProtocolError::new(
-                                ErrorCode::Internal,
-                                Some("decode_response"),
-                                format!("failed to decode decision `{decision_id}`: {err}"),
-                            ),
-                        };
-                    }
-                };
-                let rev_after = fetch_run_revision(transport, run_id).await;
-                if rev_before.is_some() && rev_before == rev_after {
-                    return News::DecisionLoaded {
-                        decision: dec,
-                        revision: rev_before,
-                    };
-                }
-                // Fail closed when revision moved mid-read or could not be verified:
-                // returning `None` keeps confirmation blocked until a bracketed snapshot lands.
-                last_dec = Some((dec, None));
-            }
-            if let Some((decision, revision)) = last_dec {
-                return News::DecisionLoaded { decision, revision };
-            }
-        }
-        Effect::AddNote {
-            run_id,
-            submission_id,
-            ..
-        } => {
-            let rev_before = fetch_run_revision(transport, run_id).await;
-            let params = effect.to_rpc_params();
-            let val = match transport.invoke(Method::DecisionNote, params).await {
+    if let Effect::GetWorkflowGraph { run_id: rid, .. } = &effect {
+        let params = effect.to_rpc_params();
+        let mut last_graph: Option<(yunta_protocol::views::WorkflowGraphView, Option<u64>)> = None;
+        for _ in 0..MAX_SNAPSHOT_ATTEMPTS {
+            let rev_before = fetch_run_revision(transport, rid).await;
+            let val = match transport
+                .invoke(Method::WorkflowGraph, params.clone())
+                .await
+            {
                 Ok(v) => v,
                 Err(err) => return News::Error(err),
             };
-            let dec: yunta_protocol::views::DecisionView = match serde_json::from_value(val) {
-                Ok(d) => d,
+            let graph: yunta_protocol::views::WorkflowGraphView = match serde_json::from_value(val)
+            {
+                Ok(g) => g,
                 Err(err) => {
                     return News::Error(ProtocolError::new(
                         ErrorCode::Internal,
                         Some("decode_response"),
-                        format!("failed to decode saved note decision: {err}"),
+                        format!("failed to decode workflow graph: {err}"),
                     ));
                 }
             };
-            let rev_after = fetch_run_revision(transport, run_id).await;
-            // Only advance the stamped review revision directly when exactly one event
-            // (our own note) landed; otherwise fail closed with `None` so TUI disarms
-            // and refreshes rather than stamping a known-stale pre-note revision.
-            let revision = match (rev_before, rev_after) {
-                (Some(before), Some(after)) if after == before.saturating_add(1) => Some(after),
-                _ => None,
-            };
-            return News::NoteSaved {
-                decision: dec,
-                revision,
-                submission_id: *submission_id,
-            };
-        }
-        Effect::GetWorkflowGraph { run_id: rid, .. } => {
-            let params = effect.to_rpc_params();
-            let mut last_graph: Option<(yunta_protocol::views::WorkflowGraphView, Option<u64>)> =
-                None;
-            for _ in 0..MAX_DECISION_SNAPSHOT_ATTEMPTS {
-                let rev_before = fetch_run_revision(transport, rid).await;
-                let val = match transport
-                    .invoke(Method::WorkflowGraph, params.clone())
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(err) => return News::Error(err),
-                };
-                let graph: yunta_protocol::views::WorkflowGraphView =
-                    match serde_json::from_value(val) {
-                        Ok(g) => g,
-                        Err(err) => {
-                            return News::Error(ProtocolError::new(
-                                ErrorCode::Internal,
-                                Some("decode_response"),
-                                format!("failed to decode workflow graph: {err}"),
-                            ));
-                        }
-                    };
-                let rev_after = fetch_run_revision(transport, rid).await;
-                if rev_before.is_some() && rev_before == rev_after {
-                    return News::WorkflowGraphLoaded {
-                        run_id: rid.clone(),
-                        graph,
-                        revision: rev_before,
-                    };
-                }
-                // Fail closed when revision moved mid-read: never stamp an unbracketed
-                // revision into `run_graph_revisions`.
-                last_graph = Some((graph, None));
-            }
-            if let Some((graph, revision)) = last_graph {
+            let rev_after = fetch_run_revision(transport, rid).await;
+            if rev_before.is_some() && rev_before == rev_after {
                 return News::WorkflowGraphLoaded {
                     run_id: rid.clone(),
                     graph,
-                    revision,
+                    revision: rev_before,
                 };
             }
+            // Fail closed when revision moved mid-read: never stamp an unbracketed
+            // revision into `run_graph_revisions`.
+            last_graph = Some((graph, None));
         }
-        _ => {}
+        if let Some((graph, revision)) = last_graph {
+            return News::WorkflowGraphLoaded {
+                run_id: rid.clone(),
+                graph,
+                revision,
+            };
+        }
     }
 
     let method = effect.method();
@@ -1090,17 +985,10 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 screen: screen.clone(),
                 error: err,
             },
-            (
-                Effect::ResolveDecision {
-                    run_id,
-                    decision_id,
-                    ..
-                },
-                _,
-            ) => News::DecisionResolveFailed {
+            (Effect::Run { run_id, call }, _) => News::RunAnswered {
                 run_id: run_id.clone(),
-                decision_id: decision_id.clone(),
-                error: err,
+                call: call.clone(),
+                answer: Err(err),
             },
             (Effect::PreviewProjectInit { project }, _) => News::ProjectInitFailed {
                 project: project.clone(),
@@ -1143,16 +1031,13 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                     error: err,
                 }
             }
-            (Effect::MarkDecisionOpened { .. }, _) => News::DecisionPlaceMarked,
             (
                 Effect::StopRun { run_id }
-                | Effect::ResumeRun { run_id, .. }
+                | Effect::ResumeRun { run_id }
                 | Effect::GrantRun { run_id, .. }
                 | Effect::CloseRun { run_id }
                 | Effect::SyncRun { run_id }
-                | Effect::DeleteRun { run_id, .. }
-                | Effect::SteerSession { run_id, .. }
-                | Effect::InterruptSession { run_id, .. },
+                | Effect::DeleteRun { run_id, .. },
                 _,
             ) => News::RunRefused {
                 run_id: run_id.clone(),
@@ -1242,6 +1127,7 @@ pub fn run_tui_with_options<T: TuiTransport + 'static>(
     };
 
     let mut app = TuiApp::with_initial_view(initial);
+    app.now = clock();
     app.practice = transport.practice_root();
     if let Some(label) = transport.target_label() {
         let trimmed = label.trim();
@@ -1257,8 +1143,8 @@ pub fn run_tui_with_options<T: TuiTransport + 'static>(
     let boot = app.bootstrap();
     performer.dispatch_all(boot, &news_tx);
 
-    let result = match paint(&mut terminal, &mut app, &theme) {
-        Ok(()) => runtime.block_on(event_loop(
+    let result = match terminal.draw(|frame| render_frame(frame, &mut app, &theme)) {
+        Ok(_) => runtime.block_on(event_loop(
             &mut terminal,
             &reader,
             &mut app,
@@ -1277,19 +1163,6 @@ pub fn run_tui_with_options<T: TuiTransport + 'static>(
     result
 }
 
-/// Paints a frame, which says how long ago things happened against the time it is painted at.
-fn paint(
-    terminal: &mut Terminal<SurcoTtyBackend<&mut RawTerminal>>,
-    app: &mut TuiApp,
-    theme: &TuiTheme,
-) -> io::Result<()> {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    let millis = since.unwrap_or_default().as_millis();
-    app.now = Timestamp::from_millis(i64::try_from(millis).unwrap_or(i64::MAX));
-    terminal.draw(|frame| render_frame(frame, app, theme))?;
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn event_loop<T: TuiTransport + 'static>(
     terminal: &mut Terminal<SurcoTtyBackend<&mut RawTerminal>>,
@@ -1305,6 +1178,7 @@ async fn event_loop<T: TuiTransport + 'static>(
     // sustained live voice/run traffic still repaints at least every 60 ms.
     let mut pending_redraw_deadline: Option<tokio::time::Instant> = None;
     let mut maintenance_poll_deadline: Option<tokio::time::Instant> = None;
+    let mut tick_deadline: Option<tokio::time::Instant> = None;
     let mut last_enter_at: Option<Instant> = None;
     let coalesce = Duration::from_millis(PUSH_REDRAW_COALESCE_MS);
     let maint_poll = Duration::from_millis(MAINTENANCE_POLL_INTERVAL_MS);
@@ -1317,89 +1191,77 @@ async fn event_loop<T: TuiTransport + 'static>(
         } else {
             maintenance_poll_deadline = None;
         }
-        let next_timer = match (pending_redraw_deadline, maintenance_poll_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        // A deadline already set stays: a run that keeps talking does not put the clock off.
+        let ticks_at = (app.next_tick()).map(|left| tokio::time::Instant::now() + left);
+        tick_deadline = ticks_at.map(|at| tick_deadline.map_or(at, |held| held.min(at)));
+        let deadlines = [
+            pending_redraw_deadline,
+            maintenance_poll_deadline,
+            tick_deadline,
+        ];
+        let next = deadlines.into_iter().flatten().min();
+        // The arm below runs only when there is a deadline, so this fallback is never waited for.
+        let wakes_at = next.unwrap_or_else(tokio::time::Instant::now);
 
-        if let Some(deadline) = next_timer {
-            tokio::select! {
-                biased;
-                maybe_tty = tty_rx.recv() => {
-                    let Some(ev) = maybe_tty else {
-                        return Ok(TuiExit::Normal);
-                    };
-                    if let Some(exit) = handle_tty_event(
-                        ev, terminal, reader, app, performer, news_tx, &mut last_enter_at, repeat_guard
-                    )? {
-                        return Ok(exit);
-                    }
+        tokio::select! {
+            biased;
+            maybe_tty = tty_rx.recv() => {
+                let Some(ev) = maybe_tty else {
+                    return Ok(TuiExit::Normal);
+                };
+                app.now = clock();
+                if let Some(exit) = handle_tty_event(
+                    ev, terminal, reader, app, performer, news_tx, &mut last_enter_at, repeat_guard
+                )? {
+                    return Ok(exit);
+                }
+                pending_redraw_deadline = None;
+                terminal.draw(|frame| render_frame(frame, app, theme))?;
+            }
+            () = tokio::time::sleep_until(wakes_at), if next.is_some() => {
+                let now = tokio::time::Instant::now();
+                let ticks = tick_deadline.is_some_and(|at| at <= now);
+                if ticks {
+                    tick_deadline = None;
+                    app.now = clock();
+                    let effects = app.tick();
+                    performer.dispatch_all(effects, news_tx);
+                }
+                if ticks || pending_redraw_deadline.is_some_and(|d| d <= now) {
                     pending_redraw_deadline = None;
-                    paint(terminal, app, theme)?;
+                    terminal.draw(|frame| render_frame(frame, app, theme))?;
                 }
-                () = tokio::time::sleep_until(deadline) => {
-                    let now = tokio::time::Instant::now();
-                    if pending_redraw_deadline.is_some_and(|d| d <= now) {
-                        pending_redraw_deadline = None;
-                        paint(terminal, app, theme)?;
-                    }
-                    if maintenance_poll_deadline.is_some_and(|d| d <= now) {
-                        maintenance_poll_deadline = if app.is_in_maintenance() && app.connection.connected {
-                            Some(now + maint_poll)
-                        } else {
-                            None
-                        };
-                        if app.is_in_maintenance() && app.connection.connected {
-                            performer.dispatch_all(
-                                vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan],
-                                news_tx,
-                            );
-                        }
-                    }
-                }
-                maybe_news = news_rx.recv() => {
-                    if let Some(news) = maybe_news {
-                        let follow_up = app.apply_news(news);
-                        performer.dispatch_all(follow_up, news_tx);
-                        if run_pending_editor(terminal, reader, app, performer, news_tx)? {
-                            pending_redraw_deadline = None;
-                            paint(terminal, app, theme)?;
-                        } else if pending_redraw_deadline.is_none() {
-                            pending_redraw_deadline = Some(tokio::time::Instant::now() + coalesce);
-                        }
-                    }
+                if maintenance_poll_deadline.is_some_and(|d| d <= now) {
+                    maintenance_poll_deadline = Some(now + maint_poll);
+                    performer.dispatch_all(
+                        vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan],
+                        news_tx,
+                    );
                 }
             }
-        } else {
-            tokio::select! {
-                biased;
-                maybe_tty = tty_rx.recv() => {
-                    let Some(ev) = maybe_tty else {
-                        return Ok(TuiExit::Normal);
-                    };
-                    if let Some(exit) = handle_tty_event(
-                        ev, terminal, reader, app, performer, news_tx, &mut last_enter_at, repeat_guard
-                    )? {
-                        return Ok(exit);
-                    }
-                    paint(terminal, app, theme)?;
-                }
-                maybe_news = news_rx.recv() => {
-                    if let Some(news) = maybe_news {
-                        let follow_up = app.apply_news(news);
-                        performer.dispatch_all(follow_up, news_tx);
-                        if run_pending_editor(terminal, reader, app, performer, news_tx)? {
-                            paint(terminal, app, theme)?;
-                        } else {
-                            pending_redraw_deadline = Some(tokio::time::Instant::now() + coalesce);
-                        }
+            maybe_news = news_rx.recv() => {
+                if let Some(news) = maybe_news {
+                    app.now = clock();
+                    let follow_up = app.apply_news(news);
+                    performer.dispatch_all(follow_up, news_tx);
+                    if run_pending_editor(terminal, reader, app, performer, news_tx)? {
+                        pending_redraw_deadline = None;
+                        terminal.draw(|frame| render_frame(frame, app, theme))?;
+                    } else {
+                        pending_redraw_deadline
+                            .get_or_insert_with(|| tokio::time::Instant::now() + coalesce);
                     }
                 }
             }
         }
     }
+}
+
+/// The time of this machine, which is the daemon's when it runs here.
+fn clock() -> Timestamp {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let ms = since.map_or(0, |since| since.as_millis());
+    Timestamp::from_millis(i64::try_from(ms).unwrap_or(i64::MAX))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1426,55 +1288,9 @@ fn handle_tty_event<T: TuiTransport + 'static>(
             };
             let outcome = app.handle_key(key, is_repeat);
             performer.dispatch_all(outcome.effects, news_tx);
-            match outcome.foreground {
-                Some(crate::state::Foreground::Suspend) => {
-                    suspend_and_recover(terminal, reader, app)?;
-                    return Ok(None);
-                }
-                Some(crate::state::Foreground::StartPractice) => {
-                    if let Some(root) = app.practice.take() {
-                        let transport = Arc::clone(&performer.transport);
-                        let tx = news_tx.clone();
-                        performer.runtime.spawn(async move {
-                            let result = transport.start_practice(root.clone()).await;
-                            // best-effort: the user may leave while the local example starts.
-                            let _ = tx.send(News::PracticeCompleted {
-                                root,
-                                result,
-                                next_root: transport.practice_root(),
-                            });
-                        });
-                    }
-                }
-                Some(crate::state::Foreground::EditNote) => {
-                    if let Some(review) = &mut app.plan_review {
-                        if let Some(draft) = &mut review.note_draft {
-                            let edited = terminal
-                                .backend_mut()
-                                .sink_mut()
-                                .with_released_terminal(Some(reader), || {
-                                    crate::editor::edit_note(draft.buffer.as_str())
-                                })?;
-                            let text = match edited {
-                                Ok(text) => text,
-                                Err((text, error)) => {
-                                    review.validation_error = Some(error);
-                                    text
-                                }
-                            };
-                            draft
-                                .buffer
-                                .set(text.trim_end_matches(['\r', '\n']).to_string());
-                            review.persist_active_draft_text();
-                        }
-                    }
-                    if let Ok(sz) = terminal.size() {
-                        app.on_resize(sz.width, sz.height);
-                    }
-                    terminal.clear()?;
-                    return Ok(None);
-                }
-                None => {}
+            if let Some(foreground) = outcome.foreground {
+                run_in_the_foreground(foreground, terminal, reader, app, performer, news_tx)?;
+                return Ok(None);
             }
             let ran_editor = run_pending_editor(terminal, reader, app, performer, news_tx)?;
             if ran_editor {
@@ -1515,6 +1331,87 @@ fn handle_tty_event<T: TuiTransport + 'static>(
     }
 }
 
+/// Does what only the program in the terminal can: hand the terminal over, and reach the disk and
+/// the clipboard.
+fn run_in_the_foreground<T: TuiTransport + 'static>(
+    foreground: Foreground,
+    terminal: &mut Terminal<SurcoTtyBackend<&mut RawTerminal>>,
+    reader: &Reader,
+    app: &mut TuiApp,
+    performer: &DaemonPerformer<T>,
+    news_tx: &mpsc::UnboundedSender<News>,
+) -> Result<(), TuiError> {
+    match foreground {
+        Foreground::Suspend => suspend_and_recover(terminal, reader, app)?,
+        Foreground::StartPractice => {
+            if let Some(root) = app.practice.take() {
+                let transport = Arc::clone(&performer.transport);
+                let tx = news_tx.clone();
+                performer.runtime.spawn(async move {
+                    let result = transport.start_practice(root.clone()).await;
+                    // best-effort: the user may leave while the local example starts.
+                    let _ = tx.send(News::PracticeCompleted {
+                        root,
+                        result,
+                        next_root: transport.practice_root(),
+                    });
+                });
+            }
+        }
+        Foreground::EditText(text) => {
+            let edited = with_the_terminal_released(terminal, reader, app, || edit_text(&text))?;
+            let effects = app.text_of_the_run_edited(edited);
+            performer.dispatch_all(effects, news_tx);
+        }
+        Foreground::OpenFile { path, line } => {
+            let open = || open_file(&path, line);
+            if let Err(error) = with_the_terminal_released(terminal, reader, app, open)? {
+                app.tell_the_shown_run(error);
+            }
+        }
+        Foreground::Copy(words) => {
+            terminal.backend_mut().sink_mut().copy_clipboard(&words)?;
+        }
+        Foreground::Save { name, contents } => {
+            app.tell_the_shown_run(save_here(&name, &contents));
+        }
+    }
+    Ok(())
+}
+
+/// Runs `program` with the terminal as it was before this one took it, and paints everything
+/// again after it.
+fn with_the_terminal_released<R>(
+    terminal: &mut Terminal<SurcoTtyBackend<&mut RawTerminal>>,
+    reader: &Reader,
+    app: &mut TuiApp,
+    program: impl FnOnce() -> R,
+) -> Result<R, TuiError> {
+    let sink = terminal.backend_mut().sink_mut();
+    let result = sink.with_released_terminal(Some(reader), program)?;
+    if let Ok(sz) = terminal.size() {
+        app.on_resize(sz.width, sz.height);
+    }
+    terminal.clear()?;
+    Ok(result)
+}
+
+/// Writes a new file in the folder the terminal was opened in, and says where it is or why it is
+/// not there. A file with this name is somebody's, and stays.
+fn save_here(name: &str, contents: &str) -> String {
+    let written = File::create_new(name).and_then(|mut file| {
+        file.write_all(contents.as_bytes())?;
+        file.write_all(b"\n")
+    });
+    match written {
+        Ok(()) => format!("Saved in {name}."),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            format!("{name} is already in this folder. Move it, then save again.")
+        }
+        Err(error) => format!("Could not save {name} in this folder: {error}"),
+    }
+}
+
 fn run_pending_editor<T: TuiTransport + 'static>(
     terminal: &mut Terminal<SurcoTtyBackend<&mut RawTerminal>>,
     reader: &Reader,
@@ -1525,14 +1422,8 @@ fn run_pending_editor<T: TuiTransport + 'static>(
     let Some(req) = app.take_pending_editor_request() else {
         return Ok(false);
     };
-    let outcome = terminal
-        .backend_mut()
-        .sink_mut()
-        .with_released_terminal(Some(reader), || run_external_editor(&req))?;
-    if let Ok(sz) = terminal.size() {
-        app.on_resize(sz.width, sz.height);
-    }
-    terminal.clear()?;
+    let edit = || run_external_editor(&req);
+    let outcome = with_the_terminal_released(terminal, reader, app, edit)?;
     let follow_up = app.apply_editor_outcome(outcome);
     performer.dispatch_all(follow_up, news_tx);
     Ok(true)
@@ -1583,10 +1474,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use yunta_domain::id::RunId;
-    use yunta_domain::merge_queue::MergeQueueMode;
+    use yunta_domain::id::{Digest, RunId};
+    use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState, MergeQueueMode};
     use yunta_protocol::methods::MergeQueueStatusView;
-    use yunta_protocol::views::WorkflowGraphView;
+    use yunta_protocol::views::{PullRequestView, RunChange, SubscriptionEvent, WorkflowGraphView};
 
     struct ScriptedTransport {
         mq_calls: AtomicUsize,
@@ -1726,152 +1617,73 @@ mod tests {
         assert_eq!(last_conn, Some((true, false)));
     }
 
-    #[tokio::test]
-    async fn add_note_fails_closed_with_none_revision_when_run_revision_drifts() {
-        struct NoteDriftTransport {
-            run_id: RunId,
-            rev_calls: AtomicUsize,
-        }
-
-        impl TuiTransport for NoteDriftTransport {
-            fn invoke<'a>(
-                &'a self,
-                method: Method,
-                _params: Value,
-            ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
-                Box::pin(async move {
-                    match method {
-                        Method::RunGet => {
-                            let call = self.rev_calls.fetch_add(1, Ordering::SeqCst);
-                            // Pre-note read sees rev 5, post-note read sees rev 7 (concurrent event!).
-                            let rev = if call == 0 { 5 } else { 7 };
-                            let mut run = crate::state::seeded_app().runs[0].clone();
-                            run.id = self.run_id.clone();
-                            run.revision = rev;
-                            Ok(serde_json::to_value(run).expect("serialize run"))
-                        }
-                        Method::DecisionNote => {
-                            let mut dec = yunta_render::stories::sample_plan_review_decision();
-                            dec.run = self.run_id.clone();
-                            Ok(serde_json::to_value(dec).expect("serialize dec"))
-                        }
-                        _ => Err(ProtocolError::new(ErrorCode::NotFound, None, "unexpected")),
-                    }
-                })
-            }
-        }
-
-        let rid = RunId::from_parts(1_700_000_000_000, 9);
-        let dec = yunta_render::stories::sample_plan_review_decision();
-        let tx = NoteDriftTransport {
-            run_id: rid.clone(),
-            rev_calls: AtomicUsize::new(0),
-        };
-        let news = execute_effect(
-            &tx,
-            Effect::AddNote {
-                run_id: rid,
-                decision_id: dec.id,
-                part: yunta_domain::document::Part::Plan,
-                passage: None,
-                text: "Concurrent check".into(),
-                submission_id: 1,
-            },
-        )
-        .await;
-        assert!(
-            matches!(news, News::NoteSaved { revision: None, .. }),
-            "AddNote must return revision: None when post-note revision drifts instead of stamping stale rev_before: {news:?}"
-        );
+    /// A daemon that went away and is there again at the third look for it.
+    struct AwayTransport {
+        daemon: ScriptedTransport,
+        events: broadcast::Sender<TransportEvent>,
+        looks: AtomicUsize,
     }
 
-    #[tokio::test]
-    async fn resync_clears_global_guard_even_when_open_decision_revision_is_moving() {
-        struct MovingDecisionTransport {
-            run_id: RunId,
-            rev_calls: AtomicUsize,
+    impl TuiTransport for AwayTransport {
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+            self.daemon.invoke(method, params)
         }
 
-        impl TuiTransport for MovingDecisionTransport {
-            fn invoke<'a>(
-                &'a self,
-                method: Method,
-                _params: Value,
-            ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
-                Box::pin(async move {
-                    match method {
-                        Method::RunList => Ok(json!({ "items": [], "next": null })),
-                        Method::MergeQueueStatus => {
-                            let st = MergeQueueStatusView {
-                                mode: MergeQueueMode::default(),
-                                paused: false,
-                                items: Vec::new(),
-                            };
-                            Ok(serde_json::to_value(st).expect("mq"))
-                        }
-                        Method::RunGet => {
-                            let n = self.rev_calls.fetch_add(1, Ordering::SeqCst) as u64;
-                            let mut run = crate::state::seeded_app().runs[0].clone();
-                            run.id = self.run_id.clone();
-                            run.revision = 10 + n;
-                            Ok(serde_json::to_value(run).expect("run"))
-                        }
-                        Method::DecisionGet => {
-                            let mut dec = yunta_render::stories::sample_plan_review_decision();
-                            dec.run = self.run_id.clone();
-                            Ok(serde_json::to_value(dec).expect("dec"))
-                        }
-                        _ => Err(ProtocolError::new(ErrorCode::NotFound, None, "unexpected")),
-                    }
-                })
+        fn transport_events(&self) -> Option<broadcast::Receiver<TransportEvent>> {
+            Some(self.events.subscribe())
+        }
+
+        fn reconnect(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {
+                if self.looks.fetch_add(1, Ordering::SeqCst) == 2 {
+                    self.events.send(TransportEvent::Reconnected).unwrap();
+                }
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_terminal_looks_for_a_daemon_that_went_away_until_it_is_back() {
+        let transport = Arc::new(AwayTransport {
+            daemon: ScriptedTransport {
+                mq_calls: AtomicUsize::new(0),
+                fail_first_mq: false,
+                run_rev_calls: AtomicUsize::new(0),
+                mutate_rev_on_second_read: false,
+                run_id: RunId::example(),
+            },
+            events: broadcast::channel(4).0,
+            looks: AtomicUsize::new(0),
+        });
+        let performer =
+            DaemonPerformer::new(Arc::clone(&transport), tokio::runtime::Handle::current());
+        let (mail, mut news) = mpsc::unbounded_channel();
+        performer.ensure_subscription_pump(&mail);
+        let gone = TransportEvent::Disconnected("Local daemon socket closed.".to_string());
+        transport.events.send(gone).unwrap();
+
+        let mut stands = Vec::new();
+        while stands.last() != Some(&(true, false)) {
+            let told = tokio::time::timeout(LOOKS_EVERY * 10, news.recv()).await;
+            if let News::ConnectionChanged {
+                connected,
+                resyncing,
+                ..
+            } = told.expect("the terminal is back").unwrap()
+            {
+                stands.push((connected, resyncing));
             }
         }
+        assert_eq!(stands, [(false, false), (true, true), (true, false)]);
 
-        let rid = RunId::from_parts(1_700_000_000_000, 10);
-        let tx = MovingDecisionTransport {
-            run_id: rid.clone(),
-            rev_calls: AtomicUsize::new(0),
-        };
-        let watched = Arc::new(Mutex::new(Some(rid.as_str().to_string())));
-        let resync_needed = Arc::new(AtomicBool::new(true));
-        let disconnect_epoch = Arc::new(AtomicU64::new(0));
-        let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
-        let last_role = Arc::new(Mutex::new(None));
-        let (mail_tx, mut mail_rx) = mpsc::unbounded_channel();
-
-        resync_after_lag(
-            &tx,
-            &watched,
-            &resync_needed,
-            &disconnect_epoch,
-            &resync_lock,
-            &last_role,
-            true,
-            &mail_tx,
-        )
-        .await;
-        assert!(
-            !resync_needed.load(Ordering::Acquire),
-            "moving decision snapshot must not keep global resync_needed stuck true"
-        );
-        let mut saw_unverified_dec = false;
-        let mut last_conn = None;
-        while let Ok(news) = mail_rx.try_recv() {
-            match news {
-                News::DecisionLoaded { revision: None, .. } => saw_unverified_dec = true,
-                News::ConnectionChanged {
-                    connected,
-                    resyncing,
-                    ..
-                } => last_conn = Some((connected, resyncing)),
-                _ => {}
-            }
-        }
-        assert!(
-            saw_unverified_dec,
-            "Plan Review must still receive unverified DecisionLoaded"
-        );
-        assert_eq!(last_conn, Some((true, false)));
+        tokio::time::advance(LOOKS_EVERY * 10).await;
+        tokio::task::yield_now().await;
+        let looks = transport.looks.load(Ordering::SeqCst);
+        assert_eq!(looks, 3, "nobody looks for a daemon that is there");
     }
 
     #[tokio::test]
@@ -1919,6 +1731,268 @@ mod tests {
             drifting_news,
             News::WorkflowGraphLoaded { revision: None, .. }
         ));
+    }
+
+    /// A daemon that answers each question when the test says.
+    struct SlowToAnswer {
+        told: broadcast::Sender<RpcNotification>,
+        answers: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Value, ProtocolError>>>,
+    }
+
+    impl TuiTransport for SlowToAnswer {
+        fn invoke<'a>(
+            &'a self,
+            _method: Method,
+            _params: Value,
+        ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move { self.answers.lock().await.recv().await.unwrap() })
+        }
+
+        fn notifications(&self) -> Option<broadcast::Receiver<RpcNotification>> {
+            Some(self.told.subscribe())
+        }
+    }
+
+    /// What the daemon tells once `run` changed.
+    fn changed(run: &RunView) -> SubscriptionEvent {
+        SubscriptionEvent::RunChanged {
+            topic: "runs".into(),
+            change: Box::new(RunChange {
+                run_id: run.id.clone(),
+                revision: run.revision,
+                snapshot: run.clone(),
+            }),
+        }
+    }
+
+    /// The terminal with the runs of [`crate::state::seeded_app`], and the daemon in the hands
+    /// of the test.
+    struct Follows {
+        app: TuiApp,
+        performer: DaemonPerformer<SlowToAnswer>,
+        told: broadcast::Sender<RpcNotification>,
+        answers: mpsc::UnboundedSender<Result<Value, ProtocolError>>,
+        mail: mpsc::UnboundedSender<News>,
+        heard: mpsc::UnboundedReceiver<News>,
+    }
+
+    impl Follows {
+        fn new() -> Self {
+            let (told, _) = broadcast::channel(8);
+            let (answers, held) = mpsc::unbounded_channel();
+            let daemon = SlowToAnswer {
+                told: told.clone(),
+                answers: tokio::sync::Mutex::new(held),
+            };
+            let here = tokio::runtime::Handle::current();
+            let performer = DaemonPerformer::new(Arc::new(daemon), here);
+            let (mail, heard) = mpsc::unbounded_channel();
+            performer.ensure_subscription_pump(&mail);
+            Self {
+                app: crate::state::seeded_app(),
+                performer,
+                told,
+                answers,
+                mail,
+                heard,
+            }
+        }
+
+        /// The daemon tells `event`, and the app hears it.
+        async fn hears(&mut self, event: SubscriptionEvent) {
+            self.told.send(event.into_notification()).unwrap();
+            self.takes_the_next().await;
+        }
+
+        async fn hears_of(&mut self, run: &RunView) {
+            self.hears(changed(run)).await;
+        }
+
+        async fn takes_the_next(&mut self) {
+            let next = tokio::time::timeout(Duration::from_secs(10), self.heard.recv());
+            let news = next.await.expect("the app hears nothing").unwrap();
+            self.app.apply_news(news);
+        }
+
+        /// Asks for `effect`, which the daemon answers when the test says so.
+        fn asks(&self, effect: Effect) {
+            self.performer.dispatch_effect(effect, &self.mail);
+        }
+
+        /// The answer to what was asked reaches the app.
+        async fn is_answered(&mut self, answer: Value) {
+            self.answers.send(Ok(answer)).unwrap();
+            self.takes_the_next().await;
+        }
+
+        fn shown(&self, run: &RunId) -> Option<&RunView> {
+            self.app.runs.iter().find(|shown| shown.id == *run)
+        }
+    }
+
+    /// What the forge says of the pull request of a run.
+    fn pull_request(state: &str) -> PullRequestView {
+        PullRequestView {
+            number: 7,
+            url: "https://github.com/acme/build/pull/7".into(),
+            head_branch: "yunta/retry-backoff".into(),
+            base_branch: "main".into(),
+            state: state.into(),
+            merge_commit: None,
+            stale: false,
+        }
+    }
+
+    /// The daemon answers a question while it tells of what changes, so a list can be read
+    /// before a run starts, or before another is deleted, and arrive after the terminal heard so.
+    ///
+    /// Reached by: `crates/tui/src/questions.rs`
+    #[tokio::test]
+    async fn a_list_that_comes_late_takes_back_nothing_told_meanwhile() {
+        let mut terminal = Follows::new();
+        let listed = terminal.app.runs.clone();
+        let mut starts = listed[0].clone();
+        starts.id = RunId::from_parts(1_800_000_000_000, 9);
+        let mut moves = listed[1].clone();
+        moves.revision += 1;
+        terminal.asks(Effect::ListRuns { all: true });
+
+        terminal.hears_of(&starts).await;
+        terminal.hears_of(&moves).await;
+        let deleted = SubscriptionEvent::RunDeleted {
+            topic: "runs".into(),
+            run_id: listed[2].id.clone(),
+            project_id: None,
+        };
+        terminal.hears(deleted).await;
+        terminal.is_answered(json!({ "items": listed })).await;
+
+        let shows = |run: &RunView| (run.id.clone(), run.revision);
+        let mut shown: Vec<_> = terminal.app.runs.iter().map(shows).collect();
+        shown.sort();
+        assert_eq!(shown, [&listed[0], &moves, &starts].map(shows));
+    }
+
+    /// The forge goes on answering about the pull request of a run that is over, so the daemon
+    /// tells of it again at the revision the terminal has.
+    ///
+    /// Reached by: `crates/tui/src/intent.rs`
+    #[tokio::test]
+    async fn a_pull_request_merged_once_its_run_is_over_shows_as_merged() {
+        let mut terminal = Follows::new();
+        let mut run = terminal.app.runs[0].clone();
+        run.revision += 1;
+        for state in ["open", "merged"] {
+            run.pull_request = Some(pull_request(state));
+            terminal.hears_of(&run).await;
+            let shown = terminal.shown(&run.id);
+            assert_eq!(shown.unwrap().pull_request, run.pull_request);
+        }
+    }
+
+    /// The daemon can read a run before its pull request merged and answer after it told so, or
+    /// tell of it before and answer after. The run has one revision all along.
+    ///
+    /// Reached by: `crates/tui/src/questions.rs`, `crates/protocol/src/views.rs`
+    #[tokio::test]
+    async fn a_merged_pull_request_stays_merged_whichever_comes_last() {
+        for (told, answered) in [("merged", "open"), ("open", "merged")] {
+            let mut terminal = Follows::new();
+            let mut run = terminal.app.runs[0].clone();
+            run.revision += 1;
+            terminal.asks(Effect::SyncRun {
+                run_id: run.id.clone(),
+            });
+            run.pull_request = Some(pull_request(told));
+            terminal.hears_of(&run).await;
+            run.pull_request = Some(pull_request(answered));
+            terminal.is_answered(json!(run)).await;
+            let shown = terminal.shown(&run.id).unwrap();
+            assert!(shown.pull_request.as_ref().unwrap().is_merged(), "{told}");
+        }
+    }
+
+    /// The daemon tells of the merge queue one project at a time.
+    ///
+    /// Reached by: `crates/tui/src/intent.rs`, `crates/tui/src/questions.rs`,
+    /// `crates/tui/src/state.rs`, `crates/protocol/src/methods.rs`
+    #[tokio::test]
+    async fn a_queue_that_changes_in_one_project_keeps_what_the_others_have() {
+        let item = |project: &str, pr_number: u64, updated_at_ms| MergeQueueItem {
+            item_id: format!("mq-{project}-pr{pr_number}"),
+            project_id: project.into(),
+            pr_number,
+            run_id: RunId::example().to_string(),
+            branch_name: "yunta/retry-backoff".into(),
+            target_branch: "main".into(),
+            pr_head_sha: "a".repeat(40),
+            parent_receipt: Digest::example(),
+            rejudgment_receipt: None,
+            state: MergeQueueItemState::Queued,
+            repair_count: 0,
+            requires_human_reapproval: false,
+            human_approved_sha: None,
+            merge_sha: None,
+            eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
+            updated_at_ms,
+        };
+        let queue = |items| MergeQueueStatusView::new(MergeQueueMode::default(), items);
+        let every = queue(vec![
+            item("api", 1, 1),
+            item("web", 2, 2),
+            item("api", 3, 3),
+        ]);
+        let mut moved = item("api", 1, 4);
+        moved.state = MergeQueueItemState::Paused;
+        let changed = SubscriptionEvent::MergeQueueChanged {
+            topic: "merge_queue".into(),
+            project_id: Some("api".into()),
+            status: queue(vec![moved]),
+        };
+        let shown = |terminal: &Follows| -> Vec<_> {
+            let queue = terminal.app.merge_queue.as_ref().unwrap();
+            let says = |item: &MergeQueueItem| (item.pr_number, item.state.as_str());
+            queue.items.iter().map(says).collect()
+        };
+        let mut terminal = Follows::new();
+        terminal.asks(Effect::GetMergeQueueStatus);
+        terminal.is_answered(json!(every)).await;
+        assert_eq!(
+            shown(&terminal),
+            [(1, "queued"), (2, "queued"), (3, "queued")]
+        );
+
+        // The cursor is on the item that moves, and an older answer is on its way.
+        terminal.asks(Effect::GetMergeQueueStatus);
+        terminal.hears(changed).await;
+        assert_eq!(shown(&terminal), [(2, "queued"), (1, "paused")]);
+        assert_eq!(terminal.app.selected_queue_item, 1);
+        terminal.is_answered(json!(every)).await;
+        assert_eq!(shown(&terminal), [(2, "queued"), (1, "paused")]);
+    }
+
+    /// The terminal reads a run again when it missed a change of it. One deleted meanwhile stays
+    /// off the list, though the terminal holds the view that told it so.
+    #[tokio::test]
+    async fn a_run_deleted_before_it_is_read_again_does_not_come_back() {
+        let mut terminal = Follows::new();
+        let mut run = terminal.app.runs[0].clone();
+        run.revision += 1;
+        terminal.hears_of(&run).await;
+        let deleted = SubscriptionEvent::RunDeleted {
+            topic: "runs".into(),
+            run_id: run.id.clone(),
+            project_id: None,
+        };
+        run.revision += 5;
+        let missed = changed(&run).into_notification();
+        terminal.told.send(missed).unwrap();
+        let refused = ProtocolError::not_found("run", run.id.as_str());
+        terminal.answers.send(Err(refused)).unwrap();
+        terminal.hears(deleted).await;
+        assert_eq!(terminal.shown(&run.id), None);
     }
 
     #[tokio::test]
@@ -2355,168 +2429,5 @@ mod tests {
         }
         assert!(saw_mig_fail);
         assert_eq!(fail_conn, Some((true, true)));
-    }
-
-    #[tokio::test]
-    async fn resync_after_lag_refreshes_watched_second_decision_instead_of_first() {
-        use yunta_domain::event::DecisionKind;
-        use yunta_domain::id::{DecisionId, NodePath, RunId};
-        use yunta_protocol::views::{DaemonStatusView, DecisionSummaryView};
-
-        let run_id = RunId::example();
-        let dec1 = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA1").unwrap();
-        let dec2 = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA2").unwrap();
-
-        struct TwoDecisionTransport {
-            run_id: RunId,
-            dec1: DecisionId,
-            dec2: DecisionId,
-            requested_decisions: Arc<Mutex<Vec<String>>>,
-        }
-
-        impl TuiTransport for TwoDecisionTransport {
-            fn invoke<'a>(
-                &'a self,
-                method: Method,
-                params: Value,
-            ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
-                Box::pin(async move {
-                    match method {
-                        Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
-                            version: "0.1.0".into(),
-                            uptime_secs: 1,
-                            sandbox_backend: "stub".into(),
-                            live_runs: 1,
-                            waiting_runs: 1,
-                            socket_path: "/tmp/test.sock".into(),
-                            build_id: None,
-                            exe_path: None,
-                            exe_fingerprint: None,
-                            instance_id: None,
-                            active_clients: 1,
-                            failed_deliveries: 0,
-                            maintenance_reason: None,
-                            warnings: Vec::new(),
-                            trust: Default::default(),
-                            notices: Vec::new(),
-                        })
-                        .unwrap()),
-                        Method::RunList | Method::WorkflowList => {
-                            Ok(json!({ "items": [], "next": null }))
-                        }
-                        Method::InitiativeList => Ok(json!({ "initiatives": [] })),
-                        Method::MergeQueueStatus => {
-                            Ok(serde_json::to_value(MergeQueueStatusView {
-                                mode: MergeQueueMode::default(),
-                                paused: false,
-                                items: Vec::new(),
-                            })
-                            .unwrap())
-                        }
-                        Method::RunGet => {
-                            let mut run = crate::state::seeded_app().runs[0].clone();
-                            run.id = self.run_id.clone();
-                            run.revision = 4;
-                            run.decisions = vec![
-                                DecisionSummaryView {
-                                    can_resolve: None,
-                                    id: self.dec1.clone(),
-                                    kind: DecisionKind::Gate,
-                                    node: NodePath::parse("first").unwrap(),
-                                    open: true,
-                                    note_count: 0,
-                                    expires_at: None,
-                                    resolved_option: None,
-                                },
-                                DecisionSummaryView {
-                                    can_resolve: None,
-                                    id: self.dec2.clone(),
-                                    kind: DecisionKind::Gate,
-                                    node: NodePath::parse("second").unwrap(),
-                                    open: true,
-                                    note_count: 0,
-                                    expires_at: None,
-                                    resolved_option: None,
-                                },
-                            ];
-                            Ok(serde_json::to_value(run).unwrap())
-                        }
-                        Method::DecisionGet => {
-                            let id_str = params
-                                .get("decision_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            self.requested_decisions
-                                .lock()
-                                .unwrap()
-                                .push(id_str.clone());
-                            let mut dec = yunta_render::stories::sample_plan_review_decision();
-                            dec.id = DecisionId::parse(&id_str).unwrap();
-                            dec.run = self.run_id.clone();
-                            Ok(serde_json::to_value(dec).unwrap())
-                        }
-                        _ => Err(ProtocolError::new(ErrorCode::NotFound, None, "unexpected")),
-                    }
-                })
-            }
-        }
-
-        let requested = Arc::new(Mutex::new(Vec::new()));
-        let tx = TwoDecisionTransport {
-            run_id: run_id.clone(),
-            dec1: dec1.clone(),
-            dec2: dec2.clone(),
-            requested_decisions: Arc::clone(&requested),
-        };
-        let watched_run = Arc::new(Mutex::new(Some(run_id.as_str().to_string())));
-        let watched_decision: WatchedDecision = Arc::new(Mutex::new(Some((
-            run_id.as_str().to_string(),
-            dec2.as_str().to_string(),
-        ))));
-        let resync_needed = Arc::new(AtomicBool::new(true));
-        let epoch = Arc::new(AtomicU64::new(0));
-        let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
-        let last_role = Arc::new(Mutex::new(None));
-        let (mail_tx, mut mail_rx) = mpsc::unbounded_channel();
-
-        resync_after_lag_inner(
-            &tx,
-            &watched_run,
-            Some(&watched_decision),
-            &resync_needed,
-            &epoch,
-            &resync_lock,
-            &last_role,
-            true,
-            false,
-            &mail_tx,
-        )
-        .await;
-
-        assert_eq!(
-            requested.lock().unwrap().as_slice(),
-            &[dec2.as_str().to_string()],
-            "lag recovery must refresh the watched second decision rather than replacing it with the first"
-        );
-        let mut loaded_dec = None;
-        let mut last_conn = None;
-        while let Ok(news) = mail_rx.try_recv() {
-            match news {
-                News::DecisionLoaded { decision, .. } => loaded_dec = Some(decision.id),
-                News::ConnectionChanged {
-                    connected,
-                    resyncing,
-                    ..
-                } => last_conn = Some((connected, resyncing)),
-                _ => {}
-            }
-        }
-        assert_eq!(loaded_dec, Some(dec2));
-        assert!(
-            !resync_needed.load(Ordering::Acquire),
-            "full resync must clear resync_needed when all snapshots succeed"
-        );
-        assert_eq!(last_conn, Some((true, false)));
     }
 }

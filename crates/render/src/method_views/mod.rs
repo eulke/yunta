@@ -6,6 +6,9 @@ mod labels;
 mod ops;
 mod organizations;
 mod platform;
+mod reading;
+mod side_chat;
+mod thread;
 mod workspaces;
 
 use serde_json::Value;
@@ -31,11 +34,13 @@ use yunta_protocol::methods::{
     ProviderProbeResult, RunDeleteResult, RunGrantResult, RunPruneResult, ScheduleEntry,
     ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry, WorkflowSaveResult,
 };
+use yunta_protocol::side_chat::SideChat;
+use yunta_protocol::thread::{RunChanges, RunPlan, RunThread};
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, DecisionView, MigrationApplyResult, MigrationPlanView,
     PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelsView,
-    ProviderStatusView, RunView, StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView,
-    WorkflowSourceView, WorkflowSummaryView,
+    ProviderStatusView, RunView, StatsView, VerifyReport, VoiceMessage, WorkflowCheckView,
+    WorkflowGraphView, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{headline_doc, kv, kv_block, kv_code, note, prose, titled_doc};
@@ -48,7 +53,7 @@ use crate::views::{
 };
 
 pub use self::core::{
-    render_config_value, render_decision_list, render_decision_resolve,
+    format_utc_timestamp_ms, render_config_value, render_decision_list, render_decision_resolve,
     render_doctor_maintenance_report, render_doctor_report, render_document_shape, render_project,
     render_project_init, render_project_list, render_provider_models, render_run_delete,
     render_run_events, render_run_grant, render_run_node_status, render_run_prune,
@@ -73,6 +78,9 @@ pub use self::platform::{
     render_merge_queue_status, render_merge_queue_verify, render_metrics_export,
     render_metrics_flaky, render_metrics_summary, render_workspace_preview,
 };
+pub use self::reading::{render_run_changes, render_run_plan, render_run_voice};
+pub use self::side_chat::{render_side_answer, render_side_chat};
+pub use self::thread::render_run_thread;
 pub use self::workspaces::{
     render_work_diagnose, render_work_item, render_work_list, render_workspace,
     render_workspace_enabled, render_workspace_list, render_workspace_workflows,
@@ -151,6 +159,23 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::RunEvents => serde_json::from_value::<Page<Event>>(val.clone())
             .ok()
             .map(|p| render_run_events(&p.items)),
+        Method::RunVoice => serde_json::from_value::<Page<VoiceMessage>>(val.clone())
+            .ok()
+            .map(|p| render_run_voice(&p.items, &[])),
+        Method::RunPlan => serde_json::from_value::<RunPlan>(val.clone())
+            .ok()
+            .map(|p| render_run_plan(&p)),
+        Method::RunChanges => serde_json::from_value::<RunChanges>(val.clone())
+            .ok()
+            .map(|c| render_run_changes(&c)),
+        Method::RunThread => serde_json::from_value::<RunThread>(val.clone())
+            .ok()
+            .map(|t| render_run_thread(&t)),
+        Method::SideChatGet | Method::SideChatAsk | Method::SideChatStop => {
+            serde_json::from_value::<SideChat>(val.clone())
+                .ok()
+                .map(|chat| render_side_chat(&chat))
+        }
         Method::DecisionList => serde_json::from_value::<Page<DecisionSummaryView>>(val.clone())
             .ok()
             .map(|p| render_decision_list(&p.items)),

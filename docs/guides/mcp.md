@@ -73,7 +73,15 @@ Check that the workflow and repository match your intent. Then ask the assistant
 
 ## Review the same run
 
-Ask the assistant for the status of that run, or open it in the [web app](web.md) with `yunta open <run-id>`. Use the same server and project. Check the destination in `run_get`. Inspect the diff, checks, and any quoted operation inputs before you choose a route. If `can_resolve` is false, ask an authorized approver to review the decision.
+Ask the assistant to read that run, or open it in the [web app](web.md) with `yunta open <run-id>`. Use the same server and project. `run_thread` returns the run from top to bottom in the words every screen shows, and says whether it needs you. `run_plan` returns the plan with its proofs, `run_changes` the changed files and their lines, and `run_voice` what one agent said and did. Check the destination in `run_get`. Inspect the diff, checks, and any quoted operation inputs before you choose a route. If `can_resolve` is false, ask an authorized approver to review the decision.
+
+## Ask about a run
+
+Your assistant can answer from what it reads, or put the question to the [side chat](web.md#ask-about-a-run) of the run with `side_chat_ask`. The side chat spends your tokens, outside the run's budget, and changes nothing in the run.
+
+> Ask the side chat of this run why the check failed. Show me the answer and what it is based on.
+
+The answer grows. The assistant reads the rest with `side_chat_get`, and `side_chat_stop` ends it. A draft in the answer has not been sent. Read it before you let the assistant use it.
 
 ## Review a failure with your assistant
 
@@ -87,9 +95,11 @@ When a session failed because its account ran out of quota or refused the model,
 
 The practice check exits with status 7 twice. A successful tool call means the assistant can read the result. The run still needs a decision. Retry uses the same commit. If the check needs a new commit, stop this attempt and [start a corrected run](../tutorial.md).
 
-For a workspace correction, ask the assistant to read the stopped run with `run_get`. Use the same workflow, project, and workspace for `run_preflight` and `run_start`. Pass the stopped run ID as `corrects` only to `run_start`. Omit `work_item` so Yunta assigns a new one.
+For a workspace correction, ask the assistant to read the stopped run with `run_get`. Use the same workflow, project, and workspace for `run_preflight` and `run_start`. Pass the stopped run ID as `follows` to both. Omit `work_item` so Yunta assigns a new one.
 
-The first `decision_resolve` call omits `confirmation_token`. Its `-32002` response is a preview. The error data includes the option, answers, feedback text, consequences, review revision and a single-use token. The decision stays open. Check the destination, option, input, and consequences before you approve. The assistant repeats the same request with the token only after you agree.
+A finished run takes the next request the same way: pass its ID as `follows` with the text of the request. When the run starts from an earlier change and delivers it as well, the report's `follows.includes` names the run that made it, by the rules in [Follow a finished run](cli.md#follow-a-finished-run).
+
+The first `decision_resolve` call omits `confirmation_token`. Its `-32002` response is a preview. The error data includes the option, answers, feedback text, notes, consequences, review revision and a single-use token. The consequences say which step reads the text and each note. The decision stays open. Check the destination, option, input, and consequences before you approve. The assistant repeats the same request with the token only after you agree.
 
 If another reviewer adds a note, ask the assistant to reread the decision and show the updated preview. A different option needs a separate preview. A closed decision needs no further confirmation. Read `run_get` to see what happened. When a receipt exists, ask the assistant to call `run_verify` and report `ok` and any reasons for failure.
 

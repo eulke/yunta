@@ -121,13 +121,18 @@ fn run_cases(
     whole: (u16, u16),
     theme: &TuiTheme,
 ) {
-    let failed: Vec<String> = cases
-        .iter()
-        .filter_map(|case| {
-            let why = run(script, case, size, whole, theme).err()?;
-            Some(format!("{}: {why}", case.name))
-        })
-        .collect();
+    // A screen of its own for each case, so they run at once.
+    let failed: Vec<String> = std::thread::scope(|scope| {
+        let running: Vec<_> = cases
+            .iter()
+            .map(|case| scope.spawn(move || (&case.name, run(script, case, size, whole, theme))))
+            .collect();
+        let ended = running.into_iter().filter_map(|one| {
+            let (name, ended) = one.join().expect("a case ends");
+            Some(format!("{name}: {}", ended.err()?))
+        });
+        ended.collect()
+    });
     assert!(
         failed.is_empty(),
         "{} of {} cases fail at {size:?}:\n{}",
@@ -467,8 +472,8 @@ impl<'a> Driver<'a> {
 
     fn go_to_runs(&mut self) -> Outcome {
         for _ in 0..MOST_KEYS {
-            let seen = self.paint();
-            if seen.rows.first().is_some_and(|row| row.contains("/ Runs")) {
+            self.paint();
+            if self.app.screen == ScreenId::Runs {
                 return Ok(());
             }
             self.press(KeyCode::Esc);
@@ -689,7 +694,7 @@ impl<'a> Driver<'a> {
             Step::StartSent(sent) => match self.sent.pop_front() {
                 Some(Request::Start(params)) => {
                     same(
-                        &(params.return_after_commit, &params.corrects),
+                        &(params.return_after_commit, &params.follows),
                         &(true, &None),
                     )?;
                     same(&params.run, &self.script.request(sent))

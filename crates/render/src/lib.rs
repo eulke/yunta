@@ -1,5 +1,5 @@
 //! Presentation layer for Yunta: single prose glossary, canonical workflow
-//! graph topology conversion, proof-file helper folding, and pure
+//! graph topology conversion, and pure
 //! [`surco_core::Document`] builders shared by CLI, MCP, receipts, and bridges.
 //!
 //! `yunta-render` never touches I/O, never knows which medium draws it, and
@@ -10,8 +10,9 @@
 //! - `model_picker`: What every model picker shows and does: lists by provider, effort, search, and when the lists are asked for.
 //! - `new_run`: State machine of the New run screen: what it holds, sends and says, for the terminal and the desktop to paint.
 //! - `next_model`: The model a stopped run goes on with: what it starts on, and the pick a resume or a retry sends.
-//! - `plan`: Plan review `Document` builder, proof-file helper folding, exact task finding matching, and confirmation prose formatters.
+//! - `plan`: A decision and a plan as a page, the line of each option, and what an answer brings before a person gives it.
 //! - `project_runners`: The runners a project has, for who writes a workflow: the rule of each and what it runs here.
+//! - `run_window`: State machine of a run's window: its box, decisions, confirmations, live words and side chat, for every screen to paint.
 //! - `runner_settings`: The runners in Settings: the rule and the fallbacks of each, and the edits a person's changes make.
 //! - `voice`: Shared live activity labels, grouped outcomes and tool disclosures for native clients.
 //! - `views`: Human prose glossary, canonical `WorkflowGraphView` to `GraphSpec` topology converter, and `Document` builders for core protocol views and errors.
@@ -26,6 +27,7 @@ pub mod new_run;
 pub mod next_model;
 pub mod plan;
 pub mod project_runners;
+pub mod run_window;
 pub mod runner_settings;
 pub mod stories;
 pub mod views;
@@ -34,17 +36,13 @@ pub mod words;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use surco_cli::{ColorDepth, GlyphSet, Terminal};
     use surco_tokens::Theme;
-    use yunta_domain::document::{Part, Passage};
-    use yunta_domain::id::TaskId;
-    use yunta_protocol::views::{NoteState, NoteView};
+    use yunta_domain::document::Passage;
+    use yunta_domain::outline::BaseStatus;
+    use yunta_protocol::views::DecisionView;
 
-    use crate::plan::{
-        build_change_code, fold_proof_file, render_decision, CodeRow, DEFAULT_CHANGE_CUT,
-    };
+    use crate::plan::render_decision;
     use crate::stories::{all_stories, sample_plan_review_decision};
 
     fn plain_terminal(width: u16, glyphs: GlyphSet) -> Terminal {
@@ -91,7 +89,7 @@ mod tests {
         use yunta_domain::grant::{cap_stop, granted, GrantProposal};
         use yunta_domain::id::NodePath;
         use yunta_protocol::methods::Method;
-        use yunta_protocol::views::{DecisionView, GrantProposalView};
+        use yunta_protocol::views::GrantProposalView;
 
         use crate::method_views::render_method_result;
         use crate::plan::{applied_lines, runner_change_line};
@@ -122,13 +120,13 @@ mod tests {
             drift.kept,
             yunta_domain::drift::kept(&["commands".into(), "guards".into()], true)
         );
-        let labels: Vec<Option<&str>> = failure.menu.iter().map(|e| e.label.as_deref()).collect();
+        let labels: Vec<&str> = failure.menu.iter().map(|e| e.label.as_str()).collect();
         assert_eq!(
             labels,
             [
-                Some(yunta_domain::drift::RETRY_AS_IT_WAS_LABEL),
-                Some(yunta_domain::drift::REBIND_LABEL),
-                None
+                yunta_domain::drift::RETRY_AS_IT_WAS_LABEL,
+                yunta_domain::drift::REBIND_LABEL,
+                "Stop run"
             ]
         );
         let row = runner_change_line(&drift.runners[0]);
@@ -144,7 +142,7 @@ mod tests {
             cap_stop(&sort, CapKind::WallTime, used, allowed)
         );
         let proposal = GrantProposal::for_cap(CapKind::WallTime, used, allowed, &sort);
-        assert_eq!(cap.menu[0].label, Some(proposal.label()));
+        assert_eq!(cap.menu[0].label, proposal.label());
         assert_eq!(cap.menu[0].grant, Some(GrantProposalView::from(&proposal)));
         let after_grant: Vec<String> =
             serde_json::from_value(fixture["cap"]["after_grant"].clone()).unwrap();
@@ -177,7 +175,7 @@ mod tests {
                     "provider": "codex", "cli": "codex", "id": "gpt-6.3-astra",
                     "name": "GPT 6.3 Astra", "effort": "low",
                 } }),
-                &vec!["goes on with GPT 6.3 Astra · Low".to_owned()],
+                &vec!["Goes on with GPT 6.3 Astra · Low".to_owned()],
             ),
         ] {
             let resolved = serde_json::from_value(result.clone()).unwrap();
@@ -196,20 +194,60 @@ mod tests {
                 &failure,
                 failure_lines,
                 vec![
-                    "1. retry as it was (retry)",
-                    "2. apply the new runner from here (rebind)",
-                    "3. stop",
+                    "1. Retry as it was (retry)",
+                    "2. Apply the new runner from here (rebind)",
+                    "3. Stop run (stop)",
                 ],
             ),
             (
                 &cap,
                 cap_lines,
-                vec!["1. grant this node 7m 30s more (grant)", "2. stop"],
+                vec!["1. Grant 7m 30s more (grant)", "2. Stop run (stop)"],
             ),
         ] {
             let output = plain_terminal(140, GlyphSet::Unicode).draw(&render_decision(view));
             for needle in lines.iter().map(String::as_str).chain(typed) {
                 assert!(output.contains(needle), "missing {needle:?} in:\n{output}");
+            }
+        }
+    }
+
+    /// A person reads where a run starts before they start it and after, in the same words.
+    #[test]
+    fn a_run_and_its_preflight_say_which_run_they_follow_and_where_that_starts_them() {
+        use yunta_protocol::methods::Method;
+
+        use crate::method_views::render_method_result;
+
+        let earlier = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        for (includes, told) in [
+            (Some(earlier), Some("its change")),
+            (
+                Some("01ARZ3NDEKTSV4RRFFQ69G7QK2"),
+                Some("the change of 9G7QK2"),
+            ),
+            (None, None),
+        ] {
+            let follows = serde_json::json!({ "run": earlier, "includes": includes });
+            let run = serde_json::json!({
+                "id": "01J00000000000000000000009", "revision": 5, "workflow": "ship",
+                "status": "running", "base_sha": "abc1234", "head_commit": "abc1234",
+                "route": { "nodes": [] }, "tasks": [], "decisions": [], "findings": [],
+                "sessions": [], "trees": [], "delivery": [], "follows": follows,
+                "usage": yunta_protocol::views::UsageView::default(),
+            });
+            let report = serde_json::json!({
+                "mode": "launch", "ok": true, "workflow": "ship", "base_sha": "abc1234",
+                "warnings": [], "issues": [], "project_initialized": true, "follows": follows,
+            });
+            for (method, answer) in [(Method::RunGet, run), (Method::RunPreflight, report)] {
+                let page = render_method_result(method, &answer).unwrap();
+                let shown = plain_terminal(140, GlyphSet::Unicode).draw(&page);
+                assert!(shown.contains(earlier), "{shown}");
+                match told {
+                    Some(change) => assert!(shown.contains(change), "{shown}"),
+                    None => assert!(!shown.contains("includes"), "{shown}"),
+                }
             }
         }
     }
@@ -220,7 +258,7 @@ mod tests {
         view.plan = None;
         view.proof_files.clear();
         let criterion = &mut view.base_criteria[0];
-        criterion.base_status = "pending".into();
+        criterion.base_status = BaseStatus::Pending;
         criterion.criterion_id = "spec:global-flag:t1".into();
         criterion.command = "test -f required".into();
         criterion.proof_files.clear();
@@ -228,6 +266,28 @@ mod tests {
         let output = plain_terminal(120, GlyphSet::Unicode).draw(&doc);
         assert!(output.contains("test -f required"));
         assert!(output.contains("spec:global-flag:t1"));
+    }
+
+    #[test]
+    fn a_check_that_has_not_run_on_the_base_is_not_counted_as_passing_there() {
+        let page = |view: &DecisionView| {
+            plain_terminal(120, GlyphSet::Unicode).draw(&render_decision(view))
+        };
+        let mut view = sample_plan_review_decision();
+        let judged = page(&view);
+        assert!(judged.contains("red on base"), "{judged}");
+        assert!(!judged.contains("not run on the base"), "{judged}");
+
+        for check in &mut view.base_criteria {
+            check.base_status = BaseStatus::Pending;
+        }
+        let ahead = page(&view);
+        let count = view.base_criteria.len();
+        assert!(
+            ahead.contains(&format!("{count} not run on the base")),
+            "{ahead}"
+        );
+        assert!(!ahead.contains("0 red on base"), "{ahead}");
     }
 
     #[test]
@@ -261,8 +321,29 @@ mod tests {
         }
     }
 
+    /// The page of the sample plan with `source` as the proof of its task and `code` as its
+    /// change, and one note on `line` of each.
+    fn page_with(source: &str, code: &str, line: u32) -> String {
+        let mut view = sample_plan_review_decision();
+        for proof in view.proof_files.values_mut() {
+            *proof = source.to_string();
+        }
+        let tasks = view.plan.as_mut().map(|plan| &mut plan.tasks);
+        for change in tasks
+            .into_iter()
+            .flatten()
+            .flat_map(|task| &mut task.changes)
+        {
+            change.code = Some(code.to_string());
+        }
+        for note in &mut view.notes {
+            note.passage = Passage::new(line, line).ok();
+        }
+        plain_terminal(120, GlyphSet::Unicode).draw(&render_decision(&view))
+    }
+
     #[test]
-    fn proof_file_fold_keeps_original_file_line_numbers_and_opens_on_note() {
+    fn a_proof_rests_its_helpers_folded_and_a_note_opens_the_one_it_is_on() {
         let source = "\
 fn helper() -> i32 {
     let x = 1;
@@ -275,69 +356,44 @@ fn checks_helper() {
     assert_eq!(helper(), 3);
 }
 ";
-        let closed_rows = fold_proof_file("tests/proof.rs", source, &BTreeSet::new());
+        let on_the_test = page_with(source, "", 9);
         assert!(
-            closed_rows
-                .iter()
-                .any(|r| matches!(r, CodeRow::Folded { summary } if summary.contains("lines"))),
-            "helper function must fold when no note points into it: {closed_rows:?}"
+            on_the_test.contains("fn helper() -> i32 · 5 lines"),
+            "{on_the_test}"
         );
+        assert!(!on_the_test.contains("let x = 1;"), "{on_the_test}");
+        let asserts = on_the_test
+            .lines()
+            .find(|line| line.contains("assert_eq!(helper(), 3);"));
         assert!(
-            closed_rows.iter().any(
-                |r| matches!(r, CodeRow::Source { number: 9, text, .. } if text.contains("assert_eq!"))
-            ),
-            "line after folded helper must keep original 1-based line number 9: {closed_rows:?}"
+            asserts.is_some_and(|line| line.contains(" 9 ")),
+            "the line under a fold keeps its number: {on_the_test}"
         );
 
-        let mut open = BTreeSet::new();
-        open.insert(3);
-        let open_rows = fold_proof_file("tests/proof.rs", source, &open);
-        assert!(
-            !open_rows
-                .iter()
-                .any(|r| matches!(r, CodeRow::Folded { .. })),
-            "helper must unfold when a note points inside its body"
-        );
-        assert!(open_rows.iter().any(|r| matches!(
-            r,
-            CodeRow::Source {
-                number: 3,
-                marked: true,
-                ..
-            }
-        )));
+        let on_the_helper = page_with(source, "", 3);
+        assert!(!on_the_helper.contains("· 5 lines"), "{on_the_helper}");
+        assert!(on_the_helper.contains("let y = 2;"), "{on_the_helper}");
     }
 
     #[test]
-    fn long_change_cut_extends_past_note_line() {
-        let mut lines = Vec::new();
-        for i in 1..=35 {
-            lines.push(format!("line_{i}();"));
-        }
-        let source = lines.join("\n");
-        let part = Part::Change {
-            task: TaskId::parse("t1").unwrap(),
-            path: "src/lib.rs".into(),
-        };
-        let target_line = DEFAULT_CHANGE_CUT + 7;
-        let line_u32 = u32::try_from(target_line).unwrap();
-        let note = NoteView {
-            index: 1,
-            author: "person".into(),
-            part: part.clone(),
-            passage: Some(Passage::new(line_u32, line_u32).unwrap()),
-            quoted_lines: vec![(target_line, format!("line_{target_line}();"))],
-            text: "Check edge case".into(),
-            state: NoteState::Pending,
-            answers: Vec::new(),
-            passage_status: None,
-        };
-
-        let code = build_change_code("src/lib.rs", None, &source, &part, &[note]);
-        assert_eq!(code.rows.len(), target_line);
-        assert!(code
-            .inline_notes
-            .iter()
-            .any(|n| n.after_line == target_line && n.text == "Check edge case"));
+    fn a_long_change_is_cut_after_the_last_line_with_a_note() {
+        let code: Vec<String> = (1..=35).map(|line| format!("line_{line}();")).collect();
+        let code = code.join("\n");
+        let near = page_with("", &code, 3);
+        assert!(
+            near.contains("showing lines 1..20 of 35 (15 more lines)"),
+            "{near}"
+        );
+        assert!(!near.contains("line_21();"), "{near}");
+        let far = page_with("", &code, 27);
+        assert!(
+            far.contains("showing lines 1..27 of 35 (8 more lines)"),
+            "{far}"
+        );
+        assert!(far.contains("line_27();"), "{far}");
+        assert!(
+            far.contains("[your note] Use a named constant here."),
+            "{far}"
+        );
     }
 }

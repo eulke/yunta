@@ -384,15 +384,89 @@ impl TuiTheme {
         }
     }
 
-    /// `text` with the marks a shared model writes in, in the glyphs this terminal has.
+    /// What follows the words of something open, which closes (`▴` or `^`).
+    #[must_use]
+    pub const fn closes_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "▴",
+            GlyphSet::Ascii => "^",
+        }
+    }
+
+    /// What the words of a person start with in a conversation (`›` or `>`).
+    #[must_use]
+    pub const fn said_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "›",
+            GlyphSet::Ascii => ">",
+        }
+    }
+
+    /// `text` with the marks a shared model and a screen write in, in the glyphs this terminal
+    /// has.
     #[must_use]
     pub fn words(&self, text: &str) -> String {
-        match self.glyphs {
-            GlyphSet::Unicode => text.to_string(),
-            GlyphSet::Ascii => text
-                .replace('·', self.sep())
-                .replace('…', self.ellipsis())
-                .replace(['“', '”'], "\""),
+        const IN_ASCII: [(char, &str); 13] = [
+            ('·', "|"),
+            ('…', "..."),
+            ('→', "->"),
+            ('←', "<-"),
+            ('›', ">"),
+            ('−', "-"),
+            ('×', "x"),
+            ('±', "~"),
+            ('▾', "v"),
+            ('↑', "Up"),
+            ('↓', "Down"),
+            ('“', "\""),
+            ('”', "\""),
+        ];
+        if self.glyphs == GlyphSet::Unicode || text.is_ascii() {
+            return text.to_string();
+        }
+        let mut words = String::with_capacity(text.len());
+        for sign in text.chars() {
+            match IN_ASCII.iter().find(|(glyph, _)| *glyph == sign) {
+                Some((_, ascii)) => words.push_str(ascii),
+                None => words.push(sign),
+            }
+        }
+        words
+    }
+
+    /// Whether nothing here can be told apart by its color.
+    #[must_use]
+    pub fn is_plain(&self) -> bool {
+        self.depth == ColorDepth::Plain
+    }
+
+    /// Something to press. The main one stands out, by its weight where there is no color.
+    #[must_use]
+    pub fn button(&self, main: bool) -> Style {
+        let controls = &self.palette.controls;
+        let style = match (self.is_plain(), main) {
+            (true, _) => Style::default(),
+            (false, true) => Style::default()
+                .fg(self.to_color(controls.primary_ink))
+                .bg(self.to_color(controls.primary_bg)),
+            (false, false) => Style::default()
+                .fg(self.to_color(self.palette.ink.body))
+                .bg(self.to_color(self.palette.surfaces.raised)),
+        };
+        if main {
+            style.add_modifier(Modifier::BOLD)
+        } else {
+            style
+        }
+    }
+
+    /// What stands around the words of a button, which no color tells apart without a frame.
+    #[must_use]
+    pub fn button_frame(&self) -> [&'static str; 2] {
+        if self.is_plain() {
+            ["[", "]"]
+        } else {
+            [" ", " "]
         }
     }
 

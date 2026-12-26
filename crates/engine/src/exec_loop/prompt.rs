@@ -108,7 +108,7 @@ pub(crate) fn resolve_runner_chain(
     resolved.collect()
 }
 
-fn resolve_single_runner(
+pub(crate) fn resolve_single_runner(
     name: &str,
     candidate: &Candidate,
     config: &Config,
@@ -1287,7 +1287,7 @@ pub(crate) async fn resolve_context_reads(
                 };
                 let matcher = g.compile_matcher();
                 let mut matched = Vec::new();
-                collect_glob_files(tree, &matcher, &mut matched);
+                yunta_blocking::run(|| collect_glob_files(tree, &matcher, &mut matched));
                 if matched.is_empty() {
                     continue;
                 }
@@ -2148,16 +2148,9 @@ pub(crate) fn collect_carried_notes(
         }
     }
 
-    let mut notes_by_dec: BTreeMap<
-        yunta_domain::id::DecisionId,
-        BTreeMap<NoteKey, yunta_domain::id::Digest>,
-    > = BTreeMap::new();
-    let mut answered: BTreeSet<NoteKey> = BTreeSet::new();
+    let decision_notes = crate::notes::DecisionNotes::read(full_events);
+    let mut answered: BTreeMap<NoteKey, BTreeSet<Option<TaskId>>> = BTreeMap::new();
     let mut routed_decisions: Vec<(yunta_domain::id::DecisionId, NoteRouteOrigin)> = Vec::new();
-    let mut dec_menus: BTreeMap<
-        yunta_domain::id::DecisionId,
-        Vec<yunta_domain::event::DecisionOption>,
-    > = BTreeMap::new();
     let mut dec_nodes: BTreeMap<yunta_domain::id::DecisionId, NodePath> = BTreeMap::new();
 
     // Determine the active-invocation start sequence for this node and for every ancestor call
@@ -2395,10 +2388,8 @@ pub(crate) fn collect_carried_notes(
             EventBody::DecisionOpened {
                 decision,
                 node: dec_node,
-                menu,
                 ..
             } => {
-                dec_menus.insert(decision.clone(), menu.clone());
                 dec_nodes.insert(decision.clone(), dec_node.clone());
                 dec_opened_seqs.insert(decision.clone(), ev_seq);
                 // Match projection's exact `shows` resolution (producer + DocIdentity) for BOTH
@@ -2586,32 +2577,10 @@ pub(crate) fn collect_carried_notes(
                     dec_shown_outputs.insert(decision.clone(), shown_outputs_vec);
                 }
             }
-            EventBody::DecisionNoted {
-                decision,
-                part,
-                passage,
-                text,
-            } => {
-                let key = NoteKey {
-                    decision: decision.clone(),
-                    part: part.clone(),
-                    passage: *passage,
-                    author: ev.actor.id.clone(),
-                };
-                let map = notes_by_dec.entry(decision.clone()).or_default();
-                if let Some(d) = text {
-                    map.insert(key, d.clone());
-                } else {
-                    map.remove(&key);
-                }
-            }
             EventBody::DecisionResolved {
                 decision, option, ..
             } => {
-                let to_node = dec_menus
-                    .get(decision)
-                    .and_then(|m| m.iter().find(|o| &o.id == option))
-                    .and_then(|o| o.to.as_ref());
+                let to_node = decision_notes.sent_back(decision, option);
                 let dec_parent = dec_nodes.get(decision).and_then(NodePath::parent);
                 let dec_plan = dec_plan_binding.get(decision).and_then(|opt| opt.as_ref());
                 let dec_spec = dec_spec_binding.get(decision).and_then(|opt| opt.as_ref());
@@ -2792,8 +2761,11 @@ pub(crate) fn collect_carried_notes(
                     }
                 }
             }
-            EventBody::NoteAnswered { note, .. } => {
-                answered.insert(note.clone());
+            EventBody::NoteAnswered { note, task, .. } => {
+                answered
+                    .entry(note.clone())
+                    .or_default()
+                    .insert(task.clone());
             }
             _ => {}
         }
@@ -2853,9 +2825,16 @@ pub(crate) fn collect_carried_notes(
         let decision_shown_specs = dec_shown_specs.get(&dec_id);
         let decision_shown_outputs = dec_shown_outputs.get(&dec_id);
         let dec_opened_seq = dec_opened_seqs.get(&dec_id).copied().unwrap_or(u64::MAX);
-        if let Some(notes) = notes_by_dec.get(&dec_id) {
+        if let Some(notes) = decision_notes.on(&dec_id) {
             for (key, digest) in notes {
-                if answered.contains(key) {
+                let whole_decision = matches!(key.part, yunta_domain::document::Part::Decision);
+                let settled = answered.get(key).is_some_and(|by| match task_id {
+                    // What a person says of a whole step is for each task of it, so a task that
+                    // answers does not take it away from the next.
+                    Some(tid) if whole_decision => by.contains(&Some(tid.clone())),
+                    _ => true,
+                });
+                if settled {
                     continue;
                 }
                 let qualified_idx = match &key.part {
@@ -3133,7 +3112,8 @@ pub(crate) fn collect_carried_notes(
                     // task session so parent review notes never disappear.
                     let call_wide_fallback =
                         via_ancestor_call && part_task.is_none() && !wf_has_non_ref_session;
-                    if !call_wide_fallback && part_task.as_ref() != Some(tid) {
+                    let whole_step = !via_ancestor_call && whole_decision;
+                    if !call_wide_fallback && !whole_step && part_task.as_ref() != Some(tid) {
                         continue;
                     }
                 } else if via_ancestor_call {

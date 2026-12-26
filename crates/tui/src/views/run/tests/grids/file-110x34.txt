@@ -1,0 +1,34 @@
+ yunta / Runs / ECB43W                                                                              Connected
+      Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
+      Needs you  No pull request until you answer                                  r Record  a Side chat
+      ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ◆ ship ── pr
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      docs/webhooks.md 1 of 6                                                                  Esc Close
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+     ▸+1 −1
+
+      1   ## Retries
+      2
+      3 - Each retry waits twice as long as the one before.
+      3 + Each retry waits twice as long as the one before, up to 30 seconds.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ↑↓ Move  ] → Next  Esc Close  ? Keys

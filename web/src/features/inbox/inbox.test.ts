@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DecisionSummaryView, RunView } from "../../protocol/generated";
-import { failureDetail, inboxFor } from "./inbox";
+import { caseTitle, inboxFor } from "./inbox";
 
 const gate = (id: string, expires_at?: number): DecisionSummaryView => ({
   id,
@@ -71,8 +71,15 @@ describe("Inbox", () => {
     const failed = run("f", {
       failures: [{ kind: "command", visit: 2, node: "check", at: 4, exit_code: 7 }],
     });
-    expect(failureDetail(failed, "check")).toBe("check · Command failed · Attempt 2 · Exit 7");
-    expect(failureDetail(failed, "other")).toContain("Details unavailable");
-    expect(failureDetail(run("older"), "check")).toContain("Details unavailable");
+    const title = (view: RunView, node: string) =>
+      caseTitle({ run: view, decision: { ...gate("1"), node }, key: node });
+    expect(title(failed, "check")).toBe("check · Command failed · Attempt 2 · Exit 7");
+    expect(title(failed, "other")).toContain("Details unavailable");
+    expect(title(run("older"), "check")).toContain("Details unavailable");
+  });
+  it("says the checks failed of a step that never started", () => {
+    const decision = { ...gate("1"), node: "ship", about_the_checks: true };
+    const view = run("g", { decisions: [decision] });
+    expect(caseTitle({ run: view, decision, key: "g" })).toBe("Checks failed before ship");
   });
 });

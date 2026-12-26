@@ -1,0 +1,24 @@
+ yunta / Runs / 3AGZZ4                            Connected
+ look
+ Finished without changes  The project is as it was
+ ✓ look
+────────────────────────────────────────────────────────────
+ › Run look
+
+ ✓ look exit 0                                        0 s ▾
+
+ Finished without changes                           Receipt
+ Branch        0000002x
+ Took          0 s
+
+
+
+
+
+
+
+┌──────────────────────────────────────────────────────────┐
+│ What should change next?                                 │
+│ From a fresh base                      [Start follow-up] │
+└──────────────────────────────────────────────────────────┘
+  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys

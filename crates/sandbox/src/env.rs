@@ -261,13 +261,40 @@ const STREAMING_REGEX_OVERLAP_BYTES: usize = 256;
 /// Upper bound in bytes on a single open-ended streaming regex match before flushing `[REDACTED]`.
 const MAX_STREAMING_REDACT_HOLD_BYTES: usize = 4096;
 
+/// Printing it says how many secrets it holds.
+#[derive(Clone, Default)]
+struct Literals(std::sync::Arc<[String]>);
+
+impl std::fmt::Debug for Literals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Literals({})", self.0.len())
+    }
+}
+
+impl Literals {
+    /// How many bytes at the end of `text` could be the start of a secret that goes on after it.
+    fn begun_at_the_end_of(&self, text: &str) -> usize {
+        let text = text.as_bytes();
+        let begun = |secret: &String| {
+            let secret = secret.as_bytes();
+            let longest = secret.len().saturating_sub(1).min(text.len());
+            (1..=longest).rev().find(|len| {
+                secret
+                    .get(..*len)
+                    .is_some_and(|start| text.ends_with(start))
+            })
+        };
+        self.0.iter().filter_map(begun).max().unwrap_or(0)
+    }
+}
+
 /// Redacts known secret values (longest first in a single Aho-Corasick pass)
 /// and policy regex patterns (`RegexSet` + fail-closed compilation) from any
 /// text leaving a session or daemon.
 #[derive(Debug, Clone, Default)]
 pub struct SecretRedactor {
     matcher: Option<AhoCorasick>,
-    max_secret_len: usize,
+    literals: Literals,
     pattern_set: Option<RegexSet>,
     patterns: Vec<Regex>,
     pattern_compile_failed: bool,
@@ -294,7 +321,6 @@ impl SecretRedactor {
             .collect();
         let mut secrets: Vec<String> = unique.into_iter().collect();
         secrets.sort_by_key(|a| std::cmp::Reverse(a.len()));
-        let max_secret_len = secrets.first().map_or(0, String::len);
         let matcher = if secrets.is_empty() {
             None
         } else {
@@ -322,7 +348,7 @@ impl SecretRedactor {
 
         Ok(Self {
             matcher,
-            max_secret_len,
+            literals: Literals(secrets.into()),
             pattern_set,
             patterns,
             pattern_compile_failed: false,
@@ -339,7 +365,7 @@ impl SecretRedactor {
     ) -> Self {
         Self::try_with_patterns(values, raw_patterns).unwrap_or(Self {
             matcher: None,
-            max_secret_len: 0,
+            literals: Literals::default(),
             pattern_set: None,
             patterns: Vec::new(),
             pattern_compile_failed: true,
@@ -437,12 +463,14 @@ impl SecretRedactor {
     }
 }
 
-/// Sliding-window streaming secret redactor that holds back an overlap window equal to the
-/// longest configured secret (and up to `STREAMING_REGEX_OVERLAP_BYTES` = 256 bytes when
-/// policy regexes are active) so chunk-split secrets are never emitted before their trailing
-/// characters arrive. Greedy matches extending to the tail of the buffer are held up to
-/// `MAX_STREAMING_REDACT_HOLD_BYTES` (4 KiB) measured from the start of the match; multi-kilobyte
-/// patterns (for example full PEM blocks) should use a distinctive short prefix or full-text redaction.
+/// Streaming secret redactor that holds back the end of the text while it could be the start of
+/// a configured secret (and up to `STREAMING_REGEX_OVERLAP_BYTES` = 256 bytes when policy
+/// regexes are active) so chunk-split secrets are never emitted before their trailing
+/// characters arrive. It does not hold one length for all text: next to a long token, a short
+/// answer would show only once it ended. Greedy matches extending to the tail of the buffer
+/// are held up to `MAX_STREAMING_REDACT_HOLD_BYTES` (4 KiB) measured from the start of the
+/// match; multi-kilobyte patterns (for example full PEM blocks) should use a distinctive short
+/// prefix or full-text redaction.
 #[derive(Debug, Clone)]
 pub struct StreamingRedactor {
     redactor: SecretRedactor,
@@ -452,11 +480,12 @@ pub struct StreamingRedactor {
 
 impl StreamingRedactor {
     fn hold_back_bytes(&self) -> usize {
-        let mut hold = self.redactor.max_secret_len.saturating_sub(1);
+        let begun = self.redactor.literals.begun_at_the_end_of(&self.pending);
         if self.redactor.pattern_set.is_some() {
-            hold = hold.max(STREAMING_REGEX_OVERLAP_BYTES);
+            begun.max(STREAMING_REGEX_OVERLAP_BYTES)
+        } else {
+            begun
         }
-        hold
     }
 
     /// Feeds one incoming text chunk and returns the prefix that is provably safe to emit now.
@@ -542,6 +571,11 @@ impl StreamingRedactor {
         }
     }
 
+    #[must_use]
+    pub fn holds_back(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Drops buffered state when starting a fresh turn without emitting stale bytes.
     pub fn clear(&mut self) {
         self.pending.clear();
@@ -584,10 +618,10 @@ pub fn resolve_secret_source(
             let Some((prog, args)) = argv.split_first() else {
                 return Err("secret `exec` command is empty".to_string());
             };
-            let output = std::process::Command::new(prog)
-                .args(args)
-                .stderr(std::process::Stdio::null())
-                .output()
+            let mut helper = std::process::Command::new(prog);
+            helper.args(args).stderr(std::process::Stdio::null());
+            // A password manager may wait for the person's fingerprint.
+            let output = yunta_blocking::run(|| helper.output())
                 .map_err(|e| format!("cannot execute secret helper `{prog}`: {e}"))?;
             if !output.status.success() {
                 return Err(format!(
@@ -906,6 +940,32 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_waits_only_for_what_could_begin_a_secret() {
+        let secrets = ["eyJhbGciOiJFZERTQSJ9.é-token", "eyJhbG", "ñandú-key"];
+        let redactor = SecretRedactor::new(secrets.map(str::to_string));
+        assert!(!format!("{redactor:?}").contains("é-token"));
+        let mut stream = redactor.streaming();
+        assert_eq!(stream.push("The cap is 60"), "The cap is 60");
+        assert_eq!(stream.push(" now eyJhb"), " now ");
+        assert_eq!(stream.push("ound."), "eyJhbound.");
+        // However a text is cut, what comes out is the whole of it, redacted.
+        let text = secrets
+            .map(|secret| format!("a {secret}, b{secret}ñ"))
+            .join("e");
+        let whole = redactor.redact(&text);
+        for size in 1..=text.chars().count() {
+            let letters: Vec<char> = text.chars().collect();
+            let mut out = String::new();
+            for chunk in letters.chunks(size) {
+                out.push_str(&stream.push(&chunk.iter().collect::<String>()));
+                assert!(whole.starts_with(&out), "{size}: {out}");
+            }
+            out.push_str(&stream.finish());
+            assert_eq!(out, whole, "{size}");
+        }
+    }
+
+    #[test]
     fn streaming_redactor_catches_chunk_split_literals_regexes_and_multibyte_utf8() {
         let redactor = SecretRedactor::with_patterns(
             vec![
@@ -1200,6 +1260,31 @@ mod tests {
                 "unexpected fifo error: {fifo_err}"
             );
         }
+    }
+
+    /// One thread serves both tasks, and the helper ends when the second has run.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn others_go_on_while_a_helper_waits_for_the_person() {
+        const ENDS_WHEN_TOLD: &str =
+            "for _ in $(seq 100); do test -e \"$0\" && echo token && exit; sleep 0.05; done; exit 1";
+        let tmp = tempfile::tempdir().unwrap();
+        let told = tmp.path().join("told");
+        let host_paths = HostPaths {
+            home: tmp.path().to_path_buf(),
+            path_var: String::new(),
+            system_root: tmp.path().join("system-root"),
+            administrator_uid: 0,
+        };
+        let helper = SecretSource::Exec(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            ENDS_WHEN_TOLD.into(),
+            told.display().to_string(),
+        ]);
+        let secret = tokio::spawn(async move { resolve_secret_source(&helper, &host_paths) });
+        tokio::spawn(async move { std::fs::write(told, "") });
+        assert_eq!(secret.await.unwrap(), Ok("token".to_string()));
     }
 
     /// A failing helper's failure names the helper and its exit status and holds nothing the

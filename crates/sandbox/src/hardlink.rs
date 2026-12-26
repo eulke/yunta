@@ -16,26 +16,26 @@ use crate::confinement::SandboxError;
 pub fn verify_no_hardlink_aliases(protected: &[PathBuf]) -> Result<(), SandboxError> {
     #[cfg(unix)]
     {
-        for root in protected {
-            if !root.exists() {
-                continue;
-            }
-            if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
-                // In-tree symlinks (such as `CLAUDE.md -> notes.md`) must still have their
-                // canonical target checked for hardlink aliases (`nlink > 1`).
-                if let Ok(target) = std::fs::canonicalize(root) {
-                    check_path(&target)?;
-                }
-                continue;
-            }
-            check_path(root)?;
-        }
+        yunta_blocking::run(|| protected.iter().try_for_each(|root| check_root(root)))
     }
     #[cfg(not(unix))]
     {
         drop(protected);
+        Ok(())
     }
-    Ok(())
+}
+
+#[cfg(unix)]
+fn check_root(root: &Path) -> Result<(), SandboxError> {
+    if !root.exists() {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+        // In-tree symlinks (such as `CLAUDE.md -> notes.md`) must still have their
+        // canonical target checked for hardlink aliases (`nlink > 1`).
+        return std::fs::canonicalize(root).map_or(Ok(()), |target| check_path(&target));
+    }
+    check_path(root)
 }
 
 #[cfg(unix)]

@@ -428,6 +428,13 @@ impl yunta_tui::TuiTransport for HttpRpcTransport {
         Some(self.transport_events_tx.subscribe())
     }
 
+    fn reconnect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // best-effort: the open stream goes on trying by itself, and a closed one opens again.
+            let _ = self.get_or_connect_wss().await;
+        })
+    }
+
     fn connected_role(&self) -> Option<Role> {
         self.connected_role()
     }
@@ -568,6 +575,14 @@ impl SocketRpcTransport {
         &self,
         force_reconnect: bool,
     ) -> Result<yunta_client::socket::UnixSocketClient, ProtocolError> {
+        self.connect(force_reconnect, self.auto_start).await
+    }
+
+    async fn connect(
+        &self,
+        force_reconnect: bool,
+        auto_start: bool,
+    ) -> Result<yunta_client::socket::UnixSocketClient, ProtocolError> {
         let mut guard = self.client.lock().await;
         let was_connected = guard.is_some();
         if !force_reconnect {
@@ -586,7 +601,7 @@ impl SocketRpcTransport {
             client_name: "yunta".to_string(),
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             surface: self.surface,
-            auto_start: self.auto_start,
+            auto_start,
             auto_spawn_idle_exit: self.auto_spawn_idle_exit.clone(),
             daemon_exe,
             expected_build_id: Some(self.client_build_id.clone()),
@@ -875,6 +890,13 @@ impl yunta_tui::TuiTransport for SocketRpcTransport {
 
     fn transport_events(&self) -> Option<broadcast::Receiver<yunta_tui::TransportEvent>> {
         Some(self.transport_events_tx.subscribe())
+    }
+
+    fn reconnect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // best-effort: a daemon that is not there is looked for again.
+            let _ = self.connect(false, false).await;
+        })
     }
 
     fn connected_role(&self) -> Option<Role> {

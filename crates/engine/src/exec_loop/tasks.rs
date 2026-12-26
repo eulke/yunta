@@ -3692,6 +3692,7 @@ nodes:
             &events,
             Some(&checked.workflow),
             None,
+            &|_| None,
         );
         let tasks: Vec<_> = run
             .tasks
@@ -4055,7 +4056,7 @@ nodes:
             .iter()
             .any(|criterion| criterion.command == test.cmd
                 && criterion.proves == test.proves
-                && criterion.base_status == "pending"));
+                && criterion.base_status == yunta_protocol::views::BaseStatus::Pending));
         let mut joined = checked.clone();
         let approve = joined.workflow.nodes[&NodeId::parse("approve").unwrap()].clone();
         let NodeKind::Gate(first) = approve.kind else {
@@ -4400,7 +4401,7 @@ nodes:
         ));
         let second = engine.start_run(&req, actor).await.unwrap();
         assert!(integration_interrupted(&engine, &second.id).is_none());
-        engine.shutdown_async().await;
+        engine.let_go_of_the_runs().await;
         assert!(matches!(
             integration_interrupted(&engine, &second.id),
             Some(Ok(true))

@@ -1,0 +1,524 @@
+//! What the engine reads for a thread, and what it keeps of it.
+//!
+//! Several screens show the same run at once and each asks again on every event, so the thread
+//! is built once for each revision of the log and every other reader takes it from memory. What a
+//! reader adds is one light pass over rows already worded. The parts that can change while the
+//! log does not, such as the pull request of a run that ended, are read in that pass and never
+//! kept.
+
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use yunta_domain::event::{EventBody, RunStatus};
+use yunta_domain::fold::OpenDecision;
+use yunta_domain::id::{RunId, SessionId, Timestamp};
+use yunta_domain::outline::Stage;
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::RunVoiceParams;
+use yunta_protocol::thread::{ChangedFile, RunThread};
+use yunta_store::backend::ControlStore;
+use yunta_store::traits::{EventStore, StoreError};
+
+use super::{Around, ReaderNow, Sources, Told};
+use crate::engine::{store_error_to_protocol, Engine};
+use crate::follow::NextStart;
+
+/// Threads kept at once: the runs a team has on its screens, each a few hundred kilobytes at
+/// most.
+const KEPT_THREADS: usize = 32;
+
+/// The last messages of an agent read to find the last thing it said: a turn ends with its
+/// answer, so what follows the words is at most a few tool calls.
+const LAST_MESSAGES: usize = 20;
+
+/// The event that says which run a run follows is the second one, written with the one that
+/// creates it.
+const FIRST_EVENTS: usize = 2;
+
+/// The default is a stranger on this machine, who can only read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunReader {
+    pub actor: String,
+    /// Every name their acts carry in the log.
+    pub names: BTreeSet<String>,
+    /// The groups a gate may want its approver to be in.
+    pub groups: Vec<String>,
+    /// Whether they are on another machine.
+    pub remote: bool,
+    /// A decision, before what its gate says of who approves.
+    pub may_answer: bool,
+    /// An agent of the run.
+    pub may_message: bool,
+    /// A run like this one.
+    pub may_start: bool,
+}
+
+/// The thread of a run up to one event of its log.
+struct Kept {
+    upto: u64,
+    told: Arc<Told>,
+    said: LastWords,
+}
+
+/// The last thing each agent said, by its session and the event that closed it. A closed session
+/// says no more, so the next revision of the thread does not read it again.
+type LastWords = BTreeMap<(SessionId, u64), Option<String>>;
+
+/// The thread of one run, locked while it is built so that screens that ask together build it
+/// once.
+type Slot = Arc<Mutex<Option<Kept>>>;
+
+/// A thread tells less to readers on another machine, so a run has one for them.
+#[derive(Clone, PartialEq, Eq)]
+struct ThreadOf {
+    run: RunId,
+    remote: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct KeptThreads {
+    /// The last one read first.
+    slots: Mutex<VecDeque<(ThreadOf, Slot)>>,
+    /// What a run follows never changes, so it is read once for each run.
+    follows: Mutex<BTreeMap<RunId, Option<RunId>>>,
+    #[cfg(test)]
+    store_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl KeptThreads {
+    fn slot(&self, thread: ThreadOf) -> Slot {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = slots
+            .iter()
+            .position(|(of, _)| *of == thread)
+            .and_then(|at| slots.remove(at));
+        let slot = known.map_or_else(Slot::default, |(_, slot)| slot);
+        slots.push_front((thread, Arc::clone(&slot)));
+        slots.truncate(KEPT_THREADS);
+        slot
+    }
+
+    pub(crate) fn forget(&self, run: &RunId) {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.retain(|(of, _)| of.run != *run);
+        let mut follows = self.follows.lock().unwrap_or_else(PoisonError::into_inner);
+        follows.remove(run);
+    }
+}
+
+impl Engine {
+    /// The run as `reader` reads it from top to bottom. A run that ended asks its forge what
+    /// became of its pull request, and nobody waits for that: the answer reaches whoever follows
+    /// the run, who then reads it again.
+    pub fn run_thread(
+        self: &Arc<Self>,
+        run: &RunId,
+        reader: &RunReader,
+    ) -> Result<RunThread, ProtocolError> {
+        self.thread_at_its_stage(run, reader)
+            .map(|(thread, _)| thread)
+    }
+
+    pub(crate) fn thread_at_its_stage(
+        self: &Arc<Self>,
+        run: &RunId,
+        reader: &RunReader,
+    ) -> Result<(RunThread, Stage), ProtocolError> {
+        let told = self.told(run, reader.remote)?;
+        let state = told.state();
+        let may_answer = |open: &&OpenDecision| {
+            self.verify_open_decision_gate_approvers(run, open, &reader.actor, &reader.groups)
+                .is_ok()
+        };
+        let answers = state
+            .open_decisions
+            .values()
+            .filter(|_| reader.may_answer)
+            .filter(may_answer)
+            .map(|open| open.decision.clone())
+            .collect();
+        let messages = if reader.may_message {
+            self.sessions_taking_messages(run, state)
+        } else {
+            BTreeSet::new()
+        };
+        let now = ReaderNow {
+            names: &reader.names,
+            answers: &answers,
+            messages: &messages,
+            may_message: reader.may_message,
+            may_start: reader.may_start,
+        };
+        Ok(told.to(run, &now, self.around(run, &told)?))
+    }
+
+    fn told(&self, run: &RunId, remote: bool) -> Result<Arc<Told>, ProtocolError> {
+        let last = self
+            .reads(|store| store.last_seq_for_run(run))?
+            .ok_or_else(|| ProtocolError::not_found("run", run.as_str()))?
+            .get();
+        let slot = self.threads.slot(ThreadOf {
+            run: run.clone(),
+            remote,
+        });
+        let mut kept = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        // Another reader may have built it from a longer log meanwhile.
+        if let Some(kept) = kept.as_ref().filter(|kept| kept.upto >= last) {
+            return Ok(Arc::clone(&kept.told));
+        }
+        let said = kept.take().map(|kept| kept.said).unwrap_or_default();
+        let built = self.tell(run, remote, said)?;
+        let told = Arc::clone(&built.told);
+        *kept = Some(built);
+        Ok(told)
+    }
+
+    /// Reads the store for a thread. Every read of it goes through here, so that a test can hold
+    /// how many one thread takes.
+    fn reads<T>(
+        &self,
+        read: impl FnOnce(&ControlStore) -> Result<T, StoreError>,
+    ) -> Result<T, ProtocolError> {
+        #[cfg(test)]
+        self.threads
+            .store_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        read(&self.store_arc()).map_err(store_error_to_protocol)
+    }
+
+    /// Reads the log of `run` once and tells it. `said` is what the closed sessions said last, as
+    /// the revision before knew it.
+    fn tell(&self, run: &RunId, remote: bool, said: LastWords) -> Result<Kept, ProtocolError> {
+        let mut events = self.reads(|store| store.events_for_run(run))?;
+        let Some(upto) = events.last().map(|last| last.seq.get()) else {
+            return Err(ProtocolError::not_found("run", run.as_str()));
+        };
+        let plan = self.checked_workflow_for_run(run).ok_or_else(|| {
+            ProtocolError::refused(
+                "run_workflow_gone",
+                "The workflow this run started with can no longer be read, so nobody can tell its steps. `yunta status <run>` shows where it is.",
+            )
+        })?;
+        let request = self.request_of(run, &events);
+        if remote {
+            for event in &mut events {
+                event.body.redact_launch_for_remote();
+            }
+        }
+        let closed: BTreeMap<SessionId, u64> = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::SessionClosed { session, .. } => {
+                    Some((session.clone(), event.seq.get()))
+                }
+                _ => None,
+            })
+            .collect();
+        let said = RefCell::new(said);
+        let redactor = OnceCell::new();
+        let redact = |text: &str| redactor.get_or_init(|| self.active_redactor()).redact(text);
+        let told = Told::from(&Sources {
+            events: &events,
+            request: request.as_deref(),
+            plan: &plan,
+            called: &|state, call| {
+                let frame = state.active_calls.get(call)?;
+                self.checked_workflow_for_call_in(run, &events, state, call, frame)
+            },
+            read: &|digest| self.recent_blob(digest),
+            last_words: &|session| match closed.get(session) {
+                Some(closed) => said
+                    .borrow_mut()
+                    .entry((session.clone(), *closed))
+                    .or_insert_with(|| self.last_words(run, session))
+                    .clone(),
+                None => self.last_words(run, session),
+            },
+            changes: &|state| {
+                let files = self.run_diff(run, state, &events).ok()?;
+                let counted = files.iter().map(|file| ChangedFile {
+                    path: file.path.clone(),
+                    previous_path: file.previous_path.clone(),
+                    added: file.added,
+                    removed: file.removed,
+                });
+                Some(counted.collect())
+            },
+            redact: &redact,
+            remote,
+        });
+        Ok(Kept {
+            upto,
+            told: Arc::new(told),
+            said: said.into_inner(),
+        })
+    }
+
+    fn last_words(&self, run: &RunId, session: &SessionId) -> Option<String> {
+        let last = RunVoiceParams {
+            run_id: run.clone(),
+            session_id: session.clone(),
+            before: None,
+            limit: Some(LAST_MESSAGES),
+        };
+        let last = self.reads(|store| Ok(crate::voice::page(store, &last)));
+        let said = |message: &yunta_protocol::views::VoiceMessage| {
+            message.tool_call.is_none() && !message.text.trim().is_empty()
+        };
+        let mut messages = last.ok()?.ok()?.items.into_iter().rev();
+        messages.find(said).map(|message| message.text)
+    }
+
+    fn around(self: &Arc<Self>, run: &RunId, told: &Told) -> Result<Around, ProtocolError> {
+        let state = told.state();
+        let followed_is_gone = match &state.follows {
+            Some(follows) => self
+                .reads(|store| store.get_run_status(follows.run.as_str()))?
+                .is_none(),
+            None => false,
+        };
+        let read = match state.status.is_final() && told.opened_pull_request() {
+            true => Some(self.get_run(run)?),
+            false => None,
+        };
+        if let Some(read) = &read {
+            self.follow_pull_request(read);
+        }
+        let pull_request = read.and_then(|read| read.pull_request);
+        Ok(Around {
+            next: match state.status {
+                RunStatus::Stopped | RunStatus::Finished => {
+                    self.next_start(run, state, pull_request.as_ref())
+                }
+                RunStatus::Running | RunStatus::Waiting | RunStatus::Closed => NextStart::default(),
+            },
+            pull_request,
+            // Nobody follows a run that goes on.
+            followed_by: match state.status {
+                RunStatus::Running | RunStatus::Waiting => Vec::new(),
+                RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed => {
+                    self.runs_that_follow(run, told)?
+                }
+            },
+            followed_is_gone,
+        })
+    }
+
+    /// The runs that follow `run`, the first one first. A run follows only an earlier one of the
+    /// same project and workflow, which leaves few to look at.
+    fn runs_that_follow(
+        &self,
+        run: &RunId,
+        told: &Told,
+    ) -> Result<Vec<(RunId, Timestamp)>, ProtocolError> {
+        let state = told.state();
+        let mut later: Vec<_> = self
+            .reads(|store| store.list_runs())?
+            .into_iter()
+            .filter(|other| {
+                other.run != *run
+                    && state.project.as_ref() == Some(&other.project)
+                    && state.workflow.as_ref() == Some(&other.workflow)
+                    && told
+                        .started()
+                        .is_none_or(|started| other.created_at >= started)
+            })
+            .collect();
+        later.sort_by_key(|other| other.created_at);
+        let mut following = Vec::new();
+        for other in later {
+            if self.run_followed_by(&other.run)?.as_ref() == Some(run) {
+                following.push((other.run, other.created_at));
+            }
+        }
+        Ok(following)
+    }
+
+    fn run_followed_by(&self, run: &RunId) -> Result<Option<RunId>, ProtocolError> {
+        let known = |follows: &Mutex<BTreeMap<RunId, Option<RunId>>>| {
+            let follows = follows.lock().unwrap_or_else(PoisonError::into_inner);
+            follows.get(run).cloned()
+        };
+        if let Some(known) = known(&self.threads.follows) {
+            return Ok(known);
+        }
+        let (first, _) =
+            self.reads(|store| store.events_for_run_page(run, 0, Some(FIRST_EVENTS)))?;
+        let followed = first.into_iter().find_map(|event| match event.body {
+            EventBody::RunFollows { run, .. } => Some(run),
+            _ => None,
+        });
+        let mut follows = self
+            .threads
+            .follows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        follows.insert(run.clone(), followed.clone());
+        Ok(followed)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use yunta_domain::document::TokenTotals;
+    use yunta_domain::event::{Actor, Surface};
+    use yunta_domain::id::{NodePath, StepId};
+    use yunta_domain::launch::SessionLaunch;
+    use yunta_forge::port::InMemoryForge;
+    use yunta_protocol::methods::RunRequest;
+
+    use super::*;
+
+    /// A working day of a busy run: this many visits of an agent, with this many turns each.
+    const VISITS: u32 = 100;
+    const TURNS: u32 = 98;
+
+    fn visit(nth: u32) -> Vec<(Actor, EventBody)> {
+        let node = NodePath::parse("look").unwrap();
+        let session = SessionId::from_parts(1_767_225_600_000, u128::from(nth) + 1);
+        let step = StepId::derive(&node, nth, None, yunta_domain::id::StepKind::Turn, 1);
+        let mut events = vec![
+            EventBody::NodeStarted {
+                node: node.clone(),
+                visit: nth,
+                base_commit: "a".repeat(40),
+                reads: Vec::new(),
+                owed_by_route: None,
+                run_changed_digest: None,
+            },
+            EventBody::SessionOpened {
+                session: session.clone(),
+                task: None,
+                node: node.clone(),
+                visit: nth,
+                provider: yunta_domain::id::ProviderId::example(),
+                model: "opus".to_owned(),
+                resume_handle: None,
+                requested_model: None,
+                model_name: None,
+                cli: None,
+                effort: None,
+                review_role: None,
+                runner_name: None,
+                launch: SessionLaunch::example(),
+            },
+        ];
+        for _ in 0..TURNS {
+            events.push(EventBody::TurnStarted {
+                allocation: None,
+                session: session.clone(),
+                step: step.clone(),
+                carried_messages: Vec::new(),
+            });
+            events.push(EventBody::TurnFinished {
+                session: session.clone(),
+                usage: TokenTotals::default(),
+                stop_reason: "end_turn".to_owned(),
+                metrics: None,
+            });
+        }
+        events.push(EventBody::SessionClosed {
+            session,
+            reason: "done".to_owned(),
+            hosts_used: Vec::new(),
+            resume_handle: None,
+        });
+        events.push(EventBody::NodeFinished {
+            node,
+            visit: nth,
+            outputs: BTreeMap::new(),
+        });
+        events
+            .into_iter()
+            .map(|body| (Actor::engine(), body))
+            .collect()
+    }
+
+    /// Reached by: `crates/engine/src/thread.rs`, `crates/engine/src/voice.rs`
+    #[tokio::test]
+    async fn a_long_run_is_read_once_for_each_revision_and_each_agent_once_for_all() {
+        let root = tempfile::TempDir::new().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(project.join(".yunta/workflows")).unwrap();
+        std::fs::write(
+            project.join(".yunta/config.yaml"),
+            "version: 1\nrunners: { builder: { provider: claude, model: opus } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".yunta/workflows/long.yaml"),
+            "version: 1
+defaults: { runner: builder, on_failure: { \"*\": ask } }
+nodes:
+  ready: { kind: gate, ask: always, message: Is it ready?, options: [{ id: yes, label: It is }] }
+  look: { kind: agent, permissions: read, after: [ready], prompt: Look., outputs: { summary: text } }
+",
+        )
+        .unwrap();
+        let engine = Engine::open(
+            project,
+            root.path().join("person"),
+            root.path().join("data"),
+            Arc::new(InMemoryForge::new()),
+            Arc::new(|| Timestamp::from_millis(1_767_225_600_000)),
+            true,
+            yunta_testkit::host::host_paths(root.path().join("home")),
+        )
+        .unwrap();
+        let engine = Arc::new(engine);
+        let start = RunRequest {
+            workflow: "long".into(),
+            ..RunRequest::default()
+        };
+        let run = engine
+            .start_run(&start, Actor::person("ana", Surface::Web))
+            .await
+            .unwrap()
+            .id;
+        let store = engine.store_arc();
+        for nth in 1..=VISITS {
+            store
+                .append_next_batch(&run, Timestamp::from_millis(1_767_225_600_000), visit(nth))
+                .unwrap();
+        }
+        let long = store.last_seq_for_run(&run).unwrap().unwrap().get();
+        assert!(long >= 20_000, "{long} events");
+
+        let reads = || engine.threads.store_reads.swap(0, Ordering::Relaxed);
+        let read = || {
+            let thread = engine.run_thread(&run, &RunReader::default()).unwrap();
+            (thread, reads())
+        };
+        let agents = VISITS as usize;
+        let (thread, first) = read();
+        assert_eq!(thread.revision, long);
+        assert!(thread.entries.len() > agents);
+        assert_eq!(
+            first,
+            2 + agents,
+            "its length, its log, and the words of each agent"
+        );
+
+        let (again, second) = read();
+        assert_eq!(again, thread);
+        assert_eq!(second, 1, "nothing happened since");
+
+        store
+            .append_next_batch(
+                &run,
+                Timestamp::from_millis(1_767_225_600_000),
+                visit(VISITS + 1),
+            )
+            .unwrap();
+        let (moved, third) = read();
+        assert_eq!(moved.entries.len(), thread.entries.len() + 1);
+        assert_eq!(
+            third, 3,
+            "its length, its log, and the words of the agent that ended"
+        );
+    }
+}

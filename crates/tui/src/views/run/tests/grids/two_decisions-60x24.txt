@@ -1,0 +1,24 @@
+ yunta / Runs / RVE21G                            Connected
+ Say in the guide when the wait stops growing
+ Needs you  The run waits for your answer
+ ◆ check
+──────────────────────────────────────────── 1 more above ──
+
+ ◆ check · reviewer reviewer · Opus 5.6 · High            ▾
+ ◆ check · reviewer-alt reviewer-alt · Sonnet 5.6 · High  ▾
+
+ Questions 0 of 1 answered
+ Who reads this table?
+   Required
+   ( ) Customers  ( ) Our own support team
+
+ ◆ How many attempts does the queue make?
+   check · reviewer-alt waits for the answer.
+   [Answer]
+
+┌ ? Who reads this table? ────────────── 1 of 2 decisions ─┐
+│   check · reviewer waits for the answer.                 │
+│ Add a note to your answer…                               │
+│ Answer check · reviewer ▾               1 [Send answers] │
+└──────────────────────────────────────────────────────────┘
+  1 Answer  m Write  Tab Next  a Side chat  Esc Back  ? Keys

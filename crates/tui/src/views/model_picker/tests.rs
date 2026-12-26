@@ -1,13 +1,10 @@
-//! Runs the script of the pickers outside New run, [`ModelPickerScript`], on the terminal: each
-//! case on a fresh [`TuiApp`], each person step as the keys a person presses, each answer of the
-//! daemon as the [`News`] the runtime delivers, and each observation read from the painted grid.
+//! Runs the cases of [`ModelPickerScript`] that happen in Settings on the terminal: each case on a
+//! fresh [`TuiApp`], each person step as the keys a person presses, each answer of the daemon as
+//! the [`News`] the runtime delivers, and each observation read from the painted grid. The cases of
+//! a run that stopped are run on its window, by the tests of that window.
 //!
 //! How the steps map:
 //!
-//! - `goes_on_with` reads the line of the run's window, which says the model alone: the provider is
-//!   in the picker. While the picker is open it covers the window, so the line is read from a copy
-//!   of the terminal that closes it.
-//! - `pick_sent` presses `u` and confirms, on a copy too, and reads the `run.resume` it sends.
 //! - The arrows pick each model they pass, and in Settings each pick goes to the draft. So
 //!   `edits_made` compares the draft those edits leave with the one the stated edits leave.
 //! - In a wide window a runner's fallbacks have a column; in a narrow one they are under its model.
@@ -23,8 +20,6 @@ use std::collections::{BTreeMap, VecDeque};
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::config::ConfigScope;
-use yunta_domain::event::RunStatus;
-use yunta_domain::model::ModelPick;
 use yunta_domain::settings::{form, ConfigEdit};
 use yunta_protocol::methods::{ModelRefresh, Role};
 use yunta_protocol::views::ProjectView;
@@ -32,7 +27,7 @@ use yunta_render::model_picker::CHOOSE_A_MODEL;
 use yunta_render::runner_settings::IF_IT_CANNOT_RUN;
 use yunta_testkit::model_picker::{
     ListChange, ModelPickerScript, Place, ScriptCase, SettingsPlace, ShownFallback, ShownFallbacks,
-    ShownList, ShownRule, ShownRunner, Step,
+    ShownRule, ShownRunner, Step,
 };
 
 use crate::intent::{Effect, News, SettingsScope};
@@ -41,8 +36,7 @@ use crate::state::{seeded_app, ScreenId};
 use crate::theme::TuiTheme;
 use crate::views::buffer_to_plain_lines;
 use crate::views::tests::painted::{
-    dock_in_text, in_text, same, Grid, Ink, Outcome, PaintedPicker, PaintedPopup, PressesPicker,
-    Watched, MOST_KEYS,
+    same, Grid, Ink, Outcome, PaintedPicker, PaintedPopup, PressesPicker, Watched, MOST_KEYS,
 };
 
 mod keys;
@@ -58,30 +52,34 @@ const TALL: u16 = 120;
 
 /// Every case holds on the terminal; a failure names each case that fails, not only the first.
 ///
-/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/next_model.rs`, `crates/render/src/runner_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
+/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/runner_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
 #[test]
-fn the_pickers_run_the_whole_script() {
+fn the_runners_of_settings_run_every_case() {
     run_script(WIDE, &TuiTheme::plain_unicode());
 }
 
-/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/next_model.rs`, `crates/render/src/runner_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
+/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/runner_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
 #[test]
-fn the_pickers_of_the_smallest_terminal_run_the_whole_script() {
+fn the_runners_of_settings_run_every_case_on_the_smallest_terminal() {
     run_script(SMALL, &TuiTheme::plain_unicode());
 }
 
-/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/next_model.rs`, `crates/render/src/runner_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
+/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/runner_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
 #[test]
-fn the_pickers_run_the_whole_script_without_the_glyphs_of_a_rich_terminal() {
+fn the_runners_of_settings_run_every_case_without_the_glyphs_of_a_rich_terminal() {
     run_script(SMALL, &TuiTheme::plain_ascii());
 }
 
 fn run_script(size: (u16, u16), theme: &TuiTheme) {
     let script = ModelPickerScript::load().expect("the model picker script parses");
-    let cases = script.cases.iter();
-    let failed: Vec<String> = cases
-        .filter_map(|case| {
-            let why = run(&script, case, size, theme).err()?;
+    let cases = script.cases.iter().filter_map(|case| match &case.place {
+        Place::Settings(place) => Some((case, place)),
+        Place::StoppedRun { .. } => None,
+    });
+    let cases: Vec<_> = cases.collect();
+    let failed: Vec<String> = (cases.iter())
+        .filter_map(|(case, place)| {
+            let why = run(&script, case, place, size, theme).err()?;
             Some(format!("{}: {why}", case.name))
         })
         .collect();
@@ -89,7 +87,7 @@ fn run_script(size: (u16, u16), theme: &TuiTheme) {
         failed.is_empty(),
         "{} of {} cases fail at {size:?}:\n{}",
         failed.len(),
-        script.cases.len(),
+        cases.len(),
         failed.join("\n")
     );
 }
@@ -97,17 +95,14 @@ fn run_script(size: (u16, u16), theme: &TuiTheme) {
 fn run(
     script: &ModelPickerScript,
     case: &ScriptCase,
+    place: &SettingsPlace,
     size: (u16, u16),
     theme: &TuiTheme,
 ) -> Outcome {
     // What a person sees is the same before and after the daemon answers with the form of their
     // draft.
-    let answers: &[bool] = match case.place {
-        Place::StoppedRun { .. } => &[true],
-        Place::Settings(_) => &[false, true],
-    };
-    for answers in answers {
-        let mut driver = Driver::new(script, case, *answers, size, theme);
+    for answers in [false, true] {
+        let mut driver = Driver::new(script, case, place, answers, size, theme);
         for (at, step) in case.steps.iter().enumerate() {
             driver.take(step).map_err(|why| {
                 let grid = driver.paint().rows.join("\n");
@@ -124,6 +119,7 @@ fn run(
 struct Driver<'a> {
     script: &'a ModelPickerScript,
     case: &'a ScriptCase,
+    place: &'a SettingsPlace,
     size: (u16, u16),
     theme: &'a TuiTheme,
     app: Watched<Painted>,
@@ -141,6 +137,7 @@ impl<'a> Driver<'a> {
     fn new(
         script: &'a ModelPickerScript,
         case: &'a ScriptCase,
+        place: &'a SettingsPlace,
         answers: bool,
         size: (u16, u16),
         theme: &'a TuiTheme,
@@ -153,6 +150,7 @@ impl<'a> Driver<'a> {
         let mut driver = Self {
             script,
             case,
+            place,
             size,
             theme,
             app: Watched::new(app),
@@ -161,22 +159,13 @@ impl<'a> Driver<'a> {
             answers: true,
             taken: String::new(),
         };
-        match &case.place {
-            Place::StoppedRun { stopped_on, stops } => {
-                driver.tell(News::ProvidersLoaded(script.statuses(stops)));
-                let mut run = driver.app.runs[0].clone();
-                run.status = RunStatus::Stopped;
-                run.stopped_on = Some(stopped_on.clone());
-                driver.app.runs = vec![run];
-                driver.press(KeyCode::Enter);
-            }
-            Place::Settings(place) => driver.open_settings(place),
-        }
+        driver.open_settings();
         driver.answers = answers;
         driver
     }
 
-    fn open_settings(&mut self, place: &SettingsPlace) {
+    fn open_settings(&mut self) {
+        let place = self.place;
         self.tell(News::ProvidersLoaded(self.script.statuses(&place.stops)));
         let scope = match &place.project {
             Some(name) => {
@@ -213,13 +202,6 @@ impl<'a> Driver<'a> {
         });
     }
 
-    fn place(&self) -> Result<&'a SettingsPlace, String> {
-        match &self.case.place {
-            Place::Settings(place) => Ok(place),
-            Place::StoppedRun { .. } => Err("the case is not in Settings".into()),
-        }
-    }
-
     fn send(&mut self, effects: Vec<Effect>) {
         let mut queue = VecDeque::from(effects);
         while let Some(effect) = queue.pop_front() {
@@ -238,12 +220,11 @@ impl<'a> Driver<'a> {
                     source,
                     generation,
                 } if self.answers => {
-                    let place = self.place().expect("only Settings edits a draft");
                     let draft = form(&source, ConfigScope::Project, &[], None);
                     let draft = draft.expect("the draft stays a configuration");
                     let written = draft.values.get("runners").and_then(|at| at.as_object());
                     let written = written.cloned().unwrap_or_default();
-                    let mut preview = self.script.form(place, &written);
+                    let mut preview = self.script.form(self.place, &written);
                     preview.source = source;
                     News::SettingsPreviewed {
                         scope,
@@ -374,14 +355,16 @@ impl<'a> Driver<'a> {
     }
 
     fn take(&mut self, step: &Step) -> Outcome {
+        if self.take_in_picker(step, self.theme)? {
+            return Ok(());
+        }
         match step {
-            Step::OpenModels { runner } => match (&self.case.place, runner) {
-                (Place::StoppedRun { .. }, _) => self.press(KeyCode::Char('o')),
-                (Place::Settings(_), Some(runner)) => self.open_part(runner, KeyCode::Left)?,
-                (Place::Settings(_), None) if self.app.editing_settings => {
+            Step::OpenModels { runner } => match runner {
+                Some(runner) => self.open_part(runner, KeyCode::Left)?,
+                None if self.app.editing_settings => {
                     self.press(KeyCode::Enter);
                 }
-                (Place::Settings(_), None) => {
+                None => {
                     let name = self.new_name()?;
                     self.reach_runner(&name)?;
                     self.press(KeyCode::Right);
@@ -392,33 +375,10 @@ impl<'a> Driver<'a> {
                 same(&self.paint().popup.is_some(), &true)?;
                 self.close_popup();
             }
-            Step::PickModel { provider, model } => {
-                let model = self.theme.words(model);
-                self.pick(provider, &model)?;
-            }
-            Step::NextModel {} => self.step_model(KeyCode::Down, KeyCode::Up)?,
-            Step::PreviousModel {} => self.step_model(KeyCode::Up, KeyCode::Down)?,
-            Step::SearchModels { text } => {
-                self.go_to_search()?;
-                self.write(text);
-            }
-            Step::EnterInSearch {} => {
-                self.go_to_search()?;
-                self.press(KeyCode::Enter);
-            }
-            Step::FoldOlder { provider } => self.fold(provider)?,
-            Step::TakeEffort { level } => self.take_effort(level)?,
-            Step::RaiseEffort {} => self.press(KeyCode::Right),
-            Step::LowerEffort {} => self.press(KeyCode::Left),
-            Step::TakeOwnEffort {} if self.place().is_ok() => {
+            Step::TakeOwnEffort {} => {
                 self.models()?.dock.action.ok_or("nothing offers it")?;
                 self.leave_search()?;
                 self.press(KeyCode::Char('m'));
-            }
-            Step::TakeOwnEffort {} => self.take_own_effort(KeyCode::Tab)?,
-            Step::LookForModels {} => {
-                self.leave_search()?;
-                self.press(KeyCode::Char('r'));
             }
             Step::ShowTab { tab } => {
                 if self.models()?.tab().as_deref() != Some(tab) {
@@ -481,46 +441,7 @@ impl<'a> Driver<'a> {
     fn observe(&mut self, step: &Step) -> Outcome {
         match step {
             Step::ModelsAsked { refresh } => same(&self.models_asked.pop_front(), &Some(*refresh)),
-            Step::ModelsOpen { open } => same(&self.paint().models.is_some(), open),
-            Step::ModelsShow(stated) => {
-                let seen = self.models()?;
-                let shown = ShownList {
-                    sections: seen.sections,
-                    no_match: seen.no_match,
-                };
-                let sections = stated.sections.iter();
-                let stated = ShownList {
-                    sections: sections.map(|each| in_text(each, self.theme)).collect(),
-                    no_match: stated
-                        .no_match
-                        .as_ref()
-                        .map(|words| self.theme.words(words)),
-                };
-                same(&shown, &stated)
-            }
-            Step::PickedModelIs { provider, model } => {
-                self.models()?;
-                let picked = self.paint().models.and_then(|models| models.picked());
-                same(&picked, &Some((provider.clone(), model.clone())))
-            }
-            Step::DockShows(stated) => {
-                same(&self.models()?.dock, &dock_in_text(stated, self.theme))
-            }
-            Step::ModelsFooterSays { scope, checked } => {
-                let seen = self.models()?;
-                let stated = (scope.clone(), self.theme.words(checked));
-                same(&(seen.scope, seen.checked), &stated)
-            }
             Step::CheckedSays { words } => same(&self.models()?.checked, &self.theme.words(words)),
-            Step::GoesOnWith { model, .. } => {
-                let says = self.on_a_copy(|driver| {
-                    driver.close_popup();
-                    driver.paint().goes_on
-                });
-                let model = model.as_ref().map(|model| self.theme.words(model));
-                same(&says, &model)
-            }
-            Step::PickSent { pick } => same(&self.on_a_copy(Self::resume), &Some(pick.clone())),
             Step::LeadSays { words } => {
                 self.close_popup();
                 self.go_to_line(|_| true)?;
@@ -605,22 +526,7 @@ impl<'a> Driver<'a> {
             &(self.models_asked.clone(), self.listing),
             &(VecDeque::new(), None),
         )?;
-        match self.place() {
-            Ok(_) => self.observe(&Step::EditsMade { edits: Vec::new() }),
-            Err(_) => Ok(()),
-        }
-    }
-
-    /// What `run.resume` carries when a person goes on.
-    fn resume(&mut self) -> Option<Option<ModelPick>> {
-        self.close_popup();
-        self.press(KeyCode::Char('u'));
-        let sent = self.key(KeyEvent::plain(KeyCode::Enter)).into_iter();
-        let mut picks = sent.filter_map(|effect| match effect {
-            Effect::ResumeRun { model, .. } => Some(model),
-            _ => None,
-        });
-        picks.next()
+        self.observe(&Step::EditsMade { edits: Vec::new() })
     }
 
     /// The table with what the terminal says of each runner outside its line.
@@ -729,18 +635,11 @@ struct Painted {
     models: Option<PaintedPicker>,
     fallbacks: Option<PaintedFallbacks>,
     table: PaintedTable,
-    /// The model the stopped run goes on with.
-    goes_on: Option<String>,
 }
 
 impl Painted {
     fn read(grid: &Grid<'_>, writes: bool) -> Self {
         let rows = buffer_to_plain_lines(grid.buffer);
-        let goes_on = rows.iter().find_map(|row| {
-            let (_, model) = row.split_once("Goes on with ")?;
-            let edge = grid.theme.border_set().vertical_right;
-            Some(model.trim_end_matches(edge).trim_end().to_string())
-        });
         let popup = PaintedPopup::read(grid, 1);
         let models = popup
             .as_ref()
@@ -757,7 +656,6 @@ impl Painted {
             models,
             fallbacks,
             table,
-            goes_on,
         }
     }
 }

@@ -215,7 +215,7 @@
     },
     {
       "name": "a_failure_of_another_kind_starts_on_the_model_it_had",
-      "rule": "While nothing says its provider cannot run, the run goes on with the model the session had.",
+      "rule": "While nothing says its provider cannot run, the run goes on with the model the session had, and the request names none.",
       "place": {
         "stopped_run": {
           "stopped_on": {
@@ -234,15 +234,7 @@
       },
       "steps": [
         { "step": "goes_on_with", "provider": "Claude Code", "model": "Haiku 5.5 · Low" },
-        {
-          "step": "pick_sent",
-          "pick": {
-            "runner": "triage",
-            "provider": "claude",
-            "model": "claude-haiku-5-5",
-            "effort": "low"
-          }
-        },
+        { "step": "pick_sent", "pick": null },
         { "step": "open_models" },
         { "step": "picked_model_is", "provider": "Claude Code", "model": "Haiku 5.5" },
         {
@@ -350,15 +342,7 @@
         { "step": "picked_model_is", "provider": "Claude Code", "model": "Haiku 5.5" },
         { "step": "close_models" },
         { "step": "goes_on_with", "provider": "Claude Code", "model": "Haiku 5.5 · Low" },
-        {
-          "step": "pick_sent",
-          "pick": {
-            "runner": "triage",
-            "provider": "claude",
-            "model": "claude-haiku-5-5",
-            "effort": "low"
-          }
-        }
+        { "step": "pick_sent", "pick": null }
       ]
     },
     {
@@ -517,21 +501,23 @@
         }
       },
       "steps": [
+        { "step": "open_models" },
+        {
+          "step": "models_footer_says",
+          "scope": "For this reviewer, in this run.",
+          "checked": "Checked 2 min ago"
+        },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        { "step": "close_models" },
         {
           "step": "pick_sent",
           "pick": {
             "step": "audit",
             "runner": "reviewer-2",
             "provider": "claude",
-            "model": "claude-opus-5-6",
+            "model": "claude-sonnet-5-6",
             "effort": "high"
           }
-        },
-        { "step": "open_models" },
-        {
-          "step": "models_footer_says",
-          "scope": "For this reviewer, in this run.",
-          "checked": "Checked 2 min ago"
         }
       ]
     },
@@ -624,15 +610,7 @@
         { "step": "goes_on_with", "provider": "Claude Code", "model": "Sonnet 5.6 · Max" },
         { "step": "pick_model", "provider": "Claude Code", "model": "Opus 5.6" },
         { "step": "close_models" },
-        {
-          "step": "pick_sent",
-          "pick": {
-            "runner": "triage",
-            "provider": "claude",
-            "model": "claude-opus-5-6",
-            "effort": "max"
-          }
-        }
+        { "step": "pick_sent", "pick": null }
       ]
     },
     {
@@ -876,27 +854,10 @@
       "lists": { "by_step": true },
       "steps": [
         { "step": "models_asked", "refresh": "never" },
-        { "step": "goes_on_with", "provider": "Claude Code", "model": "Haiku 5.5 · Low" },
-        { "step": "open_models" },
-        {
-          "step": "models_show",
-          "sections": [
-            {
-              "provider": "Claude Code",
-              "status": "Checking…",
-              "rows": [{ "label": "Haiku 5.5", "picked": true, "tag": "Was in use" }]
-            }
-          ]
-        },
-        { "step": "dock_shows", "about": "claude-haiku-5-5" },
-        {
-          "step": "models_footer_says",
-          "scope": "From this step on, in this run.",
-          "checked": "Checking…"
-        },
         { "step": "models_listed", "changes": { "claude": { "ran_out_ms_ago": 60000 } } },
         { "step": "goes_on_with", "provider": "Codex", "model": "GPT 6.3 Astra · Low" },
         { "step": "models_asked", "refresh": "when_old" },
+        { "step": "open_models" },
         {
           "step": "models_footer_says",
           "scope": "From this step on, in this run.",
@@ -1109,15 +1070,7 @@
           "levels": ["Low", "Medium", "High", "Extra high", "Max"],
           "level": "High"
         },
-        {
-          "step": "pick_sent",
-          "pick": {
-            "runner": "triage",
-            "provider": "claude",
-            "model": "claude-opus-4-1",
-            "effort": "high"
-          }
-        }
+        { "step": "pick_sent", "pick": null }
       ]
     },
     {

@@ -462,7 +462,19 @@ fn check<'a>(request: &ProviderRequest<'a>) -> Result<Checked<'a>, Vec<ProviderI
             provider: name.clone(),
         });
     }
-    let loads = pcfg.and_then(|p| p.loads).unwrap_or(request.loads);
+    let loads = match request.state_access {
+        StateAccess::LoginOnly => LoadsPolicy::Run,
+        StateAccess::ReadWrite | StateAccess::ReadOnly => {
+            pcfg.and_then(|p| p.loads).unwrap_or(request.loads)
+        }
+    };
+    if request.state_access == StateAccess::LoginOnly
+        && cli.is_none_or(|cli| cli.profile().unkept.is_none())
+    {
+        issues.push(ProviderIssue::KeepsConversations {
+            provider: name.clone(),
+        });
+    }
     if loads == LoadsPolicy::Person && request.remote {
         issues.push(ProviderIssue::PersonLoadsFromRemote {
             provider: name.clone(),
@@ -823,7 +835,7 @@ fn check_login_file(
         issues.push(issue);
         return None;
     }
-    if request.state_access == StateAccess::ReadWrite && !request.backend.replaces_files() {
+    if request.state_access.refreshes_login() && !request.backend.replaces_files() {
         issues.push(ProviderIssue::LoginFileNotShareable {
             provider: provider.to_string(),
             backend: request.backend,
@@ -1062,14 +1074,15 @@ fn push_read_deny(
 /// sandbox, and any link on `bwrap`, which keeps a path read-only by mounting over it. The
 /// sandbox's own rules decide, run here over the CLI's writable state and protected entries, so
 /// the launch is refused with this issue before its box is built. A launch that writes no CLI
-/// state writes no directory of the home, and one without Yunta's sandbox has nothing to refuse.
+/// state, or the login alone, writes no directory of the home, and one without Yunta's sandbox
+/// has nothing to refuse.
 fn check_protected_links(
     request: &ProviderRequest<'_>,
     provider: &str,
     declaration: &ProviderDeclaration,
     issues: &mut Vec<ProviderIssue>,
 ) {
-    if request.state_access == StateAccess::ReadOnly || request.backend == SandboxBackend::External
+    if request.state_access != StateAccess::ReadWrite || request.backend == SandboxBackend::External
     {
         return;
     }

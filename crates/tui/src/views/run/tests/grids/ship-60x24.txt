@@ -1,0 +1,24 @@
+ yunta / Runs / ECB43W                            Connected
+ Cap webhook retry backoff at 30 seconds and cover the att…
+ Needs you  No pull request until you answer
+ ✓ review ── ✓ tests ── ◆ ship ── pr
+─────────────────────────────────────────── 44 more above ──
+ test result: FAILED. 213 passed; 1 failed
+
+ ✓ Retry the checks · you chose it
+ ✓ tests · 8 checks passed
+
+ Changes 6 files · +17 −3
+ ±  docs/webhooks.md                                  +1 −1
+ ±  src/attempt.rs                                    +1 −1
+ ±  src/retry.rs                                      +6 −1
+ ±  tests/attempt_64_stays_bounded.sh                 +3 −0
+ ±  tests/caps_at_thirty_seconds.sh                   +3 −0
+ ±  tests/guide_names_the_cap.sh                      +3 −0
+
+┌ ◆ Ship the change as a pull request? ────────────────────┐
+│   1 minor finding is still open.                         │
+│ What should change before it ships?                      │
+│   2 [Ask for changes → plan]  1 [Ship pull request → pr] │
+└──────────────────────────────────────────────────────────┘
+  1 2 Answer  m Write  Tab Next  Esc Back  ? Keys

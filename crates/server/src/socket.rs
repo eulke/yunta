@@ -18,6 +18,8 @@ use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse, MAX_RPC_FRA
 
 use crate::dispatch::{Dispatcher, LocalProjectContext};
 use crate::maintenance::DaemonService;
+#[cfg(unix)]
+use crate::requests::{changes_its_connection, Requests};
 
 /// Default interval between socket-inode liveness checks (5 seconds detects deleted temp dirs promptly without overhead).
 pub const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -36,6 +38,11 @@ const STOP_DRAIN_ATTEMPTS: usize = 20;
 
 /// Milliseconds between active-client drain checks during graceful daemon shutdown.
 const STOP_DRAIN_POLL_MS: u64 = 10;
+
+/// 250 ms between two looks at whether a client that says nothing more is gone: who closes their
+/// terminal and starts a newer one finds the daemon free, and a look costs one system call.
+#[cfg(unix)]
+const LOOKS_FOR_CLIENT_EVERY: Duration = Duration::from_millis(250);
 
 /// Maximum retry attempts when `<socket>.lock` encounters transient client shared-lock probe contention (`8 * 5 ms = 40 ms`).
 #[cfg(unix)]
@@ -248,6 +255,14 @@ impl Default for LocalDaemonOptions {
     }
 }
 
+/// What keeps another daemon off the socket and the database of this one. They come free in this
+/// order: a daemon that waits for `<socket>.lock` opens the database next.
+pub struct DaemonLocks {
+    #[cfg(unix)]
+    _database: Option<yunta_store::lock::DatabaseFileLock>,
+    _socket: DaemonLock,
+}
+
 /// Running local Unix-socket daemon handle.
 pub struct LocalDaemon {
     socket_path: PathBuf,
@@ -255,11 +270,8 @@ pub struct LocalDaemon {
     bound_inode: (u64, u64),
     service: Arc<DaemonService>,
     task: Option<tokio::task::JoinHandle<()>>,
-    /// Database exclusive lock released strictly BEFORE `_lock` (`<socket>.lock`) on shutdown.
-    #[cfg(unix)]
-    _db_lock: Option<yunta_store::lock::DatabaseFileLock>,
-    _lock: Option<DaemonLock>,
-    stopped: bool,
+    /// Until it stops.
+    locks: Option<DaemonLocks>,
 }
 
 impl LocalDaemon {
@@ -404,6 +416,7 @@ impl LocalDaemon {
 
                         let is_idle = !saw_rpc
                             && svc.active_clients() == 0
+                            && svc.requests().is_empty()
                             && svc.live_running_count() == 0
                             && !svc.has_active_schedules()
                             && !svc.has_active_web_sessions();
@@ -438,6 +451,7 @@ impl LocalDaemon {
                             let mut subscribed: HashSet<String> = HashSet::new();
                             let mut surface = Surface::Cli;
                             let mut local_project_ctx: Option<LocalProjectContext> = None;
+                            let mut requests = Requests::among(svc_conn.requests());
 
                             loop {
                                 if svc_conn.is_shutting_down() {
@@ -446,7 +460,12 @@ impl LocalDaemon {
                                 tokio::select! {
                                     biased;
                                     _ = conn_shutdown.recv() => break,
-                                    maybe_line = lines.next() => {
+                                    Some(answer) = requests.next_answer() => {
+                                        if write_json_line(&mut write_half, &answer).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    maybe_line = lines.next(), if requests.has_room() => {
                                         let line = match maybe_line {
                                             Some(Ok(line)) => line,
                                             Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
@@ -469,6 +488,22 @@ impl LocalDaemon {
                                         }
                                         let mut post_subscribe: Option<SubscribeParams> = None;
                                         let resp = match parse_frame(trimmed.as_bytes()) {
+                                            Ok(RpcFrame::Request(req))
+                                                if !changes_its_connection(&req.method) =>
+                                            {
+                                                let service = Arc::clone(&svc_conn);
+                                                let project = local_project_ctx.clone();
+                                                requests.start(req, move |req| async move {
+                                                    service
+                                                        .handle_local_with_project_root(
+                                                            req,
+                                                            surface,
+                                                            project.as_ref(),
+                                                        )
+                                                        .await
+                                                });
+                                                continue;
+                                            }
                                             Ok(RpcFrame::Request(req)) => {
                                                 let pending_init = (req.method == "initialize")
                                                     .then(|| {
@@ -546,7 +581,7 @@ impl LocalDaemon {
                                             Err(err) => RpcResponse::err(RpcId::Null, err),
                                         };
                                         if write_json_line(&mut write_half, &resp).await.is_err() {
-                                            break;
+                                            return;
                                         }
                                         if let Some(sub) = post_subscribe {
                                             let local_auth = crate::auth::AuthContext::local_admin(
@@ -575,7 +610,7 @@ impl LocalDaemon {
                                                     )
                                                 {
                                                     if write_json_line(&mut write_half, &filtered).await.is_err() {
-                                                        break;
+                                                        return;
                                                     }
                                                 }
                                             }
@@ -587,7 +622,7 @@ impl LocalDaemon {
                                                     }
                                                     .into_notification();
                                                     if write_json_line(&mut write_half, &resync).await.is_err() {
-                                                        break;
+                                                        return;
                                                     }
                                                 }
                                             }
@@ -608,7 +643,7 @@ impl LocalDaemon {
                                                     )
                                                 {
                                                     if write_json_line(&mut write_half, &filtered).await.is_err() {
-                                                        break;
+                                                        return;
                                                     }
                                                 }
                                             }
@@ -616,11 +651,33 @@ impl LocalDaemon {
                                                 if subscribed.iter().any(|topic| topic.ends_with("/voice")) {
                                                     let resync = crate::dispatch::voice_resync();
                                                     if write_json_line(&mut write_half, &resync).await.is_err() {
-                                                        break;
+                                                        return;
                                                     }
                                                 }
                                             }
                                             Err(broadcast::error::RecvError::Closed) => break,
+                                        }
+                                    }
+                                }
+                            }
+                            // Nothing more is read or told. What was asked is still answered, to a
+                            // client that stopped writing or before a daemon that stops is gone,
+                            // and until then this client counts as connected.
+                            let mut looks = tokio::time::interval(LOOKS_FOR_CLIENT_EVERY);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    answer = requests.next_answer() => {
+                                        let Some(answer) = answer else {
+                                            return;
+                                        };
+                                        if write_json_line(&mut write_half, &answer).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    _ = looks.tick() => {
+                                        if hung_up(&write_half) {
+                                            return;
                                         }
                                     }
                                 }
@@ -636,9 +693,10 @@ impl LocalDaemon {
             bound_inode,
             service,
             task: Some(task),
-            _db_lock: db_lock,
-            _lock: Some(lock),
-            stopped: false,
+            locks: Some(DaemonLocks {
+                _database: db_lock,
+                _socket: lock,
+            }),
         })
     }
 
@@ -657,47 +715,47 @@ impl LocalDaemon {
         self.service.ready_dispatcher()
     }
 
-    /// Stops the daemon accept loop, drains brief in-flight replies, safely removes its
-    /// Unix socket if still owned, flushes SQLite WAL, releases `yunta.db.lock`, and
-    /// releases `<socket>.lock` strictly last.
+    /// Stops the daemon accept loop, safely removes its Unix socket if still owned, lets go of
+    /// the runs, answers what it was asked and flushes SQLite WAL.
     ///
-    /// Cancellation-safe: `self.stopped` flips to `true` only after socket unlink and storage
-    /// flush complete, so dropping a cancelled `stop()` task still cleans up via `Drop`.
-    pub async fn stop(mut self) {
-        if self.stopped {
-            return;
-        }
+    /// Its locks come back. A run or a request that did not end in time can still write, so
+    /// whoever ends the process keeps them until the process is gone.
+    ///
+    /// Cancellation-safe: the locks leave only after socket unlink and storage flush complete,
+    /// so dropping a cancelled `stop()` task still cleans up via `Drop`.
+    pub async fn stop(mut self) -> Option<DaemonLocks> {
         self.service.request_shutdown();
         if let Some(h) = self.task.take() {
             h.abort();
             // best-effort: wait for accept loop task cancellation before cleaning up.
             let _ = h.await;
         }
-        // Allow brief in-flight responses (such as the `daemon.stop` ack) to flush cleanly.
+        // Whoever asked for this hears that it is done.
+        self.clients_leave().await;
+        #[cfg(unix)]
+        remove_socket_if_owned(&self.socket_path, self.bound_inode);
+        self.service.shutdown_and_flush_async().await;
+        // And whoever asked for something that ended only now hears how.
+        self.clients_leave().await;
+        self.locks.take()
+    }
+
+    /// Waits a moment for the clients of a daemon that stops to read their last answers and go.
+    async fn clients_leave(&self) {
         for _ in 0..STOP_DRAIN_ATTEMPTS {
             if self.service.active_clients() == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(STOP_DRAIN_POLL_MS)).await;
         }
-        #[cfg(unix)]
-        remove_socket_if_owned(&self.socket_path, self.bound_inode);
-        self.service.shutdown_and_flush_async().await;
-        self.stopped = true;
-        // Release database exclusive lock strictly BEFORE `<socket>.lock` so any
-        // immediate handoff respawn waiting on `<socket>.lock` sees `yunta.db.lock` free.
-        #[cfg(unix)]
-        drop(self._db_lock.take());
-        drop(self._lock.take());
     }
 }
 
 impl Drop for LocalDaemon {
     fn drop(&mut self) {
-        if self.stopped {
+        if self.locks.is_none() {
             return;
         }
-        self.stopped = true;
         self.service.request_shutdown();
         if let Some(h) = self.task.take() {
             h.abort();
@@ -705,10 +763,6 @@ impl Drop for LocalDaemon {
         #[cfg(unix)]
         remove_socket_if_owned(&self.socket_path, self.bound_inode);
         self.service.flush_sync();
-        // Release database lock strictly BEFORE `<socket>.lock`.
-        #[cfg(unix)]
-        drop(self._db_lock.take());
-        drop(self._lock.take());
     }
 }
 
@@ -723,6 +777,21 @@ fn remove_socket_if_owned(socket_path: &Path, bound_inode: (u64, u64)) {
             let _ = std::fs::remove_file(socket_path);
         }
     }
+}
+
+/// Whether nobody is left at the other end of a connection. A client that only stopped writing is
+/// still there and waits for its answers.
+#[cfg(unix)]
+fn hung_up(client: &tokio::net::unix::OwnedWriteHalf) -> bool {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use std::os::fd::AsFd;
+
+    let stream: &tokio::net::UnixStream = client.as_ref();
+    let mut end = PollFd::new(stream.as_fd(), PollFlags::POLLOUT);
+    poll(std::slice::from_mut(&mut end), PollTimeout::ZERO).is_ok()
+        && end
+            .revents()
+            .is_some_and(|said| said.contains(PollFlags::POLLHUP))
 }
 
 #[cfg(unix)]

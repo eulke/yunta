@@ -37,6 +37,7 @@ use yunta_server::http::RemoteServer;
 use yunta_server::maintenance::{DaemonRuntimeConfig, DaemonService, MaintenanceContext};
 use yunta_server::socket::LocalDaemon;
 use yunta_store::traits::{BlobStore, EventStore};
+use yunta_testkit::parity::until;
 
 fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_760_000_000_000))
@@ -2443,9 +2444,12 @@ server:
             .expect("ingestion.submit must return run_id"),
     )
     .unwrap();
-    let routed_run = refresh_eng.get_run(&routed_run_id).unwrap();
-    assert_eq!(routed_run.workflow, "wf-b");
-    assert_eq!(routed_run.status, RunStatus::Finished);
+    let routed_run = || refresh_eng.get_run(&routed_run_id).unwrap();
+    assert_eq!(routed_run().workflow, "wf-b");
+    until("the routed run ending", || {
+        routed_run().status == RunStatus::Finished
+    })
+    .await;
 
     // 7. `merge_queue.evict` posts its eviction comment strictly to the item's owning project
     //    forge (never `repo_a`'s startup forge), and orphaned deleted-repo items evict store-only

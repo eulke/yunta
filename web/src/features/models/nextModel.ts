@@ -5,16 +5,16 @@
 // the script that proves both.
 //
 // It is the way out of a run that cannot go on with the model it has. The run keeps what is done,
-// and the pick reaches every session its runner has yet to open, which is what `FROM_HERE_ON`
-// says. Only a reviewer that must differ from others of its runner is picked for alone.
+// and the pick reaches every session its runner has yet to open. The screen says so with
+// `From this step on, in this run.` Only a reviewer that must differ from others of its runner is
+// picked for alone.
 //
-// A screen makes one `NextModel` when a run or a decision says `stopped_on`, and calls it in this
-// order:
+// The window of a run, `../runs/runWindow`, makes one `NextModel` when the run or a decision says
+// `stopped_on`, and calls it in this order:
 //
 // 1. `shown` when the way on comes on screen, and sends the `provider.models` it gives. The
-//    answers go to `modelsListed` and `modelsUnlisted`, and what `provider.status` said, when the
-//    screen has it, to `providersRead`. `goesOnWith` is the model to show on the control that
-//    opens the picker.
+//    answers go to `modelsListed` and `modelsUnlisted`, and what `provider.status` said, when it
+//    answers, to `providersRead`. `pill` is what the control that opens the picker says.
 // 2. `open` when the person opens the picker, `view` to paint it, `act` for each thing they do and
 //    `close` when they are done.
 // 3. `pick` is what `run.resume` or a `retry` of `decision.resolve` carries.
@@ -24,6 +24,7 @@
 // provider refused in this run.
 
 import type {
+  KnownCli,
   ModelPick,
   ModelRefresh,
   ProviderModelsView,
@@ -31,8 +32,9 @@ import type {
   RunView,
   StoppedSessionView,
 } from "../../protocol/generated";
-import { knownCli, providerName } from "./model";
+import { knownCli, modelWords, providerName, spokenModel } from "./model";
 import {
+  CHOOSE_A_MODEL,
   choiceOf,
   type ModelChoice,
   ModelLists,
@@ -68,6 +70,18 @@ export function sameModelButton(run: RunView): "Retry" | "Resume" {
   return failed || run.stop_reason?.kind === "provider_limit" ? "Retry" : "Resume";
 }
 
+/** The control that opens the picker, as it reads while the picker is closed. */
+export interface ModelPill {
+  /** `GPT 6.2 Sol · Medium`, or `CHOOSE_A_MODEL` while nothing says one that can run. */
+  readonly label: string;
+  /** The provider of that model, to read after the label where a screen draws no mark. */
+  readonly provider: string | null;
+  /** The CLI of the mark before the label. `null` for an agent Yunta knows nothing about. */
+  readonly cli: KnownCli | null;
+  /** What a reader who sees no mark is told: `Model: GPT 6.2 Sol, Medium effort, Codex`. */
+  readonly spoken: string;
+}
+
 /** The model picker of one stopped session. */
 export class NextModel {
   private readonly lists = new ModelLists();
@@ -79,8 +93,8 @@ export class NextModel {
   private picker: OpenPicker | null = null;
 
   constructor(
-    /** The session it is about. */
-    private readonly stoppedOn: StoppedSessionView,
+    /** The session it is about, to tell whether the run has stopped on another since. */
+    readonly stoppedOn: StoppedSessionView,
   ) {}
 
   /**
@@ -152,6 +166,19 @@ export class NextModel {
     this.lists.unanswered(refresh);
   }
 
+  /** The connection dropped with a question on its way, which never gets its answer. */
+  connectionDropped(): void {
+    this.lists.connectionDropped();
+  }
+
+  /**
+   * Whether the first answer is on its way. Until it lands nothing says who ran out of quota, so the
+   * model that stopped may be one that cannot run.
+   */
+  waitsForItsLists(): boolean {
+    return this.lists.waitsForTheFirst();
+  }
+
   /** What `provider.status` says of the providers of this machine. */
   providersRead(providers: ReadonlyArray<ProviderStatusView>): void {
     this.stops = wordsOfStops(providers);
@@ -166,11 +193,30 @@ export class NextModel {
   }
 
   /**
-   * What the request to go on carries. `null` when no version is known to ask for: the run then goes
-   * on with what it has.
+   * Whether the person settled on a model. Until then `goesOnWith` is a proposal, and moves when the
+   * lists arrive.
+   */
+  isSettled(): boolean {
+    return this.picked !== null;
+  }
+
+  /**
+   * Whether the run goes on with the model and the effort it stopped with, for which
+   * `sameModelButton` has the word.
+   */
+  keepsItsModel(): boolean {
+    const choice = this.goesOnWith();
+    const was = this.inUse();
+    if (!choice) return true;
+    return was !== null && sameModel(was.model, choice.model) && was.effort === choice.effort;
+  }
+
+  /**
+   * The model the request to go on asks for. `null` while the run keeps the one it has, and when no
+   * version is known to ask for.
    */
   pick(): ModelPick | null {
-    const choice = this.goesOnWith();
+    const choice = this.keepsItsModel() ? null : this.goesOnWith();
     if (!choice || choice.model.id === null) {
       return null;
     }
@@ -187,6 +233,20 @@ export class NextModel {
   /** The name of the provider of `choice`, to say apart from the model. */
   providerName(choice: ModelChoice): string {
     return this.offer(0).providerName(choice);
+  }
+
+  pill(): ModelPill {
+    const choice = this.goesOnWith();
+    if (!choice) {
+      return { label: CHOOSE_A_MODEL, provider: null, cli: null, spoken: CHOOSE_A_MODEL };
+    }
+    const provider = this.providerName(choice);
+    return {
+      label: modelWords(choice),
+      provider,
+      cli: choice.cli,
+      spoken: `Model: ${spokenModel(choice, provider)}`,
+    };
   }
 
   /** The picker, or `null` while it is closed. */

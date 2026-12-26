@@ -72,20 +72,34 @@ export interface Clis {
   spent?: string;
   /** Leaves Claude Code out, as on a machine that does not have it. */
   codexAlone?: boolean;
+  /**
+   * What Codex answers to a question about a run. `{marker}` stands for the first mark of a place
+   * in the message it gets, whose key is another one for each question.
+   */
+  answers?: string;
 }
 
 /**
  * Installs in `homeDir` a `claude` and a `codex` signed in to an invented account, and returns the
- * directory that holds them. A launch opens that one whole in its box. On Linux the box covers
- * `/tmp`, so anywhere else there a double would not find the script it reads.
+ * directory that holds them. A launch opens that one whole in its box, and a question about a run
+ * sees nothing else of the machine, so the doubles and the scripts they read are in it.
  */
-export function plantClis(homeDir: string, { spent, codexAlone }: Clis = {}): string {
+export function plantClis(homeDir: string, { spent, codexAlone, answers }: Clis = {}): string {
   const dir = path.join(homeDir, ".local/bin");
   fs.mkdirSync(dir, { recursive: true });
-  // As in `plant`: a page would wait for the first start of each.
-  for (const double of DOUBLES) spawnSync(double);
+  for (const double of DOUBLES) {
+    const own = path.join(dir, path.basename(double));
+    try {
+      fs.linkSync(double, own);
+    } catch {
+      // The home is on another disk.
+      fs.copyFileSync(double, own);
+    }
+    // As in `plant`: a page would wait for the first start of each.
+    spawnSync(own);
+  }
   if (!codexAlone) plantClaude(dir, spent);
-  plantCodex(dir, homeDir);
+  plantCodex(dir, homeDir, answers);
   return dir;
 }
 
@@ -106,21 +120,28 @@ for each in "$@"; do
   [ "$before" = --model ] && [ -f "${dir}/claude.$each.json" ] && script="${dir}/claude.$each.json"
   before=$each
 done
-exec '${BIN_DIR}/fake-claude' --script "$script" "$@"`,
+exec '${dir}/fake-claude' --script "$script" "$@"`,
   );
 }
 
-function plantCodex(dir: string, homeDir: string): void {
-  writeScript(path.join(dir, "codex.json"), {
-    models: CODEX_MODELS,
-    resolved_model: null,
-    session: "hands in",
+function plantCodex(dir: string, homeDir: string, answers: string | undefined): void {
+  const codex = { models: CODEX_MODELS, resolved_model: null };
+  writeScript(path.join(dir, "codex.json"), { ...codex, session: "hands in" });
+  writeScript(path.join(dir, "codex.question.json"), {
+    ...codex,
+    session: [
+      { action: "voice", text: answers ?? "I do not know." },
+      { action: "usage", input: 900, output: 30, cached: 0 },
+    ],
   });
   plant(
     path.join(dir, "codex"),
     `[ "$1 $2" = "login status" ] && echo 'Logged in using ChatGPT' && exit 0
 [ "$1" = --version ] && echo 'codex-cli 0.150.0' && exit 0
-exec '${BIN_DIR}/fake-codex' --script '${dir}/codex.json' "$@"`,
+script='${dir}/codex.json'
+# A question about a run is asked in a directory of this name.
+case "$PWD" in */desk) script='${dir}/codex.question.json' ;; esac
+exec '${dir}/fake-codex' --script "$script" "$@"`,
   );
   const codexHome = path.join(homeDir, ".codex");
   fs.mkdirSync(codexHome, { recursive: true });
@@ -141,7 +162,9 @@ exec '${BIN_DIR}/fake-codex' --script '${dir}/codex.json' "$@"`,
   fs.mkdirSync(yuntaHome, { recursive: true });
   fs.writeFileSync(
     path.join(yuntaHome, "config.yaml"),
-    "providers: { codex: { cli: codex, loads: person } }\n",
+    `secrets: { KEY: { exec: [echo, sk-double] } }
+providers: { codex: { cli: codex, secrets: [{ OPENAI_API_KEY: KEY }] } }
+`,
   );
 }
 
@@ -150,12 +173,10 @@ function writeScript(
   {
     session,
     ...script
-  }: { models: DoubleModel[]; resolved_model: string | null; session: Session },
+  }: { models: DoubleModel[]; resolved_model: string | null; session: Session | unknown[] },
 ): void {
-  fs.writeFileSync(
-    file,
-    JSON.stringify({ session_id: "double", ...script, turns: [TURNS[session]] }),
-  );
+  const turn = Array.isArray(session) ? session : TURNS[session];
+  fs.writeFileSync(file, JSON.stringify({ session_id: "double", ...script, turns: [turn] }));
 }
 
 /** Writes a shell program and starts it once: macOS takes seconds over the first start of one. */

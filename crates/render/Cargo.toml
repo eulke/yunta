@@ -5,16 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Yunta presentation glossary, proof-file folding, canonical workflow graphs, and pure Surco Document builders."
+description = "Yunta presentation glossary, canonical workflow graphs, and pure Surco Document builders."
 
 [dependencies]
 dot-writer.workspace = true
-proc-macro2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 surco-core.workspace = true
 surco-tokens.workspace = true
-syn.workspace = true
 yunta-domain.workspace = true
 yunta-protocol.workspace = true
 

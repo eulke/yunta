@@ -69,6 +69,27 @@ Your choices apply to this run only. **Workflow default** undoes them.
 
 A setup check can find an installed CLI even when it cannot complete a turn. It cannot confirm provider access or remaining credits. A quota warning means a turn in this project exhausted that provider's quota within the past hour. It clears after a successful turn on that provider, after an hour, or when the daemon restarts. A test turn can cost money. Send one only if you want to test access to the provider. The provider can choose a different model for that test.
 
+### Set up the side chat
+
+Questions about a run need no setup when the run uses Claude Code, or Codex 0.179 or later. The provider that the run already uses answers with a light model. To choose who answers and what a day can cost, edit your personal configuration (`~/.yunta/config.yaml`). On a server that others use, edit the machine or organization layer, because it reads nobody's personal file:
+
+```yaml
+version: 1
+runners:
+  answers:
+    provider: codex
+side_chat:
+  runner: answers
+  weighted_tokens_per_day: 500000
+```
+
+- **Name a runner** when the run uses Antigravity or another ACP CLI. Those CLIs keep their conversations, so they cannot answer.
+- **Give Codex an API key** on Linux, or when it keeps its login in the Keychain. A question cannot use those logins. Declare the key as a [secret of the provider](../reference/language.md#provider-gateways-and-secrets-providersidgateway-providersidsecrets).
+- **Turn it off** with `side_chat.enabled: false`. A project file can turn it off and lower the day's ceiling. It cannot name the runner or raise the ceiling.
+- **Nobody can ask** with `sandbox: external`, or while the project is at its own spending ceiling.
+
+A change applies to the next question. [What each key means](../reference/cli-and-config.md#side-chat-keys) · [What a question can read](../explanation/security-and-sessions.md#questions-about-a-run)
+
 ### Corporate TLS root CAs and upstream proxies
 
 When a corporate TLS-inspecting proxy or internal certificate authority signs outbound HTTPS connections, set `network.ca_bundle` and `network.upstream_proxy` in the machine (`/etc/yunta/config.yaml`), organization, or personal (`~/.yunta/config.yaml`) layer—never in repository `.yunta/config.yaml`:
@@ -150,7 +171,7 @@ yunta check yunta/fix
 
 For GitHub delivery, verify the `origin` remote (or `forge.repo`), push access, and daemon credentials (`GITHUB_TOKEN` or `GH_TOKEN` in the daemon environment—keep tokens out of project `.yunta/config.yaml`):
 
-- **Safe remote Git transport:** Yunta resolves the default base branch and allowed merge methods from GitHub, disables HTTP redirects (`http.followRedirects=false`) so bearer tokens cannot leak, runs pushes and fetches hook-free, and authenticates HTTPS via a host-filtered ephemeral `0600` `GIT_ASKPASS` helper (or forwards `SSH_AUTH_SOCK` / `GIT_SSH_COMMAND` for SSH).
+- **Safe remote Git transport:** Yunta resolves the default base branch and allowed merge methods from GitHub, disables HTTP redirects (`http.followRedirects=false`) so bearer tokens cannot leak, runs pushes and fetches hook-free, and authenticates HTTPS through a host-filtered `GIT_ASKPASS` helper that reads the token from an ephemeral `0600` file, removed when that `git` ends, or when the next daemon starts if a crash left it (or forwards `SSH_AUTH_SOCK` / `GIT_SSH_COMMAND` for SSH).
 - **Non-destructive re-pushes:** Updates to an existing PR branch use `--force-with-lease` pinned to the last SHA Yunta pushed, stopping rather than overwriting external commits.
 
 Start the starter fix workflow with explicit human approval:
@@ -167,6 +188,6 @@ yunta decide <run-id> ship
 yunta status <run-id> --json
 ```
 
-Verify the receipt (`yunta verify <run-id> --json`) once finished. For workflows waiting on an external forge gate, run `yunta sync <run-id>` to refresh status.
+Verify the receipt (`yunta verify <run-id> --json`) once finished. A gate that the forge answers takes no note in Yunta. Comment on the pull request instead. The gate answers itself once the pull request reaches a state that its options name, such as approved, merged, or closed. `yunta sync <run-id>` asks the forge at once.
 
 [Choose a workflow from the gallery](../gallery.md) · [Start runs from GitHub, Jira, or Slack](bridges.md) · [CLI and config reference](../reference/cli-and-config.md)

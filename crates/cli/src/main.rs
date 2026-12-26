@@ -24,8 +24,31 @@ use yunta::help::parse_cli;
 use yunta::{default_data_dir, default_person_dir};
 use yunta::{default_socket_path, HttpRpcTransport};
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// How long the work a command left behind may still take once the command ended. A daemon that
+/// stops gave its own the time it needs, so what is left waits for a program that may never end.
+const LEFTOVERS_END_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("yunta: cannot start its threads: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let code = runtime.block_on(run_command());
+    runtime.shutdown_timeout(LEFTOVERS_END_WITHIN);
+    code
+}
+
+/// Stops the daemon of this process and leaves its locks to the system, which frees them once the
+/// process is gone. Work the daemon did not wait for can write until then.
+#[cfg(unix)]
+async fn stop_for_good(daemon: yunta_server::socket::LocalDaemon) {
+    std::mem::forget(daemon.stop().await);
+}
+
+async fn run_command() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     let stream = StreamContext::detect();
     let prescan_color = prescan_color_when(&raw_args);
@@ -2954,7 +2977,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                 service.request_shutdown();
             }
         }
-        daemon.stop().await;
+        stop_for_good(daemon).await;
         return ExitCode::SUCCESS;
     }
 
@@ -3076,7 +3099,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             Err(err) => {
                 eprintln!("yunta daemon start: cannot bind remote listener `{addr}`: {err}");
                 service.request_shutdown();
-                daemon.stop().await;
+                stop_for_good(daemon).await;
                 return ExitCode::from(1);
             }
         }
@@ -3131,7 +3154,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                 if let Some(srv) = remote {
                     srv.stop().await;
                 }
-                daemon.stop().await;
+                stop_for_good(daemon).await;
                 return ExitCode::from(1);
             }
         }
@@ -3148,13 +3171,13 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         Err(err) => {
             eprintln!("yunta daemon start: failed to start background workers: {err}");
             service.request_shutdown();
-            if let Some(cluster) = cluster_runtime {
-                cluster.shutdown().await;
-            }
             if let Some(srv) = remote {
                 srv.stop().await;
             }
-            daemon.stop().await;
+            stop_for_good(daemon).await;
+            if let Some(cluster) = cluster_runtime {
+                cluster.shutdown().await;
+            }
             return ExitCode::from(1);
         }
     };
@@ -3205,17 +3228,23 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             service.request_shutdown();
         }
     }
+    // Whoever waits for a run is answered over the listeners, so the runs are let go before those
+    // stop.
+    dispatcher.let_go_of_the_runs().await;
     if let Some(srv) = remote {
         srv.stop().await;
     }
+    let stop_by = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    for handle in bg_workers {
+        // best-effort: wait briefly for the daemon's background work to end on shutdown.
+        let _ = tokio::time::timeout_at(stop_by, handle).await;
+    }
+    stop_for_good(daemon).await;
+    // Another pod takes the lead, and with it the rounds, the runs and their environments, once
+    // this one touches none of them.
     if let Some(cluster) = cluster_runtime {
         cluster.shutdown().await;
     }
-    for handle in bg_workers {
-        // best-effort: wait briefly for background webhook and cron workers to exit on shutdown.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
-    }
-    daemon.stop().await;
     ExitCode::SUCCESS
 }
 

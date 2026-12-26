@@ -11,13 +11,13 @@ use serde_with::serde_as;
 use crate::config::RunConfig;
 use crate::document::{FindingSeverity, TokenTotals};
 use crate::event::{
-    CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody,
-    Failure, NoteKey, RunOutcome, RunStatus, RunTarget, StopReason,
+    CapKind, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody, Failure, NoteKey,
+    RunFollows, RunOutcome, RunStatus, RunTarget, StopReason,
 };
 use crate::grant::GrantScope;
 use crate::id::{
-    DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodePath, OptionId, OutputName,
-    ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
+    DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodeId, NodePath, OptionId,
+    OutputName, ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
 };
 
 /// A pass certifies the obligations present at this sequence and coverage.
@@ -25,6 +25,18 @@ use crate::id::{
 pub struct DeliveryEvidence {
     pub at: Seq,
     pub includes_enclosing_invariants: bool,
+}
+
+/// What the last judgment of the run's delivery found red, on the commit it judged.
+/// Not [`DeliveryEvidence`], which a judgment leaves only when all of it passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedChecks {
+    pub commit: String,
+    /// The step the delivery was judged for, or [`NodePath::delivery`] at the end of the run. The
+    /// question about the checks is asked there.
+    pub at: NodePath,
+    /// Empty when what failed is a proof of the plan or a guard, which are no steps.
+    pub invariants: BTreeSet<NodeId>,
 }
 
 /// Explicit binding recorded by the Control Plane for an interrupted worker failure decision.
@@ -44,6 +56,8 @@ pub struct NodeVisitState {
     pub last_finished_seq: Option<u64>,
     pub last_finished_visit: Option<u32>,
     pub last_failed: Option<Failure>,
+    /// Whether a person stopped the run over what failed here, and it has not resumed.
+    pub stopped: bool,
     #[serde(default)]
     pub consecutive_failures: u32,
     pub owed_by_route: bool,
@@ -111,7 +125,7 @@ pub struct ActiveCallFrame {
 pub struct RunState {
     pub run_id: Option<RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub corrects: Option<RunId>,
+    pub follows: Option<RunFollows>,
     pub project: Option<ProjectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Box<RunTarget>>,
@@ -155,6 +169,8 @@ pub struct RunState {
     /// Sequence of the last passing judgment for each candidate. A snapshot
     /// without that evidence must recheck the commit before delivery.
     pub delivery_judgments: BTreeMap<String, DeliveryEvidence>,
+    /// Absent once the run goes on from them: a person answered the failure, or the work moved.
+    pub red_checks: Option<RedChecks>,
     pub expired_decisions: BTreeSet<DecisionId>,
     pub total_node_visits: u32,
     pub writer_lease_held_by: Option<NodePath>,
@@ -198,7 +214,7 @@ impl Default for RunState {
     fn default() -> Self {
         Self {
             run_id: None,
-            corrects: None,
+            follows: None,
             project: None,
             target: None,
             workflow: None,
@@ -229,6 +245,7 @@ impl Default for RunState {
             grants: BTreeMap::new(),
             open_findings: BTreeMap::new(),
             delivery_judgments: BTreeMap::new(),
+            red_checks: None,
             expired_decisions: BTreeSet::new(),
             total_node_visits: 0,
             writer_lease_held_by: None,
@@ -259,13 +276,36 @@ impl RunState {
 
     fn invalidate_delivery(&mut self) {
         self.delivery_judgments.clear();
+        self.red_checks = None;
         for frame in self.active_calls.values_mut() {
             frame.delivery_judgments.clear();
         }
     }
+
+    /// Whether a decision is about the red checks and not about the step it is asked at, which
+    /// has not started.
+    #[must_use]
+    pub fn asks_about_the_checks(&self, open: &OpenDecision) -> bool {
+        let red = self.red_checks.as_ref();
+        let visit = self.nodes.get(&open.node);
+        open.kind == DecisionKind::Failure
+            && red.is_some_and(|red| red.at == open.node)
+            && !visit.is_some_and(|visit| visit.last_failed.is_some())
+    }
+
     /// Whether any commit has advanced `head_commit` beyond `base_sha`.
     pub fn has_changes(&self) -> bool {
         !self.head_commit.is_empty() && self.head_commit != self.base_sha
+    }
+
+    /// Whether the log leaves a session or a step of the run under way. With nobody driving the
+    /// run they were cut, and [`EventBody::RunResumed`] lets go of them. A call alone does not
+    /// count: it is under way between the steps it calls, with nothing to cut.
+    #[must_use]
+    pub fn has_work_under_way(&self) -> bool {
+        let steps = self.nodes.iter();
+        let mut steps = steps.filter(|(path, _)| !self.active_calls.contains_key(*path));
+        !self.active_sessions.is_empty() || steps.any(|(_, step)| step.in_flight)
     }
 
     /// Whether a decision currently has an open parked session holding the tree lock.
@@ -372,7 +412,12 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
     state.last_seq = event.seq.get();
 
     match &event.body {
-        EventBody::RunCorrectionLinked { original } => state.corrects = Some(original.clone()),
+        EventBody::RunFollows { run, includes } => {
+            state.follows = Some(RunFollows {
+                run: run.clone(),
+                includes: includes.clone(),
+            });
+        }
         EventBody::RunCreated {
             project,
             target,
@@ -430,8 +475,13 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             // A restart owns no previous processes. Outstanding charges and
             // parked questions have their own lifetimes across the restart.
             state.active_sessions.clear();
+            let mut asked = state.open_decisions.values();
+            if !asked.any(|open| state.asks_about_the_checks(open)) {
+                state.red_checks = None;
+            }
             for (path, ns) in &mut state.nodes {
                 ns.in_flight = state.active_calls.contains_key(path);
+                ns.stopped = false;
             }
             state.status = if state.open_decisions.is_empty() {
                 RunStatus::Running
@@ -698,6 +748,16 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             includes_enclosing_invariants,
             ..
         } => {
+            let red = results.iter().filter(|judged| !judged.verdict.passed());
+            let red: Vec<&str> = red.map(|judged| judged.name.as_str()).collect();
+            if !delivery_point.contains('/') {
+                let invariant = |name: &&str| NodeId::parse(name.strip_prefix("invariant:")?).ok();
+                state.red_checks = (!red.is_empty()).then(|| RedChecks {
+                    commit: commit.clone(),
+                    at: NodePath::parse(delivery_point).unwrap_or_else(|_| NodePath::delivery()),
+                    invariants: red.iter().filter_map(invariant).collect(),
+                });
+            }
             let judgments = match delivery_point.rsplit_once('/') {
                 Some((prefix, _)) => NodePath::parse(prefix)
                     .ok()
@@ -706,12 +766,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 None => Some(&mut state.delivery_judgments),
             };
             if let Some(judgments) = judgments {
-                if results.iter().all(|r| {
-                    matches!(
-                        r.verdict,
-                        CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
-                    )
-                }) {
+                if red.is_empty() {
                     judgments.insert(
                         commit.clone(),
                         DeliveryEvidence {
@@ -835,6 +890,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             decision, option, ..
         } => {
             if let Some(closed) = state.open_decisions.remove(decision) {
+                let about_the_checks = state.asks_about_the_checks(&closed);
                 state.deadlines.remove(&closed.opened_at_seq);
                 let had_parked = closed.parked_session.is_some();
                 if let Some(sess) = closed.parked_session {
@@ -903,10 +959,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         }
                     }
                     DecisionKind::Failure => {
+                        let stopped = option.as_str() == "stop";
+                        if about_the_checks && !stopped {
+                            state.red_checks = None;
+                        }
                         let is_active_call = state.active_calls.contains_key(&closed.node);
                         let node_state = state.nodes.entry(closed.node.clone()).or_default();
                         node_state.in_flight = is_active_call;
                         node_state.last_failed = None;
+                        node_state.stopped = stopped;
                         node_state.consecutive_failures = 0;
                         // `rebind` swaps the runner's definition, then continues as `retry`.
                         if !is_active_call

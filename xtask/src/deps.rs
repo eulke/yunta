@@ -34,6 +34,7 @@ use cargo_metadata::{Dependency, DependencyKind, Metadata, MetadataCommand, Node
 use crate::workspace_root;
 
 const CORE_CRATES: &[&str] = &[
+    "yunta-blocking",
     "yunta-provider-catalog",
     "yunta-domain",
     "yunta-contract",

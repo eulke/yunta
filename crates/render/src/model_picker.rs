@@ -328,9 +328,19 @@ impl ModelLists {
         self.asked.take_if(|waited| *waited == asked);
     }
 
+    /// The connection dropped with a question on its way, which never gets its answer.
+    pub const fn connection_dropped(&mut self) {
+        self.asked = None;
+    }
+
     #[must_use]
     pub const fn is_checking(&self) -> bool {
         self.asked.is_some()
+    }
+
+    /// Whether the first answer is on its way: nothing here comes from the daemon yet.
+    pub(crate) const fn waits_for_the_first(&self) -> bool {
+        self.lists.is_none() && self.asked.is_some()
     }
 
     /// The providers, in the order the daemon gives them.

@@ -329,18 +329,7 @@ impl ProcessGroupKiller {
             return;
         }
         let mark = Arc::clone(&self.process_mark);
-        let sweep = move || {
-            sweep_marked_processes(&mark);
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(sweep);
-            } else {
-                sweep();
-            }
-        } else {
-            sweep();
-        }
+        yunta_blocking::run(|| sweep_marked_processes(&mark));
         if self.live_pid.load(Ordering::SeqCst) == 0 {
             self.swept.store(true, Ordering::SeqCst);
         }
@@ -503,23 +492,14 @@ impl Drop for ConfinedChild {
             return;
         }
         let mark = Arc::clone(&self.process_mark);
-        let sweep = || {
+        yunta_blocking::run(|| {
             if !already_swept {
                 sweep_marked_processes(&mark);
             }
             for marker in &markers {
                 crate::bwrap::release_marker(marker);
             }
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(sweep);
-            } else {
-                sweep();
-            }
-        } else {
-            sweep();
-        }
+        });
     }
 }
 

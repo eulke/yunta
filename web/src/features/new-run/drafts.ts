@@ -4,12 +4,12 @@ import { Draft } from "./draft";
 import { NewRun, type Target } from "./newRun";
 
 /**
- * The drafts one person has: one per project and workspace, and one per stopped run they correct,
- * so none writes into another.
+ * The drafts one person has: one per project and workspace, and one per run they follow, so none
+ * writes into another.
  */
 export class Drafts {
   private readonly runs = new Map<string, Draft>();
-  private readonly corrections = new Map<string, Draft>();
+  private readonly next = new Map<string, Draft>();
 
   constructor(
     readonly actor: string,
@@ -22,22 +22,22 @@ export class Drafts {
   }
 
   /**
-   * The draft that corrects `stopped`. It keeps one idempotency key until its run starts, so a
-   * start sent again never starts two, and the next correction of the same run is another.
+   * The draft that follows `earlier`. It keeps one idempotency key until its run starts, so a
+   * start sent again never starts two, and the next one after the same run is another.
    */
-  correcting(stopped: RunView, target: Target): Draft {
-    return kept(this.corrections, stopped.id, () => {
-      const model = NewRun.correcting(target, stopped, crypto.randomUUID());
+  following(earlier: RunView, target: Target): Draft {
+    return kept(this.next, earlier.id, () => {
+      const model = NewRun.following(target, earlier, crypto.randomUUID());
       const draft = new Draft(model, this.queries);
-      draft.onStarted(() => this.corrections.delete(stopped.id));
+      draft.onStarted(() => this.next.delete(earlier.id));
       return draft;
     });
   }
 
-  /** Forgets what is held for `target`, or for the correction of the run `corrects`. */
-  discard(target: Target, corrects: string | null): void {
-    if (corrects === null) this.runs.delete(targetKey(target));
-    else this.corrections.delete(corrects);
+  /** Forgets what is held for `target`, or for the run that follows `follows`. */
+  discard(target: Target, follows: string | null): void {
+    if (follows === null) this.runs.delete(targetKey(target));
+    else this.next.delete(follows);
   }
 }
 

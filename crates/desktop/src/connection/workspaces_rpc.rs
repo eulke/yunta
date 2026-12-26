@@ -1862,6 +1862,7 @@ impl DaemonConnection {
                     }),
                     workflow: item.workflow.clone(),
                     base_sha: Some("4a91c8e".to_string()),
+                    follows: None,
                     warnings: Vec::new(),
                     issues,
                     project_initialized: true,
@@ -1898,6 +1899,7 @@ impl DaemonConnection {
                             expected_gen,
                             Method::RunPreflight,
                             json!(RunPreflightParams {
+                                follows: None,
                                 run: RunRequest {
                                     workflow,
                                     project: Some(project),
@@ -2582,10 +2584,11 @@ impl DaemonConnection {
                 conn.store.update(cx, |s, cx| {
                     match res {
                         Ok(Ok(run)) => {
-                            let id = run.id.as_str().to_string();
-                            s.apply_run_update(run);
-                            s.switch_session(&id);
-                            opened = true;
+                            let id = run.id.clone();
+                            opened = s.take_awaited_run(run);
+                            if opened {
+                                s.switch_session(id.as_str());
+                            }
                         }
                         Ok(Err(err)) => {
                             s.status_notice = Some(StatusNotice {

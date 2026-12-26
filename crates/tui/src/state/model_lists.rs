@@ -6,6 +6,9 @@
 //! and what they ask next goes once: to add a place, give it the answers in
 //! [`TuiApp::take_model_lists`] and [`TuiApp::model_lists_failed`].
 //!
+//! The window of a run is not one of these places. Its shared model asks and is answered with the
+//! rest of the calls of that window, so the same rules hold on every surface.
+//!
 //! The lists of [`TuiApp::model_lists`] are the ones Providers shows. The terminal asks for them as
 //! it starts, for what the daemon already has: only a place that shows models makes a CLI answer.
 
@@ -58,9 +61,7 @@ impl TuiApp {
         }
         let last = self.provider_ids().len().saturating_sub(1);
         self.selected_provider = self.selected_provider.min(last);
-        let going_on = self.going_on.as_mut();
-        let next = going_on.and_then(|on| on.next.models_listed(refresh, lists.to_vec()));
-        let mut asked: Vec<Effect> = next.map(ask).into_iter().collect();
+        let mut asked: Vec<Effect> = Vec::new();
         for cfg in [&mut self.person_config, &mut self.project_config] {
             let runners = &mut cfg.fields.runners.settings;
             asked.extend(runners.models_listed(refresh, lists.to_vec()).map(ask));
@@ -77,9 +78,6 @@ impl TuiApp {
     /// The question `refresh` got no answer: every place keeps what it has.
     pub(super) fn model_lists_failed(&mut self, refresh: ModelRefresh) {
         self.model_lists.unanswered(refresh);
-        if let Some(on) = &mut self.going_on {
-            on.next.models_unlisted(refresh);
-        }
         for cfg in [&mut self.person_config, &mut self.project_config] {
             cfg.fields.runners.settings.models_unlisted(refresh);
         }

@@ -1,6 +1,5 @@
 //! Every case of the model picker's script on the two places that open the picker outside New
-//! run: the way out of a stopped session, on the page of its run and beside the answers of its
-//! decision, and the runners in Settings.
+//! run: the box of a run that stopped or asks how to go on, and the runners in Settings.
 
 use yunta_desktop::workspace::ConfigScope as DesktopScope;
 use yunta_domain::config::ConfigScope;
@@ -24,7 +23,12 @@ use super::*;
 const RUN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FBX";
 const QUESTION: &str = "01ARZ3NDEKTSV4RRFFQ69G5FBY";
 
-/// Where a person goes on from a stopped session.
+const PILL: &str = "run-model-pill";
+
+/// Longer than what a confirmation waits before it can be signed, in milliseconds.
+const ARMED: u32 = 500;
+
+/// What the box of the run holds when a person goes on from a stopped session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Asks {
     Run,
@@ -135,13 +139,14 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
                 kind: DecisionKind::Failure,
                 node: on.step.clone(),
                 open: true,
+                about_the_checks: false,
                 note_count: 0,
                 resolved_option: None,
                 expires_at: None,
             }];
         }
     }
-    let option = |id: &str| DecisionMenuEntry {
+    let option = |id: &str, label: &str| DecisionMenuEntry {
         option: OptionId::parse(id).unwrap(),
         offered: true,
         not_offered_reason: None,
@@ -153,17 +158,18 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
         settles_findings: BTreeMap::new(),
         note_routing: Vec::new(),
         recommended: false,
-        label: None,
+        label: label.to_string(),
         grant: None,
     };
     let decision = DecisionView {
         id,
         run: run.id.clone(),
+        revision: run.revision,
         kind: DecisionKind::Failure,
         node: on.step.clone(),
         open: true,
         question: "The session stopped.".to_string(),
-        menu: vec![option("retry"), option("stop")],
+        menu: vec![option("retry", "Retry step"), option("stop", "Stop run")],
         recommendation: None,
         plan: None,
         questions: None,
@@ -177,6 +183,7 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
         resolved_option: None,
         resolved_text: None,
         operation_inputs: BTreeMap::new(),
+        about_the_checks: false,
         launch_issues: Vec::new(),
         config_drift: None,
         stopped_on: Some(on.clone()),
@@ -198,6 +205,17 @@ fn model_of(words: &str) -> (String, String) {
 }
 
 impl Desk {
+    fn tab_until(&mut self, id: &str) {
+        // More presses than the window has controls.
+        for _ in 0..80 {
+            if self.painted().iter().any(|at| at.focused && at.id == id) {
+                return;
+            }
+            self.press("tab");
+        }
+        panic!("Tab never gets to `{id}`");
+    }
+
     /// Takes a step that is the same in every picker. Gives whether it was one.
     fn picks(&mut self, step: &PickerStep) -> bool {
         match step {
@@ -233,52 +251,43 @@ impl Desk {
         true
     }
 
-    /// A second goes by: the press that asks for something cannot be the one that confirms it.
-    fn wait_to_confirm(&mut self) {
-        self.store.update(&mut self.cx, |s, _| {
-            if let Some(review) = &mut s.resume_review {
-                review.at -= Duration::from_secs(1);
-            }
-            if let Some(armed) = &mut s.armed_confirmation {
-                armed.armed_at -= Duration::from_secs(1);
-            }
-        });
+    /// What the button after the model sends, once the person confirms it. The daemon refuses, and
+    /// the person goes back to the box.
+    fn sent_pick(&mut self, asks: Asks) -> Option<ModelPick> {
+        let painted = self.painted().into_iter();
+        let mut after = painted.skip_while(|at| at.id != PILL).skip(1);
+        let goes_on = after.find(|at| at.role == "Button");
+        self.click(&goes_on.expect("a button takes the model").id);
+        self.confirm_and_go_back(asks)
     }
 
-    /// What `Continue` sends, confirmed as the place asks for it.
-    fn sent_pick(&mut self, asks: Asks) -> Option<ModelPick> {
-        self.click("next-model-continue");
-        self.wait_to_confirm();
-        let confirms = match asks {
-            Asks::Run => format!("resume-{RUN}"),
-            Asks::Decision => "confirm-sign-btn".to_string(),
-        };
-        if self.bounds(&confirms).is_none() {
-            self.nothing_sent();
-            return None;
-        }
-        self.click(&confirms);
+    fn confirm_and_go_back(&mut self, asks: Asks) -> Option<ModelPick> {
+        assert!(!self.shows_models(), "a confirmation closes the picker");
+        assert!(self.find(PILL).is_none(), "nor is there a way to open it");
+        self.passes(ARMED);
+        self.press(&primary("enter"));
         let sent = self.daemon.sent.lock().unwrap().pop_front();
-        match (asks, sent) {
+        let pick = match (asks, sent) {
             (Asks::Run, Some(Request::Resume(sent))) => {
                 same(&sent.run_id.to_string(), &RUN.to_string(), "the run");
                 sent.model
             }
             (Asks::Decision, Some(Request::Resolve(sent))) => {
                 same(&sent.option.to_string(), &"retry".to_string(), "the answer");
-                self.press("escape");
-                assert!(self.bounds(&confirms).is_none(), "Escape leaves the answer");
                 sent.model
             }
-            (_, sent) => panic!("the screen sent {sent:?}"),
-        }
+            (_, sent) => panic!("the window sent {sent:?}"),
+        };
+        self.press("escape");
+        assert!(self.find(PILL).is_some(), "Escape goes back to the box");
+        pick
     }
 
     fn goes_on(&mut self, step: &PickerStep, asks: Asks) {
         match step {
             PickerStep::OpenModels { .. } => {
-                self.click("next-model-pill");
-                assert!(self.at("next-model-pill").open, "a press opens the picker");
+                self.click(PILL);
+                assert!(self.at(PILL).open, "a press opens the picker");
             }
             PickerStep::ModelsFooterSays { scope, checked } => {
                 let says = ["model-reach", "model-checked"];
@@ -287,8 +296,8 @@ impl Desk {
             }
             PickerStep::GoesOnWith { provider, model } => {
                 let (reads, spoken) = {
-                    let reads = self.at("next-model-reads").says().to_string();
-                    (reads, self.at("next-model-pill").label)
+                    let reads = self.at("run-model-reads").says().to_string();
+                    (reads, self.at(PILL).label)
                 };
                 match (provider, model) {
                     (Some(provider), Some(model)) => {
@@ -504,7 +513,6 @@ fn each(steps: &[PickerStep], mut take: impl FnMut(&PickerStep)) {
     }
 }
 
-/// The window on the page of the session that stopped in `case`.
 fn stopped_desk(
     cx: &mut TestAppContext,
     script: &ModelPickerScript,
@@ -622,21 +630,22 @@ fn run_every_stopped_case(cx: &mut TestAppContext, asks: Asks) {
     );
 }
 
-/// Every case of the model picker's script about a stopped session runs on the page of its run:
-/// what each list and dock says, what the keys and the pointer change, and what the retry
-/// carries.
+/// Every case of the model picker's script about a stopped session runs on the box of its run:
+/// what each list and dock says, what the keys and the pointer change, and what going on sends.
 ///
 /// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/next_model.rs`,
+/// `crates/render/src/run_window/going_on.rs`,
 /// `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
 #[gpui::test]
 fn a_stopped_run_runs_every_case_of_the_script(cx: &mut TestAppContext) {
     run_every_stopped_case(cx, Asks::Run);
 }
 
-/// The same cases run on the page of the decision about the session, which opens the same picker
-/// and sends the pick with its answer.
+/// The same cases run while the run asks how to go on after the session: the box has the same
+/// model beside the retry and sends the pick with the answer.
 ///
 /// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/next_model.rs`,
+/// `crates/render/src/run_window/going_on.rs`,
 /// `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
 #[gpui::test]
 fn a_failure_decision_runs_every_case_of_the_script(cx: &mut TestAppContext) {
@@ -685,7 +694,7 @@ fn a_runner_being_added_is_in_sight(cx: &mut TestAppContext) {
 
 /// A person who never touches the pointer picks a model, asks to go on and confirms it.
 ///
-/// Reached by: `crates/render/src/next_model.rs`
+/// Reached by: `crates/render/src/next_model.rs`, `crates/render/src/run_window/going_on.rs`
 #[gpui::test]
 fn the_keys_go_on_with_another_model(cx: &mut TestAppContext) {
     let script = ModelPickerScript::load().expect("the model picker script parses");
@@ -694,41 +703,16 @@ fn the_keys_go_on_with_another_model(cx: &mut TestAppContext) {
         .expect("one is answered");
     for asks in [Asks::Run, Asks::Decision] {
         let mut desk = stopped_desk(cx, &script, case, stopped_on, asks);
-        // More presses than the window has controls.
-        for _ in 0..80 {
-            let painted = desk.painted();
-            if painted
-                .iter()
-                .any(|at| at.focused && at.id == "next-model-pill")
-            {
-                break;
-            }
-            desk.press("tab");
-        }
+        desk.tab_until(PILL);
         desk.press("enter");
         desk.press("down");
         let model = desk.focused().label;
         desk.press("enter");
-        assert_eq!(desk.focused().id, "next-model-pill");
+        assert_eq!(desk.focused().id, PILL);
         assert!(desk.focused().label.contains(&model), "{model}");
         desk.press("tab");
-        assert_eq!(desk.focused().id, "next-model-continue");
+        assert_eq!(desk.focused().id, "run-continue");
         desk.press("enter");
-        desk.wait_to_confirm();
-        match asks {
-            Asks::Run => {
-                desk.press("tab tab");
-                assert_eq!(desk.focused().id, format!("resume-{RUN}"));
-                desk.press("enter");
-            }
-            Asks::Decision => desk.press(&primary("enter")),
-        }
-        let sent = desk.daemon.sent.lock().unwrap().pop_front();
-        let pick = match sent {
-            Some(Request::Resume(sent)) => sent.model,
-            Some(Request::Resolve(sent)) => sent.model,
-            sent => panic!("the keys sent {sent:?}"),
-        };
-        assert!(pick.is_some());
+        assert!(desk.confirm_and_go_back(asks).is_some());
     }
 }

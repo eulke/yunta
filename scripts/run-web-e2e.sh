@@ -200,19 +200,8 @@ DEC_JSON="$(
 SEEDED_PLACE="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1])["result"]; fs=list((d.get("diff_files") or {}).keys()); print("file:"+fs[0] if fs else "overview")' "$DEC_JSON")"
 SEEDED_LINES="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1])["result"]; df=d.get("diff_files") or {}; fs=list(df.keys()); print(df[fs[0]][0][0] if fs and df[fs[0]] else "")' "$DEC_JSON")"
 
-# Also spin up the on-demand LocalWeb loopback server via `yunta open` so E2E
-# exercises BOTH real local loopback (`yunta open` + disk CAS workflow.save) AND
-# remote GateLink (`--listen` + Bearer + WS push)!
-OPEN_JSON="$(
-  cd "$REPO_DIR"
-  HOME="$HOME_DIR" YUNTA_SOCKET="$SOCK_PATH" YUNTA_NO_BROWSER=1 \
-    "$YUNTA_BIN" --json open
-)"
-LOCAL_WEB_URL="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["web_url"])' "$OPEN_JSON")"
-
 # Preserve user Playwright browser cache path even when daemon used isolated HOME.
 export YUNTA_E2E_URL="$BASE_URL"
-export YUNTA_E2E_LOCAL_OPEN_URL="$LOCAL_WEB_URL"
 export YUNTA_E2E_BEARER_TOKEN="$BEARER_TOKEN"
 export YUNTA_E2E_RUN_ID="$SEEDED_RUN_ID"
 export YUNTA_E2E_DECISION_ID="$SEEDED_DECISION_ID"

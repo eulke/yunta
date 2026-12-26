@@ -1,7 +1,7 @@
 //! End-to-end CLI vs MCP `Parity` test over real `LocalDaemon` Unix domain sockets.
 //!
-//! Runs the exact same workflow lifecycle (workflow creation, run start, gate note,
-//! gate approval, external PR approval + sync, receipt verification) once through
+//! Runs the exact same workflow lifecycle (workflow creation, run start, gate approval
+//! with a note, external PR approval + sync, receipt verification) once through
 //! `yunta` CLI commands and once through `yunta mcp` JSON-RPC tool calls, and asserts
 //! that the resulting event logs match event-by-event except `actor.via` (`cli` vs `mcp`).
 
@@ -320,19 +320,7 @@ nodes:
         let mcp_run_id = mcp_run["id"].as_str().unwrap().to_string();
         let mcp_dec_id = mcp_run["decisions"][0]["id"].as_str().unwrap().to_string();
 
-        let _ = mcp
-            .call(
-                2,
-                "decision_note",
-                json!({
-                    "run_id": mcp_run_id,
-                    "decision_id": mcp_dec_id,
-                    "part": { "kind": "plan" },
-                    "passage": null,
-                    "text": "Looks sharp"
-                }),
-            )
-            .await;
+        let notes = json!([{ "part": { "kind": "plan" }, "text": "Looks sharp" }]);
         let step1 = mcp
             .call_raw(
                 3,
@@ -341,7 +329,8 @@ nodes:
                     "run_id": mcp_run_id,
                     "decision_id": mcp_dec_id,
                     "option": "go",
-                    "text": "Ship it"
+                    "text": "Ship it",
+                    "notes": notes
                 }),
             )
             .await;
@@ -363,6 +352,7 @@ nodes:
                     "decision_id": mcp_dec_id,
                     "option": "go",
                     "text": "Ship it",
+                    "notes": notes,
                     "confirmation_token": confirm_tok
                 }),
             )

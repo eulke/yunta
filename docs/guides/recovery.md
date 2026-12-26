@@ -13,6 +13,7 @@ Check `yunta status <run-id> --json` before taking recovery actions. A **waiting
 | Preflight, `yunta check --config`, or a failure decision reports `read_deny_hides_provider_path` | Remove or narrow the `permissions.read.deny` entry that hides the provider's binary, toolchain directory (including `~/.codex/packages`), or the login it uses. An entry may use `*` only in its last component; a layer with any other pattern does not parse, and the diagnostic names the entry. |
 | Preflight, `yunta provider status`, or a failure decision reports `codex_login_in_keyring` | Codex keeps its login in the operating system's keyring, which no confined session reaches. Set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` and run `codex login`, give the provider a secret in `OPENAI_API_KEY`, or set `providers.<id>.loads: person`. |
 | Preflight, `yunta provider status`, or a failure decision reports `login_file_not_shareable` | On Linux, `bwrap` cannot let Codex replace `~/.codex/auth.json` when it refreshes the login, so a Codex session under `loads: run` cannot use that login. Give the provider a secret in `OPENAI_API_KEY`, or set `providers.<id>.loads: person`, which runs Codex in your own `~/.codex`. |
+| The side chat or `yunta ask` reports `codex_login_in_keyring` or `login_file_not_shareable` | A question never runs in your own `~/.codex`, so `loads: person` does not help it. Give the provider a secret in `OPENAI_API_KEY`, or name a runner of Claude Code in [`side_chat.runner`](configure.md#set-up-the-side-chat). |
 | Preflight, `yunta provider status`, or a failure decision reports `login_file_outside_cli_home`, `login_file_hard_linked`, or `login_file_not_writable` | `~/.codex/auth.json` must be Codex's own writable file with one name, directly in `~/.codex`. Replace a link to a file elsewhere with the file itself (or link `~/.codex` as a whole), remove the file's other hard links, or make it writable by the account Yunta runs as. Or give the provider a secret in `OPENAI_API_KEY`, which links no login. |
 | Preflight, `yunta provider status`, or a failure decision reports `login_lock_not_regular` | Remove the lock the issue names (`~/.codex/auth.lock` or `~/.codex/auth.json.lock`); Codex creates it again as a regular file. |
 | Preflight, `yunta provider status`, or a failure decision reports `codex_config_unreadable` | Make `~/.codex/config.toml` a readable UTF-8 TOML file within the size Yunta reads, or remove it, which means Codex's default login store. |
@@ -58,7 +59,7 @@ yunta migrate --postgres-url "$YUNTA_POSTGRES_URL" --apply
 
 ## Rebuild projections from the event log
 
-If a crash interrupts writes, rebuild derived tables (`runs`, `run_snapshots`, `decisions`, and run `object_refs`) deterministically from the immutable event log:
+If a crash interrupts writes, rebuild derived tables (`runs`, `run_snapshots`, `decisions`, and run `object_refs`) deterministically from the immutable event log. What agents said and what people asked about a run are records of their own: a rebuild leaves them as they are, and a backup holds them.
 
 ```sh
 yunta doctor --rebuild
@@ -76,14 +77,17 @@ yunta resume <run-id>
 
 `yunta grant` raises the run's token budget. `--cap` names another cap, and `--node <node>` raises it at that node only: `yunta grant <run-id> 20000 --cap session_tokens --node sort`. The run's token budget belongs to the run and takes no node.
 
-- **Amounts:** The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits, or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 10m --cap wall_time --node sort` prints `granted node sort 10m more of wall time`; `600000` for wall time is refused, because a duration needs its unit. Quote an amount that holds a space, such as `'1h 30m'`, so the shell passes it as one argument.
+- **Amounts:** The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits, or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 2 --cap visits --node sort` prints `Granted sort 2 more visits`. `600000` for wall time is refused, because a duration needs its unit. Quote an amount that holds a space, such as `'1h 30m'`, so the shell passes it as one argument.
 - **Only existing limits:** A grant adds to a limit the run has and never sets one. A cap the run does not limit, such as a token budget of `0` or wall time at a node with no `timeout` and no session wall limit, is refused, because there is nothing to raise.
 
 `yunta resume <run-id>` goes on as the run was. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to continue the interrupted visit on another runner of your configuration, with its fallbacks. Use one or the other. Either way the worktree stays as it is, the tasks that are done stay done, and the new session reads a Handover Digest of what happened.
 
+A run at work goes on as it is: `yunta resume` records nothing in it, and is refused (`run_not_stopped`) when it names another model or runner. Stop the run first.
+
 ### Multiple open decisions and binary Git conflicts
 
-- **Multiple open decisions:** Each reply resolves one decision; follow the next decision link in Decision Desk or inspect remaining open decisions with `yunta decide <run-id> --json`. Parallel tasks keep isolated worktrees while waiting.
+- **Multiple open decisions:** Each answer resolves one decision. The box of the run then shows the next one, and `yunta decide <run-id> --json` lists those still open. Parallel tasks keep isolated worktrees while waiting.
+- **A decision that a stop left open:** You can answer it before or after you resume the run. The answer does not resume it.
 - **Unresolved Git index conflicts:** When Git cannot write inline conflict markers (such as binary additions or edit/delete conflicts), inspect `git status` inside the task worktree under `<data_dir>/worktrees`, resolve and stage with `git add` or `git rm`, leave the commit to Yunta, and run `yunta resume <run-id>`.
 
 ### Native session resume vs. Handover Digest
@@ -119,7 +123,7 @@ yunta decide <run-id> retry --model codex/gpt-6.3-astra
 yunta resume <run-id> --model opus:high
 ```
 
-`yunta status <run-id>` prints the command with a model that can run, and `yunta provider models` lists the others. A model is written as [`[<provider>/]<model>[:<effort>]`](../reference/cli-and-config.md#pick-the-models-of-one-run). The web app, the desktop app and the terminal UI offer the same list beside **Retry** and **Resume**.
+`yunta status <run-id>` prints the command with a model that can run, and `yunta provider models` lists the others. A model is written as [`[<provider>/]<model>[:<effort>]`](../reference/cli-and-config.md#pick-the-models-of-one-run). The web app, the desktop app and the terminal UI offer the same list in the box of the run.
 
 - **What it covers:** A pick is for the runner of the session that stopped, in the sessions the run has yet to open. When the step asks its reviewers to differ, it is for that one reviewer in this run. A review that finished stays as it was.
 - **What Yunta proposes:** The same model while it can still run, or the first one that can. It never proposes a model its provider refused in this run, nor a provider that ran out of quota within the last hour. You can still pick those.
@@ -129,16 +133,16 @@ yunta resume <run-id> --model opus:high
 
 ### Rebind a runner after an account failure
 
-A runner whose account runs out of quota, or refuses its credential or its model, with no fallback runner left, fails its node. The failure decision offers `retry`, `rebind`, and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same account. When you change the runner in your configuration after the failure, the decision shows what changed:
+A runner whose account runs out of quota, or refuses its credential or its model, with no fallback runner left, fails its node. The failure decision offers `retry` and `stop`. No `on_failure` route or automatic retry takes the failure, because a retry meets the same account. When you change the runner in your configuration after the failure, the decision shows what changed and offers `rebind` too:
 
 ```text
 Claude Code ran out of quota
 The builder step was using Opus 5.6, and builder has no fallback. Wait and retry, or go on with another model.
   Your .yunta/config.yaml changed since this run started:
     runners.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex
-  1. retry as it was (retry)
-  2. apply the new runner from here (rebind)
-  3. stop
+  1. Retry as it was (retry)
+  2. Apply the new runner from here (rebind)
+  3. Stop run (stop)
 ```
 
 `yunta decide <run-id> rebind` reads your configuration again, applies the definition it gives now to the failed node's runner and to each runner of its fallback chain, records one `runner_rebound` event per runner, and retries the node.
@@ -147,28 +151,22 @@ The builder step was using Opus 5.6, and builder has no fallback. Wait and retry
 - **Checks:** A new definition must pass the organization policy and gateway checks a start applies, and its provider must be one the run's start knew. The policy reads the run as `rebind` leaves it, so a new definition that replaces a model the policy forbids repairs the run. With nothing to apply, or a definition the checks refuse, the answer says why and the decision stays open.
 - **Other changes:** When other keys or the workflow changed too, the decision lists them. A live run keeps what it started with, and a new run takes them. Replay reads the recorded definitions, never your files.
 - **Limits:** The decision names only the runners the failed node reaches through its fallbacks, so a change to another runner is neither shown nor applied. Its heading names the file that defines the first runner that changed, even when two files changed runners. A node that names no runner takes the run's first runner by name, so a fallback that `rebind` adds under a name that sorts first becomes the runner of those nodes.
-- **Terminal review:** In `yunta tui`, the review reads the decision again when you return to the terminal window, so an edit made elsewhere shows there (see [Failure and cap decisions](tui.md#failure-and-cap-decisions)).
+- **Edits in another window:** The web app, the desktop app and `yunta tui` read the decision again when you come back to their window, so an edit made elsewhere shows there. [What each option does](web.md#answer-a-failure-or-a-limit)
 
 ### Grant more on a cap decision
 
-A node over a cap opens a decision that proposes a grant:
+A node that reaches a cap opens a decision that proposes a grant:
 
 ```text
-sort stopped: 82,063 weighted tokens, over its cap of 80,000
-  1. grant this node 20,000 more (grant)
-  2. stop
+sort stopped: 3 visits, at its limit of 3
+  1. Grant 1 more visit (grant)
+  2. Stop run (stop)
 ```
 
-`yunta decide <run-id> grant` grants the proposed amount: a quarter of the cap and at least what the node went over by, rounded up to a whole second of wall time or a whole MiB of memory or disk, and for the run's token budget never more than the organization's ceiling leaves above the run's cap. `yunta decide <run-id> grant --text 30000` grants another amount, written in the same notation as `yunta grant` takes. The answer prints the grant the engine recorded, such as `granted node sort 7m 30s more of wall time`. A stop and its proposal read in that notation too:
-
-```text
-sort stopped: 30m 1s of wall time, over its cap of 30m
-  1. grant this node 7m 30s more (grant)
-  2. stop
-```
+`yunta decide <run-id> grant` grants the proposed amount: a quarter of the cap and at least what the node went over by, rounded up to a whole second of wall time or a whole MiB of memory or disk, and for the run's token budget never more than the organization's ceiling leaves above the run's cap. `yunta decide <run-id> grant --text 2` grants another amount, written in the same notation as `yunta grant` takes. The proposals read in that notation too, such as `Grant 7m 30s more`, `Grant 20,000 more tokens`, or `Grant 512MiB more`. The answer prints the grant the engine recorded, such as `Granted sort 2 more visits`.
 
 - **Where a grant goes:** A grant of the run's token budget goes to the run. A grant of `session_tokens`, `wall_time`, `memory`, `processes`, `disk`, or `visits` goes to the node that stopped, and the retry runs under the raised limit.
-- **Organization ceiling:** The ceiling still wins. A run whose token budget is 80,000 under a ceiling of 90,000 is offered `grant the run 10,000 more`, a typed amount over that room is refused, and a run already at the ceiling sees `grant` withheld with the reason.
+- **Organization ceiling:** The ceiling still wins. A run whose token budget is 80,000 under a ceiling of 90,000 is offered `Grant the run 10,000 more tokens`, a typed amount over that room is refused, and a run already at the ceiling sees `grant` withheld with the reason.
 - **A grant raises a limit:** A grant adds to a limit and never sets one, so a grant of a cap the run does not limit where the grant applies is refused with `grant_no_limit`.
 
 ## Live backups, restore, and diagnostics
@@ -183,6 +181,8 @@ yunta restore /path/to/backup.tar.gz
 
 > [!WARNING]
 > Always stop the daemon before running `yunta restore`. Restore acquires exclusive socket and database locks, validates every SHA-256 checksum and `PRAGMA integrity_check` inside a private staging directory (rejecting path traversal, symlinks, and unlisted entries), cleans stale `-wal`/`-shm` sidecars, and atomically swaps `yunta.db`, `signing.key`, and `objects/`.
+
+A backup also holds what each person asked in the side chat of a run and what they were told. No method of the daemon shows one person's questions to another, but whoever can open the backup can read them.
 
 Export a redacted diagnostic bundle for bug reports or incident triage:
 

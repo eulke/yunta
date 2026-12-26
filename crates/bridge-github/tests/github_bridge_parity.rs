@@ -21,7 +21,7 @@ use yunta_bridge_github::{
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Part;
-use yunta_domain::event::{EventBody, Surface};
+use yunta_domain::event::{EventBody, RunStatus, Surface};
 use yunta_domain::id::Timestamp;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::{InMemoryForge, PullRequestState};
@@ -31,7 +31,8 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::{DecisionView, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
-use yunta_store::traits::EventStore;
+use yunta_testkit::agent_double::OpenHold;
+use yunta_testkit::parity::until;
 
 const BRIDGE_CFG: &str = r#"version: 1
 runners:
@@ -76,6 +77,11 @@ nodes:
       - { id: approved, label: Approved }
       - { id: merged, label: Merged }
       - { id: closed, label: Closed }
+  announce:
+    kind: agent
+    after: [wait-pr]
+    prompt: Say what changed.
+    outputs: { summary: text }
 "#;
 
 fn fixed_clock() -> Clock {
@@ -314,6 +320,10 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
             .expect("ingested run_id"),
     )
     .unwrap();
+    until("the ingested run waiting at its gate", || {
+        disp_b.engine().get_run(&run_b_id).unwrap().status == RunStatus::Waiting
+    })
+    .await;
 
     let cli_b = HttpClient::connect(
         &srv_b.local_addr().to_string(),
@@ -340,6 +350,8 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
             &DecisionGetParams {
                 run_id: run_b.id.clone(),
                 decision_id: dec_b.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -485,6 +497,9 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
     }))
     .unwrap();
     let review_sig = sign_github_webhook(secret, &review_body);
+    // GitHub gives a webhook ten seconds, so it is answered while the agent after the gate works.
+    let hold = OpenHold::default();
+    disp_b.engine().set_provider_factory(hold.factory());
     let review_resp = http
         .post(format!("{bridge_url}/webhook"))
         .header("x-github-event", "pull_request_review")
@@ -495,8 +510,13 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         .await
         .unwrap();
     assert_eq!(review_resp.status().as_u16(), 200);
-    let finished = disp_b.engine().get_run(&run_b.id).unwrap();
-    assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
+    let status = || disp_b.engine().get_run(&run_b.id).unwrap().status;
+    assert_eq!(status(), RunStatus::Running);
+    hold.release.notify_one();
+    until("the approved run finishing", || {
+        status() == RunStatus::Finished
+    })
+    .await;
 
     let receipt_link = format!("https://review.example/runs/{run_b_id}?tab=receipt");
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -659,6 +679,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
                 option: yunta_domain::id::OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -1239,18 +1260,22 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "missing X-GitHub-Delivery must fail 400 even for bot PR callbacks"
     );
 
-    // Seed a real tracked pull request `#42` on both the engine event log and the mock forge
-    // so `run.sync` executes a live `forge.get_pull_request(42)` call rather than returning early,
-    // and verify a webhook for PR `#42` on a DIFFERENT repository is ignored (`untracked_pr`).
-    let pr42_url = "https://github.com/acme/app/pull/42".to_string();
+    // The approved run goes on to its plan. Approving that opens pull request `#42`, which the run
+    // then waits for, so a webhook about it has something to ask the forge. A webhook for PR `#42`
+    // on a DIFFERENT repository is refused.
+    until("the approved run waiting at its plan", || {
+        disp.engine().get_run(&run_id).unwrap().status == RunStatus::Waiting
+    })
+    .await;
+    forge.set_repository_url("https://github.com/acme/app");
     forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
-        number: 42,
-        url: pr42_url.clone(),
-        head_branch: "yunta/run-42".into(),
+        number: 41,
+        url: "https://github.com/acme/app/pull/41".into(),
+        head_branch: "someone/else".into(),
         base_branch: "main".into(),
-        head_sha: "deadbeef42".into(),
-        title: "Tracked PR #42".into(),
-        body: "Seeded PR for sync verification".into(),
+        head_sha: "deadbeef41".into(),
+        title: "The pull request before".into(),
+        body: String::new(),
         state: PullRequestState::Open,
         draft: false,
         approved_head_sha: None,
@@ -1258,24 +1283,28 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         is_fork: false,
         merge_commit_sha: None,
     });
-    let existing_events = disp.engine().events_for_run(&run_id).unwrap();
-    let next_seq = existing_events
-        .last()
-        .map_or(yunta_domain::id::Seq::FIRST, |e| e.seq.next());
-    disp.engine()
-        .store_arc()
-        .append(&yunta_domain::event::Event {
-            run: run_id.clone(),
-            seq: next_seq,
-            at: Timestamp::from_millis(1_700_000_000_500),
-            actor: yunta_domain::event::Actor::engine(),
-            body: EventBody::PullRequestOpened {
-                number: 42,
-                url: pr42_url,
-                receipt: yunta_domain::id::Digest::of_bytes(b"seeded-pr-42"),
+    let planned = disp.engine().get_run(&run_id).unwrap();
+    let plan_gate = planned.decisions.iter().find(|d| d.open).unwrap();
+    let shipped = disp
+        .engine()
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run_id.clone(),
+                decision_id: plan_gate.id.clone(),
+                option: yunta_domain::id::OptionId::parse("approve").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                model: None,
+                expected_revision: None,
+                notes: Vec::new(),
+                delegated_actor: None,
             },
-        })
+            yunta_domain::event::Actor::person("octocat", Surface::Cli),
+        )
+        .await
         .unwrap();
+    assert_eq!(shipped.status, RunStatus::Waiting);
+    assert_eq!(shipped.pull_request.map(|pr| pr.number), Some(42));
 
     let wrong_repo_pr_payload = serde_json::to_vec(&serde_json::json!({
         "action": "synchronize",
@@ -1310,7 +1339,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         serde_json::json!("repository_mismatch"),
         "expected repository_mismatch error: {wrong_repo_resp}"
     );
-    assert_eq!(forge.get_pull_request_calls(42), 0);
+    let asked = forge.get_pull_request_calls(42);
 
     let pr_first = http
         .post(format!("{bridge_url}/webhook"))
@@ -1329,9 +1358,10 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "pull_request webhook for tracked #42 must actually execute run.sync: {pr_first_json}"
     );
     assert_eq!(pr_first_json["run_id"], serde_json::json!(run_id_str));
-    assert!(
-        forge.get_pull_request_calls(42) >= 1,
-        "run.sync must invoke forge.get_pull_request(42) for tracked PR #42"
+    assert_eq!(
+        forge.get_pull_request_calls(42),
+        asked + 1,
+        "run.sync asks the forge about the pull request the run waits for"
     );
     let pr_replay = http
         .post(format!("{bridge_url}/webhook"))
@@ -1489,6 +1519,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
                 answers: BTreeMap::new(),
                 model: None,
                 expected_revision: None,
+                notes: Vec::new(),
                 delegated_actor: None,
             },
         )
@@ -1633,6 +1664,11 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         .await
         .unwrap();
     assert_eq!(decide_resp.status().as_u16(), 200);
+    until("the approved run waiting for its pull request", || {
+        let run = disp_b.engine().get_run(&run_b.id).unwrap();
+        run.pull_request.is_some() && run.status == RunStatus::Waiting
+    })
+    .await;
 
     forge_b.set_state(1, PullRequestState::Approved).unwrap();
     let pr_url = disp_b
@@ -1672,6 +1708,10 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         .await
         .unwrap();
     assert_eq!(review_resp.status().as_u16(), 200);
+    until("the approved run finishing", || {
+        disp_b.engine().get_run(&run_b.id).unwrap().status == RunStatus::Finished
+    })
+    .await;
 
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
     let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();

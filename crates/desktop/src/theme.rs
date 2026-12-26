@@ -144,7 +144,9 @@ pub fn ui_font_family() -> SharedString {
 pub fn mono_font_family() -> SharedString {
     #[cfg(target_os = "macos")]
     {
-        SharedString::from("SF Mono")
+        // The system's own SF Mono. The family called so is there only when somebody installed it,
+        // and without it every line of code paints in a face that is not monospaced.
+        SharedString::from(".AppleSystemUIFontMonospaced")
     }
     #[cfg(target_os = "linux")]
     {

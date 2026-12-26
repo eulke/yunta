@@ -1127,6 +1127,7 @@ impl ProofSteps<'_> {
             mcp_socket: None,
             yunta_binary: None,
             skills: Vec::new(),
+            reading_tools: Vec::new(),
             resume_handle: None,
             policy,
             redactor: redactor.clone(),

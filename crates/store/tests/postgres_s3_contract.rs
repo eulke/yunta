@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 use yunta_domain::cluster::{DeploymentOutcome, DeploymentStatusRecord, LeaderRole};
 use yunta_domain::event::{Actor, Event, EventBody};
 use yunta_domain::id::{
-    Digest, NodePath, ProjectId, RunId, Seq, StepId, StepKind, Timestamp, WorkflowName,
+    DecisionId, Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind, Timestamp,
+    WorkflowName,
 };
 use yunta_store::migrations::{sqlite_migrations, SCHEMA_VERSION};
 use yunta_store::postgres::pubsub::PG_CHANNEL_RUN_EVENTS;
@@ -23,7 +24,7 @@ use yunta_store::postgres::{
     PG_CHANNEL_WORKER_CONTROL,
 };
 use yunta_store::s3::{S3BlobStore, S3Config};
-use yunta_store::sqlite::{IncidentCheck, SqliteStore};
+use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
 
 fn require_or_skip_env(name: &str) -> Option<String> {
@@ -636,24 +637,18 @@ fn postgres_suffix_lookup_and_atomic_run_deletion_parity() {
     assert!(live_refs.contains(&ingest_blob));
 }
 
+/// The ticket `key` with its `run`, where one run goes on at a time, and what that run does at once.
+fn ticket(key: &str, run: &RunId, at_once: &[(Actor, EventBody)]) -> PreparedIngestItem {
+    let mut created = run_created_event(run);
+    if let EventBody::RunCreated { config, .. } = &mut created.body {
+        config.limits.parallel_runs = 1;
+    }
+    let (now, project) = (created.at.as_millis(), "default".to_owned());
+    PreparedIngestItem::prepare(key.into(), now, 60_000, created, at_once, project).unwrap()
+}
+
 fn check_run_admission(store: &yunta_store::backend::ControlStore) {
-    use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem};
-    let prepare = |key: &str, n| {
-        let id = RunId::from_parts(1_700_000_310_000, n);
-        let mut created = run_created_event(&id);
-        if let EventBody::RunCreated { config, .. } = &mut created.body {
-            config.limits.parallel_runs = 1;
-        }
-        PreparedIngestItem::prepare(
-            key.into(),
-            1_700_000_310_000,
-            60_000,
-            created,
-            &[],
-            "default".into(),
-        )
-        .unwrap()
-    };
+    let prepare = |key: &str, n| ticket(key, &RunId::from_parts(1_700_000_310_000, n), &[]);
     let outcomes = store
         .ingest_incident_and_create_run_batch(vec![
             prepare("first", 1),
@@ -719,6 +714,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
             barrier.wait();
             store.append_admitted_batch(
                 &second,
+                2,
                 at,
                 vec![
                     (
@@ -742,6 +738,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
         barrier.wait();
         let start = store.append_admitted_batch(
             &third,
+            0,
             at,
             vec![(Actor::engine(), run_created_event(&third).body)],
             1,
@@ -761,21 +758,181 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
 
 #[test]
 fn sqlite_run_admission() {
-    check_run_admission(&yunta_store::backend::ControlStore::open_in_memory().unwrap());
+    on_sqlite(check_run_admission);
 }
 
 #[test]
 fn postgres_run_admission() {
+    on_postgres("admission", check_run_admission);
+}
+
+/// A run takes one of the `parallel_runs` places when a batch sets it going. It needs none to go
+/// on, to go back to its question, to stop with the answer to it, or to come in with a question.
+fn check_who_takes_a_place(store: &yunta_store::backend::ControlStore) {
+    let runs = [1, 2, 3, 4].map(|nth| RunId::from_parts(1_700_000_320_000, nth));
+    let [asks, other, works, asks_first] = runs;
+    let writes = |run: &RunId, last_seq: u64, bodies: Vec<EventBody>| {
+        let batch = bodies.into_iter().map(|body| (Actor::engine(), body));
+        let at = Timestamp::from_millis(1_700_000_320_000);
+        store.append_admitted_batch(run, last_seq, at, batch.collect(), 1)
+    };
+    let created = |run: &RunId| vec![run_created_event(run).body];
+    let resumed = || EventBody::RunResumed {
+        runner_override: None,
+    };
+    let opened = || EventBody::DecisionOpened {
+        decision: DecisionId::example(),
+        decision_kind: yunta_domain::event::DecisionKind::Gate,
+        node: NodePath::parse("approve").unwrap(),
+        menu: Vec::new(),
+        commit: None,
+        expires_at: None,
+        parked_session: None,
+        discarded_auto: None,
+        allowed_approvers: None,
+    };
+    let answered = || EventBody::DecisionResolved {
+        decision: DecisionId::example(),
+        option: OptionId::parse("go").unwrap(),
+        text: None,
+        how: yunta_domain::event::DecisionResolutionHow::Expiry,
+        checked_revision: None,
+    };
+    let stopped = EventBody::RunStopped {
+        reason: yunta_domain::event::StopReason::Person,
+    };
+    writes(&asks, 0, created(&asks)).unwrap();
+    let no_place = writes(&other, 0, created(&other));
+    assert!(matches!(no_place, Err(StoreError::ParallelRuns)));
+    writes(&asks, 1, vec![resumed()]).expect("the run has its place already");
+    writes(&asks, 2, vec![opened()]).unwrap();
+    writes(&other, 0, created(&other)).expect("a run that waits leaves its place");
+    writes(&asks, 3, vec![resumed()]).expect("the run goes back to its question");
+    let no_place = writes(&asks, 4, vec![answered()]);
+    assert!(matches!(no_place, Err(StoreError::ParallelRuns)));
+    assert_eq!(store.events_for_run(&asks).unwrap().len(), 4);
+    writes(&asks, 4, vec![answered(), stopped]).expect("the answer stops the run");
+
+    let tickets = vec![
+        ticket("works", &works, &[]),
+        ticket("asks first", &asks_first, &[(Actor::engine(), opened())]),
+    ];
+    let taken_in = store.ingest_incident_and_create_run_batch(tickets).unwrap();
+    assert!(matches!(
+        &taken_in[..],
+        [
+            Err(StoreError::ParallelRuns),
+            Ok((IncidentCheck::Accepted, _))
+        ]
+    ));
+}
+
+/// Runs `check` on a store in memory.
+fn on_sqlite(check: impl Fn(&yunta_store::backend::ControlStore)) {
+    check(&yunta_store::backend::ControlStore::open_in_memory().unwrap());
+}
+
+/// Runs `check` on a PostgreSQL schema of its own when the environment names a server.
+fn on_postgres(schema: &str, check: impl Fn(&yunta_store::backend::ControlStore)) {
     let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
         return;
     };
-    let store = yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+    let config = PostgresConfig {
         dsn,
-        schema: unique_test_schema("admission"),
+        schema: unique_test_schema(schema),
         ..PostgresConfig::default()
-    })
-    .unwrap();
-    check_run_admission(&store);
+    };
+    check(&yunta_store::backend::ControlStore::connect_postgres(config).unwrap());
+}
+
+#[test]
+fn sqlite_a_run_takes_a_place_when_it_sets_going() {
+    on_sqlite(check_who_takes_a_place);
+}
+
+#[test]
+fn postgres_a_run_takes_a_place_when_it_sets_going() {
+    on_postgres("places", check_who_takes_a_place);
+}
+
+/// A run that stops while another one is being set going leaves its place to that one only when the
+/// runs that go on fit the limit, and they fit no more when it was lowered since they began.
+#[test]
+fn postgres_a_run_that_stops_meanwhile_leaves_no_place_under_a_lowered_limit() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let config = PostgresConfig {
+        dsn,
+        schema: unique_test_schema("lowered"),
+        ..PostgresConfig::default()
+    };
+    let store = yunta_store::backend::ControlStore::connect_postgres(config.clone()).unwrap();
+    let runs = [1, 2, 3].map(|nth| RunId::from_parts(1_700_000_340_000, nth));
+    let [stops, goes_on, resumes] = &runs;
+    let writes = |run: &RunId, last_seq: u64, body: EventBody, parallel_runs: u32| {
+        let at = Timestamp::from_millis(1_700_000_340_000);
+        store.append_admitted_batch(
+            run,
+            last_seq,
+            at,
+            vec![(Actor::engine(), body)],
+            parallel_runs,
+        )
+    };
+    writes(resumes, 0, run_created_event(resumes).body, 2).unwrap();
+    let by_a_person = yunta_domain::event::StopReason::Person;
+    let stopped = EventBody::RunStopped {
+        reason: by_a_person,
+    };
+    writes(resumes, 1, stopped, 2).unwrap();
+    for run in [stops, goes_on] {
+        writes(run, 0, run_created_event(run).body, 2).unwrap();
+    }
+
+    let connects = || async {
+        let (client, connection) = tokio_postgres::connect(&config.dsn, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let schema = format!("SET search_path TO {};", config.schema);
+        client.batch_execute(&schema).await.unwrap();
+        client
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let resumed = std::thread::scope(|scope| {
+        let resuming = runtime.block_on(async {
+            let (mut holds, others) = (connects().await, connects().await);
+            let row = holds.transaction().await.unwrap();
+            let holds_it = "SELECT pg_backend_pid() FROM runs WHERE run_id = $1 FOR UPDATE";
+            let held = row.query_one(holds_it, &[&resumes.as_str()]).await;
+            let holder: i32 = held.unwrap().get(0);
+            let resumed = EventBody::RunResumed {
+                runner_override: None,
+            };
+            let resuming = scope.spawn(|| writes(resumes, 2, resumed, 1));
+
+            let waits = "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))";
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while others.query(waits, &[&holder]).await.unwrap().is_empty() {}
+            })
+            .await
+            .expect("the resume comes to its row");
+            let stops_it = "UPDATE runs SET status = 'stopped' WHERE run_id = $1";
+            let there = others.execute(stops_it, &[&stops.as_str()]).await;
+            assert_eq!(there.unwrap(), 1);
+            row.rollback().await.unwrap();
+            resuming
+        });
+        resuming.join().unwrap()
+    });
+    assert!(
+        matches!(resumed, Err(StoreError::ParallelRuns)),
+        "{resumed:?}"
+    );
 }
 
 #[test]
@@ -1890,6 +2047,290 @@ fn postgres_workspace_revisions_are_contiguous_across_connections() {
     };
     let schema = unique_test_schema("workspace");
     workspace_history(|| {
+        yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+            dsn: dsn.clone(),
+            schema: schema.clone(),
+            ..PostgresConfig::default()
+        })
+        .unwrap()
+    });
+}
+
+/// Rows come back oldest first, a page at a time from the end, the latest state of a row in its
+/// place, and one session never in the page of another. They survive a restart and a rebuild of
+/// what the log derives. They go with their run, and a turn that outlives it writes nothing back.
+fn kept_voice(open: impl Fn() -> yunta_store::backend::ControlStore) {
+    use yunta_domain::id::SessionId;
+    use yunta_store::voice::VoiceRecord;
+
+    let run = RunId::example();
+    let session = SessionId::parse("01J00000000000000000000011").unwrap();
+    let other = SessionId::parse("01J00000000000000000000012").unwrap();
+    let row = |session: &SessionId, first_seq, seq, kind: &str, body: &str| VoiceRecord {
+        run: run.clone(),
+        session: session.clone(),
+        first_seq,
+        seq,
+        at: Timestamp::from_millis(1_700_000_000_000 + i64::try_from(first_seq).unwrap()),
+        kind: kind.to_string(),
+        body: body.to_string(),
+    };
+    let prose = row(&session, 1, 3, "voice", "I read the parser first.");
+    let started = row(&session, 4, 4, "tool_started", "cargo test");
+    let finished = VoiceRecord {
+        seq: 6,
+        kind: "tool_finished".to_string(),
+        body: "cargo test, exit 0".to_string(),
+        ..started.clone()
+    };
+    let meanwhile = row(&session, 5, 5, "voice", "While it runs, the docs.");
+
+    let store = open();
+    store.append(&run_created_event(&run)).unwrap();
+    store.keep_voice(&[prose.clone(), started]).unwrap();
+    store
+        .keep_voice(&[meanwhile.clone(), finished.clone()])
+        .unwrap();
+    store
+        .keep_voice(&[row(&other, 1, 1, "voice", "Another session.")])
+        .unwrap();
+    drop(store);
+
+    let store = open();
+    store.rebuild_projections().unwrap();
+    assert_eq!(
+        store.voice_before(&run, &session, None, 10).unwrap(),
+        [prose.clone(), finished.clone(), meanwhile.clone()]
+    );
+    assert_eq!(
+        store.voice_before(&run, &session, None, 2).unwrap(),
+        [finished.clone(), meanwhile]
+    );
+    assert_eq!(
+        store
+            .voice_before(&run, &session, Some(finished.first_seq), 2)
+            .unwrap(),
+        std::slice::from_ref(&prose)
+    );
+
+    store
+        .append_next_batch(
+            &run,
+            Timestamp::from_millis(1_700_000_000_100),
+            vec![(Actor::engine(), EventBody::RunClosed)],
+        )
+        .unwrap();
+    store
+        .delete_runs_records_with_public_event(std::slice::from_ref(&run), false, None)
+        .unwrap();
+    store.keep_voice(&[prose]).unwrap();
+    for session in [&session, &other] {
+        assert_eq!(store.voice_before(&run, session, None, 10).unwrap(), []);
+    }
+}
+
+/// Reached by: `crates/store/src/sqlite.rs`, `crates/store/src/migrations.rs`
+#[test]
+fn sqlite_voice_is_kept_beside_the_log_and_goes_with_its_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    kept_voice(|| {
+        yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("voice.db")).unwrap()
+    });
+}
+
+/// Reached by: `crates/store/src/postgres/mod.rs`, `crates/store/src/migrations.rs`
+#[test]
+fn postgres_voice_is_kept_beside_the_log_and_goes_with_its_run() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("voice");
+    kept_voice(|| {
+        yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+            dsn: dsn.clone(),
+            schema: schema.clone(),
+            ..PostgresConfig::default()
+        })
+        .unwrap()
+    });
+}
+
+/// What two people ask about two runs, over one store that is opened again and again.
+///
+/// One question of a person is open in a run at a time, and one lost to its daemon gives way to
+/// the next. An exchange is written only while it is open and in its time. Its reservation
+/// counts against the person's day until its cost takes its place. The words go with the run,
+/// with what the gateway counted under their id; the charge stays until its day is over.
+fn kept_side_chats(open: impl Fn() -> yunta_store::backend::ControlStore) {
+    use yunta_store::side_chat::{
+        SideChatCharge, SideChatDay, SideChatKey, SideChatLimits, SideChatOpening, SideQuestion,
+    };
+
+    /// 2 minutes: how long this test lets a question stay open.
+    const TURN_MS: i64 = 120_000;
+    /// 24 hours: the day of this test.
+    const DAY_MS: i64 = 86_400_000;
+    let start = 1_700_000_000_000_i64;
+    let first = RunId::example();
+    let second = RunId::parse("01J00000000000000000000021").unwrap();
+    let ledger = |n: u32| RunId::parse(format!("01J000000000000000000001{n:02}")).unwrap();
+    let chat = |run: &RunId, person: &str| SideChatKey {
+        run: run.clone(),
+        person: person.to_string(),
+    };
+    let lost_before = |at: i64| Timestamp::from_millis(at - TURN_MS);
+    let ask = |chat: &SideChatKey, at: i64, n: u32, ceiling: Option<u64>| {
+        open()
+            .open_side_exchange(&SideQuestion {
+                chat: chat.clone(),
+                at: Timestamp::from_millis(at),
+                body: format!("question {n}"),
+                ledger: ledger(n),
+                limits: SideChatLimits {
+                    lost_before: lost_before(at),
+                    day_start: Timestamp::from_millis(at - DAY_MS),
+                    day: SideChatDay {
+                        ceiling,
+                        question: 60,
+                        least: 50,
+                    },
+                },
+            })
+            .unwrap()
+    };
+    let opened = |id, reserved| SideChatOpening::Opened { id, reserved };
+    let ana = chat(&first, "ana");
+    let ben = chat(&first, "ben");
+    let ana_elsewhere = chat(&second, "ana");
+
+    assert_eq!(ask(&ana, start, 1, None), SideChatOpening::RunGone);
+    open().append(&run_created_event(&first)).unwrap();
+    open().append(&run_created_event(&second)).unwrap();
+
+    assert_eq!(ask(&ana, start, 1, None), opened(1, 60));
+    assert_eq!(ask(&ana, start + 1, 2, None), SideChatOpening::Busy);
+    assert_eq!(ask(&ben, start + 1, 2, None), opened(1, 60));
+    assert_eq!(
+        open().open_side_chats(&first).unwrap(),
+        [ana.clone(), ben.clone()]
+    );
+    for (n, live) in [(1, true), (2, true), (3, false)] {
+        let at = lost_before(start + 2);
+        assert_eq!(open().side_ledger_is_open(&ledger(n), at).unwrap(), live);
+    }
+
+    // The reservation of the open question takes the room the second one needs. Once its cost
+    // takes its place, the second one goes on with what is left.
+    assert_eq!(
+        ask(&ana_elsewhere, start + 2, 4, Some(95)),
+        SideChatOpening::OverCeiling
+    );
+    let cost = SideChatCharge {
+        weighted_tokens: 40,
+        cost_usd: Some(0.25),
+    };
+    open().charge_side_exchange(&ana, 1, cost).unwrap();
+    assert_eq!(ask(&ana_elsewhere, start + 2, 4, Some(95)), opened(1, 55));
+    assert_eq!(
+        open()
+            .side_chat_charges("ana", Timestamp::from_millis(start))
+            .unwrap(),
+        [
+            (Timestamp::from_millis(start), 40),
+            (Timestamp::from_millis(start + 2), 55),
+        ]
+    );
+
+    let write = |chat: &SideChatKey, id, body: &str, still, at| {
+        open()
+            .write_side_exchange(chat, id, body, still, lost_before(at))
+            .unwrap()
+    };
+    assert!(write(&ana, 1, "half", true, start + 3));
+    assert!(write(&ana, 1, "whole", false, start + 4));
+    assert!(!write(&ana, 1, "late", false, start + 5), "it had ended");
+    assert!(
+        !write(&ben, 1, "late", false, start + 1 + TURN_MS + 1),
+        "out of time"
+    );
+    assert!(!write(&ben, 7, "none", true, start + 5), "nobody asked it");
+    let kept = open().side_exchanges(&ana).unwrap();
+    let [first_of_ana] = <[_; 1]>::try_from(kept).unwrap();
+    assert_eq!((first_of_ana.id, first_of_ana.open), (1, false));
+    assert_eq!(
+        (first_of_ana.body.as_str(), first_of_ana.charge),
+        ("whole", cost)
+    );
+
+    // The question of a daemon that died stops nobody, and keeps what it reserved.
+    let later = start + 1 + TURN_MS + 1;
+    assert_eq!(ask(&ben, later, 5, None), opened(2, 60));
+    let kept = open().side_exchanges(&ben).unwrap();
+    let [lost, asked_again] = <[_; 2]>::try_from(kept).unwrap();
+    assert_eq!((lost.open, asked_again.open), (false, true));
+    assert_eq!(lost.body, "question 2");
+    assert_eq!(lost.charge.weighted_tokens, 60);
+
+    let store = open();
+    store
+        .add_gateway_run_usage(ledger(1).as_str(), 500, start, Some(1_000))
+        .unwrap();
+    store.rebuild_projections().unwrap();
+    assert_eq!(
+        store.side_exchanges(&ana).unwrap().len(),
+        1,
+        "no event holds it"
+    );
+    store
+        .append_next_batch(
+            &first,
+            Timestamp::from_millis(start + 100),
+            vec![(Actor::engine(), EventBody::RunClosed)],
+        )
+        .unwrap();
+    store
+        .delete_runs_records_with_public_event(std::slice::from_ref(&first), false, None)
+        .unwrap();
+    drop(store);
+    for person in [&ana, &ben] {
+        assert_eq!(open().side_exchanges(person).unwrap(), []);
+    }
+    assert_eq!(open().side_exchanges(&ana_elsewhere).unwrap().len(), 1);
+    assert_eq!(open().get_gateway_run_usage(ledger(1).as_str()).unwrap(), 0);
+    assert!(!write(&ben, 2, "outlives its run", false, later));
+    let since = Timestamp::from_millis(start);
+    assert_eq!(open().side_chat_charges("ana", since).unwrap().len(), 2);
+
+    // A day later the charge of the run that is gone counts for nobody, and is dropped. The one
+    // of a run that is still here stays with its exchange.
+    let next_day = start + DAY_MS + 3;
+    assert_eq!(ask(&ana_elsewhere, next_day, 6, None), opened(2, 60));
+    assert_eq!(
+        open().side_chat_charges("ana", since).unwrap(),
+        [
+            (Timestamp::from_millis(start + 2), 55),
+            (Timestamp::from_millis(next_day), 60),
+        ]
+    );
+}
+
+/// Reached by: `crates/store/src/sqlite.rs`, `crates/store/src/migrations.rs`
+#[test]
+fn sqlite_side_chats_are_paid_from_the_day_and_go_with_their_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    kept_side_chats(|| {
+        yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("side.db")).unwrap()
+    });
+}
+
+/// Reached by: `crates/store/src/postgres/mod.rs`, `crates/store/src/migrations.rs`
+#[test]
+fn postgres_side_chats_are_paid_from_the_day_and_go_with_their_run() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("side");
+    kept_side_chats(|| {
         yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
             dsn: dsn.clone(),
             schema: schema.clone(),

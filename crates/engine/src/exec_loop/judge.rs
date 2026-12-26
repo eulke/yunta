@@ -47,7 +47,6 @@ use crate::exec_loop::{
     compute_run_changed_paths_with_git, effective_inline_limit, is_non_contestable_criterion,
     next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
-use crate::notes::parse_unified_diff_lines;
 use crate::refusal::LaunchFailure;
 use crate::tools::validate::path_in_scope_list;
 use crate::workflows::sha256_hex;
@@ -861,9 +860,10 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
                 .ok()
                 .filter(|d| !d.trim().is_empty())
                 .and_then(|unified| {
-                    let parsed = parse_unified_diff_lines(&unified);
-                    let raw = serde_json::to_vec(&parsed).ok()?;
-                    engine.blobs().put(&raw, MAX_STORED_OUTPUT_BYTES).ok()
+                    engine
+                        .blobs()
+                        .put(unified.as_bytes(), MAX_STORED_OUTPUT_BYTES)
+                        .ok()
                 })
         } else {
             None
@@ -1484,11 +1484,8 @@ pub async fn execute_delivery_judge(
 /// The node a delivery judgment's failure is reported on: the delivery point, or the call (or
 /// `delivery`) when the point is no node path.
 fn delivery_node(delivery_point: &str, call_path: Option<&NodePath>) -> NodePath {
-    NodePath::parse(delivery_point).unwrap_or_else(|_| {
-        call_path
-            .cloned()
-            .unwrap_or_else(|| NodePath::parse("delivery").unwrap_or_else(|_| NodePath::example()))
-    })
+    NodePath::parse(delivery_point)
+        .unwrap_or_else(|_| call_path.cloned().unwrap_or_else(NodePath::delivery))
 }
 
 /// Opens the failure decision of a delivery judgment on `node`: retry judges the delivery again,
@@ -1509,7 +1506,7 @@ fn open_delivery_failure_decision(
             menu: vec![
                 DecisionOption {
                     id: OptionId::parse("retry").unwrap_or_else(|_| OptionId::example()),
-                    label: "Retry delivery judgment".to_string(),
+                    label: "Retry the checks".to_string(),
                     offered: true,
                     withheld_reason: None,
                     to: None,
@@ -1942,6 +1939,8 @@ pub async fn execute_open_pull_request(
             url: pr.url.clone(),
             number: pr.number,
             receipt: pr_receipt,
+            head_branch: pr.head_branch,
+            base_branch: pr.base_branch,
         },
     )?;
 
@@ -2251,6 +2250,9 @@ fn render_receipt_markdown(
     events: &[Event],
 ) -> String {
     let mut out = String::new();
+    if let Some(includes) = yunta_domain::event::included_change(events) {
+        out.push_str(&format!("{includes}.\n\n"));
+    }
     if !receipt.pending_usage.is_empty() {
         out.push_str("### Unsettled provider usage\n\n");
         for (start, pending) in &receipt.pending_usage {
@@ -2759,7 +2761,10 @@ pub fn evaluate_gone_criterion(tree: &Path, needle: &str, in_glob: &str) -> bool
         .build()
         .ok()
         .map(|g| g.compile_matcher());
+    yunta_blocking::run(|| a_file_contains(tree, needle, matcher.as_ref()))
+}
 
+fn a_file_contains(tree: &Path, needle: &str, matcher: Option<&globset::GlobMatcher>) -> bool {
     let mut it = walkdir::WalkDir::new(tree)
         .follow_links(false)
         .min_depth(1)
@@ -2781,7 +2786,7 @@ pub fn evaluate_gone_criterion(tree: &Path, needle: &str, in_glob: &str) -> bool
                 .strip_prefix(tree)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            let matches = matcher.as_ref().is_none_or(|m| m.is_match(&rel));
+            let matches = matcher.is_none_or(|m| m.is_match(&rel));
             if matches {
                 if let Ok(content) = std::fs::read_to_string(entry.path()) {
                     if content.contains(needle) {
@@ -2942,12 +2947,11 @@ pub(crate) enum ClosedTaskSpecBinding {
 pub(crate) struct ActivePlanEntry {
     pub(crate) plan_digest: Digest,
     pub(crate) plan_lineage: super::DocLineage,
-    pub(crate) plan: TasksDocument,
     pub(crate) closed_task_bindings: BTreeMap<String, BTreeSet<ClosedTaskSpecBinding>>,
 }
 
-/// Resolve historical closures with missing origin fields and reconstruct
-/// merge repair inputs without attaching a sibling's identical submission.
+/// Resolves historical closures with missing origin fields without attaching a sibling's
+/// identical submission.
 pub(crate) struct ActivePlansSummary {
     pub(crate) plans: Vec<ActivePlanEntry>,
     pub(crate) spec_docs: BTreeMap<Digest, SpecDocument>,
@@ -3497,9 +3501,9 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         if !active_ids.contains(&plan_id) || !emitted_ids.insert(plan_id.clone()) {
             continue;
         }
-        let Some(plan) = plan_docs.get(&plan_id.0).cloned() else {
+        if !plan_docs.contains_key(&plan_id.0) {
             continue;
-        };
+        }
         let plan_lineage = super::DocLineage::from_opt_origin(plan_id.1);
         let mut pending_bindings = closed_bindings_by_plan
             .remove(&(plan_id.0.clone(), plan_lineage))
@@ -3519,7 +3523,6 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         plans.push(ActivePlanEntry {
             plan_digest: plan_id.0,
             plan_lineage,
-            plan,
             closed_task_bindings,
         });
     }
@@ -3530,9 +3533,9 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         if pending_bindings.is_empty() {
             continue;
         }
-        let Some(plan) = plan_docs.get(&digest).cloned() else {
+        if !plan_docs.contains_key(&digest) {
             continue;
-        };
+        }
         let preserved_lineage = match lin {
             super::DocLineage::Exact(o) => super::DocLineage::Exact(o),
             super::DocLineage::UniqueHistorical | super::DocLineage::Ambiguous => {
@@ -3543,7 +3546,6 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         plans.push(ActivePlanEntry {
             plan_digest: digest,
             plan_lineage: preserved_lineage,
-            plan,
             closed_task_bindings,
         });
     }

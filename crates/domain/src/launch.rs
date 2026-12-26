@@ -411,6 +411,15 @@ impl LaunchIssue {
         }
     }
 
+    /// [`Self::fix`] for a private question about a run.
+    #[must_use]
+    pub fn fix_for_a_question(&self, remote: bool) -> String {
+        if let Self::Provider { issue } = self {
+            return issue.fix_for_a_question(remote);
+        }
+        self.fix(remote)
+    }
+
     /// The part of the launch the issue stops.
     #[must_use]
     pub const fn part(&self) -> LaunchPart {
@@ -799,6 +808,9 @@ pub enum ProviderIssue {
     },
     /// The provider's binary is not on this machine's `PATH`.
     BinaryNotFound { provider: String, binary: String },
+    /// The launch is a person's private question about a run, and the provider's CLI keeps every
+    /// conversation where another agent of this machine can read it.
+    KeepsConversations { provider: String },
     /// A secret the provider fills a variable from is not declared under `secrets:`.
     SecretUndeclared {
         provider: String,
@@ -972,6 +984,7 @@ impl ProviderIssue {
             Self::ProjectBypassesGateway { .. } => "config_project_provider_bypasses_gateway",
             Self::ProviderNotAllowed { .. } => "policy_provider_denied",
             Self::BinaryNotFound { .. } => "provider_binary_not_found",
+            Self::KeepsConversations { .. } => "provider_keeps_conversations",
             Self::SecretUndeclared { .. } => "provider_secret_undeclared",
             Self::CodexLoginInKeyring { .. } => "codex_login_in_keyring",
             Self::LoginFileNotShareable { .. } => "login_file_not_shareable",
@@ -1012,7 +1025,8 @@ impl ProviderIssue {
             Self::UnknownProvider { .. }
             | Self::AmbiguousCliGateway { .. }
             | Self::ProviderNotAllowed { .. }
-            | Self::BinaryNotFound { .. } => LaunchPart::Cli,
+            | Self::BinaryNotFound { .. }
+            | Self::KeepsConversations { .. } => LaunchPart::Cli,
             Self::ExternalSandboxForbidden { .. } => LaunchPart::Sandbox,
             Self::PersonLoadsFromRemote { .. }
             | Self::ReadDenyHides { .. }
@@ -1065,6 +1079,9 @@ impl ProviderIssue {
                     format!("`{binary}`, the binary of provider `{provider}`, is not on `PATH`")
                 }
             }
+            Self::KeepsConversations { provider } => format!(
+                "provider `{provider}` keeps a copy of every conversation where another agent can read it, so it cannot answer a private question"
+            ),
             Self::SecretUndeclared {
                 provider,
                 variable,
@@ -1225,6 +1242,18 @@ impl ProviderIssue {
     /// What the person does about it, for its reader.
     #[must_use]
     pub fn fix(&self, remote: bool) -> String {
+        self.fix_with(remote, own_credential_exits)
+    }
+
+    /// [`Self::fix`] for a private question about a run, which never runs in the person's own
+    /// home.
+    #[must_use]
+    pub fn fix_for_a_question(&self, remote: bool) -> String {
+        self.fix_with(remote, question_credential_exits)
+    }
+
+    /// `credential_exits` says what keeps the launch of a provider off the person's login.
+    fn fix_with(&self, remote: bool, credential_exits: fn(&str) -> String) -> String {
         match self {
             Self::UnknownProvider { .. } => {
                 "configure it under `providers:` or name a built-in CLI".to_string()
@@ -1243,14 +1272,18 @@ impl ProviderIssue {
             Self::BinaryNotFound { provider, .. } => format!(
                 "install the CLI, or set `providers.{provider}.command` to where it is installed"
             ),
+            Self::KeepsConversations { .. } => format!(
+                "set `side_chat.runner` to a runner of {}",
+                clis_that_keep_no_conversation()
+            ),
             Self::SecretUndeclared { secret, .. } => {
                 format!("declare `secrets.{secret}` in the machine, organization or person layer")
             }
             Self::CodexLoginInKeyring { provider, .. } => format!(
                 "set `cli_auth_credentials_store = \"file\"` in `~/.codex/config.toml` and run `codex login`; or {}",
-                own_credential_exits(provider)
+                credential_exits(provider)
             ),
-            Self::LoginFileNotShareable { provider, .. } => own_credential_exits(provider),
+            Self::LoginFileNotShareable { provider, .. } => credential_exits(provider),
             Self::NoLogin { provider, .. } => format!(
                 "run `codex login`; or declare `providers.{provider}.secrets.{}`",
                 codex_credential_variable()
@@ -1274,7 +1307,7 @@ impl ProviderIssue {
                 ..
             } => format!(
                 "make `{config_file}` a readable UTF-8 TOML file inside the home, within the size Yunta reads; or {}",
-                own_credential_exits(provider)
+                credential_exits(provider)
             ),
             Self::LoginLockNotRegular { lock, .. } => {
                 format!("remove `{lock}`; Codex creates it again as a regular file")
@@ -1392,6 +1425,7 @@ impl ProviderIssue {
             | Self::ExternalSandboxForbidden { .. }
             | Self::ReadDenyHides { .. }
             | Self::ReadAllowUnsafe { .. }
+            | Self::KeepsConversations { .. }
             | Self::UpstreamProxyInvalid { .. } => true,
             // The built-in gateway takes the place of a gateway a layer declares, so under it
             // a layer opens the URL only by naming its host.
@@ -1430,6 +1464,7 @@ impl ProviderIssue {
             | Self::AmbiguousCliGateway { .. }
             | Self::ProjectBypassesGateway { .. }
             | Self::BinaryNotFound { .. }
+            | Self::KeepsConversations { .. }
             | Self::SecretUndeclared { .. }
             | Self::CodexLoginInKeyring { .. }
             | Self::LoginFileNotShareable { .. }
@@ -1455,6 +1490,16 @@ impl ProviderIssue {
     }
 }
 
+fn clis_that_keep_no_conversation() -> String {
+    let names: Vec<&str> = KnownCli::ALL
+        .iter()
+        .map(|cli| cli.profile())
+        .filter(|profile| profile.unkept.is_some())
+        .map(|profile| profile.name)
+        .collect();
+    names.join(" or ")
+}
+
 /// The variable Codex reads an API key from, as the catalog names it.
 fn codex_credential_variable() -> &'static str {
     KnownCli::Codex
@@ -1471,6 +1516,15 @@ fn own_credential_exits(provider: &str) -> String {
     format!(
         "declare `providers.{provider}.secrets.{}` so a secret carries the credential; or set `providers.{provider}.loads: person`",
         codex_credential_variable()
+    )
+}
+
+/// The two exits a private question has from it.
+fn question_credential_exits(provider: &str) -> String {
+    format!(
+        "declare `providers.{provider}.secrets.{}` so a secret carries the credential; or set `side_chat.runner` to a runner of {}",
+        codex_credential_variable(),
+        KnownCli::Claude.profile().name
     )
 }
 
@@ -1810,5 +1864,21 @@ mod tests {
         }
         assert!(keyring.contains("cli_auth_credentials_store = \"file\""));
         assert!(!unshareable.contains("cli_auth_credentials_store"));
+    }
+
+    /// A question loads nothing of the person's whatever the configuration says, so their own
+    /// home is no way out of it.
+    #[test]
+    fn a_question_is_not_sent_to_the_persons_own_home() {
+        let issue = LaunchIssue::from(ProviderIssue::LoginFileNotShareable {
+            provider: "codex".to_string(),
+            backend: SandboxBackend::Bubblewrap,
+        });
+        assert_eq!(
+            issue.fix_for_a_question(false),
+            "declare `providers.codex.secrets.OPENAI_API_KEY` so a secret carries the credential; or set `side_chat.runner` to a runner of Claude Code"
+        );
+        let other = LaunchIssue::from(NetworkCeilingIssue::OpenNetwork);
+        assert_eq!(other.fix_for_a_question(false), other.fix(false));
     }
 }
