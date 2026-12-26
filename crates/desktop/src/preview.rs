@@ -6,7 +6,7 @@
 
 pub(crate) mod models;
 pub(crate) mod new_run;
-mod relays;
+pub(crate) mod relays;
 mod stopped;
 
 use std::collections::BTreeMap;

@@ -716,7 +716,10 @@ fn voice_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preview::relays::{said, session, stand_in};
+    use yunta_domain::config::KnownCli;
     use yunta_domain::id::{RunId, SessionId};
+    use yunta_domain::session_model::RelayCause;
     use yunta_protocol::views::{ToolCallView, VoiceMessage};
 
     /// Reached by: `crates/desktop/src/workspace.rs`, `crates/render/src/voice.rs`
@@ -755,5 +758,58 @@ mod tests {
             first.expanded = true;
         }
         assert_eq!(dock_rows(&calls, &[], &Relays::default()).len(), 5);
+    }
+
+    /// The stream holds what two reviewers say as it comes. Each one keeps its own relays and its
+    /// own line, past the entries of the other, and a relay nobody has spoken after is the last
+    /// row.
+    ///
+    /// Reached by: `crates/render/src/relay.rs`
+    #[test]
+    fn two_conversations_keep_their_own_relays_and_lines() {
+        let seat = |id, runner| session(id, "review", runner, KnownCli::Claude, "Opus 5.6");
+        let mut first = seat("01ARZ3NDEKTSV4RRFFQ69G5FT1", "reviewer");
+        let mut other = seat("01ARZ3NDEKTSV4RRFFQ69G5FT2", "reviewer-alt");
+        let opus = stand_in(&first, "Opus 4.8", RelayCause::Flagged);
+        first.earlier_stand_ins = vec![opus.clone()];
+        other.stand_in = Some(opus.clone());
+        let answer = |seq| vec![VoiceEntry::agent(seq, "An answer.")];
+        let call = vec![VoiceEntry::tool(3, "Read", "src/lib.rs", "finished", "")];
+        let stream = [
+            said(&first, None, answer(1)),
+            said(&first, Some(&opus), answer(2)),
+            said(&other, None, answer(1)),
+            said(&first, Some(&opus), call),
+            said(&first, None, answer(4)),
+            said(&first, Some(&opus), answer(5)),
+            said(&first, None, answer(6)),
+        ];
+        let sessions = [first, other];
+        let rows = dock_rows(&stream.concat(), &sessions, &Relays::default());
+        let rows = rows.iter().map(|row| match row {
+            DockRow::Entry { index, along, .. } => (format!("{index}"), *along),
+            DockRow::Relay { relay, along, .. } => {
+                let of = sessions.iter().position(|it| it.id == relay.session);
+                (format!("relay {of:?} {}", relay.nth), Some(*along))
+            }
+            DockRow::Group { .. } => ("group".to_owned(), None),
+        });
+        let rows: Vec<_> = rows.collect();
+        let seen: Vec<_> = rows.iter().map(|(what, along)| (&**what, *along)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("0", None),
+                ("relay Some(0) 0", Some(Along::Through)),
+                ("1", Some(Along::Through)),
+                ("2", None),
+                ("3", Some(Along::Ends)),
+                ("4", None),
+                ("relay Some(0) 1", Some(Along::Through)),
+                ("5", Some(Along::Ends)),
+                ("6", None),
+                ("relay Some(1) 0", Some(Along::GoesOn)),
+            ]
+        );
     }
 }
