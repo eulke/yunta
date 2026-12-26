@@ -260,7 +260,8 @@
   height: 14px;
   color: var(--s-ink-muted);
 }
-[aria-expanded="true"] > .run-chevron {
+[aria-expanded="true"] > .run-chevron,
+.run-relay > [aria-expanded="true"] .run-chevron {
   transform: rotate(180deg);
 }
 
@@ -731,14 +732,6 @@
 }
 .run-relay > button:hover .run-relay-label {
   color: var(--s-ink-primary);
-}
-.run-relay-label > svg {
-  width: 12px;
-  height: 12px;
-  transition: rotate var(--s-motion-normal) var(--s-ease-standard);
-}
-.run-relay > button[aria-expanded="true"] .run-relay-label > svg {
-  rotate: 90deg;
 }
 .run-relay > p {
   padding-top: 4px;

@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { ArrowRightLeft, ChevronRight } from "lucide-react";
+import { ArrowRightLeft, ChevronDown } from "lucide-react";
 import { useContext, useId, useState } from "react";
 import { useActiveProject } from "../../lib/project";
 import { isMotionReduced } from "../../lib/ui-helpers";
@@ -45,7 +45,7 @@ export function ModelRelay({
             <ModelFigure of={figure} />
             <span className="run-relay-label">
               {figure.label}
-              <ChevronRight aria-hidden />
+              <ChevronDown aria-hidden className="run-chevron" />
             </span>
           </span>
         </button>
