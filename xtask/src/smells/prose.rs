@@ -95,6 +95,11 @@ const VERSION_WORD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "OpenAI SDK external provider base URL suffix",
     ),
     (
+        "crates/domain/src/model.rs",
+        "us.anthropic.claude-",
+        "Amazon Bedrock ID of a model",
+    ),
+    (
         "crates/providers/catalog/src/codex.rs",
         "api_base_url:",
         "OpenAI public API base URL",

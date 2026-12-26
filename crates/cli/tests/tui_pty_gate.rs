@@ -1936,9 +1936,8 @@ nodes:
         assert!(
             events.iter().any(|e| matches!(
                 &e.body,
-                yunta_domain::event::EventBody::SessionModelResolved { model, .. }
-                    | yunta_domain::event::EventBody::SessionOpened { model, .. }
-                    if model == RESOLVED_MODEL
+                yunta_domain::event::EventBody::SessionModelResolved { said, .. }
+                    if said.model == RESOLVED_MODEL
             )),
             "EventLog must record concrete resolved model `{RESOLVED_MODEL}`"
         );

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use agent_client_protocol as acp;
@@ -25,9 +25,9 @@ use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller}
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind};
 use crate::launch::{write_launch_files, PrivateFiles};
 use crate::port::{
-    classify_exit_failure, classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker,
-    ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
+    classify_exit_failure, classify_provider_error, BoxFuture, ModelReport, PermissionDecision,
+    PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
+    SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
 };
 use crate::skills::materialize_skills;
 use crate::transport::{
@@ -68,13 +68,64 @@ struct AcpUsageState {
     unknown_scope: bool,
 }
 
+/// The model and the level the agent runs, as it said last. It says every option of the session
+/// again whenever one of them changes, so what is news is what differs from here.
+#[derive(Default)]
+struct AcpModel {
+    model: Option<String>,
+    effort: Option<String>,
+    /// How many times the agent said its options, by which a request knows whether it did since.
+    said: u64,
+    /// Whether the session is open. What the agent says before is what it opens with.
+    is_open: bool,
+}
+
+impl AcpModel {
+    fn of(shared: &Mutex<Self>) -> MutexGuard<'_, Self> {
+        shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session is open with the model this answers. Another one from here on is news.
+    fn opens(&mut self) -> Option<String> {
+        self.is_open = true;
+        self.model.clone()
+    }
+
+    /// Takes in every option of the session, and says what changed of the model.
+    fn hears(&mut self, options: &[acp_schema::SessionConfigOption]) -> Option<ModelReport> {
+        let AcpOptions { model, effort, .. } = AcpOptions::read(options);
+        self.said = self.said.wrapping_add(1);
+        let model = model?;
+        let before = self.model.replace(model.clone());
+        let effort_before = std::mem::replace(&mut self.effort, effort.clone());
+        let moved = before.as_ref() != Some(&model);
+        let is_news = moved || (effort.is_some() && effort != effort_before);
+        (self.is_open && is_news).then(|| ModelReport {
+            model,
+            effort,
+            instead_of: before.filter(|_| moved),
+            because: None,
+        })
+    }
+
+    /// Takes in that the agent accepted `model`, or `effort`, asked for when it had said its
+    /// options `said` times. What it said since then is newer.
+    fn accepted(&mut self, said: u64, model: Option<&str>, effort: Option<&str>) {
+        if self.said == said {
+            self.model = model.map(str::to_owned).or(self.model.take());
+            self.effort = effort.map(str::to_owned).or(self.effort.take());
+        }
+    }
+}
+
 struct AcpControl {
     cx: ConnectionTo<acp::Agent>,
     writer: StdioWriter,
     shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     killer: ProcessGroupKiller,
     session_id: Arc<Mutex<Option<String>>>,
-    resolved_model: Arc<Mutex<Option<String>>>,
+    /// The model the session opened with.
+    resolved_model: Option<String>,
     observed_models: Arc<Mutex<Vec<String>>>,
     events_tx: mpsc::WeakSender<SessionEvent>,
     turn_text: Arc<Mutex<String>>,
@@ -276,7 +327,7 @@ impl SessionControl for AcpControl {
     }
 
     fn resolved_model(&self) -> Option<String> {
-        self.resolved_model.lock().ok().and_then(|g| g.clone())
+        self.resolved_model.clone()
     }
 
     fn observed_available_models(&self) -> Vec<String> {
@@ -443,6 +494,8 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let voice_redactor_upd = Arc::clone(&voice_redactor_arc);
     let prev_usage_upd = Arc::clone(&prev_usage_arc);
     let redactor_upd = spec.redactor.clone();
+    let model_arc = Arc::new(Mutex::new(AcpModel::default()));
+    let model_upd = Arc::clone(&model_arc);
     let tx_upd = tx.clone();
 
     let writer_bg = writer.clone();
@@ -503,6 +556,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                             &voice_redactor_upd,
                             &prev_usage_upd,
                             &redactor_upd,
+                            &model_upd,
                             &tx_upd,
                         )
                         .await;
@@ -656,12 +710,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
             .is_some();
 
         // 3. Open or resume ACP session, forwarding model and (when natively supported) system prompt.
-        let mut resolved_model: Option<String> = None;
-        let mut observed_models: Vec<String> = Vec::new();
-        let mut thought_level_config_id: Option<String> = None;
-        let mut model_config_id: Option<String> = None;
-
-        let session_id = if let Some(handle) = &spec.resume_handle {
+        let (session_id, options) = if let Some(handle) = &spec.resume_handle {
             if !supports_resume {
                 return Err(ProviderError::Unsupported(
                     "ACP agent does not advertise `loadSession`".to_string(),
@@ -678,16 +727,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                     ProviderError::Protocol("ACP RPC `session/load` timed out".to_string())
                 })?
                 .map_err(|e| ProviderError::Protocol(format!("session/load: {}", e.message)))?;
-            if let Some(ref opts) = load_resp.config_options {
-                extract_acp_config_options(
-                    opts,
-                    &mut resolved_model,
-                    &mut observed_models,
-                    &mut model_config_id,
-                    &mut thought_level_config_id,
-                );
-            }
-            handle.clone()
+            (handle.clone(), load_resp.config_options)
         } else {
             let mut new_req =
                 acp_schema::NewSessionRequest::new(spec.tree.clone()).mcp_servers(mcp_servers);
@@ -704,24 +744,24 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                     ProviderError::Protocol("ACP RPC `session/new` timed out".to_string())
                 })?
                 .map_err(|e| ProviderError::Protocol(format!("session/new: {}", e.message)))?;
-            if let Some(ref opts) = new_resp.config_options {
-                extract_acp_config_options(
-                    opts,
-                    &mut resolved_model,
-                    &mut observed_models,
-                    &mut model_config_id,
-                    &mut thought_level_config_id,
-                );
-            }
-            new_resp.session_id.0.to_string()
+            (new_resp.session_id.0.to_string(), new_resp.config_options)
         };
+        let options = options.unwrap_or_default();
+        let AcpOptions {
+            models: observed_models,
+            model_id: model_config_id,
+            effort_id: thought_level_config_id,
+            ..
+        } = AcpOptions::read(&options);
+        AcpModel::of(&model_arc).hears(&options);
 
         let mut refused = None;
         if let Some(model) = spec.model.as_ref() {
             let config_id = model_config_id.as_deref();
+            let said = AcpModel::of(&model_arc).said;
             match set_acp_model(&cx, &session_id, model, config_id, timeout).await {
-                Ok(()) => resolved_model = Some(model.clone()),
-                Err(_) if resolved_model.as_ref() == Some(model) => {}
+                Ok(()) => AcpModel::of(&model_arc).accepted(said, Some(model), None),
+                Err(_) if AcpModel::of(&model_arc).model.as_ref() == Some(model) => {}
                 // An agent that lists its models would go on with another one. One that lists
                 // none can take its model from its own command, and nothing says it does not.
                 Err(why) if !observed_models.is_empty() => {
@@ -741,10 +781,15 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                     "value": effort,
                 }),
             ) {
+                let said = AcpModel::of(&model_arc).said;
                 // best-effort: custom ACP agents may reject or ignore optional ThoughtLevel changes.
-                let _ = tokio::time::timeout(timeout, cx.send_request(msg).block_task()).await;
+                let set = tokio::time::timeout(timeout, cx.send_request(msg).block_task()).await;
+                if matches!(set, Ok(Ok(_))) {
+                    AcpModel::of(&model_arc).accepted(said, None, Some(effort));
+                }
             }
         }
+        let resolved_model = AcpModel::of(&model_arc).opens();
 
         Ok(AcpHandshakeOutcome {
             session_id,
@@ -822,7 +867,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         shutdown_tx: shutdown_tx_arc,
         killer,
         session_id: session_id_arc,
-        resolved_model: Arc::new(Mutex::new(resolved_model)),
+        resolved_model,
         observed_models: Arc::new(Mutex::new(observed_models)),
         events_tx: tx.downgrade(),
         turn_text: turn_text_arc,
@@ -1146,6 +1191,7 @@ async fn handle_acp_update(
     voice_redactor: &Arc<Mutex<StreamingRedactor>>,
     prev_usage: &Arc<Mutex<AcpUsageState>>,
     redactor: &SecretRedactor,
+    model: &Arc<Mutex<AcpModel>>,
     tx: &mpsc::Sender<SessionEvent>,
 ) {
     if let Ok(notif) = serde_json::from_value::<acp_schema::SessionNotification>(params.clone()) {
@@ -1210,6 +1256,18 @@ async fn handle_acp_update(
                 if let Some(usage) = delta {
                     // best-effort: emit monotonic token and/or cost delta.
                     let _ = tx.send(SessionEvent::Usage(usage)).await;
+                }
+            }
+            acp_schema::SessionUpdate::ConfigOptionUpdate(update) => {
+                let report = AcpModel::of(model).hears(&update.config_options);
+                if let Some(report) = report {
+                    let tail = voice_redactor
+                        .lock()
+                        .map(|mut vr| vr.finish())
+                        .unwrap_or_default();
+                    crate::activity::end_prose(tx, tail).await;
+                    // best-effort: receiver may have dropped on session close.
+                    let _ = tx.send(SessionEvent::Model(report)).await;
                 }
             }
             acp_schema::SessionUpdate::Notice(notice) => {
@@ -1471,59 +1529,122 @@ fn parse_acp_usage_delta(
     (!delta.is_zero() || delta.cost_usd.is_some()).then_some(delta)
 }
 
-fn extract_acp_config_options(
-    options: &[acp_schema::SessionConfigOption],
-    resolved_model: &mut Option<String>,
-    observed_models: &mut Vec<String>,
-    model_config_id: &mut Option<String>,
-    thought_level_config_id: &mut Option<String>,
-) {
-    for opt in options {
-        match opt.category {
-            Some(acp_schema::SessionConfigOptionCategory::Model) => {
-                if let acp_schema::SessionConfigKind::Select(ref sel) = opt.kind {
-                    *model_config_id = Some(opt.id.0.to_string());
-                    let current = sel.current_value.0.trim();
-                    if !current.is_empty() {
-                        *resolved_model = Some(current.to_string());
-                    }
-                    match &sel.options {
-                        acp_schema::SessionConfigSelectOptions::Ungrouped(items) => {
-                            for item in items {
-                                let val = item.value.0.trim();
-                                if !val.is_empty() && !observed_models.iter().any(|m| m == val) {
-                                    observed_models.push(val.to_string());
-                                }
-                            }
+/// What the options of a session say of its model.
+#[derive(Default)]
+struct AcpOptions {
+    model: Option<String>,
+    /// Every model it can run.
+    models: Vec<String>,
+    model_id: Option<String>,
+    effort: Option<String>,
+    effort_id: Option<String>,
+}
+
+impl AcpOptions {
+    fn read(options: &[acp_schema::SessionConfigOption]) -> Self {
+        use acp_schema::{SessionConfigOptionCategory as Category, SessionConfigSelectOptions};
+
+        let mut read = Self::default();
+        for option in options {
+            let acp_schema::SessionConfigKind::Select(select) = &option.kind else {
+                continue;
+            };
+            let id = Some(option.id.0.to_string());
+            let named = |text: &str| {
+                let text = text.trim();
+                (!text.is_empty()).then(|| text.to_owned())
+            };
+            let current = named(&select.current_value.0);
+            match option.category {
+                Some(Category::Model) => {
+                    read.model_id = id;
+                    read.model = current.or(read.model);
+                    let offered: Vec<_> = match &select.options {
+                        SessionConfigSelectOptions::Ungrouped(items) => items.iter().collect(),
+                        SessionConfigSelectOptions::Grouped(groups) => {
+                            groups.iter().flat_map(|group| &group.options).collect()
                         }
-                        acp_schema::SessionConfigSelectOptions::Grouped(groups) => {
-                            for group in groups {
-                                for item in &group.options {
-                                    let val = item.value.0.trim();
-                                    if !val.is_empty() && !observed_models.iter().any(|m| m == val)
-                                    {
-                                        observed_models.push(val.to_string());
-                                    }
-                                }
-                            }
+                        _ => Vec::new(),
+                    };
+                    for model in offered.into_iter().filter_map(|item| named(&item.value.0)) {
+                        if !read.models.contains(&model) {
+                            read.models.push(model);
                         }
-                        _ => {}
                     }
                 }
-            }
-            Some(acp_schema::SessionConfigOptionCategory::ThoughtLevel) => {
-                if matches!(opt.kind, acp_schema::SessionConfigKind::Select(_)) {
-                    *thought_level_config_id = Some(opt.id.0.to_string());
+                Some(Category::ThoughtLevel) => {
+                    read.effort_id = id;
+                    read.effort = current.or(read.effort);
                 }
+                _ => {}
             }
-            _ => {}
         }
+        read
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The options of a session whose agent runs `model` at `level`.
+    fn options(model: &str, level: &str) -> Vec<acp_schema::SessionConfigOption> {
+        let select = |id: &str, category: &str, value: &str| {
+            json!({"id": id, "name": id, "category": category, "type": "select",
+                "currentValue": value, "options": [{"value": value, "name": value}]})
+        };
+        serde_json::from_value(json!([
+            select("model", "model", model),
+            select("effort", "thought_level", level)
+        ]))
+        .unwrap()
+    }
+
+    /// An agent says all its options whenever one changes. Another model is told in the place of
+    /// the one before, another level beside its model, and nothing else is news.
+    #[test]
+    fn an_agent_says_another_model_when_its_options_change() {
+        let (own, other) = ("gemini-4-neon", "gemini-helium");
+        let mut model = AcpModel::default();
+        assert_eq!(
+            model.hears(&options("gemini-3", "low")),
+            None,
+            "not open yet"
+        );
+        let said = model.said;
+        model.accepted(said, Some(own), None);
+        model.accepted(said, None, Some("high"));
+        assert_eq!(model.opens().as_deref(), Some(own));
+
+        assert_eq!(model.hears(&options(own, "high")), None);
+        let moved = model.hears(&options(other, "medium"));
+        let expected = ModelReport {
+            model: other.to_owned(),
+            effort: Some("medium".to_owned()),
+            instead_of: Some(own.to_owned()),
+            because: None,
+        };
+        assert_eq!(moved, Some(expected));
+        assert_eq!(model.hears(&options(other, "medium")), None);
+        let level = model.hears(&options(other, "low"));
+        let expected = ModelReport {
+            effort: Some("low".to_owned()),
+            ..ModelReport::of(other)
+        };
+        assert_eq!(level, Some(expected));
+    }
+
+    /// What an agent says while a request is on its way is newer than its answer.
+    #[test]
+    fn an_agent_that_says_its_model_after_a_request_is_believed() {
+        let mut model = AcpModel::default();
+        model.hears(&options("gemini-3", "low"));
+        let said = model.said;
+        model.hears(&options("gemini-helium", "low"));
+        model.accepted(said, Some("gemini-4-neon"), None);
+        assert_eq!(model.opens().as_deref(), Some("gemini-helium"));
+    }
+
     #[test]
     fn acp_token_totals_disambiguate_cache_and_reasoning() {
         let mut state = AcpUsageState::default();

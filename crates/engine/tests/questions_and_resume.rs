@@ -28,7 +28,7 @@ use yunta_protocol::methods::{DecisionResolveParams, RunRequest};
 use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
-    ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
+    ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
     SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, Usage,
 };
 use yunta_workspace::git::HermeticGit;
@@ -72,6 +72,7 @@ async fn socket_rpc(
 #[derive(Debug, Clone)]
 struct RecordedOpen {
     resume_handle: Option<String>,
+    model: Option<String>,
     /// The `CODEX_HOME` the launch points the CLI at, when the provider is Codex.
     codex_home: Option<String>,
     prompts: Vec<String>,
@@ -81,6 +82,8 @@ struct RecordedOpen {
 enum ResumeMode {
     /// Returns a handle synchronously in `open()` and resumes cleanly on call 2.
     SyncHandleResume,
+    /// Resumes like [`Self::SyncHandleResume`], and moves to another model before it asks.
+    SwapBeforeAsk,
     /// Returns `None` in `open()`, sets the handle during Turn 1 (like Claude `stream-json`),
     /// and fails immediately on Turn 1 when resumed with that handle to test Turn-1 fallback.
     LateHandleFailResumedTurn1,
@@ -153,6 +156,7 @@ impl ProviderRuntime for QuestionsTestDriver {
                 let mut log = recorded.lock().unwrap();
                 log.push(RecordedOpen {
                     resume_handle: incoming_handle.clone(),
+                    model: spec.model.clone(),
                     codex_home: spec.launch.confinement.env.get("CODEX_HOME").cloned(),
                     prompts: Vec::new(),
                 });
@@ -166,6 +170,7 @@ impl ProviderRuntime for QuestionsTestDriver {
 
             let initial_handle = match mode {
                 ResumeMode::SyncHandleResume
+                | ResumeMode::SwapBeforeAsk
                 | ResumeMode::CapabilitiesResumeFalseOnResume
                 | ResumeMode::ContestBase { .. }
                 | ResumeMode::SubmitOutputBeforeAsk
@@ -200,6 +205,10 @@ impl ProviderRuntime for QuestionsTestDriver {
                             .expect("write pre_park file");
                         if matches!(mode, ResumeMode::LateHandleFailResumedTurn1) {
                             *handle_for_task.lock().unwrap() = Some("late-claude-uuid".to_string());
+                        }
+                        if matches!(mode, ResumeMode::SwapBeforeAsk) {
+                            let haiku = ModelReport::of("claude-haiku-5-5");
+                            events_tx.send(SessionEvent::Model(haiku)).await.unwrap();
                         }
                         if let Some(sock) = &sock_path {
                             let stream = UnixStream::connect(sock)
@@ -876,6 +885,59 @@ async fn questions_resolve_rejects_missing_required_and_invalid_values() {
             "missing `{expected}` in:\n{resumed_prompt}"
         );
     }
+}
+
+/// A conversation goes on where it was, on the model its session was asked to run, though its CLI
+/// had moved to another one when it asked the person.
+///
+/// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/model_views.rs`
+#[tokio::test]
+async fn a_session_that_moved_to_another_model_resumes_natively_on_its_own() {
+    let (_tmp, engine) = setup_engine_with_config(
+        "version: 1\nrunners:\n  builder: { provider: claude, model: claude-opus-5-6 }\n",
+    );
+    save_ask_workflow(&engine, "ask");
+    let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
+    let driver = QuestionsTestDriver {
+        mode: ResumeMode::SwapBeforeAsk,
+        tool_payload: json!({
+            "questions": [{"id": "ok", "text": "Proceed?", "type": "bool", "required": true}]
+        }),
+        open_calls: Arc::new(AtomicUsize::new(0)),
+        recorded: Arc::clone(&recorded),
+    };
+    engine.set_provider_factory(Arc::new(move |_| Box::new(driver.clone())));
+    let alice = || Actor::person("alice", Surface::Cli);
+    let request = RunRequest {
+        workflow: "ask".into(),
+        ..RunRequest::default()
+    };
+    let waiting = engine.start_run(&request, alice()).await.unwrap();
+    let moved = waiting.sessions[0].stand_in.as_ref();
+    assert_eq!(moved.expect("the CLI moved").model_name, "Haiku 5.5");
+    let asks = waiting.decisions.iter().find(|decision| decision.open);
+    let answer = DecisionResolveParams {
+        run_id: waiting.id.clone(),
+        decision_id: asks.unwrap().id.clone(),
+        option: OptionId::parse("answer").unwrap(),
+        text: None,
+        answers: BTreeMap::from([("ok".to_string(), json!(true))]),
+        model: None,
+        delegated_actor: None,
+        expected_revision: None,
+    };
+    let finished = engine.resolve_decision(&answer, alice()).await.unwrap();
+    assert_eq!(finished.status, RunStatus::Finished);
+
+    let opens = recorded.lock().unwrap();
+    let opens = opens
+        .iter()
+        .map(|open| (open.model.as_deref(), open.resume_handle.as_deref()));
+    let opus = Some("claude-opus-5-6");
+    assert_eq!(
+        opens.collect::<Vec<_>>(),
+        [(opus, None), (opus, Some("native-sess-42"))]
+    );
 }
 
 #[tokio::test]

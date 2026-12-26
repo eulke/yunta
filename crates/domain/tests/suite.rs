@@ -1754,6 +1754,8 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             provider: ProviderId::parse("claude").unwrap(),
             model: "claude-sonnet-5-6".to_string(),
             model_name: "Sonnet 5.6".to_string(),
+            stand_in: None,
+            earlier_stand_ins: Vec::new(),
             sandbox: "seatbelt".to_string(),
             launch: yunta_domain::launch::SessionLaunch::example(),
         }],

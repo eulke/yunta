@@ -165,6 +165,16 @@ pub enum TurnAction {
     /// Fails the turn because the provider does not run the model, named as each protocol names
     /// it apart from its words. An ACP agent refuses it before any turn.
     RefuseModel,
+    /// Another model answers from here on, said in each CLI's own messages. Claude Code goes back
+    /// to its own at the next turn, but for the trigger `refusal`, which holds for the session.
+    /// Codex goes back at the next turn. An ACP agent stays.
+    SwapModel {
+        to: String,
+        /// Claude Code's word for why. Without one it says nothing, as behind a gateway, and only
+        /// its answers name the model. Codex always gives one reason, and an ACP agent none.
+        #[serde(default)]
+        trigger: Option<String>,
+    },
     ExitWithCode {
         code: i32,
         stderr: String,
@@ -192,6 +202,15 @@ pub fn find_script_arg(args: &[String]) -> Option<String> {
     args.windows(2)
         .find(|w| w.first().map(String::as_str) == Some("--script"))
         .and_then(|w| w.get(1).cloned())
+}
+
+/// The key of the model provider `args` point Codex at, by the last `-c model_provider="<key>"`,
+/// or its own.
+pub fn codex_model_provider(args: &[String]) -> &str {
+    args.iter()
+        .rev()
+        .find_map(|arg| arg.strip_prefix("model_provider="))
+        .map_or("openai", |key| key.trim_matches('"'))
 }
 
 /// Calls `yunta session-bridge --socket <sock>` with an MCP `tools/call` request

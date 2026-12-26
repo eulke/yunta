@@ -1,34 +1,37 @@
-import type { KnownCli, SessionView, TookOverView } from "../../protocol/generated";
-import { modelWords } from "./model";
+import type { KnownCli, SessionView } from "../../protocol/generated";
 import { ProviderMark } from "./ProviderMark";
+import { sessionModelWords } from "./sessionModel";
 
 /** The model something runs on, as a run says it. */
 export interface InUse {
   readonly cli: KnownCli | null;
-  /** `Opus 5.6 · High`. */
+  /** `Opus 5.6 · High`, the one a person picked, with what it took over from. */
   readonly words: string;
-  readonly tookOver: TookOverView | null;
+  /** A sentence for each model that its CLI put in its place. */
+  readonly others: readonly string[];
 }
 
-export function sessionInUse({ cli, model_name, effort, took_over }: SessionView): InUse {
-  return {
-    cli: cli ?? null,
-    words: modelWords({ name: model_name, effort }),
-    tookOver: took_over ?? null,
-  };
+export function sessionInUse(session: SessionView): InUse {
+  const { pick, others } = sessionModelWords(session);
+  return { cli: session.cli ?? null, words: pick, others };
 }
 
 /**
  * A model beside the mark of its CLI: `Opus 5.6 · High`. One that runs in place of another says
- * why: `GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota`.
+ * why: `GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota`. The models its CLI moved to go
+ * below, because nobody picked them.
  */
-export function ModelInUse({ of: { cli, words, tookOver } }: { of: InUse }) {
+export function ModelInUse({ of: { cli, words, others } }: { of: InUse }) {
   return (
     <span className="inline-flex min-w-0 items-baseline gap-1.5">
       <ProviderMark cli={cli} size={14} />
       <span className="min-w-0 whitespace-normal">
         {words}
-        {tookOver ? `, because ${tookOver.from} ${tookOver.because}` : null}
+        {others.map((sentence) => (
+          <span key={sentence} className="block text-ink-muted">
+            {sentence}
+          </span>
+        ))}
       </span>
     </span>
   );

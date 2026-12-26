@@ -25,11 +25,6 @@ Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
 
 `classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::ContextExhausted` has no producer. A refused model comes from each CLI's own protocol, with the words as a fallback. The other causes follow once their driver reads one; the variant no driver produces is deleted.
 
-### A model Codex swaps on its own goes unseen
-Paths: `crates/providers/src/codex.rs`, `crates/domain/src/event.rs`
-
-Codex says with a `model/rerouted` notice that a turn runs on another model than the one asked for, and its driver drops the notice, so the run, its receipt and its cost name the model the thread opened with. The driver reads the notice, and the session records the model that ran.
-
 ### `ProxyConfig::private_hosts` is always empty
 Paths: `crates/sandbox/src/proxy.rs`, `crates/engine/src/exec_loop/confinement.rs`
 

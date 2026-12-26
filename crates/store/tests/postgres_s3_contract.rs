@@ -1717,7 +1717,6 @@ fn confined_runs_follow_the_launch_record(store: &yunta_store::backend::ControlS
             provider: ProviderId::parse("claude").unwrap(),
             model: "sonnet".into(),
             resume_handle: None,
-            requested_model: None,
             model_name: None,
             cli: None,
             effort: None,

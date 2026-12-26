@@ -306,3 +306,57 @@ it("shows a file path in the row and retains the complete input inside", () => {
   fireEvent.click(row);
   expect(screen.getByText(args)).toBeTruthy();
 });
+
+// A swap changes neither the pick nor the answers written before it, and nothing after it changes
+// who wrote what: not the way back to the first model, not the end of the session.
+//
+// Reached by: `web/src/features/models/sessionModel.ts`, `web/src/features/models/ModelInUse.tsx`
+it("keeps the author of each answer, and the model a person picked at the head", () => {
+  const stand_in = {
+    model_name: "Opus 4.8",
+    from: "Fable 5.2",
+    because: "could not take a request flagged as unsafe",
+  };
+  const says = (seq: number, text: string, author?: typeof stand_in): VoiceMessage => ({
+    run_id: "task",
+    session_id: "one",
+    turn: seq,
+    seq,
+    kind: "voice",
+    text,
+    stand_in: author,
+  });
+  frames.push(
+    says(1, "Fable wrote this"),
+    says(2, "Opus wrote this", stand_in),
+    call(3, 3, "tool_finished", "test api"),
+    says(4, "And this", stand_in),
+    says(5, "Fable is back"),
+  );
+  const talk = (active: boolean, model: Partial<RunView["sessions"][number]>) => {
+    const session = { ...sessions[0], active, model_name: "Fable 5.2", ...model };
+    const run = { id: "task", status: active ? "running" : "finished", sessions: [session] };
+    return <RunConversation run={run as RunView} connected shown canRun showEvents={vi.fn()} />;
+  };
+  const authorOf = (text: string) => screen.getByText(text).previousElementSibling?.textContent;
+  const theyKeepTheirAuthors = () => {
+    expect(authorOf("Fable wrote this")).toBe("testerstep-0 · Fable 5.2");
+    expect(authorOf("Opus wrote this")).toBe(
+      "testerstep-0 · Opus 4.8, because Fable 5.2 could not take a request flagged as unsafe",
+    );
+    expect(authorOf("And this")).toBe("testerstep-0 · Opus 4.8, in place of Fable 5.2");
+    expect(authorOf("Fable is back")).toBe("testerstep-0 · Fable 5.2");
+  };
+
+  const view = render(talk(true, { stand_in }));
+  theyKeepTheirAuthors();
+  const because = "because Fable 5.2 could not take a request flagged as unsafe";
+  expect(screen.getByText("Fable 5.2 · High").textContent).toBe(
+    `Fable 5.2 · HighOpus 4.8 took over, ${because}`,
+  );
+  view.rerender(talk(false, { earlier_stand_ins: [stand_in] }));
+  theyKeepTheirAuthors();
+  expect(screen.getByText("Fable 5.2 · High").textContent).toBe(
+    `Fable 5.2 · HighOpus 4.8 answered part of it, ${because}`,
+  );
+});

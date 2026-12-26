@@ -61,7 +61,7 @@ export function agentsOf(run: RunView, { path, visits, seats = [] }: NodeRouteVi
       role: alone ? null : seat.role,
       model: session
         ? sessionInUse(session)
-        : { cli: seat.cli ?? null, words: seat.model, tookOver: null },
+        : { cli: seat.cli ?? null, words: seat.model, others: [] },
     };
   });
 }
@@ -119,7 +119,9 @@ export function eventTitle(event: Event, run: RunView) {
         ? `${b.from} → ${b.to}`
         : b.kind === "run_finished"
           ? `Run finished · ${b.outcome.replaceAll("_", " ")}`
-          : b.kind.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
+          : b.kind === "session_model_resolved"
+            ? `${b.model_name} answers from here on`
+            : b.kind.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
   return [verb, node, "visit" in b && b.visit ? `Visit ${b.visit}` : ""]
     .filter(Boolean)
     .join(" · ");

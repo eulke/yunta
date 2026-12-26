@@ -83,17 +83,8 @@ fn main() -> ExitCode {
     let mut stdout = io::stdout();
 
     let session_id = resume_arg.unwrap_or_else(|| script.session_id.clone());
-    let mut init_frame = json!({
-        "type": "system",
-        "subtype": "init",
-        "session_id": session_id,
-    });
-    if let Some(model) = &script.resolved_model {
-        if let Some(obj) = init_frame.as_object_mut() {
-            obj.insert("model".to_string(), json!(model));
-        }
-    }
-    emit(&mut stdout, &init_frame);
+    // The model the session is set to, which a flagged request changes for good.
+    let mut set_to = script.resolved_model.clone();
 
     let mut turn_idx = 0usize;
     let mut req_counter = 1u64;
@@ -122,6 +113,16 @@ fn main() -> ExitCode {
             &args,
         );
         turn_idx += 1;
+        // The model that answers, which is not always the one the session is set to.
+        let mut answers = set_to.clone();
+
+        let mut init_frame = json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": session_id,
+        });
+        name_model(&mut init_frame, set_to.as_deref());
+        emit(&mut stdout, &init_frame);
 
         let mut interrupted = false;
         let mut failed_msg: Option<String> = None;
@@ -132,23 +133,30 @@ fn main() -> ExitCode {
                 TurnAction::Voice { text } => {
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": text }]
-                            }
-                        }),
+                        &said_by(
+                            answers.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": text }]
+                                }
+                            }),
+                        ),
                     );
                 }
                 TurnAction::StreamedVoice { chunks } => {
+                    // A streamed answer names its model before its first word.
+                    let mut message = json!({ "role": "assistant", "content": [] });
+                    name_model(&mut message, answers.as_deref());
                     emit(
                         &mut stdout,
                         &json!({
                             "type": "stream_event",
                             "session_id": session_id,
-                            "event": { "type": "message_start" }
+                            "parent_tool_use_id": null,
+                            "event": { "type": "message_start", "message": message }
                         }),
                     );
                     let mut full = String::new();
@@ -170,14 +178,17 @@ fn main() -> ExitCode {
                     // `assistant` message frame after the stream deltas; the driver must deduplicate it.
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": full }]
-                            }
-                        }),
+                        &said_by(
+                            answers.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": full }]
+                                }
+                            }),
+                        ),
                     );
                 }
                 TurnAction::HangSilent => {
@@ -212,15 +223,18 @@ fn main() -> ExitCode {
                     last_usage = Some(u.clone());
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [],
-                                "usage": u,
-                            }
-                        }),
+                        &said_by(
+                            answers.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [],
+                                    "usage": u,
+                                }
+                            }),
+                        ),
                     );
                 }
                 TurnAction::RequestWrite {
@@ -233,19 +247,22 @@ fn main() -> ExitCode {
                     req_counter += 1;
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{
-                                    "type": "tool_use",
-                                    "id": call_id,
-                                    "name": "Write",
-                                    "input": { "file_path": path, "content": content }
-                                }]
-                            }
-                        }),
+                        &said_by(
+                            answers.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{
+                                        "type": "tool_use",
+                                        "id": call_id,
+                                        "name": "Write",
+                                        "input": { "file_path": path, "content": content }
+                                    }]
+                                }
+                            }),
+                        ),
                     );
                     emit(
                         &mut stdout,
@@ -296,10 +313,13 @@ fn main() -> ExitCode {
                 } => {
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type":"assistant","session_id":session_id,
-                            "message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","id":call_id,"input":{"command":command}}]}
-                        }),
+                        &said_by(
+                            answers.as_deref(),
+                            json!({
+                                "type":"assistant","session_id":session_id,
+                                "message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","id":call_id,"input":{"command":command}}]}
+                            }),
+                        ),
                     );
                     let req_id = format!("req-{req_counter}");
                     req_counter += 1;
@@ -401,14 +421,17 @@ fn main() -> ExitCode {
                     };
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": text }]
-                            }
-                        }),
+                        &said_by(
+                            answers.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": text }]
+                                }
+                            }),
+                        ),
                     );
                 }
                 // Answered as voice before the turn runs, by `with_personal_report`.
@@ -419,28 +442,34 @@ fn main() -> ExitCode {
                     pairs.sort();
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": pairs.join("\n") }]
-                            }
-                        }),
+                        &said_by(
+                            answers.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": pairs.join("\n") }]
+                                }
+                            }),
+                        ),
                     );
                 }
                 TurnAction::WaitForInterrupt => {
                     // Signal readiness with a voice delta, then wait for interrupt control_request.
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": "waiting-interrupt" }]
-                            }
-                        }),
+                        &said_by(
+                            answers.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": "waiting-interrupt" }]
+                                }
+                            }),
+                        ),
                     );
                     for next_line in lines.by_ref() {
                         let Ok(raw) = next_line else {
@@ -472,11 +501,37 @@ fn main() -> ExitCode {
                             "error": "model_not_found",
                             "message": {
                                 "role": "assistant",
+                                "model": "<synthetic>",
                                 "content": [{ "type": "text", "text": words }]
                             }
                         }),
                     );
                     failed_msg = Some(words.to_string());
+                }
+                TurnAction::SwapModel { to, trigger } => {
+                    let from = set_to.clone().unwrap_or_default();
+                    if let Some(trigger) = trigger {
+                        let flagged = trigger == "refusal";
+                        let mut notice = json!({
+                            "type": "system",
+                            "subtype": "model_fallback",
+                            "session_id": session_id,
+                            "trigger": trigger,
+                            "original_model": from,
+                            "fallback_model": to,
+                            "content": format!("Switched to {to} from {from}"),
+                        });
+                        if let Some(notice) = notice.as_object_mut().filter(|_| flagged) {
+                            notice.insert("subtype".into(), json!("model_refusal_fallback"));
+                            notice.insert("direction".into(), json!("retry"));
+                            notice.insert("scope".into(), json!("session"));
+                        }
+                        emit(&mut stdout, &notice);
+                        if flagged {
+                            set_to = Some(to.clone());
+                        }
+                    }
+                    answers = Some(to);
                 }
                 TurnAction::ExitWithCode { code, stderr } => {
                     if !stderr.is_empty() {
@@ -581,6 +636,24 @@ fn parse_claude_mcp_bridge(args: &[String]) -> Option<(PathBuf, PathBuf)> {
         .find(|w| w.first().and_then(Value::as_str) == Some("--socket"))
         .and_then(|w| w.get(1).and_then(Value::as_str))?;
     Some((bin, PathBuf::from(sock)))
+}
+
+/// `frame`, an answer of the main thread, named as the work of `model`.
+fn said_by(model: Option<&str>, mut frame: Value) -> Value {
+    if let Some(message) = frame.get_mut("message") {
+        name_model(message, model);
+    }
+    if let Some(frame) = frame.as_object_mut() {
+        frame.insert("parent_tool_use_id".into(), Value::Null);
+    }
+    frame
+}
+
+/// Writes `model` in `frame`, when the script says which one it is.
+fn name_model(frame: &mut Value, model: Option<&str>) {
+    if let (Some(frame), Some(model)) = (frame.as_object_mut(), model) {
+        frame.insert("model".into(), json!(model));
+    }
 }
 
 fn emit(stdout: &mut io::Stdout, val: &Value) {

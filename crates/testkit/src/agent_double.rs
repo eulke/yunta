@@ -20,8 +20,8 @@ use yunta_domain::id::{GateId, OptionId, TaskId};
 use yunta_domain::launch::SandboxBackend;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
-    BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason, Turn, Usage,
+    BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
+    SessionEvent, SessionFailureCause, SessionSpec, StopReason, Turn, Usage,
 };
 
 /// Capacity of the session event channel for test double sessions.
@@ -94,6 +94,20 @@ pub enum ProtocolTestMode {
     /// [`QuestionsDocument`] (`Bool`, `Choice`, `Text`) to park on a real `DecisionKind::Questions`
     /// decision, then fulfill normally on subsequent turns.
     AskQuestions,
+    /// Fulfill like [`Self::AutoFulfill`], and let the CLI of every session of `provider` say
+    /// more in the turns `turns` holds, from the first one on.
+    Saying {
+        provider: String,
+        turns: Vec<SaidInTurn>,
+    },
+}
+
+/// What a CLI says in one turn of [`ProtocolTestMode::Saying`] beside its work.
+#[derive(Debug, Clone, Default)]
+pub struct SaidInTurn {
+    pub before_its_work: Vec<SessionEvent>,
+    /// What waits in the queue when the engine reads that the turn ended.
+    pub after_its_end: Vec<SessionEvent>,
 }
 
 /// Shared observer recording every prompt and steer turn delivered to [`ProtocolTestProvider`].
@@ -144,7 +158,7 @@ impl ProtocolTestProvider {
     }
 
     /// Returns a factory closure like [`Self::auto_fulfill_factory`] that also emits a
-    /// concrete resolved model (`SessionEvent::ModelResolved`) for auto-model sessions.
+    /// concrete model (`SessionEvent::Model`) for auto-model sessions.
     pub fn auto_fulfill_with_resolved_model_factory(
         model: impl Into<String>,
     ) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
@@ -260,15 +274,26 @@ impl ProviderRuntime for ProtocolTestProvider {
                         guard.push(turn.prompt.clone());
                     }
 
+                    let mut said = match &mode {
+                        ProtocolTestMode::Saying { provider, turns }
+                            if *provider == spec.provider.declaration.id =>
+                        {
+                            turns.get(turn_num - 1).cloned().unwrap_or_default()
+                        }
+                        _ => SaidInTurn::default(),
+                    };
+                    for event in std::mem::take(&mut said.before_its_work) {
+                        // best-effort: notify receiver if test session is still open.
+                        let _ = events_tx.send(event).await;
+                    }
+
                     match &mode {
                         ProtocolTestMode::AutoFulfillWithResolvedModel { model }
                             if turn_num == 1 && spec.model.is_none() =>
                         {
                             // best-effort: report concrete handshake/init model for auto-model runs.
                             let _ = events_tx
-                                .send(SessionEvent::ModelResolved {
-                                    model: model.clone(),
-                                })
+                                .send(SessionEvent::Model(ModelReport::of(model)))
                                 .await;
                         }
                         ProtocolTestMode::RefusedBy { provider, cause }
@@ -487,6 +512,10 @@ impl ProviderRuntime for ProtocolTestProvider {
                             response_text: "completed".to_string(),
                         })
                         .await;
+                    for event in said.after_its_end {
+                        // best-effort: notify receiver if test session is still open.
+                        let _ = events_tx.send(event).await;
+                    }
                 }
                 // best-effort: notify receiver if test session is still open.
                 let _ = events_tx.send(SessionEvent::Ended(SessionEnd::Clean)).await;

@@ -228,11 +228,7 @@ impl Candidate {
 impl fmt::Display for ExactModel {
     /// `Opus 5.6 · High`, or the name alone without an effort.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.name)?;
-        match &self.effort {
-            Some(effort) => write!(f, " · {}", effort_name(effort)),
-            None => Ok(()),
-        }
+        f.write_str(&at_effort(&self.name, self.effort.as_deref()))
     }
 }
 
@@ -682,10 +678,59 @@ pub fn models(cli: Option<KnownCli>, listed: Vec<ListedModel>) -> Vec<Model> {
 }
 
 /// What people call the model `id` of a provider of `cli` when nothing lists it: `Opus 5.6` for
-/// `claude-opus-5-6`.
+/// `claude-opus-5-6`, and for the longer ID a cloud writes it with.
 #[must_use]
 pub fn name_of(cli: Option<KnownCli>, id: &str) -> String {
-    ModelId::read(cli, id).name()
+    let placed = cli.and_then(|cli| ModelId::placed(cli, id));
+    placed.unwrap_or_else(|| ModelId::read(cli, id)).name()
+}
+
+/// Whether `one` and `other`, two IDs of a provider of `cli`, are the same model. `None` when
+/// nobody can tell, as with the alias of a gateway.
+///
+/// One model goes by many IDs: with its date, with the prefix of a cloud or a gateway, with the
+/// size of its context. An agent that is neither Claude Code nor Codex names every model from the
+/// one list it gives, so two of its IDs are two models.
+#[must_use]
+pub fn same_model(cli: Option<KnownCli>, one: &str, other: &str) -> Option<bool> {
+    if one == other {
+        return Some(true);
+    }
+    let Some(cli) = cli.filter(|cli| tells_models_by_shape(*cli)) else {
+        return Some(false);
+    };
+    let (one, other) = (ModelId::placed(cli, one)?, ModelId::placed(cli, other)?);
+    if one.release() != other.release() {
+        return Some(false);
+    }
+    let adds_to = |more: &ModelId, less: &ModelId| {
+        let has = |word| more.words.contains(word);
+        more.words.len() > less.words.len() && less.words.iter().all(has)
+    };
+    if adds_to(&one, &other) || adds_to(&other, &one) {
+        // The words one has over the other can be a size, or what a gateway adds to a name.
+        return None;
+    }
+    Some(one.words == other.words)
+}
+
+/// Whether `id` says which model of a provider of `cli` it is, as neither `auto`, a family nor
+/// the alias of a gateway does.
+#[must_use]
+pub fn names_a_model(cli: Option<KnownCli>, id: &str) -> bool {
+    match cli.filter(|cli| tells_models_by_shape(*cli)) {
+        Some(cli) => ModelId::placed(cli, id).is_some(),
+        None => !says_default(id),
+    }
+}
+
+/// Whether the shape of an ID of `cli` says which model it is, wherever it comes from. The IDs
+/// of the others have none, and come from one list.
+const fn tells_models_by_shape(cli: KnownCli) -> bool {
+    match cli {
+        KnownCli::Claude | KnownCli::Codex => true,
+        KnownCli::Antigravity => false,
+    }
 }
 
 /// Whether the family of the model `id` of a provider of `cli` is `family`.
@@ -708,6 +753,15 @@ pub fn effort_name(level: &str) -> String {
         return "Extra high".to_owned();
     }
     capital(level)
+}
+
+/// `Opus 5.6 · High`: what `name` reads at `effort`, or alone without one.
+#[must_use]
+pub fn at_effort(name: &str, effort: Option<&str>) -> String {
+    match effort {
+        Some(effort) => format!("{name} · {}", effort_name(effort)),
+        None => name.to_owned(),
+    }
 }
 
 /// Whether `text`, a runner's `model:`, leaves the model to the provider.
@@ -775,7 +829,7 @@ impl ModelId {
         let mut words = Vec::new();
         let mut version = Vec::new();
         let mut before_version = 0;
-        for part in base.split('-').filter(|part| !is_date(part)) {
+        for part in undated(base) {
             let numbers: Option<Vec<u32>> = part.split('.').map(|n| n.parse().ok()).collect();
             match numbers {
                 Some(numbers) if version.is_empty() || before_version == words.len() => {
@@ -795,6 +849,47 @@ impl ModelId {
             variant: variant.to_owned(),
             opaque: false,
         }
+    }
+
+    /// `id`, an ID of Claude Code or Codex, without what a cloud or a gateway writes around it:
+    /// `us.anthropic.claude-opus-4-8-v1:0` is `claude-opus-4-8`. `None` when it does not say
+    /// which model it is.
+    fn placed(cli: KnownCli, id: &str) -> Option<Self> {
+        let id = id.rsplit('/').next().unwrap_or(id);
+        let (base, variant) = id.split_at(id.find('[').unwrap_or(id.len()));
+        let base = base.split(['@', ':']).next().unwrap_or(base);
+        let base = base.strip_suffix("-latest").unwrap_or(base);
+        let base = match base.rsplit_once("-v") {
+            Some((rest, revision)) if is_digits(revision) => rest,
+            _ => base,
+        };
+        let base = match (cli, base.rsplit_once(".claude-")) {
+            (KnownCli::Claude, Some((_, rest))) => rest,
+            (KnownCli::Claude, None) => base.strip_prefix("claude-")?,
+            _ => base,
+        };
+        let read = Self::read(Some(cli), &format!("{base}{variant}"));
+        let mut words = read.words.iter().map(String::as_str);
+        let has_a_digit = |word: &str| word.contains(|c: char| c.is_ascii_digit());
+        let names_one = match cli {
+            KnownCli::Claude => !read.opaque && !read.version.is_empty(),
+            KnownCli::Codex => match words.next() {
+                Some("gpt") => !read.version.is_empty() || words.any(has_a_digit),
+                Some(first) => first.strip_prefix('o').is_some_and(is_digits),
+                None => false,
+            },
+            KnownCli::Antigravity => false,
+        };
+        names_one.then_some(read)
+    }
+
+    /// The version, as one number of it says the same as with a zero after it: `4` is `4.0`.
+    fn release(&self) -> &[u32] {
+        let mut version = self.version.as_slice();
+        while let [rest @ .., 0] = version {
+            version = rest;
+        }
+        version
     }
 
     fn family_id(&self) -> String {
@@ -850,8 +945,22 @@ impl ModelId {
     }
 }
 
-fn is_date(part: &str) -> bool {
-    part.len() == DATE_DIGITS && part.chars().all(|c| c.is_ascii_digit())
+/// The parts of `base` but for the date it came out, `20251001` or `2025-10-01`.
+fn undated(base: &str) -> Vec<&str> {
+    let of = |part: &str, digits: usize| part.len() == digits && is_digits(part);
+    let mut parts: Vec<&str> = base
+        .split('-')
+        .filter(|part| !of(part, DATE_DIGITS))
+        .collect();
+    let is_date = |at: &[&str]| matches!(at, [y, m, d] if of(y, 4) && of(m, 2) && of(d, 2));
+    if let Some(at) = parts.windows(3).position(is_date) {
+        parts.drain(at..at + 3);
+    }
+    parts
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -890,6 +999,95 @@ mod tests {
                     listed("claude-opus-5", "Opus 5", &all),
                 ],
             ),
+        }
+    }
+
+    /// One model goes by many IDs, and a name nobody can place is no other model.
+    #[test]
+    fn two_ids_are_one_model_when_they_say_the_same() {
+        let (yes, no, nobody_can_tell) = (Some(true), Some(false), None);
+        for (cli, one, others, expected) in [
+            (
+                CLAUDE,
+                "claude-opus-5-6",
+                &["claude-opus-5-6-20260115", "claude-opus-5-6[1m]"][..],
+                yes,
+            ),
+            (
+                CLAUDE,
+                "claude-opus-4",
+                &["claude-opus-4-0", "claude-opus-4-20250514"],
+                yes,
+            ),
+            (
+                CLAUDE,
+                "claude-opus-4-8",
+                &[
+                    "us.anthropic.claude-opus-4-8-v1:0",
+                    "claude-opus-4-8@20260101",
+                    "anthropic/claude-opus-4.8",
+                    "claude-opus-4-8-latest",
+                ],
+                yes,
+            ),
+            (
+                CLAUDE,
+                "claude-opus-5-6",
+                &[
+                    "claude-haiku-5-5",
+                    "claude-opus-5-5",
+                    "anthropic/claude-haiku-4-5",
+                ],
+                no,
+            ),
+            (
+                CLAUDE,
+                "claude-opus-4-8",
+                &[
+                    "corp-default",
+                    "claude-corp",
+                    "opus",
+                    "claude-opus-4-8-corp",
+                    "arn:aws:bedrock:eu-west-1:000000000000:application-inference-profile/abc123",
+                ],
+                nobody_can_tell,
+            ),
+            (
+                CODEX,
+                "gpt-6.3-astra",
+                &["gpt-6.3-astra-2026-10-01", "openai/gpt-6.3-astra"],
+                yes,
+            ),
+            (CODEX, "gpt-6.3-astra", &["gpt-6.2-sol", "o3"], no),
+            (
+                CODEX,
+                "gpt-6.3-astra",
+                &["corp-code", "gpt-astra"],
+                nobody_can_tell,
+            ),
+            (ANTIGRAVITY, "gemini-4-neon", &["gemini-helium", "auto"], no),
+            (None, "large", &["small"], no),
+        ] {
+            assert_eq!(same_model(cli, one, one), yes, "{one} is itself");
+            for other in others {
+                assert_eq!(same_model(cli, one, other), expected, "{one} and {other}");
+                assert_eq!(same_model(cli, other, one), expected, "{other} and {one}");
+            }
+        }
+        assert_eq!(same_model(CLAUDE, "corp-default", "corp-default"), yes);
+    }
+
+    #[test]
+    fn an_id_goes_by_the_same_name_wherever_it_comes_from() {
+        for (cli, id, name) in [
+            (CLAUDE, "us.anthropic.claude-opus-4-8-v1:0", "Opus 4.8"),
+            (CLAUDE, "claude-opus-5-6[1m]", "Opus 5.6 [1m]"),
+            (CODEX, "gpt-5.2-2025-12-11", "GPT 5.2"),
+            (CODEX, "openai/gpt-6.3-astra", "GPT 6.3 Astra"),
+            (CODEX, "corp-code", "Corp Code"),
+            (None, "team/large", "team/large"),
+        ] {
+            assert_eq!(name_of(cli, id), name, "{id}");
         }
     }
 

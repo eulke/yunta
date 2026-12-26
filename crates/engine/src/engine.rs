@@ -38,11 +38,14 @@ use yunta_domain::learning::{
     DEFAULT_LEARNING_REJECT_COOLDOWN_MS,
 };
 use yunta_domain::metrics::MetricsSummaryView;
-use yunta_domain::model::{name_of, Candidate, ExactModel, ModelRule, RunModels};
+use yunta_domain::model::{
+    name_of, same_model, Candidate, ExactModel, Model, ModelRule, RunModels,
+};
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
+use yunta_domain::session_model::ModelSaid;
 use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
 use yunta_exec::command::run_confined_command;
 use yunta_forge::port::{ForgeFactory, ForgePort, StaticForgeFactory};
@@ -65,6 +68,7 @@ use yunta_protocol::views::{
     VerifyReport, VoiceMessage, WorkflowInputView,
 };
 use yunta_providers::declaration::ProviderDeclaration;
+use yunta_providers::port::ModelReport;
 use yunta_sandbox::compose::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
 };
@@ -92,7 +96,7 @@ use crate::merge_queue::QueueJudgment;
 use crate::model_picks::{
     launches_judged, runner_warnings, what_stops, Asked, Problem, Providers, StartModels,
 };
-use crate::model_views::rule_in_words;
+use crate::model_views::{rule_in_words, SessionModels};
 use crate::packs::PackManager;
 use crate::projection::{
     compute_stats, decision_diff_files, load_questions_document_for_decision,
@@ -6028,22 +6032,62 @@ impl Engine {
         );
     }
 
-    /// What people call `model`, which a session of `runner` opened with: the name the run fixed,
-    /// its provider's list, or its ID. `None` when the CLI does not say which model it runs.
-    pub(crate) fn name_of_opened_model(
+    /// What people call the model `runner` asks for: the name the run fixed, its provider's list,
+    /// or its ID. `None` when it leaves the model to its CLI.
+    pub(crate) fn name_of_asked_model(
         &self,
         config: &Config,
         runner: &ResolvedRunner,
-        model: &str,
     ) -> Option<String> {
-        if runner.model.as_deref() == Some(model) && runner.model_name.is_some() {
-            return runner.model_name.clone();
+        let model = runner.model.as_deref()?;
+        let cli = runner.declaration.builtin;
+        let listed = || self.listed_model(config, &runner.provider_id, cli, model);
+        let name = runner.model_name.clone();
+        let name = name.or_else(|| listed().map(|listed| listed.name));
+        Some(name.unwrap_or_else(|| name_of(cli, model)))
+    }
+
+    /// `report` of a session that was asked to run `asked`, as the log keeps it: with the name
+    /// its provider's list has for the model, and the level that model runs at when the CLI does
+    /// not say it.
+    pub(crate) fn said_of_model(
+        &self,
+        config: &Config,
+        asked: &ExactModel,
+        report: ModelReport,
+    ) -> ModelSaid {
+        let listed = self.listed_model(config, &asked.provider, asked.cli, &report.model);
+        let level = || {
+            let listed = listed.as_ref()?;
+            listed
+                .effort_for(asked.effort.as_deref())
+                .map(str::to_owned)
+        };
+        ModelSaid {
+            effort: report.effort.clone().or_else(level),
+            model_name: listed.as_ref().map_or_else(
+                || name_of(asked.cli, &report.model),
+                |listed| listed.name.clone(),
+            ),
+            model: report.model,
+            instead_of: report.instead_of,
+            because: report.because,
         }
-        let offered = self.offered_models(config);
-        let offered = offered.of(&config.host, &runner.provider_id);
-        let listed = offered.model(model).map(|listed| listed.name.clone());
-        let unlisted = || name_of(runner.declaration.builtin, model);
-        (model != "auto").then(|| listed.unwrap_or_else(unlisted))
+    }
+
+    /// The one that `id` is among the models `provider` of `config` offers, by any of the IDs a
+    /// model goes by.
+    pub(crate) fn listed_model(
+        &self,
+        config: &Config,
+        provider: &ProviderId,
+        cli: Option<KnownCli>,
+        id: &str,
+    ) -> Option<Model> {
+        let offered = self.offered_models(config).of(&config.host, provider);
+        let is_it = |model: &&Model| same_model(cli, &model.id, id) == Some(true);
+        let listed = offered.model(id).or(offered.models.iter().find(is_it));
+        listed.cloned()
     }
 
     /// Use the caller's scoped configuration so remote status omits personal runners.
@@ -16633,37 +16677,34 @@ impl Engine {
                 .iter()
                 .any(|ev| matches!(ev.body, EventBody::TurnFinished { .. }));
             if has_turn_finished {
-                let mut session_models: BTreeMap<SessionId, String> = BTreeMap::new();
+                let mut models = SessionModels::default();
                 let mut fallback_project = "default".to_string();
-                if let Ok(all_events) = self.events_for_run(&params.run_id) {
-                    for ev in all_events {
-                        match ev.body {
-                            EventBody::RunCreated { spend_project, .. } => {
-                                if let Some(proj) = spend_project
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    fallback_project = proj.to_string();
-                                }
+                let recorded = self.events_for_run(&params.run_id).unwrap_or_default();
+                // A batch can hold turns of two models, so each one goes to the model that ran
+                // when it ended.
+                for ev in &recorded {
+                    models.read(&ev.body);
+                    match &ev.body {
+                        EventBody::RunCreated { spend_project, .. } => {
+                            if let Some(proj) = spend_project
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                fallback_project = proj.to_string();
                             }
-                            EventBody::SessionOpened { session, model, .. }
-                            | EventBody::SessionModelResolved { session, model, .. } => {
-                                session_models.insert(session, model);
-                            }
-                            _ => {}
                         }
-                    }
-                }
-                for ev in &committed {
-                    if let EventBody::TurnFinished { session, usage, .. } = &ev.body {
-                        let model = session_models.get(session).map(String::as_str);
-                        self.record_turn_spend(
-                            &params.run_id,
-                            &fallback_project,
-                            usage.weighted_tokens,
-                            model,
-                        );
+                        EventBody::TurnFinished { session, usage, .. }
+                            if committed.iter().any(|new| new.seq == ev.seq) =>
+                        {
+                            self.record_turn_spend(
+                                &params.run_id,
+                                &fallback_project,
+                                usage.weighted_tokens,
+                                models.of(session).map(|model| model.now().id.as_str()),
+                            );
+                        }
+                        _ => {}
                     }
                 }
             }

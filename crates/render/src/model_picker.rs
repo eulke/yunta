@@ -29,12 +29,12 @@ use std::fmt;
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{
-    adapts, effort_name, name_of, ExactModel, Model, ProviderModels, ADAPTIVE,
+    adapts, at_effort, effort_name, name_of, ExactModel, Model, ProviderModels, ADAPTIVE,
 };
 use yunta_protocol::methods::ModelRefresh;
 use yunta_protocol::views::{Distinct, LaunchIssueView, ProviderModelsView, ProviderStatusView};
 
-use crate::words::{at_effort, counted, sentence, time_ago, HOUR_MS};
+use crate::words::{counted, sentence, time_ago, HOUR_MS};
 
 /// What the search of a picker reads while it is empty.
 pub const SEARCH_MODELS: &str = "Search models";

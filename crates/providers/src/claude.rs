@@ -16,6 +16,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::codec::LinesCodecError;
+use yunta_domain::session_model::SwapCause;
 use yunta_sandbox::confinement::wrap_command;
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
@@ -23,9 +24,9 @@ use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller}
 use crate::declaration::{CapabilitySet, ProviderKind};
 use crate::launch::{write_launch_files, PrivateFiles};
 use crate::port::{
-    classify_exit_failure, classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker,
-    ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
+    classify_exit_failure, classify_provider_error, name_at, BoxFuture, LastReport, ModelReport,
+    PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl,
+    SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
 };
 use crate::skills::materialize_skills;
 use crate::transport::{
@@ -76,7 +77,6 @@ struct ClaudeControl {
     writer: StdioWriter,
     killer: ProcessGroupKiller,
     resume_handle: Arc<Mutex<Option<String>>>,
-    resolved_model: Arc<Mutex<Option<String>>>,
     current_turn_id: Arc<Mutex<String>>,
     next_req_id: Arc<AtomicU64>,
     activity: ActivityTracker,
@@ -132,9 +132,78 @@ impl SessionControl for ClaudeControl {
     fn resume_handle(&self) -> Option<String> {
         self.resume_handle.lock().ok().and_then(|g| g.clone())
     }
+}
 
-    fn resolved_model(&self) -> Option<String> {
-        self.resolved_model.lock().ok().and_then(|g| g.clone())
+/// What Claude Code says of the model of its session.
+///
+/// It says the model twice, and the two can differ: `init`, at the start of every turn, names the
+/// one the session is set to, and each answer names the one that writes it. So an `init` counts
+/// when it changed, which is when the session itself moved. An answer names its model as it
+/// starts to stream, before its first word, and again when it is whole.
+#[derive(Default)]
+struct ClaudeModel {
+    /// The level the session was asked for.
+    effort: Option<String>,
+    /// What the last `init` said.
+    set_to: Option<String>,
+    last: LastReport,
+}
+
+impl ClaudeModel {
+    /// What `frame` says of the model, when it is news.
+    fn hears(&mut self, frame: &Value) -> Option<ModelReport> {
+        let says = |pointer: &str| frame.pointer(pointer).and_then(Value::as_str);
+        let report = match (says("/type")?, says("/subtype")) {
+            ("system", Some("init")) => {
+                let model = name_at(frame, "/model")?;
+                if self.set_to.replace(model.clone()).as_ref() == Some(&model) {
+                    return None;
+                }
+                ModelReport::of(model)
+            }
+            // A fallback the person configured, for the turn it comes in.
+            ("system", Some("model_fallback")) => ModelReport {
+                model: name_at(frame, "/fallback_model")?,
+                effort: None,
+                instead_of: name_at(frame, "/original_model"),
+                because: match says("/trigger") {
+                    Some("model_not_found" | "permission_denied" | "model_blocked") => {
+                        Some(SwapCause::Unavailable)
+                    }
+                    Some("overloaded" | "server_error" | "last_resort") => Some(SwapCause::Down),
+                    _ => None,
+                },
+            },
+            // A flagged request moves the session for good, and at the level it had. One of a
+            // side request does not touch the session, and `revert` undoes a move.
+            ("system", Some("model_refusal_fallback"))
+                if says("/scope") != Some("local") && says("/direction") != Some("revert") =>
+            {
+                ModelReport {
+                    model: name_at(frame, "/fallback_model")?,
+                    effort: self.effort.clone(),
+                    instead_of: name_at(frame, "/original_model"),
+                    because: Some(SwapCause::Flagged),
+                }
+            }
+            // An answer inside a tool call is a subagent's, and the CLI signs its own words as
+            // `<synthetic>`.
+            (kind @ ("assistant" | "stream_event"), _)
+                if (frame.get("parent_tool_use_id")).is_none_or(Value::is_null) =>
+            {
+                let model = match says("/event/type") {
+                    Some("message_start") => name_at(frame, "/event/message/model")?,
+                    _ if kind == "assistant" => name_at(frame, "/message/model")?,
+                    _ => return None,
+                };
+                if model == "<synthetic>" {
+                    return None;
+                }
+                ModelReport::of(model)
+            }
+            _ => return None,
+        };
+        self.last.news(report)
     }
 }
 
@@ -260,7 +329,6 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
     let writer = StdioWriter::new(stdin);
     let killer = confined.killer();
     let resume_arc = Arc::new(Mutex::new(spec.resume_handle.clone()));
-    let resolved_model_arc = Arc::new(Mutex::new(None::<String>));
     let turn_id_arc = Arc::new(Mutex::new(String::from("turn-0")));
     let next_req_arc = Arc::new(AtomicU64::new(1));
     let closed_arc = Arc::new(Mutex::new(false));
@@ -285,7 +353,10 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
     let writer_bg = writer.clone();
     let killer_bg = killer.clone();
     let resume_bg = Arc::clone(&resume_arc);
-    let resolved_model_bg = Arc::clone(&resolved_model_arc);
+    let mut model = ClaudeModel {
+        effort: spec.effort.clone(),
+        ..ClaudeModel::default()
+    };
     let turn_id_bg = Arc::clone(&turn_id_arc);
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
@@ -337,38 +408,15 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                 }
             }
 
+            if let Some(report) = model.hears(&val) {
+                crate::activity::end_prose(&tx, voice_redactor.finish()).await;
+                // best-effort: receiver may have dropped on session close.
+                let _ = tx.send(SessionEvent::Model(report)).await;
+            }
+
             match msg_type {
                 "system" => {
-                    let subtype = val.get("subtype").and_then(Value::as_str);
-                    if subtype == Some("init") {
-                        if let Some(model) = val
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let changed = resolved_model_bg
-                                .lock()
-                                .ok()
-                                .map(|mut g| {
-                                    let prev = g.as_deref();
-                                    let diff = prev != Some(model);
-                                    if diff {
-                                        *g = Some(model.to_string());
-                                    }
-                                    diff
-                                })
-                                .unwrap_or(false);
-                            if changed {
-                                // best-effort: notify session loop of concrete resolved model.
-                                let _ = tx
-                                    .send(SessionEvent::ModelResolved {
-                                        model: model.to_string(),
-                                    })
-                                    .await;
-                            }
-                        }
-                    } else if subtype == Some("notice") {
+                    if val.get("subtype").and_then(Value::as_str) == Some("notice") {
                         let msg = val
                             .get("message")
                             .and_then(Value::as_str)
@@ -409,34 +457,6 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                 "assistant" => {
                     model_refused =
                         val.get("error").and_then(Value::as_str) == Some("model_not_found");
-                    if let Some(model) = val
-                        .get("message")
-                        .and_then(|m| m.get("model"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let should_emit = resolved_model_bg
-                            .lock()
-                            .ok()
-                            .map(|mut g| {
-                                if g.is_none() {
-                                    *g = Some(model.to_string());
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                            .unwrap_or(false);
-                        if should_emit {
-                            // best-effort: notify session loop of concrete model from assistant frame.
-                            let _ = tx
-                                .send(SessionEvent::ModelResolved {
-                                    model: model.to_string(),
-                                })
-                                .await;
-                        }
-                    }
                     if let Some(content) = val
                         .get("message")
                         .and_then(|m| m.get("content"))
@@ -706,7 +726,6 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
         writer,
         killer,
         resume_handle: resume_arc,
-        resolved_model: resolved_model_arc,
         current_turn_id: turn_id_arc,
         next_req_id: next_req_arc,
         activity,
@@ -1018,6 +1037,120 @@ mod tests {
     use super::*;
     use crate::port::DefaultPolicyBroker;
     use tempfile::TempDir;
+
+    /// What Claude Code says of its model, in the order it says it, and what is news of it.
+    #[test]
+    fn each_message_of_claude_code_says_who_answers_from_there_on() {
+        const OPUS: &str = "claude-opus-5-6";
+        const HAIKU: &str = "claude-haiku-5-5";
+        let init = |model: &str| json!({"type": "system", "subtype": "init", "model": model});
+        let answer = |model: &str| json!({"type": "assistant", "parent_tool_use_id": null, "message": {"model": model}});
+        let starts = |model: &str| json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "message_start", "message": {"model": model}}});
+        let word = json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "a"}}});
+        let fallback = |trigger: &str| json!({"type": "system", "subtype": "model_fallback", "trigger": trigger, "original_model": OPUS, "fallback_model": HAIKU});
+        let flagged = |scope: &str, direction: &str| json!({"type": "system", "subtype": "model_refusal_fallback", "trigger": "refusal", "direction": direction, "scope": scope, "original_model": OPUS, "fallback_model": HAIKU});
+        let of_a_subagent = json!({"type": "assistant", "parent_tool_use_id": "toolu_1", "message": {"model": HAIKU}});
+        let subagent_starts = json!({"type": "stream_event", "parent_tool_use_id": "toolu_1", "event": {"type": "message_start", "message": {"model": HAIKU}}});
+
+        let own = || ModelReport::of(OPUS);
+        let other = || ModelReport::of(HAIKU);
+        let swap = |because| ModelReport {
+            instead_of: Some(OPUS.to_owned()),
+            because,
+            ..other()
+        };
+        let session_swap = ModelReport {
+            effort: Some("high".to_owned()),
+            ..swap(Some(SwapCause::Flagged))
+        };
+        for (case, frames, expected) in [
+            (
+                "every turn and every answer name it",
+                vec![
+                    init(OPUS),
+                    starts(OPUS),
+                    word.clone(),
+                    answer(OPUS),
+                    init(OPUS),
+                    answer(OPUS),
+                ],
+                vec![own()],
+            ),
+            (
+                "an auxiliary model answers inside a tool call",
+                vec![
+                    init(OPUS),
+                    subagent_starts,
+                    of_a_subagent,
+                    answer("<synthetic>"),
+                    answer(OPUS),
+                ],
+                vec![own()],
+            ),
+            (
+                "a fallback for one turn, and the next one is back",
+                vec![
+                    init(OPUS),
+                    fallback("model_not_found"),
+                    starts(HAIKU),
+                    answer(HAIKU),
+                    init(OPUS),
+                    answer(OPUS),
+                ],
+                vec![own(), swap(Some(SwapCause::Unavailable)), own()],
+            ),
+            (
+                "the same fallback in every turn is told once",
+                vec![
+                    init(OPUS),
+                    fallback("overloaded"),
+                    answer(HAIKU),
+                    init(OPUS),
+                    fallback("overloaded"),
+                    answer(HAIKU),
+                ],
+                vec![own(), swap(Some(SwapCause::Down))],
+            ),
+            (
+                "a reason nobody knows",
+                vec![init(OPUS), fallback("something_new")],
+                vec![own(), swap(None)],
+            ),
+            (
+                "a flagged request moves the session, at the level it had",
+                vec![
+                    init(OPUS),
+                    flagged("session", "retry"),
+                    answer(HAIKU),
+                    init(HAIKU),
+                    answer(HAIKU),
+                ],
+                vec![own(), session_swap],
+            ),
+            (
+                "a flagged side request, and a move undone",
+                vec![
+                    init(OPUS),
+                    flagged("local", "retry"),
+                    flagged("session", "revert"),
+                    answer(OPUS),
+                ],
+                vec![own()],
+            ),
+            (
+                "an answer alone, before its first word",
+                vec![init(OPUS), starts(HAIKU), word, answer(HAIKU)],
+                vec![own(), other()],
+            ),
+        ] {
+            let mut model = ClaudeModel {
+                effort: Some("high".to_owned()),
+                ..ClaudeModel::default()
+            };
+            let heard = frames.iter().filter_map(|frame| model.hears(frame));
+            assert_eq!(heard.collect::<Vec<_>>(), expected, "{case}");
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

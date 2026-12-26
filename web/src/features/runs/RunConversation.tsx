@@ -7,6 +7,7 @@ import { GrowingText, WritingBox } from "../../components/WritingBox";
 import type { RunView, VoiceMessage } from "../../protocol/generated";
 import { useRunMutations, useVoiceMessages } from "../../protocol/queries";
 import { ModelInUse, sessionInUse } from "../models/ModelInUse";
+import { answerAuthors } from "../models/sessionModel";
 import { MESSAGE_FIELD } from "./runPage";
 import { nextAgent, onlyModel, onlyRunner } from "./runView";
 import { callKey, conversationBlocks, ToolGroup } from "./ToolActivity";
@@ -92,6 +93,7 @@ export function RunConversation({
   const runner = session?.runner ?? (awaited && onlyRunner(awaited));
   const model = session ? sessionInUse(session) : awaited && onlyModel(run, awaited);
   const frames = messages.filter((m) => m.session_id === selected).sort((a, b) => a.seq - b.seq);
+  const authors = answerAuthors(frames);
   const latest = frames.at(-1);
   const canSend =
     !!session &&
@@ -299,18 +301,29 @@ export function RunConversation({
               ) : null;
             }
             const m = block.frame;
+            const author = authors.get(m);
             return (
               <div key={`${selected}:${m.seq}`} className="space-y-3">
                 {m.kind.startsWith("tool") ? (
                   <LegacyTool message={m} />
                 ) : m.kind === "voice" ? (
                   <div>
-                    <div className="flex items-center gap-2 text-label">
-                      <Bot className="size-6 rounded-md bg-surface-subtle p-1 text-tone-accent-fg" />
-                      <strong>{session?.runner ?? "Agent"}</strong>
-                      <span className="text-ink-muted">
-                        {session?.node} · {session?.model_name}
-                      </span>
+                    <div className="flex items-start gap-2 text-label leading-6">
+                      <Bot className="size-6 shrink-0 rounded-md bg-surface-subtle p-1 text-tone-accent-fg" />
+                      <div className="min-w-0 text-ink-muted">
+                        <strong className="mr-2 text-ink-primary">
+                          {session?.runner ?? "Agent"}
+                        </strong>
+                        {session?.node} ·{" "}
+                        {author ? (
+                          <>
+                            <span className="text-ink-primary">{author.name}</span>
+                            {author.why}
+                          </>
+                        ) : (
+                          session?.model_name
+                        )}
+                      </div>
                     </div>
                     <p className="mt-1 sm:ml-8 max-w-[70ch] leading-relaxed whitespace-pre-wrap">
                       {m.text}

@@ -23,8 +23,11 @@ use yunta_protocol::views::{
 };
 use yunta_store::traits::BlobStore;
 
-use crate::model_views::{models_run, out_of_quota, reviews_done, seat_views, takeovers};
+use crate::model_views::{
+    models_run, out_of_quota, reviews_alike, reviews_done, seat_views, takeovers,
+};
 use crate::notes::{compare_passage_across_rounds, derive_note_state, route_note_for_option};
+use crate::reach::distinct;
 use crate::workflows::sha256_hex;
 
 /// Folds `events` into a [`RunView`] snapshot using optional `workflow` metadata.
@@ -84,9 +87,10 @@ pub fn project_run_view(
                 launch,
                 ..
             } => {
-                let Some(ran) = models_run.get(session) else {
+                let Some(ran) = models_run.of(session) else {
                     continue;
                 };
+                let own = ran.own();
                 if let Some(id) = task {
                     session_tasks.insert(session.clone(), id.to_string());
                 }
@@ -106,10 +110,12 @@ pub fn project_run_view(
                             .unwrap_or_else(|| provider.to_string()),
                         provider: provider.to_string(),
                         cli: *cli,
-                        model: ran.id.clone(),
-                        model_name: ran.name.clone(),
-                        effort: ran.effort.clone(),
+                        model: own.id.clone(),
+                        model_name: own.name.clone(),
+                        effort: own.effort.clone(),
                         took_over: takeovers.get(session).cloned(),
+                        stand_in: ran.stand_in_view(),
+                        earlier_stand_ins: ran.earlier_views(),
                         active: true,
                         parked: false,
                         backend: launch.sandbox,
@@ -486,9 +492,10 @@ pub fn project_run_view(
                                 .into_iter()
                                 .map(|seat| (seat.role.to_string(), None)),
                         );
-                        for (role, session) in reviews_done(events, &state, &path) {
-                            if let Some(slot) = review_roles.get_mut(role.as_str()) {
-                                *slot = Some(session.clone());
+                        let done = reviews_done(events, &state, &path, distinct(&node.kind));
+                        for review in done.counted {
+                            if let Some(slot) = review_roles.get_mut(review.role.as_str()) {
+                                *slot = Some(review.session.clone());
                             }
                         }
                     }
@@ -841,7 +848,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 if let Some(id) = task {
                     session_tasks.insert(session.clone(), id);
                 }
-                let model = models_run.get(session).map(|ran| ran.name.clone());
+                let model = models_run.of(session).map(|ran| ran.own().name.clone());
                 let model = model.unwrap_or_default();
                 sessions_by_node_visit.insert(
                     (node.clone(), *visit),
@@ -1077,6 +1084,11 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                     Some(fix) => format!("{node} failed: {message}; {fix}"),
                                     None => format!("{node} failed: {message}"),
                                 }));
+                            } else if let Some(alike) = events
+                                .get(..at)
+                                .and_then(|before| reviews_alike(before, node))
+                            {
+                                request_question = Some(format!("{node} failed: {alike}"));
                             } else if let [stop] = menu.as_slice() {
                                 if stop.id.as_str() == "stop" {
                                     request_question = Some(stop.label.clone());

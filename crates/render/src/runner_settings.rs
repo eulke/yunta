@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{IdError, ProviderId, RunnerName, Timestamp};
-use yunta_domain::model::{Model, ModelRule, ProviderModels};
+use yunta_domain::model::{at_effort, Model, ModelRule, ProviderModels};
 use yunta_domain::settings::{ConfigEdit, ConfigForm, ConfigRunnerChoice};
 use yunta_protocol::methods::ModelRefresh;
 use yunta_protocol::views::{ProviderModelsView, ProviderStatusView};
@@ -44,7 +44,7 @@ use crate::model_picker::{
     ModelChoice, ModelLists, ModelRef, Offer, OpenPicker, PickerAction, Provider, Row, Section,
     Starts, Way,
 };
-use crate::words::{at_effort, listed, sentence};
+use crate::words::{listed, sentence};
 
 /// The action that starts a runner: [`RunnersAction::AddRunner`].
 pub const ADD_RUNNER: &str = "Add runner";

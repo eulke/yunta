@@ -230,6 +230,13 @@
     "ReceiptSession": {
       "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
       "properties": {
+        "earlier_stand_ins": {
+          "description": "The others that answered part of the session.",
+          "items": {
+            "$ref": "#/$defs/StandInView"
+          },
+          "type": "array"
+        },
         "launch": {
           "$ref": "#/$defs/SessionLaunch",
           "description": "How the session's CLI was launched, as its `session_opened` recorded it."
@@ -238,7 +245,7 @@
           "type": "string"
         },
         "model_name": {
-          "description": "What people call the model: `Opus 5.6`.",
+          "description": "What people call the model it was asked to run: `Opus 5.6`.",
           "type": "string"
         },
         "provider": {
@@ -247,6 +254,17 @@
         "sandbox": {
           "description": "The box the session ran in: the sandbox backend, and the read mode it launched with.",
           "type": "string"
+        },
+        "stand_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StandInView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The model its CLI put in the place of that one, when one ran last."
         }
       },
       "required": [
@@ -445,6 +463,38 @@
         "upstream_proxy",
         "ca_bundle",
         "sandbox"
+      ],
+      "type": "object"
+    },
+    "StandInView": {
+      "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+      "properties": {
+        "because": {
+          "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "description": "What people call the one it replaced: `Fable 5.2`.",
+          "type": "string"
+        },
+        "model_name": {
+          "description": "What people call it: `Opus 4.8`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model_name",
+        "from"
       ],
       "type": "object"
     },

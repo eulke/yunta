@@ -448,6 +448,7 @@ describe("the model of a step", () => {
             model_name: "GPT 6.2 Sol",
             effort: "medium",
             took_over: { from: "Haiku 5.5", because: "ran out of quota" },
+            stand_in: { model_name: "GPT 6.2 Mini", from: "GPT 6.2 Sol" },
           },
         ],
       },
@@ -455,7 +456,9 @@ describe("the model of a step", () => {
     );
     const steps = within(await screen.findByRole("region", { name: "Steps" }));
     const [draft, review] = steps.getAllByRole("listitem").map((item) => item.textContent);
-    expect(draft).toContain("GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota");
+    expect(draft).toContain(
+      "GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quotaGPT 6.2 Mini took over",
+    );
     expect(review).toContain("reviewer Opus 5.6 · High");
     expect(review).toContain("reviewer-2 Antigravity default");
   });

@@ -9,8 +9,9 @@ use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_protocol::methods::{Method, Role};
+use yunta_render::session_model::SessionModelWords;
 use yunta_render::views::{
-    decision_kind_label, run_status_label, run_status_tone, session_model, stop_reason_label,
+    decision_kind_label, run_status_label, run_status_tone, stop_reason_label,
 };
 
 use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
@@ -669,17 +670,18 @@ fn render_inspector(
         add(verdict, digest.to_string(), Tone::Default);
     } else {
         if let Some(session) = run.sessions.iter().find(|s| s.active) {
+            let words = SessionModelWords::of(session);
             add(
                 "Session",
-                format!(
-                    "{} / {} {} {}",
-                    session.node,
-                    session.runner,
-                    theme.sep(),
-                    theme.words(&session_model(session))
-                ),
+                format!("{} / {}", session.node, session.runner),
                 Tone::Default,
             );
+            add("Model", theme.words(&words.pick).to_string(), Tone::Default);
+            for sentence in &words.others {
+                for chunk in hard_wrap_tokens(&theme.words(sentence), w) {
+                    add("", chunk, Tone::Muted);
+                }
+            }
         }
         let cap = if run.usage.cap > 0 {
             format!(" / {}", run.usage.cap)

@@ -58,6 +58,8 @@ A run records the exact version of each runner's rule when it starts (`run_creat
 - **What stopped:** `RunView.stopped_on` and `DecisionView.stopped_on` name the session to pick another model for: its `step`, `runner`, `provider` and the exact `model` it ran. `role` is there for a reviewer that must not be like the others, who takes a model of its own, and `distinct` has the models of the others. `refused` has the models its provider refused in this run.
 - **Names of a provider:** `provider.models` has in `aliases` the other names a runner can write for a provider: that of the CLI a gateway profile takes the place of, and that of the CLI's program. `execution`, `stopped_on` and new sessions have each provider by the name of its list.
 - **What a run shows:** each node of the route has `seats`, the model each of its sessions starts with. A session has `model_name`, `effort`, `cli`, and `took_over`, which says whose place it took and why.
+- **When a CLI changes the model:** `model`, `model_name` and `effort` of a session keep the model it was asked to run. `stand_in` is the one its CLI put in that place, while it runs; in a session that ended, the one that ran last. `earlier_stand_ins` has the ones that answered part of it. Each says its `model_name`, its `effort` when Yunta knows it and it is not the one asked for, the model it replaced in `from`, and in `because` what kept that one from answering, when the CLI says it. The sessions of a receipt have both too. A `run_voice` message has the `stand_in` that wrote it, and none when the session's own model did.
+- **What the log keeps:** `session_opened.model` is what the session was asked to run. `session_model_resolved` is what its CLI said later: `model` as the CLI wrote it, `model_name`, `effort`, and with a swap the model it replaced in `instead_of` and its cause in `because` (`flagged`, `unavailable` or `down`).
 - **Refusals of a pick:** the launch report has one issue for each wrong pick, under these rules, and a live run refuses it with the same rule and fix:
 
 | Rule | The pick |
@@ -104,7 +106,7 @@ Clients call `subscribe` and `unsubscribe` over a local socket or remote WebSock
 | --- | --- |
 | `runs` | Run lifecycle transitions and tenant-scoped `run_deleted` notices across accessible projects |
 | `run:<run_id>` | State transitions for one run |
-| `run:<run_id>/voice` | Live agent output and tool activity on an isolated channel so voice bursts never evict state frames (clients join consecutive fragments sharing session and turn) |
+| `run:<run_id>/voice` | Live agent output and tool activity on an isolated channel so voice bursts never evict state frames (clients join consecutive fragments sharing session, turn and `stand_in`) |
 | `decisions` | Open decision updates (emits `decisions: []` when the last decision closes) |
 | `merge_queue` | Merge queue status snapshots |
 | `initiatives` | Multi-repository initiative state changes |

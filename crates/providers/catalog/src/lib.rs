@@ -309,21 +309,6 @@ pub struct CliProfile {
 }
 
 impl CliProfile {
-    /// Whether a session asked for `requested` runs it when it reports `observed`: the same ID,
-    /// or a version of the family it names.
-    pub fn confirms_model(&self, requested: &str, observed: &str) -> bool {
-        let names_a_family =
-            self.takes_families && !requested.contains(|c: char| c.is_ascii_digit());
-        let is_version = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
-        requested == observed
-            || names_a_family
-                && observed
-                    .strip_prefix(self.model_prefix)
-                    .and_then(|rest| rest.strip_prefix(requested))
-                    .and_then(|rest| rest.strip_prefix('-'))
-                    .is_some_and(is_version)
-    }
-
     /// The API Yunta's built-in gateway's upstream must speak to serve this CLI: the CLI's own,
     /// when the catalog also says how to point the CLI at a base URL and which variable carries
     /// a bearer token, so a run token can stand in for the provider key. `None`: the built-in

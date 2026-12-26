@@ -2,7 +2,6 @@
 //! long ago something was.
 
 use yunta_domain::id::Timestamp;
-use yunta_domain::model::effort_name;
 
 /// Milliseconds in a minute: under one, a moment reads as now.
 const MINUTE_MS: i64 = 60 * 1000;
@@ -40,14 +39,6 @@ pub(crate) fn listed(names: &[String]) -> String {
         [] => String::new(),
         [one] => one.clone(),
         [first @ .., last] => format!("{} and {last}", first.join(", ")),
-    }
-}
-
-/// `Opus 5.6 · High`: what `name` reads at `effort`, or alone without one.
-pub(crate) fn at_effort(name: &str, effort: Option<&str>) -> String {
-    match effort {
-        Some(effort) => format!("{name} · {}", effort_name(effort)),
-        None => name.to_owned(),
     }
 }
 

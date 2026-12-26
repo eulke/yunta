@@ -31,6 +31,7 @@ use yunta_render::model_picker::ModelLists;
 use yunta_render::plan::{
     applied_lines, format_plan_review_message, goes_on_lines, PlanReviewMessage,
 };
+use yunta_render::session_model::{AnswerAuthor, AnswerAuthors};
 use yunta_render::views::ordered_runs;
 
 /// Maximum automatic follow-up `decision.get` retries when replies arrive with `revision: None`,
@@ -50,6 +51,38 @@ pub use crate::secondary_state::{
 
 /// Keep the latest 200 raw frames for replay detection and bounded display work.
 pub const MAX_VOICE_LINES: usize = 200;
+
+/// One line of the voice pane, already as wide as the pane at most.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VoiceLine {
+    Said(String),
+    /// Who wrote the answer below, when that is not the model of its session. `name` reads in
+    /// full ink and `why` muted. A line that goes on from the one above has no `name`.
+    By {
+        name: String,
+        why: String,
+    },
+}
+
+fn say(text: &str, width: usize, rows: &mut Vec<VoiceLine>) {
+    if !text.is_empty() {
+        let wrapped = crate::geometry::hard_wrap_tokens(text, width).into_iter();
+        rows.extend(wrapped.map(VoiceLine::Said));
+    }
+}
+
+fn written_by(author: &AnswerAuthor, width: usize) -> Vec<VoiceLine> {
+    let wrapped = crate::geometry::hard_wrap_tokens(&author.to_string(), width).into_iter();
+    let lines = wrapped.enumerate().map(|(at, line)| {
+        let (name, why) = match line.strip_prefix(author.name.as_str()) {
+            Some(why) if at == 0 => (author.name.clone(), why.to_owned()),
+            _ if at == 0 => (line, String::new()),
+            _ => (String::new(), line),
+        };
+        VoiceLine::By { name, why }
+    });
+    lines.collect()
+}
 
 /// The weighted tokens `g` / `Space g` add to a run's budget: a fixed step that lets a stopped run
 /// go on without a decision, and that a person raises again with another press.
@@ -2055,18 +2088,17 @@ impl TuiApp {
     }
 
     /// Join text before wrapping so a provider fragment never forces a line break.
-    pub(crate) fn voice_lines(&self, width: usize) -> Vec<String> {
+    pub(crate) fn voice_lines(&self, width: usize) -> Vec<VoiceLine> {
         let mut rows = Vec::new();
+        let mut authors = AnswerAuthors::default();
         let mut previous = None;
         let mut row = String::new();
         let mut messages = self.voice.iter().peekable();
         while let Some(msg) = messages.next() {
             let cursor = msg.cursor();
             if msg.tool_call.is_some() {
-                if !row.is_empty() {
-                    rows.extend(crate::geometry::hard_wrap_tokens(&row, width));
-                    row.clear();
-                }
+                say(&row, width, &mut rows);
+                row.clear();
                 let mut calls = vec![msg];
                 while let Some(next) = messages.next_if(|m| cursor.groups_with(&m.cursor())) {
                     calls.push(next);
@@ -2079,8 +2111,10 @@ impl TuiApp {
                 .as_ref()
                 .is_some_and(|prev| cursor.continues_prose(prev))
             {
-                if !row.is_empty() {
-                    rows.extend(crate::geometry::hard_wrap_tokens(&row, width));
+                say(&row, width, &mut rows);
+                if msg.kind == "voice" {
+                    let author = authors.of_next(&msg.session_id, msg.stand_in.as_deref());
+                    rows.extend(author.into_iter().flat_map(|it| written_by(&it, width)));
                 }
                 row = format!("[#{} {}] ", msg.seq, msg.kind);
                 if let Some(run) = self.active_run.as_ref().filter(|r| r.sessions.len() > 1) {
@@ -2092,13 +2126,11 @@ impl TuiApp {
             row.push_str(&msg.text);
             previous = Some(cursor);
         }
-        if !row.is_empty() {
-            rows.extend(crate::geometry::hard_wrap_tokens(&row, width));
-        }
+        say(&row, width, &mut rows);
         rows
     }
 
-    fn tool_lines(&self, calls: &[&VoiceMessage], width: usize, rows: &mut Vec<String>) {
+    fn tool_lines(&self, calls: &[&VoiceMessage], width: usize, rows: &mut Vec<VoiceLine>) {
         use yunta_render::voice::{details, duration, preview, status, Group};
         let Some(first) = calls.first() else { return };
         let mut group = Group::default();
@@ -2113,10 +2145,7 @@ impl TuiApp {
             .map(|a| format!("{} / visit {}  ", a.node, a.visit))
             .unwrap_or_default();
         if group.count > 1 {
-            rows.extend(crate::geometry::hard_wrap_tokens(
-                &format!("{agent}{}", group.summary()),
-                width,
-            ));
+            say(&format!("{agent}{}", group.summary()), width, rows);
         }
         for msg in calls {
             let Some(tool) = msg.tool_call.as_ref() else {
@@ -2155,7 +2184,7 @@ impl TuiApp {
                     line.push_str(&crate::geometry::truncate_to_width(issue, width, "…"));
                 }
             }
-            rows.extend(crate::geometry::hard_wrap_tokens(&line, width));
+            say(&line, width, rows);
         }
     }
 
@@ -6789,6 +6818,8 @@ mod voice_tests {
                 model_name: "Test".into(),
                 effort: None,
                 took_over: None,
+                stand_in: None,
+                earlier_stand_ins: Vec::new(),
                 backend: yunta_domain::launch::SandboxBackend::External,
             })
             .collect();
@@ -6822,6 +6853,7 @@ mod voice_tests {
             turn: Some(1),
             kind: "voice".into(),
             text: "First run".into(),
+            stand_in: None,
         }));
         assert_eq!(app.voice.len(), 1);
         app.voice_tailing = false;
@@ -6839,6 +6871,137 @@ mod voice_tests {
         assert!(app.voice_tailing);
         assert_eq!(app.voice_scroll, 0);
         assert_eq!(app.voice_unread_below, 0);
+    }
+
+    /// The voice pane of `app` at the width it has in a terminal of 80 columns.
+    fn voice(app: &TuiApp) -> Vec<String> {
+        let lines = app.voice_lines(78).into_iter();
+        let lines = lines.map(|line| match line {
+            VoiceLine::Said(text) => text,
+            VoiceLine::By { name, why } => name + &why,
+        });
+        lines.collect()
+    }
+
+    /// An answer that another model wrote says so above itself, whole at any width, and keeps
+    /// saying so when its session is back on its own model.
+    ///
+    /// Reached by: `crates/render/src/session_model.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn each_answer_of_another_model_names_it_above() {
+        let mut app = seeded_app();
+        let run = app.runs[0].clone();
+        app.active_run = Some(run.clone());
+        let opus = yunta_domain::session_model::StandInView {
+            model_name: "Opus 4.8".into(),
+            effort: None,
+            from: "Fable 5.2".into(),
+            because: Some("could not take a request flagged as unsafe".into()),
+        };
+        for (seq, kind, text, author) in [
+            (1, "voice", "Fable wrote ", None),
+            (2, "voice", "this", None),
+            (3, "voice", "Opus wrote this", Some(&opus)),
+            (4, "tool", "Bash", None),
+            (5, "voice", "And this", Some(&opus)),
+            (6, "voice", "Fable is back", None),
+        ] {
+            app.apply_news(News::VoiceReceived(VoiceMessage {
+                run_id: run.id.clone(),
+                session_id: yunta_domain::id::SessionId::example(),
+                seq,
+                tool_call: None,
+                turn: Some(1),
+                kind: kind.into(),
+                text: text.into(),
+                stand_in: author.cloned().map(Box::new),
+            }));
+        }
+        assert_eq!(
+            voice(&app),
+            [
+                "[#1 voice] Fable wrote this",
+                "Opus 4.8, because Fable 5.2 could not take a request flagged as unsafe",
+                "[#3 voice] Opus wrote this",
+                "[#4 tool] Bash",
+                "Opus 4.8, in place of Fable 5.2",
+                "[#5 voice] And this",
+                "[#6 voice] Fable is back",
+            ]
+        );
+        let by = |name: &str, why: &str| VoiceLine::By {
+            name: name.into(),
+            why: why.into(),
+        };
+        let narrow = app.voice_lines(34);
+        let authors = narrow
+            .iter()
+            .filter(|it| matches!(it, VoiceLine::By { .. }));
+        assert_eq!(
+            authors.take(3).cloned().collect::<Vec<_>>(),
+            [
+                by("Opus 4.8", ", because Fable 5.2 could "),
+                by("", "not take a request flagged as "),
+                by("", "unsafe"),
+            ]
+        );
+    }
+
+    /// A terminal of 80 columns has the model a person picked whole, and wraps who took over under
+    /// it, in the Inbox and on the map.
+    ///
+    /// Reached by: `crates/tui/src/views/runs.rs`, `crates/tui/src/views/run_map.rs`
+    #[test]
+    fn eighty_columns_hold_the_pick_and_who_took_over() {
+        let mut app = seeded_app();
+        let mut run = app.runs[1].clone();
+        run.sessions = vec![yunta_protocol::views::SessionView {
+            id: yunta_domain::id::SessionId::example(),
+            node: run.route.nodes[0].path.clone(),
+            visit: 1,
+            active: true,
+            parked: false,
+            accounting: None,
+            runner: "builder".into(),
+            provider: "claude".into(),
+            cli: None,
+            model: "claude-fable-5-2".into(),
+            model_name: "Fable 5.2".into(),
+            effort: Some("high".into()),
+            took_over: None,
+            stand_in: Some(yunta_domain::session_model::StandInView {
+                model_name: "Opus 4.8".into(),
+                effort: None,
+                from: "Fable 5.2".into(),
+                because: Some("could not take a request flagged as unsafe".into()),
+            }),
+            earlier_stand_ins: Vec::new(),
+            backend: yunta_domain::launch::SandboxBackend::External,
+        }];
+        run.route.nodes[0].seats = vec![yunta_protocol::views::SeatView {
+            role: "builder".parse().unwrap(),
+            runner: "builder".parse().unwrap(),
+            cli: None,
+            model: "Fable 5.2 · High".into(),
+            picked: true,
+        }];
+        app.runs = vec![run.clone()];
+        app.set_active_run(Some(run));
+        app.selected_node = 0;
+        let theme = crate::theme::TuiTheme::plain_unicode();
+        for screen in [ScreenId::Inbox, ScreenId::RunMap] {
+            app.screen = screen;
+            let drawn = crate::views::render_app_to_text(&mut app, 80, 30, &theme);
+            // The panel of the run is the last of a row, and its words go on in the row below.
+            let last = drawn.lines().map(|line| {
+                let line = line.trim_end().trim_end_matches('│');
+                line.rsplit('│').next().unwrap_or(line)
+            });
+            let words: Vec<_> = last.flat_map(str::split_whitespace).collect();
+            let said = "Fable 5.2 · High Opus 4.8 took over, because Fable 5.2 could not take a \
+                        request flagged as unsafe";
+            assert!(words.join(" ").contains(said), "{screen:?}\n{drawn}");
+        }
     }
 
     /// Reached by: `crates/render/src/voice.rs`, `crates/protocol/src/views.rs`
@@ -6869,10 +7032,11 @@ mod voice_tests {
                     duration_ms: Some(1100),
                     ..Default::default()
                 })),
+                stand_in: None,
             }));
         }
         assert_eq!(app.voice.len(), 2);
-        let summary = app.voice_lines(78).join("\n");
+        let summary = voice(&app).join("\n");
         assert!(
             summary.contains("2 tools · 1 failed")
                 && summary.contains("output 2")
@@ -6882,7 +7046,7 @@ mod voice_tests {
         app.run_detail_tab = RunDetailTab::Voice;
         let toggle = KeyEvent::plain(KeyCode::Char('t'));
         app.handle_run_map_key(toggle);
-        let expanded = app.voice_lines(78).join("\n");
+        let expanded = voice(&app).join("\n");
         assert!(
             expanded.contains("output 1")
                 && expanded.contains("test 2")
@@ -6917,10 +7081,11 @@ mod voice_tests {
                 turn: Some(turn),
                 kind: kind.into(),
                 text: text.into(),
+                stand_in: None,
             }));
         }
         assert_eq!(
-            app.voice_lines(78),
+            voice(&app),
             [
                 "[#9 voice] I asked you three questions.",
                 "",

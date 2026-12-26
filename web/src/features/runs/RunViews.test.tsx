@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { YuntaRpcError } from "../../protocol/client";
 import type { RunView } from "../../protocol/generated";
@@ -39,6 +39,26 @@ describe("Run status and evidence", () => {
     expect(stepState({ ...run, decisions: [{ ...gate, kind: "failure" }] }, "review")).toBe(
       "Failed · review",
     );
+  });
+  it("says the models a run asked for, each once, and the ones that took over", () => {
+    const opus = { provider: "claude", model_name: "Opus 9.9" };
+    const stand_in = {
+      model_name: "Haiku 5.5",
+      from: "Opus 9.9",
+      because: "is not available on this account",
+    };
+    const sessions = [opus, opus, { ...opus, stand_in }];
+    mocks.receipt.mockReturnValue({
+      isSuccess: true,
+      data: { through: 10, log_digest: "abcdef", created_at: 100, sessions },
+    });
+    mocks.verify.mockReturnValue({ data: { ok: true, reasons: [] } });
+    render(<RunReceipt run={run} />);
+    const models = within(screen.getByRole("list")).getAllByRole("listitem");
+    expect(models.map((model) => model.textContent)).toEqual([
+      "Opus 9.9",
+      "Opus 9.9Haiku 5.5 took over, because Opus 9.9 is not available on this account",
+    ]);
   });
   it("distinguishes missing, unreadable, failed, pending and verified receipts", async () => {
     mocks.receipt.mockReturnValue({

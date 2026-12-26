@@ -23,6 +23,7 @@ mod unix_driver_contract {
     use yunta_domain::id::{ProviderId, SecretName};
     use yunta_domain::launch::SandboxBackend;
     use yunta_domain::model::{Model, ProviderModels};
+    use yunta_domain::session_model::SwapCause;
     use yunta_providers::declaration::{builtin_declarations, ProviderDeclaration, ProviderKind};
     use yunta_providers::driver_for_kind;
     use yunta_providers::launch::{
@@ -31,7 +32,7 @@ mod unix_driver_contract {
     };
     use yunta_providers::model_list::{list_models, NoList};
     use yunta_providers::port::{
-        DefaultPolicyBroker, PermissionDecision, Session, SessionEnd, SessionEvent,
+        DefaultPolicyBroker, ModelReport, PermissionDecision, Session, SessionEnd, SessionEvent,
         SessionFailureCause, SessionSpec, StopReason, Turn,
     };
     use yunta_providers::skills::{SkillLoadMode, SkillSpec};
@@ -2466,17 +2467,10 @@ done
                 assert_eq!(txt, "auto-ok", "driver {} ({effort})", kind.as_str());
 
                 if kind == ProviderKind::Claude {
-                    assert!(
-                        evs.iter().any(|e| matches!(
-                            e,
-                            SessionEvent::ModelResolved { model } if model == expected_model
-                        )),
-                        "Claude driver ({effort}) must emit SessionEvent::ModelResolved from system.init, got {evs:?}"
-                    );
                     assert_eq!(
-                        session.control.resolved_model().as_deref(),
-                        Some(expected_model),
-                        "Claude driver ({effort}) must update resolved_model() from system.init"
+                        models_heard(&evs),
+                        [&ModelReport::of(expected_model)],
+                        "Claude driver ({effort}) says the model its `init` and its answers name once, got {evs:?}"
                     );
                 }
 
@@ -2581,6 +2575,149 @@ done
                 assert_eq!(text, "as asked", "{kind:?}, resumed {resumed:?}");
                 session.control.close().await.unwrap();
             }
+        }
+    }
+
+    /// What `events` say of the model that answers, in order.
+    fn models_heard(events: &[SessionEvent]) -> Vec<&ModelReport> {
+        let events = events.iter();
+        let heard = events.filter_map(|event| match event {
+            SessionEvent::Model(report) => Some(report),
+            _ => None,
+        });
+        heard.collect()
+    }
+
+    /// Another model that answers in the place of the session's own is heard before its first
+    /// word, whatever message its CLI says it with, and so is the way back where the CLI goes
+    /// back. The words of the first model come before it, though their end was held back.
+    ///
+    /// Reached by: `crates/providers/src/claude.rs`, `crates/providers/src/codex.rs`, `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn another_model_that_answers_is_heard_from_every_cli() {
+        const FLAGGED: Option<&str> = Some("refusal");
+        const NOT_FOUND: Option<&str> = Some("model_not_found");
+        let astra = ["gpt-6.3-astra", "gpt-6.2-sol"];
+        let opus = ["claude-opus-9-9", "claude-haiku-5-5"];
+        let gemini = ["gemini-4-neon", "gemini-helium"];
+        let told = |[own, other]: [&str; 2], because| ModelReport {
+            instead_of: Some(own.to_owned()),
+            because,
+            ..ModelReport::of(other)
+        };
+        let silent = |[_, other]: [&str; 2]| ModelReport::of(other);
+        for (kind, args, models, trigger, swap, goes_back) in [
+            (
+                ProviderKind::Claude,
+                &[][..],
+                opus,
+                NOT_FOUND,
+                told(opus, Some(SwapCause::Unavailable)),
+                true,
+            ),
+            (
+                ProviderKind::Claude,
+                &[],
+                opus,
+                FLAGGED,
+                told(opus, Some(SwapCause::Flagged)),
+                false,
+            ),
+            (ProviderKind::Claude, &[], opus, None, silent(opus), true),
+            (
+                ProviderKind::Codex,
+                &[],
+                astra,
+                None,
+                told(astra, Some(SwapCause::Flagged)),
+                true,
+            ),
+            (
+                ProviderKind::Codex,
+                &["-c", "model_provider=\"corp\""],
+                astra,
+                None,
+                silent(astra),
+                true,
+            ),
+            (
+                ProviderKind::Acp,
+                &[],
+                gemini,
+                None,
+                told(gemini, None),
+                false,
+            ),
+        ] {
+            let case = format!("{kind:?} {args:?} {trigger:?}");
+            let [own, other] = models;
+            let h = Harness::new().await;
+            let says = |text: &str| TurnAction::StreamedVoice {
+                chunks: vec![text.to_string()],
+            };
+            let swaps = TurnAction::SwapModel {
+                to: other.to_string(),
+                trigger: trigger.map(str::to_string),
+            };
+            let script = DoubleScript {
+                session_id: "swapped".to_string(),
+                resolved_model: Some(own.to_string()),
+                turns: vec![
+                    vec![says("the first model"), swaps, says("the other one")],
+                    vec![says("the next turn")],
+                ],
+                ..DoubleScript::default()
+            };
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-swap-{}-{}", kind.as_str(), std::process::id()),
+            );
+            // A secret makes the driver hold back the end of what it streams.
+            let secrets = ["a-secret-of-this-session"];
+            let model = Some(own.to_string());
+            let mut spec = h.session_spec(
+                kind,
+                &script,
+                &mark,
+                None,
+                &secrets,
+                &BTreeMap::new(),
+                model,
+                None,
+            );
+            let args = args.iter().map(ToString::to_string);
+            spec.launch.trailing_args.extend(args);
+            let mut session = driver_for_kind(kind).open(spec).await.unwrap();
+            let turn = |id: &str| Turn {
+                id: id.into(),
+                prompt: "go".into(),
+            };
+            session.control.send(turn("one")).await.unwrap();
+            let (events, ..) = collect_until_turn_end(&mut session.events).await;
+            assert_eq!(models_heard(&events).last(), Some(&&swap), "{case}");
+            let news = SessionEvent::Model(swap);
+            let at = events.iter().rposition(|event| *event == news).unwrap();
+            let words = |events: &[SessionEvent]| -> String {
+                let events = events.iter();
+                let words = events.filter_map(|event| match event {
+                    SessionEvent::Voice { delta } => Some(delta.as_str()),
+                    _ => None,
+                });
+                words.collect()
+            };
+            assert_eq!(words(&events[..at]), "the first model", "{case}");
+            assert_eq!(words(&events[at..]), "the other one", "{case}");
+
+            session.control.send(turn("two")).await.unwrap();
+            let (events, ..) = collect_until_turn_end(&mut session.events).await;
+            let back = ModelReport::of(own);
+            let expected = goes_back.then_some(&back);
+            assert_eq!(
+                models_heard(&events),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{case}"
+            );
+            session.control.close().await.unwrap();
         }
     }
 

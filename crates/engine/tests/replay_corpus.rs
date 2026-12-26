@@ -379,7 +379,6 @@ nodes:
                 session: session.clone(),
                 task: None,
                 model: "test".into(),
-                requested_model: None,
                 model_name: None,
                 cli: None,
                 effort: None,

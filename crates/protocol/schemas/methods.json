@@ -5273,6 +5273,13 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "earlier_stand_ins": {
+                "description": "The others that its CLI put there and that answered part of it.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "effort": {
                 "description": "The effort it runs at. Absent when nobody asked for one and its CLI does not say.",
                 "type": [
@@ -5284,10 +5291,11 @@
                 "$ref": "#/$defs/SessionId"
               },
               "model": {
+                "description": "The model it was asked to run, whatever its CLI put in its place.",
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call that model: `Opus 5.6`.",
                 "type": "string"
               },
               "node": {
@@ -5302,6 +5310,17 @@
               "runner": {
                 "type": "string"
               },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of `model`, while one runs. In a session that ended,\nthe one that ran last."
+              },
               "took_over": {
                 "anyOf": [
                   {
@@ -5311,7 +5330,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on."
+                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
               },
               "visit": {
                 "format": "uint32",
@@ -5330,6 +5349,38 @@
               "active",
               "parked",
               "backend"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -7183,6 +7234,13 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "earlier_stand_ins": {
+                "description": "The others that its CLI put there and that answered part of it.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "effort": {
                 "description": "The effort it runs at. Absent when nobody asked for one and its CLI does not say.",
                 "type": [
@@ -7194,10 +7252,11 @@
                 "$ref": "#/$defs/SessionId"
               },
               "model": {
+                "description": "The model it was asked to run, whatever its CLI put in its place.",
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call that model: `Opus 5.6`.",
                 "type": "string"
               },
               "node": {
@@ -7212,6 +7271,17 @@
               "runner": {
                 "type": "string"
               },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of `model`, while one runs. In a session that ended,\nthe one that ran last."
+              },
               "took_over": {
                 "anyOf": [
                   {
@@ -7221,7 +7291,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on."
+                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
               },
               "visit": {
                 "format": "uint32",
@@ -7240,6 +7310,38 @@
               "active",
               "parked",
               "backend"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -9298,6 +9400,13 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "earlier_stand_ins": {
+                "description": "The others that its CLI put there and that answered part of it.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "effort": {
                 "description": "The effort it runs at. Absent when nobody asked for one and its CLI does not say.",
                 "type": [
@@ -9309,10 +9418,11 @@
                 "$ref": "#/$defs/SessionId"
               },
               "model": {
+                "description": "The model it was asked to run, whatever its CLI put in its place.",
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call that model: `Opus 5.6`.",
                 "type": "string"
               },
               "node": {
@@ -9327,6 +9437,17 @@
               "runner": {
                 "type": "string"
               },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of `model`, while one runs. In a session that ended,\nthe one that ran last."
+              },
               "took_over": {
                 "anyOf": [
                   {
@@ -9336,7 +9457,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on."
+                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
               },
               "visit": {
                 "format": "uint32",
@@ -9355,6 +9476,38 @@
               "active",
               "parked",
               "backend"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -11054,6 +11207,13 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "earlier_stand_ins": {
+                "description": "The others that its CLI put there and that answered part of it.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "effort": {
                 "description": "The effort it runs at. Absent when nobody asked for one and its CLI does not say.",
                 "type": [
@@ -11065,10 +11225,11 @@
                 "$ref": "#/$defs/SessionId"
               },
               "model": {
+                "description": "The model it was asked to run, whatever its CLI put in its place.",
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call that model: `Opus 5.6`.",
                 "type": "string"
               },
               "node": {
@@ -11083,6 +11244,17 @@
               "runner": {
                 "type": "string"
               },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of `model`, while one runs. In a session that ended,\nthe one that ran last."
+              },
               "took_over": {
                 "anyOf": [
                   {
@@ -11092,7 +11264,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on."
+                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
               },
               "visit": {
                 "format": "uint32",
@@ -11111,6 +11283,38 @@
               "active",
               "parked",
               "backend"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -13286,6 +13490,13 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "earlier_stand_ins": {
+                "description": "The others that its CLI put there and that answered part of it.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "effort": {
                 "description": "The effort it runs at. Absent when nobody asked for one and its CLI does not say.",
                 "type": [
@@ -13297,10 +13508,11 @@
                 "$ref": "#/$defs/SessionId"
               },
               "model": {
+                "description": "The model it was asked to run, whatever its CLI put in its place.",
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call that model: `Opus 5.6`.",
                 "type": "string"
               },
               "node": {
@@ -13315,6 +13527,17 @@
               "runner": {
                 "type": "string"
               },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of `model`, while one runs. In a session that ended,\nthe one that ran last."
+              },
               "took_over": {
                 "anyOf": [
                   {
@@ -13324,7 +13547,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on."
+                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
               },
               "visit": {
                 "format": "uint32",
@@ -13343,6 +13566,38 @@
               "active",
               "parked",
               "backend"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -15051,6 +15306,13 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "earlier_stand_ins": {
+                "description": "The others that its CLI put there and that answered part of it.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "effort": {
                 "description": "The effort it runs at. Absent when nobody asked for one and its CLI does not say.",
                 "type": [
@@ -15062,10 +15324,11 @@
                 "$ref": "#/$defs/SessionId"
               },
               "model": {
+                "description": "The model it was asked to run, whatever its CLI put in its place.",
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call that model: `Opus 5.6`.",
                 "type": "string"
               },
               "node": {
@@ -15080,6 +15343,17 @@
               "runner": {
                 "type": "string"
               },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of `model`, while one runs. In a session that ended,\nthe one that ran last."
+              },
               "took_over": {
                 "anyOf": [
                   {
@@ -15089,7 +15363,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on."
+                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
               },
               "visit": {
                 "format": "uint32",
@@ -15108,6 +15382,38 @@
               "active",
               "parked",
               "backend"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -17425,6 +17731,13 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "earlier_stand_ins": {
+                "description": "The others that its CLI put there and that answered part of it.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "effort": {
                 "description": "The effort it runs at. Absent when nobody asked for one and its CLI does not say.",
                 "type": [
@@ -17436,10 +17749,11 @@
                 "$ref": "#/$defs/SessionId"
               },
               "model": {
+                "description": "The model it was asked to run, whatever its CLI put in its place.",
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call that model: `Opus 5.6`.",
                 "type": "string"
               },
               "node": {
@@ -17454,6 +17768,17 @@
               "runner": {
                 "type": "string"
               },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of `model`, while one runs. In a session that ended,\nthe one that ran last."
+              },
               "took_over": {
                 "anyOf": [
                   {
@@ -17463,7 +17788,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on."
+                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
               },
               "visit": {
                 "format": "uint32",
@@ -17482,6 +17807,38 @@
               "active",
               "parked",
               "backend"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -19147,6 +19504,13 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "earlier_stand_ins": {
+                "description": "The others that its CLI put there and that answered part of it.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "effort": {
                 "description": "The effort it runs at. Absent when nobody asked for one and its CLI does not say.",
                 "type": [
@@ -19158,10 +19522,11 @@
                 "$ref": "#/$defs/SessionId"
               },
               "model": {
+                "description": "The model it was asked to run, whatever its CLI put in its place.",
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call that model: `Opus 5.6`.",
                 "type": "string"
               },
               "node": {
@@ -19176,6 +19541,17 @@
               "runner": {
                 "type": "string"
               },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of `model`, while one runs. In a session that ended,\nthe one that ran last."
+              },
               "took_over": {
                 "anyOf": [
                   {
@@ -19185,7 +19561,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on."
+                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
               },
               "visit": {
                 "format": "uint32",
@@ -19204,6 +19580,38 @@
               "active",
               "parked",
               "backend"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -20963,10 +21371,11 @@
                     "description": "How the CLI was launched: the host config in force, which a run never freezes."
                   },
                   "model": {
+                    "description": "The model the CLI was asked to run, or `auto` when it chose. What it runs is what it\nsays, in [`Self::SessionModelResolved`].",
                     "type": "string"
                   },
                   "model_name": {
-                    "description": "What people call the model, when the run fixed its version.",
+                    "description": "What people call the model. Absent when the CLI chose.",
                     "type": [
                       "string",
                       "null"
@@ -20977,13 +21386,6 @@
                   },
                   "provider": {
                     "$ref": "#/$defs/ProviderId"
-                  },
-                  "requested_model": {
-                    "description": "The model the CLI was asked for (`None` when it chose).",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
                   },
                   "resume_handle": {
                     "default": null,
@@ -21046,13 +21448,43 @@
                 "type": "object"
               },
               {
-                "description": "Concrete model identifier resolved asynchronously by a provider after session open.",
+                "description": "The CLI of a session said which model answers from here on.",
                 "properties": {
+                  "because": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/SwapCause"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Why, when the CLI says it."
+                  },
+                  "effort": {
+                    "description": "The level it runs at. Absent when nobody knows it.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "instead_of": {
+                    "description": "The ID of the model it runs in place of, when the CLI says that it replaced one.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "kind": {
                     "const": "session_model_resolved",
                     "type": "string"
                   },
                   "model": {
+                    "description": "The ID, as the CLI or its gateway writes it.",
+                    "type": "string"
+                  },
+                  "model_name": {
+                    "description": "What people call it.",
                     "type": "string"
                   },
                   "session": {
@@ -21062,7 +21494,8 @@
                 "required": [
                   "kind",
                   "session",
-                  "model"
+                  "model",
+                  "model_name"
                 ],
                 "type": "object"
               },
@@ -25925,6 +26358,23 @@
                 "type": "object"
               },
               {
+                "description": "The CLI moved to a model the organization does not allow. `detail` says which one, in the\nplace of which, and the rule.",
+                "properties": {
+                  "cause": {
+                    "const": "disallowed_model",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
                 "description": "The CLI's own words for why it stopped, as it said them, followed by what the egress\nproxy recorded for the provider's hosts. Nothing in the words decides a cause.",
                 "properties": {
                   "cause": {
@@ -26196,6 +26646,26 @@
               "engine"
             ],
             "type": "string"
+          },
+          "SwapCause": {
+            "description": "Why a CLI put another model in the place of a session's own.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer: overloaded, or an error of its server.",
+                "type": "string"
+              }
+            ]
           },
           "TaskId": {
             "description": "Identifier of a task inside a tasks document or choice inside a plan.",
@@ -26855,6 +27325,13 @@
           "ReceiptSession": {
             "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
             "properties": {
+              "earlier_stand_ins": {
+                "description": "The others that answered part of the session.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "launch": {
                 "$ref": "#/$defs/SessionLaunch",
                 "description": "How the session's CLI was launched, as its `session_opened` recorded it."
@@ -26863,7 +27340,7 @@
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call the model it was asked to run: `Opus 5.6`.",
                 "type": "string"
               },
               "provider": {
@@ -26872,6 +27349,17 @@
               "sandbox": {
                 "description": "The box the session ran in: the sandbox backend, and the read mode it launched with.",
                 "type": "string"
+              },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of that one, when one ran last."
               }
             },
             "required": [
@@ -27070,6 +27558,38 @@
               "upstream_proxy",
               "ca_bundle",
               "sandbox"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -27693,6 +28213,13 @@
           "ReceiptSession": {
             "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
             "properties": {
+              "earlier_stand_ins": {
+                "description": "The others that answered part of the session.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "launch": {
                 "$ref": "#/$defs/SessionLaunch",
                 "description": "How the session's CLI was launched, as its `session_opened` recorded it."
@@ -27701,7 +28228,7 @@
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call the model it was asked to run: `Opus 5.6`.",
                 "type": "string"
               },
               "provider": {
@@ -27710,6 +28237,17 @@
               "sandbox": {
                 "description": "The box the session ran in: the sandbox backend, and the read mode it launched with.",
                 "type": "string"
+              },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of that one, when one ran last."
               }
             },
             "required": [
@@ -27908,6 +28446,38 @@
               "upstream_proxy",
               "ca_bundle",
               "sandbox"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -33576,6 +34146,13 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "earlier_stand_ins": {
+                "description": "The others that its CLI put there and that answered part of it.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "effort": {
                 "description": "The effort it runs at. Absent when nobody asked for one and its CLI does not say.",
                 "type": [
@@ -33587,10 +34164,11 @@
                 "$ref": "#/$defs/SessionId"
               },
               "model": {
+                "description": "The model it was asked to run, whatever its CLI put in its place.",
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call that model: `Opus 5.6`.",
                 "type": "string"
               },
               "node": {
@@ -33605,6 +34183,17 @@
               "runner": {
                 "type": "string"
               },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of `model`, while one runs. In a session that ended,\nthe one that ran last."
+              },
               "took_over": {
                 "anyOf": [
                   {
@@ -33614,7 +34203,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on."
+                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
               },
               "visit": {
                 "format": "uint32",
@@ -33633,6 +34222,38 @@
               "active",
               "parked",
               "backend"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -52581,10 +53202,11 @@
                     "description": "How the CLI was launched: the host config in force, which a run never freezes."
                   },
                   "model": {
+                    "description": "The model the CLI was asked to run, or `auto` when it chose. What it runs is what it\nsays, in [`Self::SessionModelResolved`].",
                     "type": "string"
                   },
                   "model_name": {
-                    "description": "What people call the model, when the run fixed its version.",
+                    "description": "What people call the model. Absent when the CLI chose.",
                     "type": [
                       "string",
                       "null"
@@ -52595,13 +53217,6 @@
                   },
                   "provider": {
                     "$ref": "#/$defs/ProviderId"
-                  },
-                  "requested_model": {
-                    "description": "The model the CLI was asked for (`None` when it chose).",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
                   },
                   "resume_handle": {
                     "default": null,
@@ -52664,13 +53279,43 @@
                 "type": "object"
               },
               {
-                "description": "Concrete model identifier resolved asynchronously by a provider after session open.",
+                "description": "The CLI of a session said which model answers from here on.",
                 "properties": {
+                  "because": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/SwapCause"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Why, when the CLI says it."
+                  },
+                  "effort": {
+                    "description": "The level it runs at. Absent when nobody knows it.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "instead_of": {
+                    "description": "The ID of the model it runs in place of, when the CLI says that it replaced one.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "kind": {
                     "const": "session_model_resolved",
                     "type": "string"
                   },
                   "model": {
+                    "description": "The ID, as the CLI or its gateway writes it.",
+                    "type": "string"
+                  },
+                  "model_name": {
+                    "description": "What people call it.",
                     "type": "string"
                   },
                   "session": {
@@ -52680,7 +53325,8 @@
                 "required": [
                   "kind",
                   "session",
-                  "model"
+                  "model",
+                  "model_name"
                 ],
                 "type": "object"
               },
@@ -57543,6 +58189,23 @@
                 "type": "object"
               },
               {
+                "description": "The CLI moved to a model the organization does not allow. `detail` says which one, in the\nplace of which, and the rule.",
+                "properties": {
+                  "cause": {
+                    "const": "disallowed_model",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
                 "description": "The CLI's own words for why it stopped, as it said them, followed by what the egress\nproxy recorded for the provider's hosts. Nothing in the words decides a cause.",
                 "properties": {
                   "cause": {
@@ -57799,6 +58462,26 @@
                   "fault_id"
                 ],
                 "type": "object"
+              }
+            ]
+          },
+          "SwapCause": {
+            "description": "Why a CLI put another model in the place of a session's own.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer: overloaded, or an error of its server.",
+                "type": "string"
               }
             ]
           },
@@ -58246,6 +58929,38 @@
             "description": "Unique ULID identifier of an agent session.",
             "type": "string"
           },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
+            ],
+            "type": "object"
+          },
           "ToolCallView": {
             "description": "A self-contained update for one tool in a live turn. A late subscriber can\nreceive the outcome after the start falls out of the ephemeral buffer.",
             "properties": {
@@ -58315,6 +59030,17 @@
               },
               "session_id": {
                 "$ref": "#/$defs/SessionId"
+              },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model that wrote this answer. Absent when the session's own did, and on what is no\nanswer."
               },
               "text": {
                 "type": "string"
@@ -60509,6 +61235,13 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "earlier_stand_ins": {
+                "description": "The others that its CLI put there and that answered part of it.",
+                "items": {
+                  "$ref": "#/$defs/StandInView"
+                },
+                "type": "array"
+              },
               "effort": {
                 "description": "The effort it runs at. Absent when nobody asked for one and its CLI does not say.",
                 "type": [
@@ -60520,10 +61253,11 @@
                 "$ref": "#/$defs/SessionId"
               },
               "model": {
+                "description": "The model it was asked to run, whatever its CLI put in its place.",
                 "type": "string"
               },
               "model_name": {
-                "description": "What people call the model: `Opus 5.6`.",
+                "description": "What people call that model: `Opus 5.6`.",
                 "type": "string"
               },
               "node": {
@@ -60538,6 +61272,17 @@
               "runner": {
                 "type": "string"
               },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model its CLI put in the place of `model`, while one runs. In a session that ended,\nthe one that ran last."
+              },
               "took_over": {
                 "anyOf": [
                   {
@@ -60547,7 +61292,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on."
+                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
               },
               "visit": {
                 "format": "uint32",
@@ -60566,6 +61311,38 @@
               "active",
               "parked",
               "backend"
+            ],
+            "type": "object"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "properties": {
+              "because": {
+                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
             ],
             "type": "object"
           },
@@ -60911,6 +61688,17 @@
               },
               "session_id": {
                 "$ref": "#/$defs/SessionId"
+              },
+              "stand_in": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StandInView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model that wrote this answer. Absent when the session's own did, and on what is no\nanswer."
               },
               "text": {
                 "type": "string"

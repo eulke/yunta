@@ -12,9 +12,8 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_protocol::views::{NodeRouteView, RunView, SessionView};
-use yunta_render::views::{
-    node_status_tone, run_status_label, run_status_tone, run_target_label, session_model,
-};
+use yunta_render::session_model::SessionModelWords;
+use yunta_render::views::{node_status_tone, run_status_label, run_status_tone, run_target_label};
 
 use super::next_model::{goes_on_line, paint_picker};
 use super::rail::rail_around_now;
@@ -22,7 +21,7 @@ use super::text_box::{written_text, WrittenText};
 use super::{cell_at, error_line, render_canonical_dag_lines, render_key_bar, render_status_bar};
 use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::state::message_box::{message_cells, MESSAGE_ROWS, MESSAGE_SIDE};
-use crate::state::{RunDetailTab, RunWords, TuiApp};
+use crate::state::{RunDetailTab, RunWords, TuiApp, VoiceLine};
 use crate::theme::TuiTheme;
 
 /// The fewest rows the message under a run header may take, whatever the screen's height: a
@@ -493,14 +492,12 @@ fn render_dag_tab(
             pad_to_width(&row, node_inner_w, theme.ellipsis()),
             style,
         )));
-        let models = models_of(run, n).into_iter();
-        node_lines.extend(models.map(|words| {
-            let words = theme.words(&format!("    {words}"));
-            Line::styled(
-                truncate_to_width(&words, node_inner_w, theme.ellipsis()),
-                theme.muted(),
-            )
-        }));
+        for words in models_of(run, n) {
+            let words = theme.words(&words);
+            let wrapped = hard_wrap_tokens(&words, node_inner_w.saturating_sub(4).max(1));
+            let wrapped = wrapped.into_iter();
+            node_lines.extend(wrapped.map(|row| Line::styled(format!("    {row}"), theme.muted())));
+        }
     }
     if node_lines.len() > node_inner_h {
         let sel = selected_node_line.unwrap_or(0);
@@ -533,26 +530,29 @@ fn render_dag_tab(
     frame.render_widget(Paragraph::new(node_lines).block(nodes_block), nodes_area);
 }
 
-/// The model of each session of a step: the one that runs it, once it is open, else the one it
-/// starts with. A step with several reviewers says whose each is.
+/// The model of each session of a step, a line each: the one it was asked to run, once it is open,
+/// else the one it starts with, and below it who else answered. A step with several reviewers says
+/// whose each is.
 fn models_of(run: &RunView, node: &NodeRouteView) -> Vec<String> {
     let last = run.sessions.iter().rev().filter(|session| {
         session.node == node.path && session.visit == node.visits && !session.model_name.is_empty()
     });
     let opened: Vec<&SessionView> = last.collect();
-    if let [seat] = node.seats.as_slice() {
-        let words = opened.first().map(|session| session_model(session));
-        return vec![words.unwrap_or_else(|| seat.model.clone())];
+    let alone = node.seats.len() == 1;
+    let mut lines = Vec::new();
+    for seat in &node.seats {
+        let mut own = opened.iter();
+        let own = own.find(|session| alone || session.runner == seat.role.as_str());
+        let words = own.map(|session| SessionModelWords::of(session));
+        let model = words.as_ref().map_or(&seat.model, |words| &words.pick);
+        lines.push(if alone {
+            model.clone()
+        } else {
+            format!("{}: {model}", seat.role)
+        });
+        lines.extend(words.into_iter().flat_map(|words| words.others));
     }
-    let seats = node.seats.iter();
-    seats
-        .map(|seat| {
-            let mut own = opened.iter();
-            let own = own.find(|session| session.runner == seat.role.as_str());
-            let words = own.map(|session| session_model(session));
-            format!("{}: {}", seat.role, words.as_ref().unwrap_or(&seat.model))
-        })
-        .collect()
+    lines
 }
 
 fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {
@@ -590,7 +590,13 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme:
             app.voice_scroll
         };
         for line in wrapped.into_iter().skip(start).take(inner_h) {
-            lines.push(Line::from(Span::styled(line, theme.body())));
+            lines.push(match line {
+                VoiceLine::Said(text) => Line::styled(text, theme.body()),
+                VoiceLine::By { name, why } => Line::from(vec![
+                    Span::styled(name, theme.body()),
+                    Span::styled(why, theme.muted()),
+                ]),
+            });
         }
     }
 
@@ -670,8 +676,13 @@ fn render_message_box(
         let runner = to.runner.map(|runner| format!("· {runner} "));
         let model = to.model.map(|model| format!("· {model} "));
         let visit = (to.visit > 1).then(|| format!("· visit {} ", to.visit));
-        let more: String = runner.into_iter().chain(model).chain(visit).collect();
-        title.push(Span::styled(theme.words(&more), theme.body()));
+        let others = to.others.iter().map(|sentence| format!("· {sentence} "));
+        let more = runner.into_iter().chain(model).chain(visit).chain(others);
+        let more = theme.words(&more.collect::<String>());
+        let room = usize::from(area.width.saturating_sub(2));
+        let room = room.saturating_sub(title.iter().map(Span::width).sum());
+        let more = truncate_to_width(&more, room, theme.ellipsis());
+        title.push(Span::styled(more, theme.body()));
     } else {
         let (ended, tone) = if app.message_box.text.is_empty() {
             (" Visit ended ", theme.muted())
@@ -798,11 +809,19 @@ fn render_receipt_tab(
             if !receipt.sessions.is_empty() {
                 lines.push(Line::default());
                 for s in &receipt.sessions {
-                    let row = format!("  {}  {}  sandbox: {}", s.provider, s.model, s.sandbox);
+                    let SessionModelWords { pick, others } = SessionModelWords::of_receipt(s);
+                    let row = format!("  {}  {pick}  sandbox: {}", s.provider, s.sandbox);
                     lines.push(Line::from(Span::styled(
                         truncate_to_width(&row, inner_w, theme.ellipsis()),
                         theme.body(),
                     )));
+                    for sentence in others {
+                        let room = inner_w.saturating_sub(4).max(1);
+                        let wrapped = hard_wrap_tokens(&theme.words(&sentence), room).into_iter();
+                        lines.extend(
+                            wrapped.map(|row| Line::styled(format!("    {row}"), theme.muted())),
+                        );
+                    }
                     lines.push(Line::from(Span::styled(
                         truncate_to_width(
                             &format!("    launch: {}", s.launch.summary()),

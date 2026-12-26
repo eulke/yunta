@@ -432,3 +432,32 @@ it("grows one live voice row across fragments and preserves message boundaries",
     [20, "No turn"],
   ]);
 });
+
+// Reached by: `web/src/protocol/queries.tsx`
+it("begins another row where another model takes over the answer, in the same turn", () => {
+  const run_id = "one-author";
+  const { result } = renderHook(() => useVoiceMessages(run_id));
+  const opus = { model_name: "Opus 4.8", from: "Fable 5.2", because: "could not answer" };
+  const send = (seq: number, text: string, stand_in?: typeof opus) =>
+    act(() =>
+      voiceBufferStore.push(run_id, {
+        run_id,
+        session_id: "a",
+        turn: 1,
+        kind: "voice",
+        seq,
+        text,
+        stand_in,
+      }),
+    );
+  send(1, "The words of ");
+  send(2, "the first model.");
+  send(3, "The words of ", opus);
+  send(4, "the other one.", { ...opus });
+  send(5, "The first one again.");
+  expect(result.current.map(({ text, stand_in }) => [text, stand_in?.model_name])).toEqual([
+    ["The words of the first model.", undefined],
+    ["The words of the other one.", "Opus 4.8"],
+    ["The first one again.", undefined],
+  ]);
+});

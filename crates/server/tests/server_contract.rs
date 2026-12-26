@@ -197,7 +197,6 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             provider: ProviderId::example(),
             model: "test".into(),
             resume_handle: None,
-            requested_model: None,
             model_name: None,
             cli: None,
             effort: None,

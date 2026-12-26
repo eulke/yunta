@@ -14,12 +14,12 @@ use gpui::{
 use yunta_domain::event::RunStatus;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::RunView;
-use yunta_render::views::session_model;
+use yunta_render::session_model::{AnswerAuthor, AnswerAuthors, SessionModelWords};
 
 use crate::connection::DaemonConnection;
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::agent_mark;
-use crate::views::talk::MessageBoxView;
+use crate::views::talk::{written_by, MessageBoxView};
 use crate::workspace::{DesktopStore, FocusedPane, Recipient, VoiceEntry, VoiceEntryKind};
 use yunta_render::voice::Group;
 
@@ -30,13 +30,14 @@ const AGENT_HEADER_PX: f32 = 32.0;
 const VOICE_LIST_OVERDRAW_PX: f32 = 320.0;
 
 /// Keep the original indices for actions while the virtual list hides folded calls.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum DockRow {
     Entry {
         index: usize,
         sequence: u64,
         expanded: bool,
         length: usize,
+        author: Option<AnswerAuthor>,
     },
     Group {
         index: usize,
@@ -47,6 +48,7 @@ enum DockRow {
 
 fn dock_rows(stream: &[VoiceEntry]) -> Vec<DockRow> {
     let mut rows = Vec::with_capacity(stream.len());
+    let mut authors = AnswerAuthors::default();
     let mut start = 0;
     while let Some(first) = stream.get(start) {
         let mut end = start + 1;
@@ -90,6 +92,7 @@ fn dock_rows(stream: &[VoiceEntry]) -> Vec<DockRow> {
                 sequence: row.cursor.as_ref().map_or(row.seq, |c| c.sequence()),
                 expanded: row.expanded,
                 length: row.text.len(),
+                author: row.author(&mut authors),
             });
         }
         start = end;
@@ -212,7 +215,11 @@ impl Render for AgentDockView {
             || "Live".into(),
             |a| format!("{} · visit {}", a.node, a.visit),
         );
-        let model_caption = active_agent.map_or_else(|| "No agent selected".into(), session_model);
+        let words = active_agent.map(SessionModelWords::of);
+        let (model_caption, others) = words.map_or_else(
+            || ("No agent selected".to_owned(), Vec::new()),
+            |words| (words.pick, words.others),
+        );
 
         let conn_interrupt = self.connection.clone();
         let run_for_interrupt = active_run.as_ref().map(|r| r.id.clone());
@@ -282,6 +289,20 @@ impl Render for AgentDockView {
                         }
                     }),
             );
+
+        let who_else_answered = (!others.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme.space(surco_tokens::Space::Xxs))
+                .px(theme.space(surco_tokens::Space::Md))
+                .py(theme.space(surco_tokens::Space::Xs))
+                .border_b_1()
+                .border_color(theme.border_subtle())
+                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                .text_color(theme.ink_muted())
+                .children(others.into_iter().map(SharedString::from))
+        });
 
         let worker_recovery_banner = active_run.as_ref().and_then(|run| {
             let rec = run.worker_recovery.as_ref()?;
@@ -363,20 +384,23 @@ impl Render for AgentDockView {
                         .get(&run_id)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    match rows.get(idx).copied() {
-                        Some(DockRow::Entry { index, .. }) => entries.get(index).map_or_else(
-                            || div().into_any_element(),
-                            |entry| {
-                                render_voice_row(
-                                    index,
-                                    entry,
-                                    &run_id,
-                                    &list_theme,
-                                    store_for_list.clone(),
-                                    cx,
-                                )
-                            },
-                        ),
+                    match rows.get(idx).cloned() {
+                        Some(DockRow::Entry { index, author, .. }) => {
+                            entries.get(index).map_or_else(
+                                || div().into_any_element(),
+                                |entry| {
+                                    render_voice_row(
+                                        index,
+                                        entry,
+                                        author.as_ref(),
+                                        &run_id,
+                                        &list_theme,
+                                        store_for_list.clone(),
+                                        cx,
+                                    )
+                                },
+                            )
+                        }
                         Some(DockRow::Group { index, stats, open }) => {
                             let rid = run_id.clone();
                             let store = store_for_list.clone();
@@ -465,6 +489,7 @@ impl Render for AgentDockView {
                 }),
             )
             .child(header)
+            .children(who_else_answered)
             .children(worker_recovery_banner)
             .child(stream_body)
             .children(message_box)
@@ -474,6 +499,7 @@ impl Render for AgentDockView {
 fn render_voice_row(
     idx: usize,
     entry: &crate::workspace::VoiceEntry,
+    author: Option<&AnswerAuthor>,
     run_id: &yunta_domain::id::RunId,
     theme: &DesktopTheme,
     store: Entity<DesktopStore>,
@@ -503,6 +529,10 @@ fn render_voice_row(
                     .text_size(theme.scaled(11.))
                     .text_color(theme.ink_muted())
                     .child(label)
+            }))
+            .children(author.map(|author| {
+                let id = ("voice-author", idx).into();
+                written_by(id, author, theme).text_size(theme.scaled(11.))
             }))
             .child(SharedString::from(entry.text.clone()))
             .into_any_element(),
@@ -665,6 +695,7 @@ mod tests {
                         arguments: Some(r#"{"file_path":"src/title.txt"}"#.into()),
                         ..Default::default()
                     })),
+                    stand_in: None,
                 })
             })
             .collect();

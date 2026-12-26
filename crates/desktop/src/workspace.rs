@@ -24,6 +24,7 @@ use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_domain::outline::RouteStop;
+use yunta_domain::session_model::StandInView;
 use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
 use yunta_protocol::methods::{
     KnowledgeSearchHit, MergeQueueStatusView, Method, ProviderProbeResult, Role,
@@ -39,6 +40,7 @@ use yunta_render::model_picker::ModelLists;
 use yunta_render::next_model::NextModel;
 use yunta_render::plan::option_label;
 use yunta_render::project_runners::ProjectRunners;
+use yunta_render::session_model::{AnswerAuthor, AnswerAuthors};
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::clock::Clock;
@@ -977,6 +979,8 @@ pub struct VoiceEntry {
     pub text: String,
     pub expanded: bool,
     pub source: Option<yunta_domain::id::SessionId>,
+    /// The model that wrote it, when that is not the one of its session.
+    pub stand_in: Option<Box<StandInView>>,
     pub(crate) cursor: Option<VoiceCursor>,
     pub(crate) group_open: Option<bool>,
 }
@@ -991,6 +995,7 @@ impl VoiceEntry {
             text: text.into(),
             expanded: false,
             source: None,
+            stand_in: None,
             cursor: None,
             group_open: None,
         }
@@ -1005,6 +1010,7 @@ impl VoiceEntry {
             text: text.into(),
             expanded: false,
             source: None,
+            stand_in: None,
             cursor: None,
             group_open: None,
         }
@@ -1034,9 +1040,18 @@ impl VoiceEntry {
             text,
             expanded: false,
             source: None,
+            stand_in: None,
             cursor: None,
             group_open: None,
         }
+    }
+
+    /// Who wrote it, when it is an answer of another model than the one of its session. `authors`
+    /// took in every answer before it.
+    pub(crate) fn author<'a>(&'a self, authors: &mut AnswerAuthors<'a>) -> Option<AnswerAuthor> {
+        let answers = matches!(self.kind, VoiceEntryKind::AgentProse);
+        let session = self.source.as_ref().filter(|_| answers)?;
+        authors.of_next(session, self.stand_in.as_deref())
     }
 
     /// Converts a protocol [`VoiceMessage`] into a structured [`VoiceEntry`].
@@ -1088,6 +1103,7 @@ impl VoiceEntry {
                     text: msg.text,
                     expanded: false,
                     source: None,
+                    stand_in: None,
                     cursor: None,
                     group_open: None,
                 },
@@ -1095,6 +1111,7 @@ impl VoiceEntry {
             }
         };
         entry.source = Some(msg.session_id);
+        entry.stand_in = msg.stand_in;
         entry.cursor = Some(cursor);
         entry
     }
@@ -5065,6 +5082,7 @@ mod tests {
                     duration_ms: Some(860),
                     ..Default::default()
                 })),
+                stand_in: None,
             })
         };
         store.append_voice_entry(run_id.clone(), frame(1, 1, "tool_started"));
@@ -5104,6 +5122,7 @@ mod tests {
                 turn: Some(1),
                 kind: kind.into(),
                 text: text.into(),
+                stand_in: None,
             });
             assert!(matches!(row.kind,VoiceEntryKind::ToolCall{status,..} if status==expected));
         }
