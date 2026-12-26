@@ -1801,6 +1801,18 @@
   border-color: var(--s-border-focus);
   color: var(--s-ink-primary);
 }
+.run-answered-by {
+  display: flex;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--s-ink-muted);
+  overflow-wrap: anywhere;
+}
+.run-answered-by > svg {
+  flex: none;
+  width: 14px;
+  height: 1lh;
+}
 .run-chat-acts {
   display: flex;
   flex-wrap: wrap;
