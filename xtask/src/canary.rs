@@ -20,7 +20,7 @@ use yunta_providers::launch::{
     derive_launch, resolve_provider, LaunchSite, ProviderRequest, StateAccess,
 };
 use yunta_providers::port::{
-    DefaultPolicyBroker, PolicyBroker, SessionEvent, SessionSpec, StopReason, Turn,
+    DefaultPolicyBroker, PolicyBroker, SessionEvent, SessionSpec, StopReason, Turn, WhenFlagged,
 };
 use yunta_providers::skills::{SkillLoadMode, SkillSpec};
 use yunta_sandbox::ca_bundle::CaBundle;
@@ -412,6 +412,7 @@ async fn prepare_canary_session(
     );
 
     let spec = SessionSpec {
+        when_flagged: WhenFlagged::CliChooses,
         process_mark: mark,
         step_id: Some("canary".to_string()),
         provider: resolved,

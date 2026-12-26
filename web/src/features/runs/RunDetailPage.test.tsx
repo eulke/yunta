@@ -17,6 +17,7 @@ import type {
   RouteStop,
   RunView,
   SessionView,
+  StandInView,
 } from "../../protocol/generated";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
 import * as queries from "../../protocol/queries";
@@ -448,7 +449,7 @@ describe("the model of a step", () => {
             cli: "codex",
             model_name: "GPT 6.2 Sol",
             effort: "medium",
-            took_over: { from: "Haiku 5.5", because: "ran out of quota" },
+            took_over: { from: "Haiku 5.5", because: "out_of_quota" },
             stand_in: { model_name: "GPT 6.2 Mini", from: "GPT 6.2 Sol" },
           },
         ],
@@ -466,10 +467,10 @@ describe("the model of a step", () => {
 
   it("stays alone in its cell of the usage table, which says below who else answered", async () => {
     const [one] = LOOPBACK_RUN.sessions;
-    const stand_in = {
+    const stand_in: StandInView = {
       model_name: "Haiku 5.5",
       from: "Opus 5.6",
-      because: "is not available on this account",
+      because: "unavailable",
     };
     const session = (id: string, more: Partial<SessionView>) => ({ ...one, id, ...more });
     const alike = { stand_in, model_name: "Opus 5.6", effort: "high" };

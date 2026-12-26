@@ -160,7 +160,7 @@ A named profile under `providers:` follows the CLI it runs: `cli: claude` takes 
 
 A CLI can put another model in the place of the one a session was asked to run. Claude Code and Codex do it when a request is flagged as unsafe. Claude Code also does it when its settings name fallback models and the first one does not answer or is not available on the account. Yunta does not turn that off, and it tells every change it can see.
 
-- **The model you picked stays.** Screens and receipts keep naming it, and say beside it who took over, with the reason when the CLI gives one: `Fable 5.2 · High. Opus 4.8 took over, because Fable 5.2 could not take a request flagged as unsafe`. An answer that another model wrote says so on itself.
+- **The model you picked stays.** Screens and receipts keep naming it, and say beside it who took over, with the reason when the CLI gives one: `Fable 5.2 · High. Opus 4.8 took over, because Fable 5.2 does not take requests flagged as unsafe`. An answer that another model wrote says so on itself.
 - **A retry or a resume** starts on the model you picked, not on the one that took over.
 - **Spending and permission** follow the model that answers. Each turn counts for the model that ended it, and [`models_allow`](../guides/organizations.md#allow-models) judges a model the CLI moves to.
 - **Reviewers under `independence: model`** must end on different models. When two of them end on one, the step fails and says which: `review failed: logic and compatibility both ran on Haiku 5.5, and this step asks for different models.` A retry runs one of them again, the one whose CLI moved when only one did, and can take another model for it.

@@ -323,6 +323,7 @@ nodes:
             at: Timestamp::from_millis(1_760_000_001_000),
             actor: yunta_domain::event::Actor::engine(),
             body: EventBody::SessionOpened {
+                goes_on_from: None,
                 session: yunta_domain::id::SessionId::from_parts(1_760_000_001_000, 1),
                 task: None,
                 node: yunta_domain::id::NodePath::parse("work").unwrap(),
@@ -351,6 +352,7 @@ nodes:
             at: Timestamp::from_millis(1_760_000_002_000),
             actor: yunta_domain::event::Actor::engine(),
             body: EventBody::SessionOpened {
+                goes_on_from: None,
                 session: yunta_domain::id::SessionId::from_parts(1_760_000_002_000, 2),
                 task: None,
                 node: yunta_domain::id::NodePath::parse("work").unwrap(),
@@ -434,6 +436,9 @@ nodes:
         accepted_without_evidence: Vec::new(),
         sessions: vec![
             yunta_domain::document::ReceiptSession {
+                goes_on_from: None,
+                id: yunta_domain::id::SessionId::example(),
+                took_over: None,
                 provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
                 model: "claude-sonnet-5-6".into(),
                 model_name: "Sonnet 5.6".into(),
@@ -447,6 +452,9 @@ nodes:
                 ),
             },
             yunta_domain::document::ReceiptSession {
+                goes_on_from: None,
+                id: yunta_domain::id::SessionId::example(),
+                took_over: None,
                 provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
                 model: "claude-sonnet-5-6".into(),
                 model_name: "Sonnet 5.6".into(),
@@ -1031,6 +1039,7 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
     let node = yunta_domain::id::NodePath::parse("work").unwrap();
     let decision = yunta_domain::id::DecisionId::example();
     let opened = |n: u128, launch: yunta_domain::launch::SessionLaunch| EventBody::SessionOpened {
+        goes_on_from: None,
         session: yunta_domain::id::SessionId::from_parts(1_760_000_000_700, n),
         task: None,
         node: node.clone(),
@@ -1066,6 +1075,9 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
         sessions: [&dynamic, &literal]
             .into_iter()
             .map(|launch| yunta_domain::document::ReceiptSession {
+                goes_on_from: None,
+                id: yunta_domain::id::SessionId::example(),
+                took_over: None,
                 provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
                 model: "claude-sonnet-5-6".into(),
                 model_name: "Sonnet 5.6".into(),

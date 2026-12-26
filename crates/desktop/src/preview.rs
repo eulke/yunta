@@ -30,6 +30,7 @@ use yunta_domain::outline::{RouteStop, RouteStopKind, RouteStopMark};
 use yunta_domain::routing::{
     AutomationConditions, AutomationRule, AutomationSource, WorkspaceWorkflowEntry,
 };
+use yunta_domain::session_model::{RelayCause, TookOverView};
 use yunta_domain::workspaces::{
     Access, Channel, Member, Operation, OperationContract, Organization, Team, WorkHistoryEntry,
     WorkItem, WorkRunSummary, WorkStatus, Workspace,
@@ -39,7 +40,7 @@ use yunta_protocol::views::{
     BaseCriterionView, ConfigSourceView, DecisionMenuEntry, DecisionSummaryView, DecisionView,
     DocumentDelivererView, FindingView, MigrationPlanView, NodeRouteView, NoteDestination,
     NoteState, NoteView, PackSummary, PartDiffState, ProviderStatusView, RecommendationView,
-    RoundComparisonView, RouteView, RunView, SessionView, TaskView, TookOverView, TreeView,
+    RoundComparisonView, RouteView, RunView, SessionView, TaskView, TreeView,
     UsageView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
@@ -208,6 +209,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             model: "claude-opus-5-6".to_string(),
             model_name: "Opus 5.6".to_string(),
             effort: Some("high".to_string()),
+            goes_on_from: None,
             took_over: None,
             stand_in: None,
             earlier_stand_ins: Vec::new(),
@@ -305,9 +307,10 @@ pub fn build_preview_dataset() -> PreviewDataset {
             model: "gpt-6.3-astra".to_string(),
             model_name: "GPT 6.3 Astra".to_string(),
             effort: Some("medium".to_string()),
+            goes_on_from: None,
             took_over: Some(TookOverView {
                 from: "Opus 5.6".to_string(),
-                because: "ran out of quota".to_string(),
+                because: RelayCause::OutOfQuota,
             }),
             stand_in: None,
             earlier_stand_ins: Vec::new(),

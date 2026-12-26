@@ -21,7 +21,7 @@ use crate::id::{
     Timestamp, WorkerId, WorkflowName,
 };
 use crate::model::{ExactModel, ModelPick, PickedModel, RunModels};
-use crate::session_model::ModelSaid;
+use crate::session_model::{ModelSaid, RelayCause};
 
 /// Lifecycle state of a run derived by folding the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -280,6 +280,9 @@ pub enum SessionFailureCause {
     Silent,
     RefusedAuthentication,
     RefusedModel,
+    /// The model does not take a request that was flagged as unsafe, and the work goes to
+    /// whoever comes after it.
+    FlaggedRequest,
     /// The CLI moved to a model the organization does not allow. `detail` says which one, in the
     /// place of which, and the rule.
     DisallowedModel {
@@ -322,6 +325,7 @@ impl SessionFailureCause {
             Self::Silent => "the provider stopped responding".to_string(),
             Self::RefusedAuthentication => "the provider refused the credential".to_string(),
             Self::RefusedModel => "the provider refused the model".to_string(),
+            Self::FlaggedRequest => format!("the model {}", RelayCause::Flagged.words()),
             Self::DisallowedModel { detail } | Self::RefusedFinal { detail } => detail.clone(),
             Self::Unreachable => "the provider could not be reached".to_string(),
             Self::QuotaExhausted => "the provider account's quota is exhausted".to_string(),
@@ -352,6 +356,7 @@ impl SessionFailureCause {
             | Self::Silent
             | Self::RefusedAuthentication
             | Self::RefusedModel
+            | Self::FlaggedRequest
             | Self::DisallowedModel { .. }
             | Self::RefusedFinal { .. }
             | Self::Unreachable
@@ -562,8 +567,9 @@ impl Failure {
     /// session the provider account refused, its quota exhausted, or its credential or model
     /// refused, once every runner of the chain was tried, never takes a route or an automatic
     /// retry: the cause is the account's, not the step's, and a retry meets the same refusal. The
-    /// same goes for a session whose CLI moved to a model the organization does not allow. Its
-    /// failure decision opens, where a person can pick another model or apply another runner.
+    /// same goes for a session whose CLI moved to a model the organization does not allow, and for
+    /// one whose model does not take the request because it was flagged as unsafe. Its failure
+    /// decision opens, where a person can pick another model or apply another runner.
     ///
     /// A refused launch does take a route, because a workflow may send it to another node. An
     /// automatic retry of one is bounded by the route's count. When the refusal came before the
@@ -578,6 +584,7 @@ impl Failure {
                 cause: SessionFailureCause::QuotaExhausted
                     | SessionFailureCause::RefusedAuthentication
                     | SessionFailureCause::RefusedModel
+                    | SessionFailureCause::FlaggedRequest
                     | SessionFailureCause::DisallowedModel { .. }
             }
         )
@@ -1041,6 +1048,11 @@ pub enum EventBody {
         /// Runner name that opened this session when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runner_name: Option<crate::id::RunnerName>,
+        /// The session whose work this one goes on with, without a person starting it again: the
+        /// one it took over from, or the one that a question, a restart of the daemon or a failed
+        /// native resume cut. Absent for one that starts at the top of its line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goes_on_from: Option<SessionId>,
         /// How the CLI was launched: the host config in force, which a run never freezes.
         launch: crate::launch::SessionLaunch,
     },

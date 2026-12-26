@@ -374,6 +374,7 @@ nodes:
         push(
             &mut events,
             EventBody::SessionOpened {
+                goes_on_from: None,
                 node: node.clone(),
                 visit: 1,
                 session: session.clone(),

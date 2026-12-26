@@ -45,7 +45,7 @@ describe("Run status and evidence", () => {
     const stand_in = {
       model_name: "Haiku 5.5",
       from: "Opus 9.9",
-      because: "is not available on this account",
+      because: "unavailable",
     };
     const sessions = [opus, opus, { ...opus, stand_in }];
     mocks.receipt.mockReturnValue({

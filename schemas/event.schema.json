@@ -1167,6 +1167,17 @@
                 "null"
               ]
             },
+            "goes_on_from": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The session whose work this one goes on with, without a person starting it again: the\none it took over from, or the one that a question, a restart of the daemon or a failed\nnative resume cut. Absent for one that starts at the top of its line."
+            },
             "kind": {
               "const": "session_opened",
               "type": "string"
@@ -1258,7 +1269,7 @@
             "because": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/SwapCause"
+                  "$ref": "#/$defs/RelayCause"
                 },
                 {
                   "type": "null"
@@ -5603,6 +5614,46 @@
         }
       ]
     },
+    "RelayCause": {
+      "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+      "oneOf": [
+        {
+          "const": "flagged",
+          "description": "A request was flagged as unsafe, and the model does not take those.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "The account cannot use the model.",
+          "type": "string"
+        },
+        {
+          "const": "overloaded",
+          "description": "The model has more requests than it can answer.",
+          "type": "string"
+        },
+        {
+          "const": "down",
+          "description": "The model did not answer, or its server failed.",
+          "type": "string"
+        },
+        {
+          "const": "out_of_quota",
+          "description": "The account has no quota left.",
+          "type": "string"
+        },
+        {
+          "const": "not_allowed",
+          "description": "The organization does not allow the model.",
+          "type": "string"
+        },
+        {
+          "const": "could_not_start",
+          "description": "The session ended on anything else.",
+          "type": "string"
+        }
+      ]
+    },
     "RunConfig": {
       "description": "What the work is. Frozen in `run_created`: replay and judgment depend on it.",
       "properties": {
@@ -6163,6 +6214,19 @@
           "type": "object"
         },
         {
+          "description": "The model does not take a request that was flagged as unsafe, and the work goes to\nwhoever comes after it.",
+          "properties": {
+            "cause": {
+              "const": "flagged_request",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The CLI moved to a model the organization does not allow. `detail` says which one, in the\nplace of which, and the rule.",
           "properties": {
             "cause": {
@@ -6451,26 +6515,6 @@
         "engine"
       ],
       "type": "string"
-    },
-    "SwapCause": {
-      "description": "Why a CLI put another model in the place of a session's own.",
-      "oneOf": [
-        {
-          "const": "flagged",
-          "description": "A request was flagged as unsafe, and the model does not take those.",
-          "type": "string"
-        },
-        {
-          "const": "unavailable",
-          "description": "The account cannot use the model.",
-          "type": "string"
-        },
-        {
-          "const": "down",
-          "description": "The model did not answer: overloaded, or an error of its server.",
-          "type": "string"
-        }
-      ]
     },
     "TaskId": {
       "description": "Identifier of a task inside a tasks document or choice inside a plan.",

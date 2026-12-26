@@ -12,7 +12,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use yunta_domain::document::TokenTotals;
 use yunta_domain::launch::SandboxBackend;
-use yunta_domain::session_model::SwapCause;
+use yunta_domain::session_model::RelayCause;
 use yunta_sandbox::confinement::SandboxError;
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ProcessMark, WatchdogViolation};
@@ -225,6 +225,10 @@ pub enum SessionFailureCause {
     /// The provider does not run the model the session asked for: it does not exist, or the
     /// account has no access to it.
     RefusedModel { message: String },
+    /// The model does not take the request because it was flagged as unsafe, and the session was
+    /// asked to end there ([`WhenFlagged::HandsOver`]) or its CLI has no other model to go on
+    /// with.
+    FlaggedRequest { message: String },
     /// Malformed protocol frame or unexpected provider error.
     ProtocolError { message: String },
     /// Child process exited abnormally or was killed.
@@ -243,8 +247,9 @@ pub enum SessionFailureCause {
 }
 
 impl SessionFailureCause {
-    /// Whether the provider refused the account or the model. The session has no later turn: the
-    /// same request meets the same answer until something outside it changes.
+    /// Whether the provider refused the account or the model, or the model the request. The
+    /// session has no later turn: the same request meets the same answer until something outside
+    /// it changes.
     #[must_use]
     pub fn is_refusal(&self) -> bool {
         matches!(
@@ -253,6 +258,7 @@ impl SessionFailureCause {
                 | Self::Limit { .. }
                 | Self::RefusedAuthentication { .. }
                 | Self::RefusedModel { .. }
+                | Self::FlaggedRequest { .. }
         )
     }
 }
@@ -313,7 +319,7 @@ pub struct ModelReport {
     /// The model it runs in place of, when the CLI says that it replaced one.
     pub instead_of: Option<String>,
     /// Why, when the CLI says it.
-    pub because: Option<SwapCause>,
+    pub because: Option<RelayCause>,
 }
 
 impl ModelReport {
@@ -507,6 +513,15 @@ pub(crate) struct CodexGatewayOverride {
     pub env_key: Option<String>,
 }
 
+/// What becomes of a request that its model does not take because it was flagged as unsafe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenFlagged {
+    /// The CLI goes on with the model it chooses.
+    CliChooses,
+    /// The session ends, because another one takes over its work.
+    HandsOver,
+}
+
 /// Complete specification passed to [`ProviderRuntime::open`].
 pub struct SessionSpec {
     /// What every process of the session carries, so its end sweeps them all.
@@ -522,6 +537,7 @@ pub struct SessionSpec {
     pub launch: ProviderLaunch,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub when_flagged: WhenFlagged,
     pub system_prompt: Option<String>,
     pub tree: PathBuf,
     pub session_dir: PathBuf,

@@ -840,6 +840,7 @@ export type EventBody = {
 } | {
   cli?: KnownCli | null | undefined;
   effort?: string | null | undefined;
+  goes_on_from?: SessionId | null | undefined;
   kind: "session_opened";
   launch: SessionLaunch;
   model: string;
@@ -853,7 +854,7 @@ export type EventBody = {
   task?: TaskId | null | undefined;
   visit: number;
 } | {
-  because?: SwapCause | null | undefined;
+  because?: RelayCause | null | undefined;
   effort?: string | null | undefined;
   instead_of?: string | null | undefined;
   kind: "session_model_resolved";
@@ -2806,12 +2807,15 @@ export type Receipt = {
 
 export type ReceiptSession = {
   earlier_stand_ins?: Array<StandInView> | undefined;
+  goes_on_from?: SessionId | null | undefined;
+  id: SessionId;
   launch: SessionLaunch;
   model: string;
   model_name: string;
   provider: ProviderId;
   sandbox: string;
   stand_in?: StandInView | null | undefined;
+  took_over?: TookOverView | null | undefined;
 };
 
 export type RecommendationView = {
@@ -2826,6 +2830,8 @@ export type RejudgmentReceipt = {
   parent_receipt: Digest;
   passed: boolean;
 };
+
+export type RelayCause = "flagged" | "unavailable" | "overloaded" | "down" | "out_of_quota" | "not_allowed" | "could_not_start";
 
 export type RemediationAction = {
   kind: "init_project";
@@ -3275,6 +3281,8 @@ export type SessionFailureCause = {
 } | {
   cause: "refused_model";
 } | {
+  cause: "flagged_request";
+} | {
   cause: "disallowed_model";
   detail: string;
 } | {
@@ -3326,6 +3334,7 @@ export type SessionView = {
   cli?: KnownCli | null | undefined;
   earlier_stand_ins?: Array<StandInView> | undefined;
   effort?: string | null | undefined;
+  goes_on_from?: SessionId | null | undefined;
   id: SessionId;
   model: string;
   model_name: string;
@@ -3364,7 +3373,7 @@ export type StageWaitFor = "merged" | "pr_opened";
 export type StaleApprovalPolicy = "sync_before_approval" | "require_reapproval";
 
 export type StandInView = {
-  because?: string | null | undefined;
+  because?: RelayCause | null | undefined;
   effort?: string | null | undefined;
   from: string;
   model_name: string;
@@ -3451,8 +3460,6 @@ export type SubscriptionEvent = {
 };
 
 export type Surface = "cli" | "tui" | "mcp" | "web" | "desktop" | "bridge" | "engine";
-
-export type SwapCause = "flagged" | "unavailable" | "down";
 
 export type TaskChange = {
   at: string;
@@ -3586,7 +3593,7 @@ export type TokenView = {
 };
 
 export type TookOverView = {
-  because: string;
+  because: RelayCause;
   from: string;
 };
 

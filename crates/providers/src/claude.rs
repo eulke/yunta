@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::codec::LinesCodecError;
-use yunta_domain::session_model::SwapCause;
+use yunta_domain::session_model::RelayCause;
 use yunta_sandbox::confinement::wrap_command;
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
@@ -168,9 +168,10 @@ impl ClaudeModel {
                 instead_of: name_at(frame, "/original_model"),
                 because: match says("/trigger") {
                     Some("model_not_found" | "permission_denied" | "model_blocked") => {
-                        Some(SwapCause::Unavailable)
+                        Some(RelayCause::Unavailable)
                     }
-                    Some("overloaded" | "server_error" | "last_resort") => Some(SwapCause::Down),
+                    Some("overloaded") => Some(RelayCause::Overloaded),
+                    Some("server_error" | "last_resort") => Some(RelayCause::Down),
                     _ => None,
                 },
             },
@@ -183,7 +184,7 @@ impl ClaudeModel {
                     model: name_at(frame, "/fallback_model")?,
                     effort: self.effort.clone(),
                     instead_of: name_at(frame, "/original_model"),
-                    because: Some(SwapCause::Flagged),
+                    because: Some(RelayCause::Flagged),
                 }
             }
             // An answer inside a tool call is a subagent's, and the CLI signs its own words as
@@ -1061,7 +1062,7 @@ mod tests {
         };
         let session_swap = ModelReport {
             effort: Some("high".to_owned()),
-            ..swap(Some(SwapCause::Flagged))
+            ..swap(Some(RelayCause::Flagged))
         };
         for (case, frames, expected) in [
             (
@@ -1097,7 +1098,7 @@ mod tests {
                     init(OPUS),
                     answer(OPUS),
                 ],
-                vec![own(), swap(Some(SwapCause::Unavailable)), own()],
+                vec![own(), swap(Some(RelayCause::Unavailable)), own()],
             ),
             (
                 "the same fallback in every turn is told once",
@@ -1109,7 +1110,7 @@ mod tests {
                     fallback("overloaded"),
                     answer(HAIKU),
                 ],
-                vec![own(), swap(Some(SwapCause::Down))],
+                vec![own(), swap(Some(RelayCause::Overloaded))],
             ),
             (
                 "a reason nobody knows",
@@ -1408,6 +1409,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
             crate::launch::ResolvedProvider,
             crate::launch::ProviderLaunch,
         )| SessionSpec {
+            when_flagged: crate::port::WhenFlagged::CliChooses,
             process_mark: yunta_sandbox::process::ProcessMark::new(&tree, id),
             step_id: None,
             provider,

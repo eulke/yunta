@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RunView, VoiceMessage } from "../../protocol/generated";
+import type { RunView, StandInView, VoiceMessage } from "../../protocol/generated";
 import { RunConversation } from "./RunConversation";
 
 const { send, interrupt, frames, voices } = vi.hoisted(() => ({
@@ -312,12 +312,12 @@ it("shows a file path in the row and retains the complete input inside", () => {
 //
 // Reached by: `web/src/features/models/sessionModel.ts`, `web/src/features/models/ModelInUse.tsx`
 it("keeps the author of each answer, and the model a person picked at the head", () => {
-  const stand_in = {
+  const stand_in: StandInView = {
     model_name: "Opus 4.8",
     from: "Fable 5.2",
-    because: "could not take a request flagged as unsafe",
+    because: "flagged",
   };
-  const says = (seq: number, text: string, author?: typeof stand_in): VoiceMessage => ({
+  const says = (seq: number, text: string, author?: StandInView): VoiceMessage => ({
     run_id: "task",
     session_id: "one",
     turn: seq,
@@ -342,7 +342,7 @@ it("keeps the author of each answer, and the model a person picked at the head",
   const theyKeepTheirAuthors = () => {
     expect(authorOf("Fable wrote this")).toBe("testerstep-0 · Fable 5.2");
     expect(authorOf("Opus wrote this")).toBe(
-      "testerstep-0 · Opus 4.8, because Fable 5.2 could not take a request flagged as unsafe",
+      "testerstep-0 · Opus 4.8, because Fable 5.2 does not take requests flagged as unsafe",
     );
     expect(authorOf("And this")).toBe("testerstep-0 · Opus 4.8, in place of Fable 5.2");
     expect(authorOf("Fable is back")).toBe("testerstep-0 · Fable 5.2");
@@ -350,7 +350,7 @@ it("keeps the author of each answer, and the model a person picked at the head",
 
   const view = render(talk(true, { stand_in }));
   theyKeepTheirAuthors();
-  const because = "because Fable 5.2 could not take a request flagged as unsafe";
+  const because = "because Fable 5.2 does not take requests flagged as unsafe";
   expect(screen.getByText("Fable 5.2 · High").textContent).toBe(
     `Fable 5.2 · HighOpus 4.8 took over, ${because}`,
   );

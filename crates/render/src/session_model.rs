@@ -24,7 +24,7 @@ pub struct SessionModelWords {
     /// · Medium, because Haiku 5.5 ran out of quota`.
     pub pick: String,
     /// One sentence for each model its CLI put in its place, without the full stop: `Opus 4.8
-    /// took over, because Fable 5.2 could not answer`.
+    /// took over, because Fable 5.2 did not answer`.
     pub others: Vec<String>,
 }
 
@@ -33,7 +33,7 @@ impl SessionModelWords {
     pub fn of(session: &SessionView) -> Self {
         let mut pick = at_effort(&session.model_name, session.effort.as_deref());
         if let Some(took_over) = &session.took_over {
-            let because = format!(", because {} {}", took_over.from, took_over.because);
+            let because = format!(", because {} {}", took_over.from, took_over.because.words());
             pick.push_str(&because);
         }
         Self {
@@ -91,7 +91,7 @@ impl<'a> AnswerAuthors<'a> {
 pub struct AnswerAuthor {
     /// `Opus 4.8`.
     pub name: String,
-    /// What follows the name: `, because Fable 5.2 could not answer` on the first answer of a
+    /// What follows the name: `, because Fable 5.2 did not answer` on the first answer of a
     /// stretch, and `, in place of Fable 5.2` on the rest.
     pub why: String,
 }
@@ -100,12 +100,11 @@ impl AnswerAuthor {
     /// The author of the answer `stand_in` wrote, where `before` wrote the answer before it in
     /// the same session. A stretch is the answers in a row that one model wrote for one reason.
     fn of(stand_in: &StandInView, before: Option<&StandInView>) -> Self {
-        let reason =
-            |it: &StandInView| (it.model_name.clone(), it.from.clone(), it.because.clone());
+        let reason = |it: &StandInView| (it.model_name.clone(), it.from.clone(), it.because);
         let goes_on = before.is_some_and(|before| reason(before) == reason(stand_in));
         let StandInView { from, because, .. } = stand_in;
         let why = match because {
-            Some(because) if !goes_on => format!(", because {from} {because}"),
+            Some(because) if !goes_on => format!(", because {from} {}", because.words()),
             _ => format!(", in place of {from}"),
         };
         Self {
@@ -124,7 +123,7 @@ impl fmt::Display for AnswerAuthor {
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
-    use yunta_protocol::views::TookOverView;
+    use yunta_domain::session_model::TookOverView;
 
     use super::*;
 

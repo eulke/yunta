@@ -20,9 +20,9 @@ use yunta_domain::event::{
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{Digest, NodePath, OutputName, ProviderId, RunnerName, SessionId, TaskId};
 use yunta_domain::model::{name_of, same_model, ExactModel, ModelRule, ProviderModels};
-use yunta_domain::session_model::SessionModel;
+use yunta_domain::session_model::{RelayCause, SessionModel, TookOverView};
 use yunta_domain::workflow::{Node, Seat, WorkflowDefaults};
-use yunta_protocol::views::{Distinct, DistinctFrom, SeatView, StoppedSessionView, TookOverView};
+use yunta_protocol::views::{Distinct, DistinctFrom, SeatView, StoppedSessionView};
 
 use crate::execution::by_its_list;
 use crate::reach::{distinct, loads, seats};
@@ -202,25 +202,13 @@ fn handed_over(lost: &SessionModel, cause: &SessionFailureCause) -> TookOverView
     if let Some((moved, why)) = moved.and_then(|moved| Some((moved, moved.because?))) {
         return TookOverView {
             from: moved.from.clone(),
-            because: why.words().to_owned(),
+            because: why,
         };
     }
     let lost = moved.map_or_else(|| lost.now(), |moved| &moved.model);
     TookOverView {
         from: lost.name.clone(),
-        because: could_not_go_on(cause).to_owned(),
-    }
-}
-
-/// Why a model could not go on, to read after its name.
-fn could_not_go_on(cause: &SessionFailureCause) -> &'static str {
-    match cause {
-        SessionFailureCause::QuotaExhausted => "ran out of quota",
-        SessionFailureCause::RefusedAuthentication | SessionFailureCause::RefusedModel => {
-            "is not available on this account"
-        }
-        SessionFailureCause::DisallowedModel { .. } => "is not allowed by the organization",
-        _ => "could not start",
+        because: RelayCause::from(cause),
     }
 }
 
@@ -636,7 +624,7 @@ pub(crate) fn out_of_quota(events: &[Event], step: &NodePath) -> Option<String> 
     let tried = ran.iter().filter(|ran| ran.turn == out.turn).count();
     let was = if let Some(before) = takeovers(events).get(out.session) {
         let TookOverView { from, because } = before;
-        format!("went on with {model} because {from} {because}")
+        format!("went on with {model} because {from} {}", because.words())
     } else if !falls_back(runner) {
         format!("was using {model}, and {runner} has no fallback")
     } else if tried > 1 {

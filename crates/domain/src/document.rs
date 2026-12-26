@@ -12,9 +12,9 @@ use thiserror::Error;
 
 use crate::id::{
     CommandName, Digest, EnvName, FindingId, GateId, IdError, NodePath, OptionId, OutputName,
-    PackRef, ProviderId, RunId, Seq, TaskId, Timestamp,
+    PackRef, ProviderId, RunId, Seq, SessionId, TaskId, Timestamp,
 };
-use crate::session_model::StandInView;
+use crate::session_model::{StandInView, TookOverView};
 
 /// Closed set of typed document kinds understood by the engine.
 #[derive(
@@ -1029,10 +1029,17 @@ pub struct AcceptedDeviation {
 /// Provider and confinement summary recorded per session in a [`Receipt`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReceiptSession {
+    pub id: SessionId,
     pub provider: ProviderId,
     pub model: String,
     /// What people call the model it was asked to run: `Opus 5.6`.
     pub model_name: String,
+    /// The session whose work this one goes on with, without a person starting it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes_on_from: Option<SessionId>,
+    /// The model it took over from, when the one before it could not go on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took_over: Option<TookOverView>,
     /// The model its CLI put in the place of that one, when one ran last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stand_in: Option<StandInView>,

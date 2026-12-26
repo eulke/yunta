@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { yuntaClient } from "./client";
-import type { InitializeResult } from "./generated";
+import type { InitializeResult, StandInView } from "./generated";
 import { PROTOCOL_VERSION } from "./generated";
 import {
   queryKeys,
@@ -437,8 +437,8 @@ it("grows one live voice row across fragments and preserves message boundaries",
 it("begins another row where another model takes over the answer, in the same turn", () => {
   const run_id = "one-author";
   const { result } = renderHook(() => useVoiceMessages(run_id));
-  const opus = { model_name: "Opus 4.8", from: "Fable 5.2", because: "could not answer" };
-  const send = (seq: number, text: string, stand_in?: typeof opus) =>
+  const opus: StandInView = { model_name: "Opus 4.8", from: "Fable 5.2", because: "down" };
+  const send = (seq: number, text: string, stand_in?: StandInView) =>
     act(() =>
       voiceBufferStore.push(run_id, {
         run_id,

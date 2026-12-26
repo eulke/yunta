@@ -1710,6 +1710,7 @@ fn confined_runs_follow_the_launch_record(store: &yunta_store::backend::ControlS
         at: Timestamp::from_millis(1_700_000_000_000 + i64::try_from(seq).unwrap()),
         actor: Actor::engine(),
         body: EventBody::SessionOpened {
+            goes_on_from: None,
             session: SessionId::from_parts(1_700_000_000_000, n),
             task: None,
             node: NodePath::parse("implement").unwrap(),

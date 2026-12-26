@@ -5662,7 +5662,8 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         model: "test".into(),
         model_name: "test".into(),
         effort: None,
-        took_over: None,
+        goes_on_from: None,
+            took_over: None,
         stand_in: None,
         earlier_stand_ins: Vec::new(),
         active: true,
@@ -9293,7 +9294,7 @@ mod new_run_script {
     use yunta_domain::id::{DecisionId, NodePath, ProjectId, RunId, SessionId, Timestamp};
     use yunta_domain::launch::SandboxBackend;
     use yunta_domain::outline::RouteStopMark;
-    use yunta_domain::session_model::StandInView;
+    use yunta_domain::session_model::{RelayCause, StandInView, TookOverView};
     use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{
@@ -9304,7 +9305,7 @@ mod new_run_script {
     use yunta_protocol::views::{
         DaemonStatusView, DecisionSummaryView, DecisionView, MigrationPlanView, NodeRouteView,
         ProviderModelsView, ProviderStatusView, RunChange, RunView, SessionView, SubscriptionEvent,
-        TookOverView, VoiceMessage, WorkflowInputKind, WorkflowInputView,
+        VoiceMessage, WorkflowInputKind, WorkflowInputView,
     };
     use yunta_testkit::model_picker::{CaseLists, ListChange};
     use yunta_testkit::new_run::{
@@ -9793,6 +9794,7 @@ mod new_run_script {
             model: "gpt-6.2-sol".to_string(),
             model_name: "GPT 6.2 Sol".to_string(),
             effort: Some("medium".to_string()),
+            goes_on_from: None,
             took_over: None,
             stand_in: None,
             earlier_stand_ins: Vec::new(),
@@ -11991,7 +11993,7 @@ mod new_run_script {
         run.sessions.push(SessionView {
             took_over: Some(TookOverView {
                 from: "Opus 5.6".to_string(),
-                because: "ran out of quota".to_string(),
+                because: RelayCause::OutOfQuota,
             }),
             stand_in: Some(StandInView {
                 model_name: "GPT 6.1 Terra".to_string(),
@@ -12014,13 +12016,13 @@ mod new_run_script {
     /// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/session_model.rs`
     #[gpui::test]
     fn an_answer_keeps_the_name_of_the_model_that_wrote_it(cx: &mut TestAppContext) {
-        const FLAGGED: &str = "because GPT 6.2 Sol could not take a request flagged as unsafe";
+        const FLAGGED: &str = "because GPT 6.2 Sol does not take requests flagged as unsafe";
         let (mut desk, mut run) = Desk::start_a_fix(cx);
         let stand_in = StandInView {
             model_name: "GPT 6.1 Terra".to_string(),
             effort: None,
             from: "GPT 6.2 Sol".to_string(),
-            because: Some("could not take a request flagged as unsafe".to_string()),
+            because: Some(RelayCause::Flagged),
         };
         run.route.stops[0].mark = RouteStopMark::Running;
         run.revision += 1;

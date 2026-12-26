@@ -17,7 +17,7 @@ use yunta_domain::id::{
     DecisionId, Digest, NodePath, OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp,
 };
 use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
-use yunta_domain::session_model::StandInView;
+use yunta_domain::session_model::{StandInView, TookOverView};
 
 use crate::error::{ErrorCode, ProtocolError};
 use crate::methods::PreflightMode;
@@ -634,8 +634,11 @@ pub struct SessionView {
     /// The effort it runs at. Absent when nobody asked for one and its CLI does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Which model it runs in place of, when another one could not go on and Yunta launched the
-    /// fallback of its role.
+    /// The session whose work this one goes on with, without a person starting it again. People
+    /// read both as one conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes_on_from: Option<SessionId>,
+    /// The model it took over from, when the one before it could not go on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took_over: Option<TookOverView>,
     /// The model its CLI put in the place of `model`, while one runs. In a session that ended,
@@ -649,15 +652,6 @@ pub struct SessionView {
     pub parked: bool,
     /// The box the session ran in, as its launch recorded it: never the reader's machine.
     pub backend: yunta_domain::launch::SandboxBackend,
-}
-
-/// Why a session runs a fallback's model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct TookOverView {
-    /// What people call the model that could not go on: `Haiku 5.5`.
-    pub from: String,
-    /// What stopped it, to read after its name: `ran out of quota`.
-    pub because: String,
 }
 
 /// Token and cost usage summary including cost-weighted normalized total and KV hit rate.

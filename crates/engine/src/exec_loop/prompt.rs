@@ -3528,6 +3528,7 @@ nodes:
                 binding_seq: None,
             },
             EventBody::SessionOpened {
+                goes_on_from: None,
                 review_role: None,
                 session: session.clone(),
                 node: node.clone(),
@@ -3629,6 +3630,7 @@ nodes:
             mk(
                 1,
                 EventBody::SessionOpened {
+                    goes_on_from: None,
                     review_role: None,
                     task: None,
                     session: s1.clone(),
@@ -3679,6 +3681,7 @@ nodes:
             mk(
                 1,
                 EventBody::SessionOpened {
+                    goes_on_from: None,
                     review_role: None,
                     task: None,
                     session: s1.clone(),
@@ -3795,6 +3798,7 @@ nodes:
             mk(
                 6,
                 EventBody::SessionOpened {
+                    goes_on_from: None,
                     review_role: None,
                     task: None,
                     session: s2.clone(),

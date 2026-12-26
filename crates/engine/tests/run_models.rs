@@ -22,7 +22,7 @@ use yunta_domain::event::{Actor, DecisionKind, Event, EventBody, Failure, RunSta
 use yunta_domain::id::{OptionId, ProviderId, RunnerName, SessionId, Timestamp, WorkerId};
 use yunta_domain::model::{models, ExactModel, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
-use yunta_domain::session_model::{who_else_answered, ModelSaid, SwapCause};
+use yunta_domain::session_model::{ModelSaid, RelayCause, StandInView};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ProtocolError;
@@ -439,15 +439,15 @@ async fn a_picked_model_that_cannot_go_on_leaves_the_step_to_the_fallback() {
     for (cause, because) in [
         (
             SessionFailureCause::QuotaExhausted { message: message() },
-            "ran out of quota",
+            RelayCause::OutOfQuota,
         ),
         (
             SessionFailureCause::RefusedAuthentication { message: message() },
-            "is not available on this account",
+            RelayCause::Unavailable,
         ),
         (
             SessionFailureCause::RefusedModel { message: message() },
-            "is not available on this account",
+            RelayCause::Unavailable,
         ),
     ] {
         let project = Project::new(&[("backed", &backed)]);
@@ -495,7 +495,7 @@ fn answers(model: &str) -> SessionEvent {
 }
 
 /// A CLI says that `to` goes on in the place of `from`.
-fn moves(from: &str, to: &str, because: Option<SwapCause>) -> SessionEvent {
+fn moves(from: &str, to: &str, because: Option<RelayCause>) -> SessionEvent {
     SessionEvent::Model(ModelReport {
         instead_of: Some(from.to_owned()),
         because,
@@ -503,8 +503,16 @@ fn moves(from: &str, to: &str, because: Option<SwapCause>) -> SessionEvent {
     })
 }
 
+/// Who answered in place of the model `session` was asked for, and why: the one that runs, then
+/// the ones that stopped.
 fn others_of(session: &SessionView) -> Vec<String> {
-    who_else_answered(session.stand_in.as_ref(), &session.earlier_stand_ins)
+    let says = |it: &StandInView, did: &str| {
+        let why = it.because.map_or("no reason", RelayCause::label);
+        format!("{did} {} for {}, {why}", it.model_name, it.from)
+    };
+    let runs = session.stand_in.iter().map(|it| says(it, "runs"));
+    let ran = session.earlier_stand_ins.iter();
+    runs.chain(ran.map(|it| says(it, "ran"))).collect()
 }
 
 /// The model each turn of `engine` is charged to from here on, in order.
@@ -532,22 +540,21 @@ const HAIKU: &str = "claude-haiku-5-5";
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/model_views.rs`, `crates/engine/src/projection.rs`, `crates/engine/src/exec_loop/judge.rs`
 #[tokio::test]
 async fn a_session_keeps_the_model_it_was_asked_for_when_its_cli_moves_to_another() {
-    let flagged = Some(SwapCause::Flagged);
+    let flagged = Some(RelayCause::Flagged);
     for (said, others, charged) in [
         (
             vec![moves(OPUS, HAIKU, flagged)],
-            "Haiku 5.5 took over, because Opus 5.6 could not take a request flagged as unsafe",
+            "runs Haiku 5.5 for Opus 5.6, flagged request",
             HAIKU,
         ),
         (
             vec![answers(OPUS), answers(HAIKU)],
-            "Haiku 5.5 took over",
+            "runs Haiku 5.5 for Opus 5.6, no reason",
             HAIKU,
         ),
         (
             vec![moves(OPUS, HAIKU, flagged), answers(OPUS)],
-            "Haiku 5.5 answered part of it, because Opus 5.6 could not take a request flagged as \
-             unsafe",
+            "ran Haiku 5.5 for Opus 5.6, flagged request",
             OPUS,
         ),
         (vec![answers("claude-opus-5-6-20261101")], "", OPUS),
@@ -587,7 +594,7 @@ async fn an_answer_keeps_the_model_that_wrote_it() {
         "claude",
         vec![
             says("Opus wrote this"),
-            moves(OPUS, HAIKU, Some(SwapCause::Down)),
+            moves(OPUS, HAIKU, Some(RelayCause::Down)),
             says("Haiku wrote this"),
             answers(OPUS),
             says("Opus is back"),
@@ -603,10 +610,9 @@ async fn an_answer_keeps_the_model_that_wrote_it() {
     }));
     start(&engine, "build", &[]).await;
     let heard = heard.lock().unwrap();
-    let because = "because Opus 5.6 could not answer";
     let (during, after) = (
-        format!("Haiku 5.5 took over, {because}"),
-        format!("Haiku 5.5 answered part of it, {because}"),
+        "runs Haiku 5.5 for Opus 5.6, no answer",
+        "ran Haiku 5.5 for Opus 5.6, no answer",
     );
     let of = |text: &str, author: Option<&str>, now: &str| {
         (text.to_owned(), author.map(str::to_owned), now.to_owned())
@@ -615,8 +621,8 @@ async fn an_answer_keeps_the_model_that_wrote_it() {
         heard[..3],
         [
             of("Opus wrote this", None, ""),
-            of("Haiku wrote this", Some("Haiku 5.5"), &during),
-            of("Opus is back", None, &after),
+            of("Haiku wrote this", Some("Haiku 5.5"), during),
+            of("Opus is back", None, after),
         ]
     );
 }
@@ -637,7 +643,7 @@ async fn a_model_said_again_is_kept_once() {
         ),
         (
             (0..3)
-                .flat_map(|_| [moves(OPUS, HAIKU, Some(SwapCause::Down)), answers(dated)])
+                .flat_map(|_| [moves(OPUS, HAIKU, Some(RelayCause::Down)), answers(dated)])
                 .collect(),
             vec![HAIKU, dated],
         ),
@@ -672,7 +678,10 @@ async fn a_model_said_at_the_end_of_a_turn_is_not_lost() {
     let spent = spend(&engine);
     let run = start(&engine, "build", &[]).await;
     assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
-    assert_eq!(others_of(&run.sessions[0]), ["Haiku 5.5 took over"]);
+    assert_eq!(
+        others_of(&run.sessions[0]),
+        ["runs Haiku 5.5 for Opus 5.6, no reason"]
+    );
     assert_eq!(*spent.lock().unwrap(), [HAIKU]);
 
     for (said, charged) in [(&[HAIKU][..], HAIKU), (&[HAIKU, OPUS], OPUS)] {
@@ -682,7 +691,7 @@ async fn a_model_said_at_the_end_of_a_turn_is_not_lost() {
         let run = start(&engine, "build", &[]).await;
         assert_eq!(run.status, RunStatus::Waiting, "{said:?}: {run:#?}");
         let asks = failure(&engine, &run).question;
-        assert!(asks.contains("went on with Haiku 5.5"), "{said:?}: {asks}");
+        assert!(asks.contains("answered with Haiku 5.5"), "{said:?}: {asks}");
         assert_eq!(*spent.lock().unwrap(), [charged], "what it used counts");
     }
 }
@@ -709,34 +718,32 @@ async fn a_model_the_organization_does_not_allow_stops_the_session_that_moved_to
     );
     let backed = BUILD.replace("runner: builder", "runner: backed");
     let project = Project::new(&[("build", &retried), ("backed", &backed)]);
-    let unavailable = || moves(OPUS, HAIKU, Some(SwapCause::Unavailable));
+    let unavailable = || moves(OPUS, HAIKU, Some(RelayCause::Unavailable));
     let rule = "Model `claude-haiku-5-5` is not allowed by organization policy";
     for (said, went_on, took_from, took_because) in [
         (
             vec![unavailable()],
-            "Claude Code went on with Haiku 5.5, because Opus 5.6 is not available on this \
-             account.",
+            "Opus 5.6 is not available on this account. Claude Code chose Haiku 5.5.",
             "Opus 5.6",
-            "is not available on this account",
+            RelayCause::Unavailable,
         ),
         (
             vec![unavailable(), answers(OPUS)],
-            "Claude Code went on with Haiku 5.5, because Opus 5.6 is not available on this \
-             account.",
+            "Opus 5.6 is not available on this account. Claude Code chose Haiku 5.5.",
             "Opus 5.6",
-            "is not available on this account",
+            RelayCause::Unavailable,
         ),
         (
             vec![answers(HAIKU)],
-            "Claude Code went on with Haiku 5.5 in place of Opus 5.6.",
+            "Claude Code answered with Haiku 5.5 in place of Opus 5.6 and gave no reason.",
             "Haiku 5.5",
-            "is not allowed by the organization",
+            RelayCause::NotAllowed,
         ),
         (
             vec![answers(HAIKU), answers(OPUS)],
-            "Claude Code went on with Haiku 5.5 in place of Opus 5.6.",
+            "Claude Code answered with Haiku 5.5 in place of Opus 5.6 and gave no reason.",
             "Haiku 5.5",
-            "is not allowed by the organization",
+            RelayCause::NotAllowed,
         ),
     ] {
         let engine = project.engine(saying("claude", said));
@@ -762,7 +769,7 @@ async fn a_model_the_organization_does_not_allow_stops_the_session_that_moved_to
         );
         let took = run.sessions[1].took_over.as_ref().expect("a takeover");
         assert_eq!(
-            (took.from.as_str(), took.because.as_str()),
+            (took.from.as_str(), took.because),
             (took_from, took_because)
         );
     }
@@ -792,7 +799,7 @@ nodes:
         let engine = project.engine(ProtocolTestMode::AutoFulfill);
         apart(
             &engine,
-            saying("claude", vec![moves(OPUS, HAIKU, Some(SwapCause::Down))]),
+            saying("claude", vec![moves(OPUS, HAIKU, Some(RelayCause::Down))]),
             ProtocolTestMode::AutoFulfillWithPlan {
                 plan: Box::new(serde_json::from_value(plan.clone()).unwrap()),
             },
@@ -833,7 +840,7 @@ async fn the_way_on_after_a_swap_starts_on_the_model_that_was_picked() {
         let engine = project.engine(saying(
             "claude",
             vec![
-                moves(OPUS, HAIKU, Some(SwapCause::Flagged)),
+                moves(OPUS, HAIKU, Some(RelayCause::Flagged)),
                 SessionEvent::Ended(SessionEnd::Failed(spent.clone())),
             ],
         ));
@@ -1069,7 +1076,10 @@ async fn a_stand_in_is_not_what_a_provider_runs_by_default() {
     project.configure(&(RUNNERS.to_owned() + runner + providers));
     let engine = project.engine(saying("claude", vec![answers(OPUS), answers(HAIKU)]));
     let run = start(&engine, "build", &[]).await;
-    assert_eq!(others_of(&run.sessions[0]), ["Haiku 5.5 took over"]);
+    assert_eq!(
+        others_of(&run.sessions[0]),
+        ["runs Haiku 5.5 for Opus 5.6, no reason"]
+    );
     assert_eq!(run.sessions[0].model_name, "Opus 5.6");
     let views = engine.provider_models(ModelRefresh::Never, false).await;
     let team = views.iter().find(|view| view.provider.as_str() == "team");

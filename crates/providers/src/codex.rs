@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::codec::LinesCodecError;
-use yunta_domain::session_model::SwapCause;
+use yunta_domain::session_model::RelayCause;
 use yunta_sandbox::confinement::wrap_command;
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
@@ -109,7 +109,7 @@ impl CodexModel {
                         effort: None,
                         instead_of: name_at(params, "/fromModel"),
                         because: (reason == Some("highRiskCyberActivity"))
-                            .then_some(SwapCause::Flagged),
+                            .then_some(RelayCause::Flagged),
                     }
                 } else {
                     ModelReport::of(model)
@@ -1416,7 +1416,7 @@ mod tests {
                     starts("a"),
                     starts("a"),
                 ],
-                vec![swap(Some(SwapCause::Flagged)), ModelReport::of(OWN)],
+                vec![swap(Some(RelayCause::Flagged)), ModelReport::of(OWN)],
             ),
             (
                 "a reason nobody knows",
@@ -1428,7 +1428,7 @@ mod tests {
                 "OpenAI's own servers, on a key",
                 "yunta_gw_key",
                 vec![starts("a"), rerouted("a", flagged)],
-                vec![swap(Some(SwapCause::Flagged))],
+                vec![swap(Some(RelayCause::Flagged))],
             ),
             (
                 "the server of another provider uses another name",
@@ -2229,6 +2229,7 @@ for line in sys.stdin:
                 &tmp.path().join("conversation"),
             );
             SessionSpec {
+                when_flagged: crate::port::WhenFlagged::CliChooses,
                 process_mark: yunta_sandbox::process::ProcessMark::new(tmp.path(), sess_name),
                 step_id: None,
                 provider,

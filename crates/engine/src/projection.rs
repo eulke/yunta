@@ -83,6 +83,7 @@ pub fn project_run_view(
                 provider,
                 cli,
                 runner_name,
+                goes_on_from,
                 task,
                 launch,
                 ..
@@ -113,6 +114,7 @@ pub fn project_run_view(
                         model: own.id.clone(),
                         model_name: own.name.clone(),
                         effort: own.effort.clone(),
+                        goes_on_from: goes_on_from.clone(),
                         took_over: takeovers.get(session).cloned(),
                         stand_in: ran.stand_in_view(),
                         earlier_stand_ins: ran.earlier_views(),

@@ -7,7 +7,7 @@
 use serde_json::{json, Value};
 use yunta_domain::config::Config;
 use yunta_domain::document::{Receipt, ReceiptSession};
-use yunta_domain::id::Digest;
+use yunta_domain::id::{Digest, SessionId};
 use yunta_domain::launch::SessionLaunch;
 use yunta_protocol::methods::{Method, PreflightMode, RunRequest};
 use yunta_protocol::views::NodeRouteView;
@@ -42,7 +42,7 @@ fn session() -> Value {
         "model": "gpt-6.2-sol",
         "model_name": "GPT 6.2 Sol",
         "effort": "medium",
-        "took_over": { "from": "Haiku 5.5", "because": "ran out of quota" },
+        "took_over": { "from": "Haiku 5.5", "because": "out_of_quota" },
         "active": false,
         "parked": false,
         "backend": "seatbelt",
@@ -230,11 +230,11 @@ fn a_session_says_its_model_whose_place_it_took_and_who_took_its_own() {
     session["stand_in"] = json!({
         "model_name": "GPT 6.1 Terra",
         "from": "GPT 6.2 Sol",
-        "because": "could not take a request flagged as unsafe",
+        "because": "flagged",
     });
     run.sessions = vec![serde_json::from_value(session).expect("a session")];
     let words = "GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota. GPT 6.1 Terra took \
-                 over, because GPT 6.2 Sol could not take a request flagged as unsafe";
+                 over, because GPT 6.2 Sol does not take requests flagged as unsafe";
     let status = surco_markdown::page(&render_run_status(&run));
     // In the table, a terminal of 80 columns cuts the reason.
     for said in ["| GPT 6.2 Sol · Medium |", &format!("sort: {words}")] {
@@ -269,6 +269,7 @@ fn a_receipt_says_the_models_and_who_took_over() {
     let mut receipt = Receipt::example();
     let session = |model_name: &str, stand_in: Option<Value>| -> ReceiptSession {
         serde_json::from_value(json!({
+            "id": SessionId::example(),
             "provider": "claude",
             "model": "the-id",
             "model_name": model_name,
@@ -278,14 +279,13 @@ fn a_receipt_says_the_models_and_who_took_over() {
         }))
         .expect("a session of a receipt")
     };
-    let opus =
-        json!({ "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "could not answer" });
+    let opus = json!({ "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "down" });
     receipt.sessions = vec![
         session("Fable 5.2", Some(opus.clone())),
         session("Haiku 5.5", None),
         session("Fable 5.2", Some(opus)),
     ];
-    let swapped = "Fable 5.2. Opus 4.8 took over, because Fable 5.2 could not answer";
+    let swapped = "Fable 5.2. Opus 4.8 took over, because Fable 5.2 did not answer";
     let text = surco_markdown::page(&render_receipt(&receipt));
     for said in [swapped, "Haiku 5.5"] {
         assert_eq!(text.matches(said).count(), 1, "`{said}` in:\n{text}");

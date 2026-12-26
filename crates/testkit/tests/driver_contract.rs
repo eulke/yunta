@@ -23,7 +23,7 @@ mod unix_driver_contract {
     use yunta_domain::id::{ProviderId, SecretName};
     use yunta_domain::launch::SandboxBackend;
     use yunta_domain::model::{Model, ProviderModels};
-    use yunta_domain::session_model::SwapCause;
+    use yunta_domain::session_model::RelayCause;
     use yunta_providers::declaration::{builtin_declarations, ProviderDeclaration, ProviderKind};
     use yunta_providers::driver_for_kind;
     use yunta_providers::launch::{
@@ -33,7 +33,7 @@ mod unix_driver_contract {
     use yunta_providers::model_list::{list_models, NoList};
     use yunta_providers::port::{
         DefaultPolicyBroker, ModelReport, PermissionDecision, Session, SessionEnd, SessionEvent,
-        SessionFailureCause, SessionSpec, StopReason, Turn,
+        SessionFailureCause, SessionSpec, StopReason, Turn, WhenFlagged,
     };
     use yunta_providers::skills::{SkillLoadMode, SkillSpec};
     use yunta_sandbox::ca_bundle::CaBundle;
@@ -372,6 +372,7 @@ mod unix_driver_contract {
         ) -> SessionSpec {
             let (provider, launch) = self.launch(kind, program, args, conf);
             SessionSpec {
+                when_flagged: WhenFlagged::CliChooses,
                 process_mark: process_mark.clone(),
                 step_id: Some("driver-contract".to_string()),
                 provider,
@@ -1316,6 +1317,7 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
                 conf,
             );
             let spec = SessionSpec {
+                when_flagged: WhenFlagged::CliChooses,
                 process_mark: mark.clone(),
                 step_id: Some("driver-contract".to_string()),
                 provider,
@@ -1433,6 +1435,7 @@ done
             },
         );
         let acp_spec = SessionSpec {
+            when_flagged: WhenFlagged::CliChooses,
             process_mark: acp_mark.clone(),
             step_id: Some("acp-resume-fail".to_string()),
             provider,
@@ -1533,6 +1536,7 @@ done
             },
         );
         let codex_spec = SessionSpec {
+            when_flagged: WhenFlagged::CliChooses,
             process_mark: codex_mark.clone(),
             step_id: Some("codex-resume-fail".to_string()),
             provider,
@@ -1744,6 +1748,7 @@ done
             },
         );
         let spec = SessionSpec {
+            when_flagged: WhenFlagged::CliChooses,
             process_mark: mark.clone(),
             step_id: Some("acp-fs-probe".to_string()),
             provider,
@@ -1884,6 +1889,7 @@ done
             },
         );
         let spec = SessionSpec {
+            when_flagged: WhenFlagged::CliChooses,
             process_mark: mark.clone(),
             step_id: Some("acp-ml".to_string()),
             provider,
@@ -2012,6 +2018,7 @@ while IFS= read -r _; do :; done
             },
         );
         let spec = SessionSpec {
+            when_flagged: WhenFlagged::CliChooses,
             process_mark: mark.clone(),
             step_id: Some("oversized-frame".to_string()),
             provider,
@@ -2162,6 +2169,7 @@ done
                 },
             );
             let spec = SessionSpec {
+                when_flagged: WhenFlagged::CliChooses,
                 process_mark: mark.clone(),
                 step_id: Some("oversized-frame".to_string()),
                 provider,
@@ -2326,6 +2334,7 @@ done
                 },
             );
             let spec = SessionSpec {
+                when_flagged: WhenFlagged::CliChooses,
                 process_mark: mark.clone(),
                 step_id: Some("slow-init".to_string()),
                 provider,
@@ -2613,7 +2622,7 @@ done
                 &[][..],
                 opus,
                 NOT_FOUND,
-                told(opus, Some(SwapCause::Unavailable)),
+                told(opus, Some(RelayCause::Unavailable)),
                 true,
             ),
             (
@@ -2621,7 +2630,7 @@ done
                 &[],
                 opus,
                 FLAGGED,
-                told(opus, Some(SwapCause::Flagged)),
+                told(opus, Some(RelayCause::Flagged)),
                 false,
             ),
             (ProviderKind::Claude, &[], opus, None, silent(opus), true),
@@ -2630,7 +2639,7 @@ done
                 &[],
                 astra,
                 None,
-                told(astra, Some(SwapCause::Flagged)),
+                told(astra, Some(RelayCause::Flagged)),
                 true,
             ),
             (

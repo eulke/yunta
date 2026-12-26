@@ -1546,6 +1546,19 @@
           "type": "object"
         },
         {
+          "description": "The model does not take a request that was flagged as unsafe, and the work goes to\nwhoever comes after it.",
+          "properties": {
+            "cause": {
+              "const": "flagged_request",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The CLI moved to a model the organization does not allow. `detail` says which one, in the\nplace of which, and the rule.",
           "properties": {
             "cause": {

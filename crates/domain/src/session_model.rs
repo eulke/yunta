@@ -12,28 +12,78 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::event::SessionFailureCause;
 use crate::model::{at_effort, name_of, names_a_model, same_model, ExactModel};
 
-/// Why a CLI put another model in the place of a session's own.
+/// Why a model stopped answering and another one took its place, whether its CLI says it or Yunta
+/// does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum SwapCause {
+pub enum RelayCause {
     /// A request was flagged as unsafe, and the model does not take those.
     Flagged,
     /// The account cannot use the model.
     Unavailable,
-    /// The model did not answer: overloaded, or an error of its server.
+    /// The model has more requests than it can answer.
+    Overloaded,
+    /// The model did not answer, or its server failed.
     Down,
+    /// The account has no quota left.
+    OutOfQuota,
+    /// The organization does not allow the model.
+    NotAllowed,
+    /// The session ended on anything else.
+    CouldNotStart,
 }
 
-impl SwapCause {
-    /// What people read after the name of the model that was replaced.
+impl RelayCause {
+    /// What a screen shows beside the two models.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Flagged => "flagged request",
+            Self::Unavailable => "not available",
+            Self::Overloaded => "overloaded",
+            Self::Down => "no answer",
+            Self::OutOfQuota => "out of quota",
+            Self::NotAllowed => "not allowed",
+            Self::CouldNotStart => "could not start",
+        }
+    }
+
+    /// What people read after the name of the model that stopped.
     #[must_use]
     pub const fn words(self) -> &'static str {
         match self {
-            Self::Flagged => "could not take a request flagged as unsafe",
+            Self::Flagged => "does not take requests flagged as unsafe",
             Self::Unavailable => "is not available on this account",
-            Self::Down => "could not answer",
+            Self::Overloaded => "is overloaded",
+            Self::Down => "did not answer",
+            Self::OutOfQuota => "ran out of quota",
+            Self::NotAllowed => "is not allowed by the organization",
+            Self::CouldNotStart => "could not start",
+        }
+    }
+}
+
+impl From<&SessionFailureCause> for RelayCause {
+    /// Why the work of a session that `cause` ended went on with another model.
+    fn from(cause: &SessionFailureCause) -> Self {
+        match cause {
+            SessionFailureCause::FlaggedRequest => Self::Flagged,
+            SessionFailureCause::QuotaExhausted => Self::OutOfQuota,
+            SessionFailureCause::RefusedAuthentication | SessionFailureCause::RefusedModel => {
+                Self::Unavailable
+            }
+            SessionFailureCause::DisallowedModel { .. } => Self::NotAllowed,
+            SessionFailureCause::Died
+            | SessionFailureCause::Silent
+            | SessionFailureCause::RefusedFinal { .. }
+            | SessionFailureCause::Unreachable
+            | SessionFailureCause::ContextExhausted
+            | SessionFailureCause::Limit { .. }
+            | SessionFailureCause::UntrustedCertificate { .. }
+            | SessionFailureCause::LoginAccountChanged { .. } => Self::CouldNotStart,
         }
     }
 }
@@ -53,35 +103,63 @@ pub struct ModelSaid {
     pub instead_of: Option<String>,
     /// Why, when the CLI says it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub because: Option<SwapCause>,
+    pub because: Option<RelayCause>,
+}
+
+/// The model that could not go on, and why, in a session that runs in its place.
+///
+/// Not a [`StandInView`], which the CLI of one session puts there by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TookOverView {
+    /// What people call it: `Haiku 5.5`.
+    pub from: String,
+    pub because: RelayCause,
 }
 
 /// A model that a CLI put in the place of a session's own, in the words people read.
 ///
-/// Not the fallback of a role, which Yunta launches in a session of its own.
+/// Not the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StandInView {
     /// What people call it: `Opus 4.8`.
     pub model_name: String,
-    /// The level it runs at, when that is known and is not the one the session was asked for.
+    /// The level it runs at. Absent when nobody knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// What people call the one it replaced: `Fable 5.2`.
     pub from: String,
-    /// What kept that one from answering, to read after its name. Absent when the CLI gave no
-    /// reason.
+    /// What kept that one from answering. Absent when the CLI gave no reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub because: Option<String>,
+    pub because: Option<RelayCause>,
+}
+
+impl StandInView {
+    /// What happened, in whole sentences. `cli` is what people call the CLI that chose this model,
+    /// and `is_back` says that the session's own model answers again.
+    #[must_use]
+    pub fn sentence(&self, cli: &str, is_back: bool) -> String {
+        let Self {
+            model_name, from, ..
+        } = self;
+        let Some(because) = self.because else {
+            return format!(
+                "{cli} answered with {model_name} in place of {from} and gave no reason."
+            );
+        };
+        let once = if is_back { " for this one" } else { "" };
+        let because = because.words();
+        format!("{from} {because}. {cli} chose {model_name}{once}.")
+    }
 }
 
 /// A sentence for each model that a CLI put in the place of a session's own, to read after the name
-/// of that one: `Opus 4.8 took over, because Fable 5.2 could not answer`. `stand_in`, which runs or
+/// of that one: `Opus 4.8 took over, because Fable 5.2 did not answer`. `stand_in`, which runs or
 /// ran last, comes before the `earlier` ones. None ends in a full stop.
 #[must_use]
 pub fn who_else_answered(stand_in: Option<&StandInView>, earlier: &[StandInView]) -> Vec<String> {
     let says = |it: &StandInView, did: &str| {
         let name = at_effort(&it.model_name, it.effort.as_deref());
-        let why = it.because.as_ref();
+        let why = it.because.map(RelayCause::words);
         let why = why.map(|because| format!(", because {} {because}", it.from));
         format!("{name} {did}{}", why.unwrap_or_default())
     };
@@ -108,7 +186,7 @@ pub struct StandIn {
     /// What people call the one it replaced.
     pub from: String,
     /// Absent when the CLI does not say, or its reason is not evidence.
-    pub because: Option<SwapCause>,
+    pub because: Option<RelayCause>,
 }
 
 impl SessionModel {
@@ -235,22 +313,21 @@ impl SessionModel {
     /// The stand-in that runs, as people read it. In a session that ended, the one that ran last.
     #[must_use]
     pub fn stand_in_view(&self) -> Option<StandInView> {
-        self.stand_in.as_ref().map(|it| self.view(it))
+        self.stand_in.as_ref().map(Self::view)
     }
 
     /// The stand-ins that do not run now, as people read them.
     #[must_use]
     pub fn earlier_views(&self) -> Vec<StandInView> {
-        self.earlier.iter().map(|it| self.view(it)).collect()
+        self.earlier.iter().map(Self::view).collect()
     }
 
-    fn view(&self, stand_in: &StandIn) -> StandInView {
-        let level = stand_in.model.effort.clone();
+    fn view(stand_in: &StandIn) -> StandInView {
         StandInView {
             model_name: stand_in.model.name.clone(),
-            effort: level.filter(|level| Some(level) != self.own.effort.as_ref()),
+            effort: stand_in.model.effort.clone(),
             from: stand_in.from.clone(),
-            because: stand_in.because.map(|cause| cause.words().to_owned()),
+            because: stand_in.because,
         }
     }
 
@@ -313,7 +390,7 @@ mod tests {
         }
     }
 
-    fn swapped(model: &str, instead_of: &str, because: Option<SwapCause>) -> ModelSaid {
+    fn swapped(model: &str, instead_of: &str, because: Option<RelayCause>) -> ModelSaid {
         ModelSaid {
             instead_of: Some(instead_of.to_owned()),
             because,
@@ -360,7 +437,7 @@ mod tests {
 
     #[test]
     fn a_session_runs_the_model_its_cli_last_named() {
-        use SwapCause::{Down, Flagged, Unavailable};
+        use RelayCause::{Down, Flagged, Unavailable};
         let sonnet = "claude-sonnet-5-6";
         let gone = || swapped(HAIKU, OPUS, Some(Unavailable));
         for (case, asked, all, expected) in [
@@ -429,7 +506,7 @@ mod tests {
                 "that name, then the model behind it",
                 OPUS,
                 vec![swapped("corp-small", OPUS, Some(Down)), said(HAIKU)],
-                "Haiku 5.5 for Opus 5.6, could not answer",
+                "Haiku 5.5 for Opus 5.6, did not answer",
             ),
             (
                 "the answer names the stand-in again",
@@ -441,7 +518,7 @@ mod tests {
                 "the reason comes after the name",
                 OPUS,
                 vec![said(HAIKU), swapped(HAIKU, OPUS, Some(Flagged))],
-                "Haiku 5.5 for Opus 5.6, could not take a request flagged as unsafe",
+                "Haiku 5.5 for Opus 5.6, does not take requests flagged as unsafe",
             ),
             (
                 "back on its own",
@@ -469,7 +546,7 @@ mod tests {
                     swapped(HAIKU, sonnet, Some(Unavailable)),
                 ],
                 "Haiku 5.5 for Sonnet 5.6, is not available on this account; \
-                 Sonnet 5.6 for Opus 5.6, could not answer",
+                 Sonnet 5.6 for Opus 5.6, did not answer",
             ),
             (
                 "back on the stand-in that ran before the last one",
@@ -479,8 +556,8 @@ mod tests {
                     swapped(HAIKU, sonnet, Some(Down)),
                     said(sonnet),
                 ],
-                "Sonnet 5.6 for Opus 5.6, could not take a request flagged as unsafe; \
-                 Haiku 5.5 for Sonnet 5.6, could not answer",
+                "Sonnet 5.6 for Opus 5.6, does not take requests flagged as unsafe; \
+                 Haiku 5.5 for Sonnet 5.6, did not answer",
             ),
         ] {
             assert_eq!(read(&after(asked, &all)), expected, "{case}");
@@ -491,7 +568,7 @@ mod tests {
     /// says both again in every turn.
     #[test]
     fn what_a_cli_repeats_is_kept_once() {
-        use SwapCause::{Down, Flagged};
+        use RelayCause::{Down, Flagged};
         let dated = said("claude-haiku-5-5-20251001");
         let mut session = after(OPUS, &[]);
         for (case, each, is_news) in [
@@ -519,11 +596,38 @@ mod tests {
         }
     }
 
-    /// The level is only news when it is not the one the session was asked for.
     #[test]
-    fn a_stand_in_says_its_level_when_it_differs_from_the_one_asked_for() {
+    fn a_stand_in_tells_what_happened() {
+        let told = |because, is_back| {
+            let said = swapped(HAIKU, OPUS, because);
+            let view = after(OPUS, &[said]).stand_in_view().unwrap();
+            view.sentence("Claude Code", is_back)
+        };
+        for (because, is_back, expected) in [
+            (
+                Some(RelayCause::Flagged),
+                false,
+                "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Haiku 5.5.",
+            ),
+            (
+                Some(RelayCause::Overloaded),
+                true,
+                "Opus 5.6 is overloaded. Claude Code chose Haiku 5.5 for this one.",
+            ),
+            (
+                None,
+                false,
+                "Claude Code answered with Haiku 5.5 in place of Opus 5.6 and gave no reason.",
+            ),
+        ] {
+            assert_eq!(told(because, is_back), expected);
+        }
+    }
+
+    #[test]
+    fn a_stand_in_says_its_level_when_somebody_knows_it() {
         for (said, shown) in [
-            (at("high", said(HAIKU)), None),
+            (at("high", said(HAIKU)), Some("high")),
             (at("low", said(HAIKU)), Some("low")),
             (said(HAIKU), None),
         ] {

@@ -4840,6 +4840,46 @@
             ],
             "type": "string"
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteStop": {
             "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
             "properties": {
@@ -5287,6 +5327,17 @@
                   "null"
                 ]
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
               "id": {
                 "$ref": "#/$defs/SessionId"
               },
@@ -5330,7 +5381,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
+                "description": "The model it took over from, when the one before it could not go on."
               },
               "visit": {
                 "format": "uint32",
@@ -5353,17 +5404,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -5591,14 +5646,13 @@
             "type": "object"
           },
           "TookOverView": {
-            "description": "Why a session runs a fallback's model.",
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
             "properties": {
               "because": {
-                "description": "What stopped it, to read after its name: `ran out of quota`.",
-                "type": "string"
+                "$ref": "#/$defs/RelayCause"
               },
               "from": {
-                "description": "What people call the model that could not go on: `Haiku 5.5`.",
+                "description": "What people call it: `Haiku 5.5`.",
                 "type": "string"
               }
             },
@@ -6801,6 +6855,46 @@
             ],
             "type": "string"
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteStop": {
             "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
             "properties": {
@@ -7248,6 +7342,17 @@
                   "null"
                 ]
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
               "id": {
                 "$ref": "#/$defs/SessionId"
               },
@@ -7291,7 +7396,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
+                "description": "The model it took over from, when the one before it could not go on."
               },
               "visit": {
                 "format": "uint32",
@@ -7314,17 +7419,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -7552,14 +7661,13 @@
             "type": "object"
           },
           "TookOverView": {
-            "description": "Why a session runs a fallback's model.",
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
             "properties": {
               "because": {
-                "description": "What stopped it, to read after its name: `ran out of quota`.",
-                "type": "string"
+                "$ref": "#/$defs/RelayCause"
               },
               "from": {
-                "description": "What people call the model that could not go on: `Haiku 5.5`.",
+                "description": "What people call it: `Haiku 5.5`.",
                 "type": "string"
               }
             },
@@ -8769,6 +8877,46 @@
             ],
             "type": "string"
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteStop": {
             "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
             "properties": {
@@ -9414,6 +9562,17 @@
                   "null"
                 ]
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
               "id": {
                 "$ref": "#/$defs/SessionId"
               },
@@ -9457,7 +9616,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
+                "description": "The model it took over from, when the one before it could not go on."
               },
               "visit": {
                 "format": "uint32",
@@ -9480,17 +9639,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -9718,14 +9881,13 @@
             "type": "object"
           },
           "TookOverView": {
-            "description": "Why a session runs a fallback's model.",
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
             "properties": {
               "because": {
-                "description": "What stopped it, to read after its name: `ran out of quota`.",
-                "type": "string"
+                "$ref": "#/$defs/RelayCause"
               },
               "from": {
-                "description": "What people call the model that could not go on: `Haiku 5.5`.",
+                "description": "What people call it: `Haiku 5.5`.",
                 "type": "string"
               }
             },
@@ -10774,6 +10936,46 @@
             ],
             "type": "string"
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteStop": {
             "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
             "properties": {
@@ -11221,6 +11423,17 @@
                   "null"
                 ]
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
               "id": {
                 "$ref": "#/$defs/SessionId"
               },
@@ -11264,7 +11477,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
+                "description": "The model it took over from, when the one before it could not go on."
               },
               "visit": {
                 "format": "uint32",
@@ -11287,17 +11500,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -11525,14 +11742,13 @@
             "type": "object"
           },
           "TookOverView": {
-            "description": "Why a session runs a fallback's model.",
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
             "properties": {
               "because": {
-                "description": "What stopped it, to read after its name: `ran out of quota`.",
-                "type": "string"
+                "$ref": "#/$defs/RelayCause"
               },
               "from": {
-                "description": "What people call the model that could not go on: `Haiku 5.5`.",
+                "description": "What people call it: `Haiku 5.5`.",
                 "type": "string"
               }
             },
@@ -12859,6 +13075,46 @@
             ],
             "type": "string"
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteStop": {
             "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
             "properties": {
@@ -13504,6 +13760,17 @@
                   "null"
                 ]
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
               "id": {
                 "$ref": "#/$defs/SessionId"
               },
@@ -13547,7 +13814,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
+                "description": "The model it took over from, when the one before it could not go on."
               },
               "visit": {
                 "format": "uint32",
@@ -13570,17 +13837,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -13808,14 +14079,13 @@
             "type": "object"
           },
           "TookOverView": {
-            "description": "Why a session runs a fallback's model.",
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
             "properties": {
               "because": {
-                "description": "What stopped it, to read after its name: `ran out of quota`.",
-                "type": "string"
+                "$ref": "#/$defs/RelayCause"
               },
               "from": {
-                "description": "What people call the model that could not go on: `Haiku 5.5`.",
+                "description": "What people call it: `Haiku 5.5`.",
                 "type": "string"
               }
             },
@@ -14873,6 +15143,46 @@
             ],
             "type": "string"
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteStop": {
             "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
             "properties": {
@@ -15320,6 +15630,17 @@
                   "null"
                 ]
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
               "id": {
                 "$ref": "#/$defs/SessionId"
               },
@@ -15363,7 +15684,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
+                "description": "The model it took over from, when the one before it could not go on."
               },
               "visit": {
                 "format": "uint32",
@@ -15386,17 +15707,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -15624,14 +15949,13 @@
             "type": "object"
           },
           "TookOverView": {
-            "description": "Why a session runs a fallback's model.",
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
             "properties": {
               "because": {
-                "description": "What stopped it, to read after its name: `ran out of quota`.",
-                "type": "string"
+                "$ref": "#/$defs/RelayCause"
               },
               "from": {
-                "description": "What people call the model that could not go on: `Haiku 5.5`.",
+                "description": "What people call it: `Haiku 5.5`.",
                 "type": "string"
               }
             },
@@ -17100,6 +17424,46 @@
             ],
             "type": "string"
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteStop": {
             "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
             "properties": {
@@ -17745,6 +18109,17 @@
                   "null"
                 ]
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
               "id": {
                 "$ref": "#/$defs/SessionId"
               },
@@ -17788,7 +18163,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
+                "description": "The model it took over from, when the one before it could not go on."
               },
               "visit": {
                 "format": "uint32",
@@ -17811,17 +18186,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -18049,14 +18428,13 @@
             "type": "object"
           },
           "TookOverView": {
-            "description": "Why a session runs a fallback's model.",
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
             "properties": {
               "because": {
-                "description": "What stopped it, to read after its name: `ran out of quota`.",
-                "type": "string"
+                "$ref": "#/$defs/RelayCause"
               },
               "from": {
-                "description": "What people call the model that could not go on: `Haiku 5.5`.",
+                "description": "What people call it: `Haiku 5.5`.",
                 "type": "string"
               }
             },
@@ -19071,6 +19449,46 @@
             ],
             "type": "string"
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteStop": {
             "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
             "properties": {
@@ -19518,6 +19936,17 @@
                   "null"
                 ]
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
               "id": {
                 "$ref": "#/$defs/SessionId"
               },
@@ -19561,7 +19990,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
+                "description": "The model it took over from, when the one before it could not go on."
               },
               "visit": {
                 "format": "uint32",
@@ -19584,17 +20013,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -19822,14 +20255,13 @@
             "type": "object"
           },
           "TookOverView": {
-            "description": "Why a session runs a fallback's model.",
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
             "properties": {
               "because": {
-                "description": "What stopped it, to read after its name: `ran out of quota`.",
-                "type": "string"
+                "$ref": "#/$defs/RelayCause"
               },
               "from": {
-                "description": "What people call the model that could not go on: `Haiku 5.5`.",
+                "description": "What people call it: `Haiku 5.5`.",
                 "type": "string"
               }
             },
@@ -21362,6 +21794,17 @@
                       "null"
                     ]
                   },
+                  "goes_on_from": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/SessionId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The session whose work this one goes on with, without a person starting it again: the\none it took over from, or the one that a question, a restart of the daemon or a failed\nnative resume cut. Absent for one that starts at the top of its line."
+                  },
                   "kind": {
                     "const": "session_opened",
                     "type": "string"
@@ -21453,7 +21896,7 @@
                   "because": {
                     "anyOf": [
                       {
-                        "$ref": "#/$defs/SwapCause"
+                        "$ref": "#/$defs/RelayCause"
                       },
                       {
                         "type": "null"
@@ -25798,6 +26241,46 @@
               }
             ]
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RunConfig": {
             "description": "What the work is. Frozen in `run_created`: replay and judgment depend on it.",
             "properties": {
@@ -26358,6 +26841,19 @@
                 "type": "object"
               },
               {
+                "description": "The model does not take a request that was flagged as unsafe, and the work goes to\nwhoever comes after it.",
+                "properties": {
+                  "cause": {
+                    "const": "flagged_request",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
                 "description": "The CLI moved to a model the organization does not allow. `detail` says which one, in the\nplace of which, and the rule.",
                 "properties": {
                   "cause": {
@@ -26646,26 +27142,6 @@
               "engine"
             ],
             "type": "string"
-          },
-          "SwapCause": {
-            "description": "Why a CLI put another model in the place of a session's own.",
-            "oneOf": [
-              {
-                "const": "flagged",
-                "description": "A request was flagged as unsafe, and the model does not take those.",
-                "type": "string"
-              },
-              {
-                "const": "unavailable",
-                "description": "The account cannot use the model.",
-                "type": "string"
-              },
-              {
-                "const": "down",
-                "description": "The model did not answer: overloaded, or an error of its server.",
-                "type": "string"
-              }
-            ]
           },
           "TaskId": {
             "description": "Identifier of a task inside a tasks document or choice inside a plan.",
@@ -27332,6 +27808,20 @@
                 },
                 "type": "array"
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again."
+              },
+              "id": {
+                "$ref": "#/$defs/SessionId"
+              },
               "launch": {
                 "$ref": "#/$defs/SessionLaunch",
                 "description": "How the session's CLI was launched, as its `session_opened` recorded it."
@@ -27360,9 +27850,21 @@
                   }
                 ],
                 "description": "The model its CLI put in the place of that one, when one ran last."
+              },
+              "took_over": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TookOverView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model it took over from, when the one before it could not go on."
               }
             },
             "required": [
+              "id",
               "provider",
               "model",
               "model_name",
@@ -27370,6 +27872,46 @@
               "launch"
             ],
             "type": "object"
+          },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
           },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
@@ -27505,6 +28047,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "SessionId": {
+            "description": "Unique ULID identifier of an agent session.",
+            "type": "string"
+          },
           "SessionLaunch": {
             "description": "What `session_opened` records of how the CLI was launched: the host config in force, which a\nrun never freezes. Holds no secret and no machine path.",
             "properties": {
@@ -27562,17 +28108,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -27637,6 +28187,23 @@
               "cache_read",
               "output",
               "weighted_tokens"
+            ],
+            "type": "object"
+          },
+          "TookOverView": {
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
+            "properties": {
+              "because": {
+                "$ref": "#/$defs/RelayCause"
+              },
+              "from": {
+                "description": "What people call it: `Haiku 5.5`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "because"
             ],
             "type": "object"
           }
@@ -28220,6 +28787,20 @@
                 },
                 "type": "array"
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again."
+              },
+              "id": {
+                "$ref": "#/$defs/SessionId"
+              },
               "launch": {
                 "$ref": "#/$defs/SessionLaunch",
                 "description": "How the session's CLI was launched, as its `session_opened` recorded it."
@@ -28248,9 +28829,21 @@
                   }
                 ],
                 "description": "The model its CLI put in the place of that one, when one ran last."
+              },
+              "took_over": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TookOverView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model it took over from, when the one before it could not go on."
               }
             },
             "required": [
+              "id",
               "provider",
               "model",
               "model_name",
@@ -28258,6 +28851,46 @@
               "launch"
             ],
             "type": "object"
+          },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
           },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
@@ -28393,6 +29026,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "SessionId": {
+            "description": "Unique ULID identifier of an agent session.",
+            "type": "string"
+          },
           "SessionLaunch": {
             "description": "What `session_opened` records of how the CLI was launched: the host config in force, which a\nrun never freezes. Holds no secret and no machine path.",
             "properties": {
@@ -28450,17 +29087,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -28525,6 +29166,23 @@
               "cache_read",
               "output",
               "weighted_tokens"
+            ],
+            "type": "object"
+          },
+          "TookOverView": {
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
+            "properties": {
+              "because": {
+                "$ref": "#/$defs/RelayCause"
+              },
+              "from": {
+                "description": "What people call it: `Haiku 5.5`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "because"
             ],
             "type": "object"
           }
@@ -33492,6 +34150,46 @@
             ],
             "type": "string"
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteStop": {
             "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
             "properties": {
@@ -34160,6 +34858,17 @@
                   "null"
                 ]
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
               "id": {
                 "$ref": "#/$defs/SessionId"
               },
@@ -34203,7 +34912,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
+                "description": "The model it took over from, when the one before it could not go on."
               },
               "visit": {
                 "format": "uint32",
@@ -34226,17 +34935,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -34464,14 +35177,13 @@
             "type": "object"
           },
           "TookOverView": {
-            "description": "Why a session runs a fallback's model.",
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
             "properties": {
               "because": {
-                "description": "What stopped it, to read after its name: `ran out of quota`.",
-                "type": "string"
+                "$ref": "#/$defs/RelayCause"
               },
               "from": {
-                "description": "What people call the model that could not go on: `Haiku 5.5`.",
+                "description": "What people call it: `Haiku 5.5`.",
                 "type": "string"
               }
             },
@@ -53193,6 +53905,17 @@
                       "null"
                     ]
                   },
+                  "goes_on_from": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/SessionId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The session whose work this one goes on with, without a person starting it again: the\none it took over from, or the one that a question, a restart of the daemon or a failed\nnative resume cut. Absent for one that starts at the top of its line."
+                  },
                   "kind": {
                     "const": "session_opened",
                     "type": "string"
@@ -53284,7 +54007,7 @@
                   "because": {
                     "anyOf": [
                       {
-                        "$ref": "#/$defs/SwapCause"
+                        "$ref": "#/$defs/RelayCause"
                       },
                       {
                         "type": "null"
@@ -57629,6 +58352,46 @@
               }
             ]
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RunConfig": {
             "description": "What the work is. Frozen in `run_created`: replay and judgment depend on it.",
             "properties": {
@@ -58189,6 +58952,19 @@
                 "type": "object"
               },
               {
+                "description": "The model does not take a request that was flagged as unsafe, and the work goes to\nwhoever comes after it.",
+                "properties": {
+                  "cause": {
+                    "const": "flagged_request",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
                 "description": "The CLI moved to a model the organization does not allow. `detail` says which one, in the\nplace of which, and the rule.",
                 "properties": {
                   "cause": {
@@ -58462,26 +59238,6 @@
                   "fault_id"
                 ],
                 "type": "object"
-              }
-            ]
-          },
-          "SwapCause": {
-            "description": "Why a CLI put another model in the place of a session's own.",
-            "oneOf": [
-              {
-                "const": "flagged",
-                "description": "A request was flagged as unsafe, and the model does not take those.",
-                "type": "string"
-              },
-              {
-                "const": "unavailable",
-                "description": "The account cannot use the model.",
-                "type": "string"
-              },
-              {
-                "const": "down",
-                "description": "The model did not answer: overloaded, or an error of its server.",
-                "type": "string"
               }
             ]
           },
@@ -58921,6 +59677,46 @@
       ],
       "params_schema": {
         "$defs": {
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -58930,17 +59726,21 @@
             "type": "string"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -60582,6 +61382,46 @@
             ],
             "type": "string"
           },
+          "RelayCause": {
+            "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+            "oneOf": [
+              {
+                "const": "flagged",
+                "description": "A request was flagged as unsafe, and the model does not take those.",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "The account cannot use the model.",
+                "type": "string"
+              },
+              {
+                "const": "overloaded",
+                "description": "The model has more requests than it can answer.",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "description": "The model did not answer, or its server failed.",
+                "type": "string"
+              },
+              {
+                "const": "out_of_quota",
+                "description": "The account has no quota left.",
+                "type": "string"
+              },
+              {
+                "const": "not_allowed",
+                "description": "The organization does not allow the model.",
+                "type": "string"
+              },
+              {
+                "const": "could_not_start",
+                "description": "The session ended on anything else.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteStop": {
             "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
             "properties": {
@@ -61249,6 +62089,17 @@
                   "null"
                 ]
               },
+              "goes_on_from": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
               "id": {
                 "$ref": "#/$defs/SessionId"
               },
@@ -61292,7 +62143,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Which model it runs in place of, when another one could not go on and Yunta launched the\nfallback of its role."
+                "description": "The model it took over from, when the one before it could not go on."
               },
               "visit": {
                 "format": "uint32",
@@ -61315,17 +62166,21 @@
             "type": "object"
           },
           "StandInView": {
-            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own.",
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
             "properties": {
               "because": {
-                "description": "What kept that one from answering, to read after its name. Absent when the CLI gave no\nreason.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
               },
               "effort": {
-                "description": "The level it runs at, when that is known and is not the one the session was asked for.",
+                "description": "The level it runs at. Absent when nobody knows it.",
                 "type": [
                   "string",
                   "null"
@@ -61553,14 +62408,13 @@
             "type": "object"
           },
           "TookOverView": {
-            "description": "Why a session runs a fallback's model.",
+            "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
             "properties": {
               "because": {
-                "description": "What stopped it, to read after its name: `ran out of quota`.",
-                "type": "string"
+                "$ref": "#/$defs/RelayCause"
               },
               "from": {
-                "description": "What people call the model that could not go on: `Haiku 5.5`.",
+                "description": "What people call it: `Haiku 5.5`.",
                 "type": "string"
               }
             },

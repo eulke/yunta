@@ -6805,6 +6805,7 @@ mod voice_tests {
         run.status = RunStatus::Running;
         run.sessions = (0..2)
             .map(|i| yunta_protocol::views::SessionView {
+                goes_on_from: None,
                 id: yunta_domain::id::SessionId::from_parts(17, i as u128),
                 node: run.route.nodes[i].path.clone(),
                 visit: 1,
@@ -6896,7 +6897,7 @@ mod voice_tests {
             model_name: "Opus 4.8".into(),
             effort: None,
             from: "Fable 5.2".into(),
-            because: Some("could not take a request flagged as unsafe".into()),
+            because: Some(yunta_domain::session_model::RelayCause::Flagged),
         };
         for (seq, kind, text, author) in [
             (1, "voice", "Fable wrote ", None),
@@ -6921,7 +6922,7 @@ mod voice_tests {
             voice(&app),
             [
                 "[#1 voice] Fable wrote this",
-                "Opus 4.8, because Fable 5.2 could not take a request flagged as unsafe",
+                "Opus 4.8, because Fable 5.2 does not take requests flagged as unsafe",
                 "[#3 voice] Opus wrote this",
                 "[#4 tool] Bash",
                 "Opus 4.8, in place of Fable 5.2",
@@ -6940,8 +6941,8 @@ mod voice_tests {
         assert_eq!(
             authors.take(3).cloned().collect::<Vec<_>>(),
             [
-                by("Opus 4.8", ", because Fable 5.2 could "),
-                by("", "not take a request flagged as "),
+                by("Opus 4.8", ", because Fable 5.2 does "),
+                by("", "not take requests flagged as "),
                 by("", "unsafe"),
             ]
         );
@@ -6956,6 +6957,7 @@ mod voice_tests {
         let mut app = seeded_app();
         let mut run = app.runs[1].clone();
         run.sessions = vec![yunta_protocol::views::SessionView {
+            goes_on_from: None,
             id: yunta_domain::id::SessionId::example(),
             node: run.route.nodes[0].path.clone(),
             visit: 1,
@@ -6973,7 +6975,7 @@ mod voice_tests {
                 model_name: "Opus 4.8".into(),
                 effort: None,
                 from: "Fable 5.2".into(),
-                because: Some("could not take a request flagged as unsafe".into()),
+                because: Some(yunta_domain::session_model::RelayCause::Flagged),
             }),
             earlier_stand_ins: Vec::new(),
             backend: yunta_domain::launch::SandboxBackend::External,

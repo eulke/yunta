@@ -2778,6 +2778,7 @@ nodes:
                 SessionFailureCause::QuotaExhausted,
                 SessionFailureCause::RefusedAuthentication,
                 SessionFailureCause::RefusedModel,
+                SessionFailureCause::FlaggedRequest,
             ] {
                 let steps = next(&failed(cause.clone()), &plan);
                 assert!(

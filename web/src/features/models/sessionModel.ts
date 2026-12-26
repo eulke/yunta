@@ -9,6 +9,7 @@
 
 import type {
   ReceiptSession,
+  RelayCause,
   SessionView,
   StandInView,
   VoiceMessage,
@@ -23,7 +24,7 @@ export interface SessionModelWords {
   readonly pick: string;
   /**
    * One sentence for each model its CLI put in its place, without the full stop:
-   * `Opus 4.8 took over, because Fable 5.2 could not answer`.
+   * `Opus 4.8 took over, because Fable 5.2 did not answer`.
    */
   readonly others: readonly string[];
 }
@@ -51,7 +52,7 @@ export interface AnswerAuthor {
   /** `Opus 4.8`. */
   readonly name: string;
   /**
-   * What follows the name: `, because Fable 5.2 could not answer` on the first answer of a
+   * What follows the name: `, because Fable 5.2 did not answer` on the first answer of a
    * stretch, and `, in place of Fable 5.2` on the rest.
    */
   readonly why: string;
@@ -88,6 +89,17 @@ export function answerAuthors(frames: readonly VoiceMessage[]): Map<VoiceMessage
   return authors;
 }
 
-function because(from: string, reason: string): string {
-  return `, because ${from} ${reason}`;
+/** What people read after the name of the model that stopped. */
+const STOPPED: Record<RelayCause, string> = {
+  flagged: "does not take requests flagged as unsafe",
+  unavailable: "is not available on this account",
+  overloaded: "is overloaded",
+  down: "did not answer",
+  out_of_quota: "ran out of quota",
+  not_allowed: "is not allowed by the organization",
+  could_not_start: "could not start",
+};
+
+function because(from: string, cause: RelayCause): string {
+  return `, because ${from} ${STOPPED[cause]}`;
 }

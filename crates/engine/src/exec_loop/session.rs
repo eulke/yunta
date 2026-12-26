@@ -25,7 +25,7 @@ use yunta_domain::id::{
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
 use yunta_domain::model::capital;
-use yunta_domain::session_model::{SessionModel, StandInView};
+use yunta_domain::session_model::SessionModel;
 use yunta_domain::workflow::{Independence, NodeCriterion, NodeKind, OutputType, PermissionsMode};
 use yunta_exec::prompt::HandoverDigest;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -37,7 +37,7 @@ use yunta_providers::launch::{
 };
 use yunta_providers::port::{
     DefaultPolicyBroker, ModelReport, PolicyBroker, Session, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, Usage,
+    SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, Usage, WhenFlagged,
 };
 use yunta_providers::skills::SkillSpec;
 use yunta_sandbox::hardlink::verify_no_hardlink_aliases;
@@ -1159,17 +1159,9 @@ impl OpenTaskSession {
         let provider = runs.provider.as_str();
         let refused = policy.check_provider_and_model(provider, runs.cli, Some(&id));
         let (rule, message) = refused.err()?;
-        let StandInView { from, because, .. } = self.model.stand_in_view()?;
-        let why = because.map_or_else(
-            || format!(" in place of {from}"),
-            |because| format!(", because {from} {because}"),
-        );
-        Some(format!(
-            "[{rule}] {} went on with {}{why}. {}",
-            provider_name(&runs.provider, runs.cli),
-            runs.name,
-            capital(&message)
-        ))
+        let cli = provider_name(&runs.provider, runs.cli);
+        let moved = self.model.stand_in_view()?.sentence(&cli, false);
+        Some(format!("[{rule}] {moved} {}", capital(&message)))
     }
 
     /// A warm repair belongs to this session. Only the runner chain can hand work to another
@@ -1718,6 +1710,12 @@ impl OpenTaskSession {
                         return Ok(SessionExit::Handover {
                             cause: DomainSessionFailureCause::RefusedModel,
                             detail: format!("refused_model: {message}"),
+                        });
+                    }
+                    SessionFailureCause::FlaggedRequest { message } => {
+                        return Ok(SessionExit::Handover {
+                            cause: DomainSessionFailureCause::FlaggedRequest,
+                            detail: format!("flagged_request: {message}"),
                         });
                     }
                     SessionFailureCause::Limit { come_back_at, .. } => {
@@ -3821,6 +3819,7 @@ async fn run_assigned_session(
                 inv.repairing_integration || inv.recovered_feedback.is_some() || handover.is_some(),
             );
             let session_spec = SessionSpec {
+                when_flagged: WhenFlagged::CliChooses,
                 process_mark,
                 step_id: Some(format!("{}@{}", inv.node, inv.visit)),
                 provider: resolved.clone(),
@@ -3936,6 +3935,7 @@ async fn run_assigned_session(
                 .map(|h| h.trim().to_string())
                 .filter(|h| !h.is_empty());
             let mut opening = vec![EventBody::SessionOpened {
+                goes_on_from: None,
                 task: inv.current_task.as_ref().map(|t| t.id.clone()),
                 review_role: review.as_ref().map(|r| r.role.clone()),
                 session: session_id.clone(),
@@ -4323,6 +4323,7 @@ mod tests {
             event(
                 seq,
                 EventBody::SessionOpened {
+                    goes_on_from: None,
                     session: session.clone(),
                     task: None,
                     node: NodePath::example(),
@@ -4506,6 +4507,7 @@ mod tests {
             1,
             Actor::engine(),
             EventBody::SessionOpened {
+                goes_on_from: None,
                 session: session.clone(),
                 node: node.clone(),
                 task: None,

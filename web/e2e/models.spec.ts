@@ -207,7 +207,7 @@ test("keeps the model a person picked when its CLI goes on with another, and say
   await yunta.start({ flagged: "claude-opus-5-6" });
   await newRunOf(page, "tidy");
   await start(page);
-  const because = "because Opus 5.6 could not take a request flagged as unsafe";
+  const because = "because Opus 5.6 does not take requests flagged as unsafe";
   await finishedOn(page, { tidy: `Opus 5.6 · HighHaiku 5.5 took over, ${because}` });
 
   // A cell that gives its room away to the other columns breaks a name by its letters.

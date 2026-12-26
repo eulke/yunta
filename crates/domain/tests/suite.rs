@@ -1751,6 +1751,9 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
         }],
         pending_usage: BTreeMap::new(),
         sessions: vec![ReceiptSession {
+            goes_on_from: None,
+            id: SessionId::example(),
+            took_over: None,
             provider: ProviderId::parse("claude").unwrap(),
             model: "claude-sonnet-5-6".to_string(),
             model_name: "Sonnet 5.6".to_string(),
