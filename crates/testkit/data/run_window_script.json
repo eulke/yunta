@@ -910,7 +910,15 @@
           "recommended": true,
           "label": "Approve plan",
           "next_nodes": ["build"],
-          "next_task_count": 2
+          "next_task_count": 2,
+          "note_routing": [
+            {
+              "part": { "kind": "task", "task": "cap" },
+              "target_kind": "task",
+              "target_name": "cap",
+              "builder_cannot_edit_proof": false
+            }
+          ]
         },
         {
           "option": "adjust",
@@ -919,7 +927,15 @@
           "label": "Adjust plan",
           "to_node": "plan",
           "next_round": 1,
-          "max_rounds": 3
+          "max_rounds": 3,
+          "note_routing": [
+            {
+              "part": { "kind": "task", "task": "cap" },
+              "target_kind": "node",
+              "target_name": "plan",
+              "builder_cannot_edit_proof": false
+            }
+          ]
         }
       ],
       "recommendation": { "by": "review", "option": "approve", "reason": "It covers the request." },
@@ -975,7 +991,15 @@
           "recommended": true,
           "label": "Approve plan",
           "next_nodes": ["build"],
-          "next_task_count": 2
+          "next_task_count": 2,
+          "note_routing": [
+            {
+              "part": { "kind": "task", "task": "cap" },
+              "target_kind": "task",
+              "target_name": "cap",
+              "builder_cannot_edit_proof": false
+            }
+          ]
         },
         {
           "option": "adjust",
@@ -983,7 +1007,15 @@
           "recommended": false,
           "label": "Adjust plan",
           "to_node": "plan",
-          "next_round": 1
+          "next_round": 1,
+          "note_routing": [
+            {
+              "part": { "kind": "task", "task": "cap" },
+              "target_kind": "node",
+              "target_name": "plan",
+              "builder_cannot_edit_proof": false
+            }
+          ]
         }
       ],
       "recommendation": { "by": "review", "option": "approve", "reason": "It covers the request." },
@@ -1515,7 +1547,7 @@
             "kind": "gate",
             "node": "plan-gate",
             "open": true,
-            "note_count": 0,
+            "note_count": 1,
             "can_resolve": true
           }
         ]
@@ -1536,7 +1568,7 @@
             "kind": "gate",
             "node": "plan-gate",
             "open": true,
-            "note_count": 0,
+            "note_count": 1,
             "can_resolve": true
           }
         ]
@@ -4046,9 +4078,13 @@
         { "step": "press", "button": "Adjust plan" },
         {
           "step": "confirmation_shows",
-          "lines": [
-            "Goes back to plan.",
-            "Nothing goes with it. The agent only learns that you sent it back."
+          "lines": ["Goes back to plan."],
+          "notes": [
+            {
+              "place": "task cap",
+              "words": "Keep attempts 0 to 4 as they are.",
+              "goes": "leo wrote it. Goes to plan."
+            }
           ]
         }
       ]
@@ -4154,11 +4190,21 @@
           "part": { "kind": "task", "task": "cap" },
           "text": "Name the constant."
         },
+        { "step": "hold_reads" },
         { "step": "note_kept", "to": "plan_gate_noted" },
         { "step": "press", "button": "Adjust plan" },
+        { "step": "answer_reads" },
+        {
+          "step": "confirmation_shows",
+          "blocked": "Reading what follows from it…",
+          "reads_again": false
+        },
         { "step": "run_moves", "to": "plan_gate_noted" },
         {
           "step": "confirmation_shows",
+          "notes": [
+            { "place": "task cap", "words": "Name the constant.", "goes": "Goes to plan." }
+          ],
           "signs": "fragua · RETRY1 · revision 11",
           "blocked": "Arming confirmation…",
           "reads_again": false
@@ -4262,6 +4308,44 @@
       ]
     },
     {
+      "name": "a_run_that_arrives_after_its_read_failed_is_signed",
+      "rule": "Why the run could not be read is nothing to anybody once the run is here.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        {
+          "step": "quote",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute"
+        },
+        { "step": "write", "text": "Name the constant." },
+        { "step": "keep_note" },
+        {
+          "step": "note_sent",
+          "part": { "kind": "task", "task": "cap" },
+          "text": "Name the constant."
+        },
+        { "step": "hold_reads" },
+        { "step": "note_kept", "to": "plan_gate_noted" },
+        { "step": "press", "button": "Adjust plan" },
+        { "step": "answer_reads" },
+        { "step": "fail_reads", "fix": "Try again in a minute." },
+        {
+          "step": "confirmation_shows",
+          "blocked": "Could not read the run. Try again in a minute.",
+          "reads_again": true
+        },
+        { "step": "run_moves", "to": "plan_gate_noted" },
+        { "step": "confirmation_shows", "blocked": "Arming confirmation…", "reads_again": false },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirmation_shows", "signs": "fragua · RETRY1 · revision 11", "blocked": "" }
+      ]
+    },
+    {
       "name": "a_run_that_moves_before_its_decision_is_read_takes_nothing_away",
       "rule": "Until the read arrives nobody saw what they would sign, and it brings the run as it moved.",
       "at": "plan_gate",
@@ -4283,6 +4367,13 @@
         { "step": "wait", "ms": 400 },
         {
           "step": "confirmation_shows",
+          "notes": [
+            {
+              "place": "task cap",
+              "words": "Keep attempts 0 to 4 as they are.",
+              "goes": "leo wrote it. Goes to task cap."
+            }
+          ],
           "signs": "fragua · RETRY1 · revision 11",
           "blocked": "",
           "reads_again": false
@@ -4314,6 +4405,36 @@
           "step": "confirmation_shows",
           "signs": "fragua · RETRY1 · revision 10",
           "blocked": "The run moved while this was open. Read it again before you sign.",
+          "reads_again": true
+        },
+        { "step": "read_again" },
+        { "step": "answer_reads" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "signs": "fragua · RETRY1 · revision 11",
+          "blocked": "",
+          "reads_again": false
+        }
+      ]
+    },
+    {
+      "name": "a_decision_that_cannot_be_read_says_so_though_the_run_moved",
+      "rule": "Until it is read the answer stands for no revision, so no run goes past it.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "hold_reads" },
+        { "step": "press", "button": "Approve plan" },
+        { "step": "run_moves", "to": "plan_gate_noted_by_leo" },
+        { "step": "fail_reads", "fix": "Try again in a minute." },
+        {
+          "step": "confirmation_shows",
+          "signs": "fragua · RETRY1",
+          "blocked": "Could not read the decision. Try again in a minute.",
           "reads_again": true
         },
         { "step": "read_again" },
@@ -5343,6 +5464,123 @@
               "editable": false
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "an_answer_says_every_note_that_goes_with_it",
+      "rule": "Two people can say something of one place, and who signs reads both and whose each one is.",
+      "at": "plan_gate_noted_by_leo",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        {
+          "step": "quote",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute"
+        },
+        { "step": "write", "text": "Name the constant." },
+        { "step": "press", "button": "Adjust plan with this note" },
+        {
+          "step": "words_read",
+          "notes": [{ "part": { "kind": "task", "task": "cap" }, "text": "Name the constant." }]
+        },
+        {
+          "step": "words_would_go",
+          "by_option": {
+            "adjust": [
+              {
+                "part": { "kind": "task", "task": "cap" },
+                "target_kind": "node",
+                "target_name": "plan",
+                "builder_cannot_edit_proof": false
+              }
+            ]
+          }
+        },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "blocked": "",
+          "notes": [
+            {
+              "place": "task cap",
+              "words": "Keep attempts 0 to 4 as they are.",
+              "goes": "leo wrote it. Goes to plan."
+            },
+            { "place": "task cap", "words": "Name the constant.", "goes": "Goes to plan." }
+          ]
+        },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "adjust",
+          "notes": [{ "part": { "kind": "task", "task": "cap" }, "text": "Name the constant." }],
+          "revision": 11
+        }
+      ]
+    },
+    {
+      "name": "a_second_note_on_a_place_goes_alone",
+      "rule": "The daemon keeps one note of each person on a place, so the last one takes the place of the first.",
+      "at": "plan_gate_noted",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        {
+          "step": "quote",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute"
+        },
+        { "step": "write", "text": "Name the constant MAX_ATTEMPTS." },
+        { "step": "press", "button": "Adjust plan with this note" },
+        {
+          "step": "words_read",
+          "notes": [
+            { "part": { "kind": "task", "task": "cap" }, "text": "Name the constant MAX_ATTEMPTS." }
+          ]
+        },
+        {
+          "step": "words_would_go",
+          "by_option": {
+            "adjust": [
+              {
+                "part": { "kind": "task", "task": "cap" },
+                "target_kind": "node",
+                "target_name": "plan",
+                "builder_cannot_edit_proof": false
+              }
+            ]
+          }
+        },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "blocked": "",
+          "notes": [
+            {
+              "place": "task cap",
+              "words": "Name the constant MAX_ATTEMPTS.",
+              "goes": "Goes to plan."
+            }
+          ]
+        },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "adjust",
+          "notes": [
+            { "part": { "kind": "task", "task": "cap" }, "text": "Name the constant MAX_ATTEMPTS." }
+          ],
+          "revision": 11
         }
       ]
     },

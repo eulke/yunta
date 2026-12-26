@@ -119,7 +119,7 @@ When a run needs an answer, the box holds the question, what to know before you 
 1. Read what the question is about. The plan and the changes are cards in the thread, and each task or file opens beside it.
 2. Choose a line number to comment on a passage. For a range, choose **Extend selection** and then the last line, or use **Shift+click**.
 3. Choose **Quote in note**, write what should change, and choose **Keep note**. For example, *“Cap the wait at 30 seconds and cover attempt 64.”* Keeping a note does not answer the decision.
-4. Choose an option. The box shows what follows from it: the step the run goes to, how many more times you can send the work back, where your notes go, and what you have not opened.
+4. Choose an option. The box shows what follows from it: the step the run goes to, how many more times you can send the work back, where each note goes, and what you have not opened. Notes from other people go with your answer too, and each one says who wrote it.
 5. Read to the end and confirm. If you left something unopened, open it or check that you go on without it.
 
 If the run changes while you read, nothing is signed. Choose **Read again** to see what the answer does now. If another person answers first, the thread shows their answer, and what you had written stays at its end as not sent.

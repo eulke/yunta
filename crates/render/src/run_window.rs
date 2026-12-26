@@ -437,8 +437,19 @@ impl Reading {
     }
 }
 
-fn unread_line(error: &ProtocolError) -> TonedLine {
-    TonedLine::bad(unread_says("the run", error))
+/// Why the run and its thread could not be read. Each failure stands until that one is read.
+#[derive(Debug, Clone, Default)]
+struct Unread {
+    run: Option<ProtocolError>,
+    thread: Option<ProtocolError>,
+}
+
+impl Unread {
+    /// A person reads one run, so its thread has no name of its own here.
+    fn line(&self) -> Option<TonedLine> {
+        let error = self.run.as_ref().or(self.thread.as_ref())?;
+        Some(TonedLine::bad(unread_says("the run", error)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -452,8 +463,7 @@ pub struct RunWindow {
     run_reading: Reading,
     thread: Option<RunThread>,
     thread_reading: Reading,
-    /// Why the run or its thread could not be read.
-    unread: Option<ProtocolError>,
+    unread: Unread,
     desks: BTreeMap<DecisionId, Desk>,
     drafts: Drafts,
     /// Whom the person chose to write to, by [`writing::key`]. `None` takes the first addressee.
@@ -493,7 +503,7 @@ impl RunWindow {
             run_reading: Reading::Idle,
             thread: None,
             thread_reading: Reading::Idle,
-            unread: None,
+            unread: Unread::default(),
             desks: BTreeMap::new(),
             drafts: Drafts::default(),
             chosen: None,
@@ -637,7 +647,7 @@ impl RunWindow {
             self.done.clear();
         }
         self.run = Some(run);
-        self.unread = None;
+        self.unread.run = None;
         if same {
             return reaction;
         }
@@ -652,14 +662,10 @@ impl RunWindow {
             .and(self.read_the_silent(now))
     }
 
-    /// The run or its thread could not be read. What is on screen stays.
+    /// The run could not be read. What is on screen stays.
     pub fn run_unread(&mut self, error: ProtocolError) -> Reaction {
-        let again = self.run_reading.done();
-        if !again {
-            self.the_run_is_unread(&error);
-        }
-        self.unread = Some(error);
-        if again {
+        self.unread.run = Some(error);
+        if self.run_reading.done() {
             return Reaction::send(Call::ReadRun(self.this_run()));
         }
         Reaction::default()
@@ -673,7 +679,7 @@ impl RunWindow {
         if self.thread.as_ref().is_some_and(older) {
             return reaction;
         }
-        self.unread = None;
+        self.unread.thread = None;
         let before = self.thread.replace(thread);
         let reaction = reaction.and(self.go_on_once_told());
         self.drafts_follow_their_addressee();
@@ -686,7 +692,7 @@ impl RunWindow {
     }
 
     pub fn thread_unread(&mut self, error: ProtocolError) -> Reaction {
-        self.unread = Some(error);
+        self.unread.thread = Some(error);
         let reaction = self.next_thread_read();
         reaction.and(self.go_on_once_told())
     }
@@ -719,8 +725,7 @@ impl RunWindow {
     #[must_use]
     pub fn untold(&self) -> Option<TonedLine> {
         let tells_nothing = self.run.is_some() && self.thread.is_none();
-        let error = self.unread.as_ref().filter(|_| tells_nothing)?;
-        Some(unread_line(error))
+        self.unread.line().filter(|_| tells_nothing)
     }
 
     /// The top of the window at `now`, or `None` until the run arrives.
@@ -733,7 +738,7 @@ impl RunWindow {
         let lost = run.worker_recovery.as_ref();
         let mut lines: Vec<TonedLine> = Vec::new();
         lines.extend(self.link_state());
-        lines.extend(self.unread.as_ref().map(unread_line));
+        lines.extend(self.unread.line());
         if let Some(recovery) = lost.filter(|_| confirming::waits_for_a_worker(run)) {
             lines.push(TonedLine::caution(format!(
                 "Worker {} lost; checkpoint ready",

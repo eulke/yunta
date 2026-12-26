@@ -27,7 +27,9 @@ use yunta_protocol::views::{
     NoteDestination, WrittenAmount,
 };
 
-use super::deciding::{drift_lines, open_major_findings, proposes, repeats_its_step, Place};
+use super::deciding::{
+    drift_lines, open_major_findings, proposes, repeats_its_step, written_by, Place,
+};
 use super::going_on::NextPick;
 use super::writing::{key, place_label, ANSWERED_BEFORE};
 use super::*;
@@ -152,13 +154,11 @@ pub(super) struct Confirming {
     asks: Asking,
     /// When the last thing it says appeared.
     since: Timestamp,
-    /// The revision of the run it stands for: the one an answer was read at, and the one an act was
-    /// opened on. `None` for an act that stands for none.
-    revision: Option<u64>,
-    /// The read of the decision with the words that go, while it is on its way. Until it arrives
-    /// nobody knows which revision the answer stands for.
+    /// The revision of the run an act was opened on, when it stands for one.
+    opened_on: Option<u64>,
+    /// The read of the decision with the words that go, while it is on its way.
     waits_for: Option<Ticket>,
-    /// Its answer.
+    /// What that read brought. An answer stands for the revision of the run it was read at.
     shown: Option<DecisionView>,
     chose: Option<Offer>,
     /// Why it has to be read again, whatever revision the run held here is at.
@@ -173,14 +173,14 @@ pub(super) struct Confirming {
 
 impl Confirming {
     fn new(asks: Asking, revision: Option<u64>, now: Timestamp) -> Self {
-        let stands_for_one = match &asks {
+        let stands_for_it = match &asks {
             Asking::Act(act) => act.stands_for_a_revision(),
-            Asking::Answer { .. } => true,
+            Asking::Answer { .. } => false,
         };
         Self {
             asks,
             since: now,
-            revision: revision.filter(|_| stands_for_one),
+            opened_on: revision.filter(|_| stands_for_it),
             waits_for: None,
             shown: None,
             chose: None,
@@ -204,14 +204,22 @@ impl Confirming {
         }
     }
 
+    /// The revision of the run it stands for. `None` for an act that stands for none, and for an
+    /// answer until its decision is read.
+    fn revision(&self) -> Option<u64> {
+        let read_at = self.shown.as_ref().map(|view| view.revision);
+        read_at.or(self.opened_on)
+    }
+
     /// It was read at a later revision than the run held here, which is at `held`.
     fn waits_for_its_run(&self, held: Option<u64>) -> bool {
-        self.revision > held
+        self.revision() > held
     }
 
     /// The run held here, at `held`, went past the revision it stands for.
     fn is_outrun(&self, held: Option<u64>) -> bool {
-        self.revision.is_some() && self.revision < held && self.waits_for.is_none()
+        self.revision()
+            .is_some_and(|revision| Some(revision) < held)
     }
 
     /// The daemon has not answered to what was signed.
@@ -482,7 +490,6 @@ impl RunWindow {
         let offer = Offer::of(&view, option);
         confirming.waits_for = None;
         confirming.since = now;
-        confirming.revision = Some(view.revision);
         confirming.shown = Some(view);
         // `Read again` forgets what was chosen, so whatever it reads is what is on offer.
         let chose = confirming.chose.take().or_else(|| offer.clone());
@@ -500,15 +507,6 @@ impl RunWindow {
         if let Some(confirming) = &mut self.confirming {
             confirming.waits_for = None;
             confirming.outdated = Some(unread_says("the decision", error));
-        }
-    }
-
-    /// The run could not be read, and nobody is reading it again.
-    pub(super) fn the_run_is_unread(&mut self, error: &ProtocolError) {
-        let held = self.revision();
-        let waits = |open: &&mut Confirming| open.waits_for_its_run(held);
-        if let Some(confirming) = self.confirming.as_mut().filter(waits) {
-            confirming.outdated = Some(unread_says("the run", error));
         }
     }
 
@@ -555,7 +553,7 @@ impl RunWindow {
         if confirming.signed.is_some() {
             return;
         }
-        if confirming.revision == at {
+        if confirming.revision() == at {
             // The run it waited for is here, and what the run says of it shows from now on.
             confirming.since = now;
         }
@@ -707,8 +705,14 @@ impl RunWindow {
 
     /// Why nobody signs `open` before reading it again.
     fn why_read_again(&self, open: &Confirming) -> Option<String> {
-        let moved = open.is_outrun(self.revision()).then(|| MOVED.to_string());
-        moved.or_else(|| open.outdated.clone())
+        let held = self.revision();
+        if open.is_outrun(held) {
+            return Some(MOVED.to_string());
+        }
+        let gave_up = open.waits_for_its_run(held) && self.run_reading == Reading::Idle;
+        let unread = self.unread.run.as_ref().filter(|_| gave_up);
+        let outdated = open.outdated.clone();
+        outdated.or_else(|| unread.map(|error| unread_says("the run", error)))
     }
 
     // The amounts.
@@ -804,7 +808,7 @@ impl RunWindow {
                         notes,
                         model,
                         delegated_actor: None,
-                        expected_revision: confirming.revision,
+                        expected_revision: confirming.revision(),
                     },
                     return_after_commit: true,
                     supports_criterion_scopes: true,
@@ -1046,7 +1050,7 @@ impl RunWindow {
             notes: Vec::new(),
             acknowledge: None,
             limit: None,
-            signs: signs(run, confirming.revision),
+            signs: signs(run, confirming.revision()),
             confirm: String::new(),
             ends_something: false,
             blocked: None,
@@ -1156,10 +1160,9 @@ impl RunWindow {
             ))),
         });
         it.answers = desk.answers_said();
-        let goes = entry.note_routing.iter().filter(|_| open.shown.is_some());
-        it.notes = goes
-            .map(|to| note_going(to, view, text.as_deref(), &notes))
-            .collect();
+        if open.shown.is_some() {
+            it.notes = notes_going(entry, view, text.as_deref(), &notes);
+        }
         let unopened = desk.unopened();
         if !unopened.is_empty() {
             let places = counted(unopened.len(), "place", "places");
@@ -1474,30 +1477,53 @@ fn what_follows(
     lines
 }
 
-/// Where one note goes. Its words are the ones about to be sent, else the kept ones.
-fn note_going(
-    to: &NoteDestination,
+/// Every note that goes with the answer. The daemon says where each one goes, so it names a place
+/// once for each person who left a note there.
+fn notes_going(
+    entry: &DecisionMenuEntry,
     view: &DecisionView,
     text: Option<&str>,
     sent: &[PartNote],
-) -> NoteGoing {
-    let sent = sent
-        .iter()
-        .find(|note| note.part == to.part && note.passage == to.passage);
-    let mut kept = view.notes.iter();
-    let kept = kept.find(|note| note.part == to.part && note.passage == to.passage);
-    let words = match to.part {
-        Part::Decision => text.map(str::to_string),
-        _ => (sent.map(|note| note.text.clone())).or_else(|| kept.map(|note| note.text.clone())),
-    };
-    let goes = match (to.target_kind.as_str(), &to.target_name) {
+) -> Vec<NoteGoing> {
+    let mut going = Vec::new();
+    let mut said: Vec<&NoteDestination> = Vec::new();
+    for to in &entry.note_routing {
+        let is_here = |part: &Part, passage| *part == to.part && passage == to.passage;
+        if said.iter().any(|said| is_here(&said.part, said.passage)) {
+            continue;
+        }
+        said.push(to);
+        if to.part == Part::Decision {
+            going.push(note_going(to, None, text.unwrap_or_default()));
+            continue;
+        }
+        let sent = sent.iter().find(|note| is_here(&note.part, note.passage));
+        let kept = view.notes.iter();
+        let kept = kept.filter(|note| is_here(&note.part, note.passage));
+        // What the reader sends takes the place of what they kept there.
+        let kept = kept.filter(|note| !note.mine || sent.is_none());
+        going.extend(kept.map(|note| {
+            let by = (!note.mine).then_some(note.author.as_str());
+            note_going(to, by, &note.text)
+        }));
+        going.extend(sent.map(|note| note_going(to, None, &note.text)));
+    }
+    going
+}
+
+/// `by` wrote it, or the reader did.
+fn note_going(to: &NoteDestination, by: Option<&str>, words: &str) -> NoteGoing {
+    let mut goes = match (to.target_kind.as_str(), &to.target_name) {
         ("task", Some(name)) => TonedLine::plain(format!("Goes to task {name}.")),
         ("no_session" | "none", _) | (_, None) => TonedLine::caution("Reaches nobody."),
         (_, Some(name)) => TonedLine::plain(format!("Goes to {name}.")),
     };
+    if let Some(name) = by {
+        goes.text = format!("{}. {}", written_by(name), goes.text);
+    }
     NoteGoing {
         place: place_label(&to.part, to.passage),
-        words: words.unwrap_or_default(),
+        words: words.to_string(),
         goes,
         warning: to
             .builder_cannot_edit_proof

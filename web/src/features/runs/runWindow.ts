@@ -1678,10 +1678,15 @@ function deadlineSays(deadline: DecisionDeadline, now: number): TonedLine {
   return caution(deadline.takes ? `Answers itself with ${deadline.takes} ${left}` : `Due ${left}`);
 }
 
+/** Whose a note is, when it is not the reader's own. */
+function writtenBy(name: string): string {
+  return `${name} wrote it`;
+}
+
 function noteSays(standing: NoteStanding): string {
   switch (standing.kind) {
     case "kept":
-      return standing.by === null ? "" : `${standing.by} wrote it`;
+      return standing.by === null ? "" : writtenBy(standing.by);
     case "keeping":
       return "Keeping it…";
     case "not_kept":
@@ -1765,17 +1770,11 @@ interface Confirming {
   readonly asks: Asking;
   /** When the last thing it says appeared. */
   since: number;
-  /**
-   * The revision of the run it stands for: the one an answer was read at, and the one an act was
-   * opened on. `null` for an act that stands for none.
-   */
-  revision: number | null;
-  /**
-   * The read of the decision with the words that go, while it is on its way. Until it arrives nobody
-   * knows which revision the answer stands for.
-   */
+  /** The revision of the run an act was opened on, when it stands for one. */
+  readonly openedOn: number | null;
+  /** The read of the decision with the words that go, while it is on its way. */
   waitsFor: Ticket | null;
-  /** Its answer. */
+  /** What that read brought. An answer stands for the revision of the run it was read at. */
   shown: DecisionView | null;
   /** What the person chose, by `offerOf`. */
   chose: string | null;
@@ -1793,9 +1792,8 @@ interface Confirming {
  * Whether what it does depends on how the run stands, so that a run that moved has to be read again.
  * To stop a run means the same whatever it did since.
  */
-function standsForARevision(asks: Asking): boolean {
-  if (asks.kind === "answer") return true;
-  switch (asks.act.kind) {
+function standsForARevision(act: RunAct): boolean {
+  switch (act.kind) {
     case "resume":
     case "resume_from_checkpoint":
     case "delete":
@@ -1818,7 +1816,7 @@ function confirmingOf(
   return {
     asks,
     since: now,
-    revision: standsForARevision(asks) ? revision : null,
+    openedOn: asks.kind === "act" && standsForARevision(asks.act) ? revision : null,
     waitsFor: null,
     shown: null,
     chose: null,
@@ -1831,14 +1829,24 @@ function confirmingOf(
   };
 }
 
+/**
+ * The revision of the run it stands for. `null` for an act that stands for none, and for an answer
+ * until its decision is read.
+ */
+function revisionOf({ shown, openedOn }: Confirming): number | null {
+  return shown?.revision ?? openedOn;
+}
+
 /** It was read at a later revision than the run `held` here. */
-function waitsForItsRun({ revision }: Confirming, held: RunView | null): boolean {
+function waitsForItsRun(open: Confirming, held: RunView | null): boolean {
+  const revision = revisionOf(open);
   return revision !== null && (held === null || revision > held.revision);
 }
 
 /** The run `held` here went past the revision it stands for. */
-function isOutrun({ revision, waitsFor }: Confirming, held: RunView | null): boolean {
-  return revision !== null && held !== null && revision < held.revision && waitsFor === null;
+function isOutrun(open: Confirming, held: RunView | null): boolean {
+  const revision = revisionOf(open);
+  return revision !== null && held !== null && revision < held.revision;
 }
 
 /**
@@ -1940,26 +1948,41 @@ function signs({ workflow, id }: RunView, revision: number | null): string {
   return `${workflow} · ${shortRunId(id)}${at}`;
 }
 
-/** Where one note goes. Its words are the ones about to be sent, else the kept ones. */
-function noteGoing(
-  to: NoteDestination,
+/**
+ * Every note that goes with the answer. The daemon says where each one goes, so it names a place once
+ * for each person who left a note there.
+ */
+function notesGoing(
+  entry: DecisionMenuEntry,
   view: DecisionView,
   text: string | null,
   sent: readonly PartNote[],
-): NoteGoing {
-  const here = (note: At) => samePlace(note, to);
-  const words =
-    to.part.kind === "decision" ? text : (sent.find(here) ?? view.notes?.find(here))?.text;
-  const goes = () => {
-    if (to.target_name == null || to.target_kind === "no_session" || to.target_kind === "none") {
-      return caution("Reaches nobody.");
-    }
-    return plain(`Goes to ${to.target_kind === "task" ? "task " : ""}${to.target_name}.`);
-  };
+): NoteGoing[] {
+  const routes = entry.note_routing ?? [];
+  const places = routes.filter((to, at) => at === routes.findIndex((said) => samePlace(said, to)));
+  return places.flatMap((to) => {
+    if (to.part.kind === "decision") return [noteGoing(to, null, text ?? "")];
+    const isHere = (note: At) => samePlace(note, to);
+    const mine = sent.find(isHere);
+    // What the reader sends takes the place of what they kept there.
+    const kept = (view.notes ?? []).filter((note) => isHere(note) && !(note.mine && mine));
+    return [
+      ...kept.map((note) => noteGoing(to, note.mine ? null : note.author, note.text)),
+      ...(mine ? [noteGoing(to, null, mine.text)] : []),
+    ];
+  });
+}
+
+/** `by` wrote it, or the reader did. */
+function noteGoing(to: NoteDestination, by: string | null, words: string): NoteGoing {
+  const nobody =
+    to.target_name == null || to.target_kind === "no_session" || to.target_kind === "none";
+  const step = `${to.target_kind === "task" ? "task " : ""}${to.target_name}`;
+  const whose = by === null ? "" : `${writtenBy(by)}. `;
   return {
     place: placeLabel(to),
-    words: words ?? "",
-    goes: goes(),
+    words,
+    goes: nobody ? caution(`${whose}Reaches nobody.`) : plain(`${whose}Goes to ${step}.`),
     warning: to.builder_cannot_edit_proof
       ? "The builder cannot edit a proof. Adjust the plan to change it."
       : null,
@@ -2048,8 +2071,11 @@ export class RunWindow {
   private readonly runReading = new Reading();
   private thread_: RunThread | null = null;
   private readonly threadReading = new Reading();
-  /** Why the run or its thread could not be read. */
-  private unread: ProtocolError | null = null;
+  /** Why the run and its thread could not be read. Each failure stands until that one is read. */
+  private readonly unread: { run: ProtocolError | null; thread: ProtocolError | null } = {
+    run: null,
+    thread: null,
+  };
   private readonly desks = new Map<string, Desk>();
   private readonly drafts = new Map<string, Draft>();
   /** Whom the person chose to write to, by `keyOf`. `null` takes the first addressee. */
@@ -2240,7 +2266,7 @@ export class RunWindow {
     // It says what the run went on with, and the run is over.
     if (before && !isFinal(before) && isFinal(run)) this.done = [];
     this.held = run;
-    this.unread = null;
+    this.unread.run = null;
     if (same) return again;
     let decisions = NOTHING;
     if (before?.revision !== run.revision) {
@@ -2252,10 +2278,8 @@ export class RunWindow {
 
   /** The run could not be read. What is on screen stays. */
   runUnread(error: ProtocolError): Reaction {
-    this.unread = error;
-    if (this.runReading.done()) return this.readRun();
-    this.theRunIsUnread(error);
-    return NOTHING;
+    this.unread.run = error;
+    return this.runReading.done() ? this.readRun() : NOTHING;
   }
 
   /**
@@ -2266,7 +2290,7 @@ export class RunWindow {
     const again = this.threadReading.done() ? this.readThread() : NOTHING;
     const before = this.thread_;
     if (before && thread.revision < before.revision) return again;
-    this.unread = null;
+    this.unread.thread = null;
     this.thread_ = thread;
     const goesOn = this.goOnOnceTold();
     this.draftsFollowTheirAddressee();
@@ -2282,7 +2306,7 @@ export class RunWindow {
   }
 
   threadUnread(error: ProtocolError): Reaction {
-    this.unread = error;
+    this.unread.thread = error;
     const again = this.threadReading.done() ? this.readThread() : NOTHING;
     return all(again, this.goOnOnceTold());
   }
@@ -2317,7 +2341,8 @@ export class RunWindow {
     const lines: TonedLine[] = [];
     const link = this.linkState();
     if (link) lines.push(link);
-    if (this.unread) lines.push(this.unreadLine(this.unread));
+    const unread = this.unreadLine();
+    if (unread) lines.push(unread);
     if (waitsForAWorker(run)) {
       lines.push(caution(`Worker ${run.worker_recovery?.lost_worker} lost; checkpoint ready`));
     }
@@ -2332,13 +2357,15 @@ export class RunWindow {
     };
   }
 
-  private unreadLine(error: ProtocolError): TonedLine {
-    return bad(unreadSays("the run", error));
+  /** A person reads one run, so its thread has no name of its own here. */
+  private unreadLine(): TonedLine | null {
+    const error = this.unread.run ?? this.unread.thread;
+    return error && bad(unreadSays("the run", error));
   }
 
   /** The line of the header that says why there is no thread, while there is none to show. */
   get untold(): TonedLine | null {
-    return this.unread && this.held && !this.thread ? this.unreadLine(this.unread) : null;
+    return this.held && !this.thread ? this.unreadLine() : null;
   }
 
   private standing(run: RunView): Standing {
@@ -3841,20 +3868,11 @@ export class RunWindow {
     const offer = offerOf(view, asks.option);
     confirming.waitsFor = null;
     confirming.since = now;
-    confirming.revision = view.revision;
     confirming.shown = view;
     // `Read again` forgets what was chosen, so whatever it reads is what is on offer.
     confirming.chose ??= offer;
     this.closeUnlessOffered(offer, view, asks.option);
     return this.confirming && waitsForItsRun(this.confirming, this.held) ? this.readRun() : NOTHING;
-  }
-
-  /** The run could not be read, and nobody is reading it again. */
-  private theRunIsUnread(error: ProtocolError) {
-    const { confirming } = this;
-    if (confirming && waitsForItsRun(confirming, this.held)) {
-      confirming.outdated = unreadSays("the run", error);
-    }
   }
 
   /** A read of `decision` arrived beside the confirmation's own. */
@@ -3882,7 +3900,7 @@ export class RunWindow {
     const { confirming } = this;
     if (!confirming || this.isSigning()) return;
     // The run it waited for is here, and what the run says of it shows from now on.
-    if (confirming.revision === this.held?.revision) confirming.since = now;
+    if (revisionOf(confirming) === this.held?.revision) confirming.since = now;
     const { asks } = confirming;
     const applies =
       asks.kind === "answer" ? this.openDecisions().includes(asks.decision) : this.allows(asks.act);
@@ -3989,7 +4007,10 @@ export class RunWindow {
 
   /** Why nobody signs `open` before reading it again. */
   private whyReadAgain(open: Confirming): string | null {
-    return isOutrun(open, this.held) ? MOVED : open.outdated;
+    if (isOutrun(open, this.held)) return MOVED;
+    if (open.outdated !== null) return open.outdated;
+    const gaveUp = waitsForItsRun(open, this.held) && this.runReading.idle;
+    return gaveUp && this.unread.run ? unreadSays("the run", this.unread.run) : null;
   }
 
   private setAmount(amount: string): Reaction {
@@ -4024,10 +4045,8 @@ export class RunWindow {
    * An answer and a resume ask for their early answer: the daemon drives the run on, and the
    * window goes on with the person. `words` go with an interrupt.
    */
-  private whatItSends(
-    { asks, revision, limit, with: goesOnWith }: Confirming,
-    words: Outgoing | null,
-  ): Call | null {
+  private whatItSends(confirming: Confirming, words: Outgoing | null): Call | null {
+    const { asks, limit, with: goesOnWith } = confirming;
     const run_id = this.id;
     const early = { return_after_commit: true };
     const model = goesOnWith ? { model: goesOnWith.pick } : {};
@@ -4045,7 +4064,7 @@ export class RunWindow {
         ...(Object.keys(answers).length > 0 ? { answers } : {}),
         ...(notes.length > 0 ? { notes } : {}),
         ...model,
-        expected_revision: revision,
+        expected_revision: revisionOf(confirming),
         supports_criterion_scopes: true,
         ...early,
       });
@@ -4249,7 +4268,7 @@ export class RunWindow {
       confirm: "",
       endsSomething: false,
       ...says,
-      signs: signs(run, confirming.revision),
+      signs: signs(run, revisionOf(confirming)),
       blocked: this.blocked(confirming, now, armedAt),
       armedAt,
       readsAgain: this.whyReadAgain(confirming) !== null,
@@ -4321,9 +4340,7 @@ export class RunWindow {
       lines,
       uncheckedInputs: view.operation_inputs ?? {},
       answers: desk.answersSaid(),
-      notes: open.shown
-        ? (entry.note_routing ?? []).map((to) => noteGoing(to, view, text, notes))
-        : [],
+      notes: open.shown ? notesGoing(entry, view, text, notes) : [],
       acknowledge:
         unopened.length > 0
           ? {

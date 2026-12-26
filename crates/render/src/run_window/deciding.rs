@@ -325,7 +325,7 @@ impl KeptNote {
     pub fn says(&self) -> String {
         match &self.standing {
             NoteStanding::Kept { by: None } => String::new(),
-            NoteStanding::Kept { by: Some(name) } => format!("{name} wrote it"),
+            NoteStanding::Kept { by: Some(name) } => written_by(name),
             NoteStanding::Keeping => "Keeping it…".to_string(),
             NoteStanding::NotKept { reason } => format!("Not kept. {reason}"),
             NoteStanding::Private => "Only here. It does not go with your answer.".to_string(),
@@ -340,6 +340,11 @@ impl KeptNote {
             NoteStanding::Kept { by: Some(_) } | NoteStanding::Keeping
         )
     }
+}
+
+/// Whose a note is, when it is not the reader's own.
+pub(super) fn written_by(name: &str) -> String {
+    format!("{name} wrote it")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
