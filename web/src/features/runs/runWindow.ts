@@ -80,6 +80,7 @@ import {
   type VoiceMessage,
   type WrittenAmount,
 } from "../../protocol/generated";
+import { isOlder } from "../../protocol/toldRuns";
 import { modelWords } from "../models/model";
 import type { ModelsView, PickerAction } from "../models/modelPicker";
 import { type ModelPill, NextModel, sameModelButton } from "../models/nextModel";
@@ -2256,13 +2257,13 @@ export class RunWindow {
 
   /**
    * The run as it is: `run.get`, `run.sync`, or a change pushed on its topic. One older than the run
-   * held is dropped. One of the same revision takes its place, since the state of a pull request
+   * held is dropped. Another of the same revision takes its place, since the state of a pull request
    * moves without a revision.
    */
   runRead(run: RunView, now: number): Reaction {
     const again = this.runReading.done() ? this.readRun() : NOTHING;
     const before = this.held;
-    if (before && run.revision < before.revision) return again;
+    if (before && isOlder(run, before)) return again;
     const same = before !== null && JSON.stringify(before) === JSON.stringify(run);
     // It says what the run went on with, and the run is over.
     if (before && !isFinal(before) && isFinal(run)) this.done = [];

@@ -1898,7 +1898,7 @@ impl TuiApp {
                         crate::inbox::carry_permissions(&known.decisions, &mut incoming.decisions);
                     }
                     let newest = prev
-                        .filter(|row| row.revision > incoming.revision)
+                        .filter(|row| row.progress() > incoming.progress())
                         .unwrap_or(incoming);
                     merged.insert(key, newest);
                 }
@@ -2167,14 +2167,10 @@ impl TuiApp {
                 let last = self.provider_ids().len().saturating_sub(1);
                 self.selected_provider = self.selected_provider.min(last);
             }
-            News::MergeQueueLoaded(mq) => {
-                self.merge_queue = Some(mq);
-                if let Some(q) = &self.merge_queue {
-                    if !q.items.is_empty() {
-                        self.selected_queue_item = self.selected_queue_item.min(q.items.len() - 1);
-                    } else {
-                        self.selected_queue_item = 0;
-                    }
+            News::MergeQueueLoaded(queue) => self.show_merge_queue(queue),
+            News::ProjectQueueChanged { project, queue } => {
+                if let Some(held) = self.merge_queue.clone() {
+                    self.show_merge_queue(held.with_project(&project, queue));
                 }
             }
             News::MergeQueueActionDone => {
@@ -2694,18 +2690,14 @@ impl TuiApp {
         effects
     }
 
-    /// Upserts `run` respecting monotonic revision order; returns `false` and
-    /// records a stale-revision notice if an older revision arrives.
+    /// Puts `run` on the list. One older than the one there changes nothing, says so and returns
+    /// `false`.
     fn upsert_run(&mut self, mut run: RunView) -> bool {
         self.connection.last_revision = self.connection.last_revision.max(run.revision);
         if let Some(slot) = self.runs.iter_mut().find(|r| r.id == run.id) {
-            if run.revision < slot.revision {
-                self.connection.stale_notice = Some(format!(
-                    "Ignored stale snapshot for {} (rev {} < {}).",
-                    run.id.short_id(),
-                    run.revision,
-                    slot.revision
-                ));
+            if run.progress() < slot.progress() {
+                self.connection.stale_notice =
+                    Some(format!("Ignored stale snapshot for {}.", run.id.short_id()));
                 return false;
             }
             crate::inbox::carry_permissions(&slot.decisions, &mut run.decisions);
@@ -2716,6 +2708,20 @@ impl TuiApp {
         self.connection.stale_notice = None;
         self.sync_selected_run_after_filter();
         true
+    }
+
+    /// The cursor stays on its item, wherever that goes in the queue.
+    fn show_merge_queue(&mut self, queue: MergeQueueStatusView) {
+        let held = self.merge_queue.as_ref();
+        let on = held.and_then(|held| held.items.get(self.selected_queue_item));
+        let of_the_cursor = on.and_then(|on| {
+            let mut items = queue.items.iter();
+            items.position(|item| item.item_id == on.item_id)
+        });
+        let last = queue.items.len().saturating_sub(1);
+        self.selected_queue_item =
+            of_the_cursor.unwrap_or_else(|| self.selected_queue_item.min(last));
+        self.merge_queue = Some(queue);
     }
 
     fn sync_selected_run_after_filter(&mut self) {

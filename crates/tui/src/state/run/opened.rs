@@ -312,7 +312,7 @@ impl TuiApp {
         let read = screen
             .window
             .run()
-            .filter(|read| listed.is_none_or(|listed| listed.revision < read.revision));
+            .filter(|read| listed.is_none_or(|listed| listed.progress() < read.progress()));
         if let Some(read) = read.cloned() {
             self.upsert_run(read);
         }

@@ -47,7 +47,7 @@ use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, Digest, RunId, RunRef};
 use yunta_engine::engine::Admission;
 use yunta_engine::follow::FollowedRun;
-use yunta_forge::port::{CommitCheckSpec, PullRequestSpec, PullRequestState};
+use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
@@ -143,16 +143,10 @@ struct PublishedRunEntry {
 }
 
 impl PublishedRunEntry {
-    /// Whether `run` was read before what was told. At one revision that shows only in its pull
-    /// request, which goes on no further once it merged.
+    /// Whether `run` was read before what was told.
     fn is_newer_than(&self, run: &yunta_protocol::views::RunView) -> bool {
-        let merged = |seen: &Option<yunta_protocol::views::PullRequestView>| {
-            (seen.as_ref()).is_some_and(|seen| seen.state == PullRequestState::Merged.name())
-        };
-        self.run_rev > run.revision
-            || (self.run_rev == run.revision
-                && merged(&self.pull_request)
-                && !merged(&run.pull_request))
+        yunta_protocol::views::RunProgress::of(self.run_rev, self.pull_request.as_ref())
+            > run.progress()
     }
 }
 

@@ -20,7 +20,9 @@ use yunta_domain::knowledge::{CompiledKnowledge, KnowledgeSourceSpec};
 use yunta_domain::learning::{
     LearningCluster, LearningProposal, LearningSignal, ProposedFileChange,
 };
-use yunta_domain::merge_queue::{MergeQueueEventRecord, MergeQueueItem, MergeQueueMode};
+use yunta_domain::merge_queue::{
+    MergeQueueEventRecord, MergeQueueItem, MergeQueueItemState, MergeQueueMode,
+};
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_domain::model::{ExactModel, ModelPick};
 use yunta_domain::naming::{NamingContext, ResolvedWorkspaceNames, WorkspaceNamingConfig};
@@ -2856,8 +2858,41 @@ pub struct MergeQueueStatusParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MergeQueueStatusView {
     pub mode: MergeQueueMode,
+    /// Whether everything that is still to merge is paused.
     pub paused: bool,
+    /// The one that moved last goes last.
     pub items: Vec<MergeQueueItem>,
+}
+
+impl MergeQueueStatusView {
+    #[must_use]
+    pub fn new(mode: MergeQueueMode, items: Vec<MergeQueueItem>) -> Self {
+        let over = |state| {
+            matches!(
+                state,
+                MergeQueueItemState::Merged | MergeQueueItemState::Evicted
+            )
+        };
+        let states = items.iter().map(|item| item.state);
+        let mut to_merge = states.filter(|state| !over(*state)).peekable();
+        let paused =
+            to_merge.peek().is_some() && to_merge.all(|state| state == MergeQueueItemState::Paused);
+        Self {
+            mode,
+            paused,
+            items,
+        }
+    }
+
+    /// The queue of every project once the one of `project` is `now`.
+    #[must_use]
+    pub fn with_project(self, project: &str, now: Self) -> Self {
+        let others = self.items.into_iter();
+        let others = others.filter(|item| item.project_id != project);
+        let mut items: Vec<_> = others.chain(now.items).collect();
+        items.sort_by(|a, b| (a.updated_at_ms, &a.item_id).cmp(&(b.updated_at_ms, &b.item_id)));
+        Self::new(self.mode, items)
+    }
 }
 
 /// Parameters targeting one merge queue item (`merge_queue.pause`, `resume`, `verify`).
@@ -3104,6 +3139,41 @@ pub struct BlobPresignResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queue_is_paused_while_all_it_has_to_merge_is() {
+        use MergeQueueItemState::{Evicted, Merged, Paused, Queued};
+        let item = |state| MergeQueueItem {
+            item_id: "mq-build-pr7".into(),
+            project_id: "build".into(),
+            pr_number: 7,
+            run_id: RunId::example().to_string(),
+            branch_name: "yunta/retry-backoff".into(),
+            target_branch: "main".into(),
+            pr_head_sha: "a".repeat(40),
+            parent_receipt: yunta_domain::id::Digest::example(),
+            rejudgment_receipt: None,
+            state,
+            repair_count: 0,
+            requires_human_reapproval: false,
+            human_approved_sha: None,
+            merge_sha: None,
+            eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
+            updated_at_ms: 1,
+        };
+        for (states, paused) in [
+            (vec![], false),
+            (vec![Merged, Evicted], false),
+            (vec![Merged, Paused], true),
+            (vec![Queued, Paused], false),
+        ] {
+            let items = states.iter().copied().map(item).collect();
+            let queue = MergeQueueStatusView::new(MergeQueueMode::default(), items);
+            assert_eq!(queue.paused, paused, "{states:?}");
+        }
+    }
 
     #[test]
     fn every_method_has_unique_name_and_non_internal_has_mcp_tool() {

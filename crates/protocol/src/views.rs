@@ -99,7 +99,33 @@ pub struct RunView {
     pub stopped_on: Option<StoppedSessionView>,
 }
 
+/// How far a run had come when a view of it was read. Of two views of one run, the one that saw it
+/// further was read later.
+///
+/// The forge goes on answering about the pull request of a run whose log is closed, so at one
+/// revision that is what tells them apart: a pull request goes on no further once it merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RunProgress {
+    revision: u64,
+    merged: bool,
+}
+
+impl RunProgress {
+    #[must_use]
+    pub fn of(revision: u64, pull_request: Option<&PullRequestView>) -> Self {
+        Self {
+            revision,
+            merged: pull_request.is_some_and(PullRequestView::is_merged),
+        }
+    }
+}
+
 impl RunView {
+    #[must_use]
+    pub fn progress(&self) -> RunProgress {
+        RunProgress::of(self.revision, self.pull_request.as_ref())
+    }
+
     /// The last delivery judgment only applies to the commit it checks.
     pub fn current_delivery(&self) -> Option<&DeliveryView> {
         self.delivery
@@ -748,6 +774,13 @@ pub struct PullRequestView {
     /// The forge did not answer the last time it was asked, so `state` is what it said before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+}
+
+impl PullRequestView {
+    #[must_use]
+    pub fn is_merged(&self) -> bool {
+        self.state == "merged"
+    }
 }
 
 /// Incremental change emitted on `run:<id>` subscriptions.

@@ -6934,13 +6934,15 @@
     },
     {
       "name": "a_pull_request_moves_without_a_revision",
-      "rule": "An answer of the same revision takes the place of the one on screen.",
+      "rule": "An answer of the same revision takes the place of the one on screen. A notice from before the merge, told late, opens nothing again.",
       "at": "delivered",
       "steps": [
         { "step": "open" },
         { "step": "pick", "item": "Refresh pull request" },
         { "step": "act_sent", "method": "run.sync" },
         { "step": "acted", "to": "delivered_and_merged" },
+        { "step": "header_shows", "calm": "Pull request #212 was merged" },
+        { "step": "run_moves", "to": "delivered" },
         { "step": "header_shows", "calm": "Pull request #212 was merged" }
       ]
     },

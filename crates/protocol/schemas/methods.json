@@ -49865,6 +49865,7 @@
         "description": "Status view returned by `merge_queue.status`.",
         "properties": {
           "items": {
+            "description": "The one that moved last goes last.",
             "items": {
               "$ref": "#/$defs/MergeQueueItem"
             },
@@ -49874,6 +49875,7 @@
             "$ref": "#/$defs/MergeQueueMode"
           },
           "paused": {
+            "description": "Whether everything that is still to merge is paused.",
             "type": "boolean"
           }
         },
@@ -60886,6 +60888,7 @@
             "description": "Status view returned by `merge_queue.status`.",
             "properties": {
               "items": {
+                "description": "The one that moved last goes last.",
                 "items": {
                   "$ref": "#/$defs/MergeQueueItem"
                 },
@@ -60895,6 +60898,7 @@
                 "$ref": "#/$defs/MergeQueueMode"
               },
               "paused": {
+                "description": "Whether everything that is still to merge is paused.",
                 "type": "boolean"
               }
             },

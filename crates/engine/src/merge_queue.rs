@@ -181,24 +181,11 @@ pub fn queue_status(
     config: &MergeQueueConfig,
     project_id: Option<&str>,
 ) -> Result<MergeQueueStatusView, ProtocolError> {
-    let items = store
-        .list_merge_queue_items(project_id)
-        .map_err(store_err)?;
-    let paused = !items.is_empty()
-        && items
-            .iter()
-            .filter(|i| {
-                !matches!(
-                    i.state,
-                    MergeQueueItemState::Merged | MergeQueueItemState::Evicted
-                )
-            })
-            .all(|i| i.state == MergeQueueItemState::Paused);
-    Ok(MergeQueueStatusView {
-        mode: config.mode,
-        paused,
-        items,
-    })
+    let items = store.list_merge_queue_items(project_id);
+    Ok(MergeQueueStatusView::new(
+        config.mode,
+        items.map_err(store_err)?,
+    ))
 }
 
 /// Pauses one active merge queue item so reconciliation skips it until resumed.

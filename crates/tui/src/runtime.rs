@@ -870,12 +870,14 @@ async fn forward_notification(
             false
         }
         PushOutcome::RefreshRun { run_id, fallback } => {
-            let run = match transport
-                .invoke(Method::RunGet, json!({ "run_id": run_id.as_str() }))
-                .await
-                .ok()
-                .and_then(|v| serde_json::from_value::<RunView>(v).ok())
-            {
+            let read = transport.invoke(Method::RunGet, json!({ "run_id": run_id.as_str() }));
+            let read = read.await;
+            // It was deleted since, which the daemon tells by itself.
+            if (read.as_ref()).is_err_and(|error| error.code == ErrorCode::NotFound) {
+                return false;
+            }
+            let read = read.ok();
+            let run = match read.and_then(|v| serde_json::from_value::<RunView>(v).ok()) {
                 Some(fresh) => {
                     // best-effort: refresh revision baseline after recovery snapshot.
                     let _ = core.record_revision(fresh.id.as_str(), fresh.revision);
@@ -1472,8 +1474,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use yunta_domain::id::RunId;
-    use yunta_domain::merge_queue::MergeQueueMode;
+    use yunta_domain::id::{Digest, RunId};
+    use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState, MergeQueueMode};
     use yunta_protocol::methods::MergeQueueStatusView;
     use yunta_protocol::views::{PullRequestView, RunChange, SubscriptionEvent, WorkflowGraphView};
 
@@ -1734,7 +1736,7 @@ mod tests {
     /// A daemon that answers each question when the test says.
     struct SlowToAnswer {
         told: broadcast::Sender<RpcNotification>,
-        answers: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
+        answers: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Value, ProtocolError>>>,
     }
 
     impl TuiTransport for SlowToAnswer {
@@ -1743,11 +1745,23 @@ mod tests {
             _method: Method,
             _params: Value,
         ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
-            Box::pin(async move { Ok(self.answers.lock().await.recv().await.unwrap()) })
+            Box::pin(async move { self.answers.lock().await.recv().await.unwrap() })
         }
 
         fn notifications(&self) -> Option<broadcast::Receiver<RpcNotification>> {
             Some(self.told.subscribe())
+        }
+    }
+
+    /// What the daemon tells once `run` changed.
+    fn changed(run: &RunView) -> SubscriptionEvent {
+        SubscriptionEvent::RunChanged {
+            topic: "runs".into(),
+            change: Box::new(RunChange {
+                run_id: run.id.clone(),
+                revision: run.revision,
+                snapshot: run.clone(),
+            }),
         }
     }
 
@@ -1757,7 +1771,7 @@ mod tests {
         app: TuiApp,
         performer: DaemonPerformer<SlowToAnswer>,
         told: broadcast::Sender<RpcNotification>,
-        answers: mpsc::UnboundedSender<Value>,
+        answers: mpsc::UnboundedSender<Result<Value, ProtocolError>>,
         mail: mpsc::UnboundedSender<News>,
         heard: mpsc::UnboundedReceiver<News>,
     }
@@ -1791,21 +1805,41 @@ mod tests {
         }
 
         async fn hears_of(&mut self, run: &RunView) {
-            self.hears(SubscriptionEvent::RunChanged {
-                topic: "runs".into(),
-                change: Box::new(RunChange {
-                    run_id: run.id.clone(),
-                    revision: run.revision,
-                    snapshot: run.clone(),
-                }),
-            })
-            .await;
+            self.hears(changed(run)).await;
         }
 
         async fn takes_the_next(&mut self) {
             let next = tokio::time::timeout(Duration::from_secs(10), self.heard.recv());
             let news = next.await.expect("the app hears nothing").unwrap();
             self.app.apply_news(news);
+        }
+
+        /// Asks for `effect`, which the daemon answers when the test says so.
+        fn asks(&self, effect: Effect) {
+            self.performer.dispatch_effect(effect, &self.mail);
+        }
+
+        /// The answer to what was asked reaches the app.
+        async fn is_answered(&mut self, answer: Value) {
+            self.answers.send(Ok(answer)).unwrap();
+            self.takes_the_next().await;
+        }
+
+        fn shown(&self, run: &RunId) -> Option<&RunView> {
+            self.app.runs.iter().find(|shown| shown.id == *run)
+        }
+    }
+
+    /// What the forge says of the pull request of a run.
+    fn pull_request(state: &str) -> PullRequestView {
+        PullRequestView {
+            number: 7,
+            url: "https://github.com/acme/build/pull/7".into(),
+            head_branch: "yunta/retry-backoff".into(),
+            base_branch: "main".into(),
+            state: state.into(),
+            merge_commit: None,
+            stale: false,
         }
     }
 
@@ -1821,8 +1855,7 @@ mod tests {
         starts.id = RunId::from_parts(1_800_000_000_000, 9);
         let mut moves = listed[1].clone();
         moves.revision += 1;
-        let asks = Effect::ListRuns { all: true };
-        terminal.performer.dispatch_effect(asks, &terminal.mail);
+        terminal.asks(Effect::ListRuns { all: true });
 
         terminal.hears_of(&starts).await;
         terminal.hears_of(&moves).await;
@@ -1832,9 +1865,7 @@ mod tests {
             project_id: None,
         };
         terminal.hears(deleted).await;
-        let late = json!({ "items": listed });
-        terminal.answers.send(late).unwrap();
-        terminal.takes_the_next().await;
+        terminal.is_answered(json!({ "items": listed })).await;
 
         let shows = |run: &RunView| (run.id.clone(), run.revision);
         let mut shown: Vec<_> = terminal.app.runs.iter().map(shows).collect();
@@ -1852,19 +1883,116 @@ mod tests {
         let mut run = terminal.app.runs[0].clone();
         run.revision += 1;
         for state in ["open", "merged"] {
-            run.pull_request = Some(PullRequestView {
-                number: 7,
-                url: "https://github.com/acme/build/pull/7".into(),
-                head_branch: "yunta/retry-backoff".into(),
-                base_branch: "main".into(),
-                state: state.into(),
-                merge_commit: None,
-                stale: false,
-            });
+            run.pull_request = Some(pull_request(state));
             terminal.hears_of(&run).await;
-            let shown = terminal.app.runs.iter().find(|shown| shown.id == run.id);
+            let shown = terminal.shown(&run.id);
             assert_eq!(shown.unwrap().pull_request, run.pull_request);
         }
+    }
+
+    /// The daemon can read a run before its pull request merged and answer after it told so, or
+    /// tell of it before and answer after. The run has one revision all along.
+    ///
+    /// Reached by: `crates/tui/src/questions.rs`, `crates/protocol/src/views.rs`
+    #[tokio::test]
+    async fn a_merged_pull_request_stays_merged_whichever_comes_last() {
+        for (told, answered) in [("merged", "open"), ("open", "merged")] {
+            let mut terminal = Follows::new();
+            let mut run = terminal.app.runs[0].clone();
+            run.revision += 1;
+            terminal.asks(Effect::SyncRun {
+                run_id: run.id.clone(),
+            });
+            run.pull_request = Some(pull_request(told));
+            terminal.hears_of(&run).await;
+            run.pull_request = Some(pull_request(answered));
+            terminal.is_answered(json!(run)).await;
+            let shown = terminal.shown(&run.id).unwrap();
+            assert!(shown.pull_request.as_ref().unwrap().is_merged(), "{told}");
+        }
+    }
+
+    /// The daemon tells of the merge queue one project at a time.
+    ///
+    /// Reached by: `crates/tui/src/intent.rs`, `crates/tui/src/questions.rs`,
+    /// `crates/tui/src/state.rs`, `crates/protocol/src/methods.rs`
+    #[tokio::test]
+    async fn a_queue_that_changes_in_one_project_keeps_what_the_others_have() {
+        let item = |project: &str, pr_number: u64, updated_at_ms| MergeQueueItem {
+            item_id: format!("mq-{project}-pr{pr_number}"),
+            project_id: project.into(),
+            pr_number,
+            run_id: RunId::example().to_string(),
+            branch_name: "yunta/retry-backoff".into(),
+            target_branch: "main".into(),
+            pr_head_sha: "a".repeat(40),
+            parent_receipt: Digest::example(),
+            rejudgment_receipt: None,
+            state: MergeQueueItemState::Queued,
+            repair_count: 0,
+            requires_human_reapproval: false,
+            human_approved_sha: None,
+            merge_sha: None,
+            eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
+            updated_at_ms,
+        };
+        let queue = |items| MergeQueueStatusView::new(MergeQueueMode::default(), items);
+        let every = queue(vec![
+            item("api", 1, 1),
+            item("web", 2, 2),
+            item("api", 3, 3),
+        ]);
+        let mut moved = item("api", 1, 4);
+        moved.state = MergeQueueItemState::Paused;
+        let changed = SubscriptionEvent::MergeQueueChanged {
+            topic: "merge_queue".into(),
+            project_id: Some("api".into()),
+            status: queue(vec![moved]),
+        };
+        let shown = |terminal: &Follows| -> Vec<_> {
+            let queue = terminal.app.merge_queue.as_ref().unwrap();
+            let says = |item: &MergeQueueItem| (item.pr_number, item.state.as_str());
+            queue.items.iter().map(says).collect()
+        };
+        let mut terminal = Follows::new();
+        terminal.asks(Effect::GetMergeQueueStatus);
+        terminal.is_answered(json!(every)).await;
+        assert_eq!(
+            shown(&terminal),
+            [(1, "queued"), (2, "queued"), (3, "queued")]
+        );
+
+        // The cursor is on the item that moves, and an older answer is on its way.
+        terminal.asks(Effect::GetMergeQueueStatus);
+        terminal.hears(changed).await;
+        assert_eq!(shown(&terminal), [(2, "queued"), (1, "paused")]);
+        assert_eq!(terminal.app.selected_queue_item, 1);
+        terminal.is_answered(json!(every)).await;
+        assert_eq!(shown(&terminal), [(2, "queued"), (1, "paused")]);
+    }
+
+    /// The terminal reads a run again when it missed a change of it. One deleted meanwhile stays
+    /// off the list, though the terminal holds the view that told it so.
+    #[tokio::test]
+    async fn a_run_deleted_before_it_is_read_again_does_not_come_back() {
+        let mut terminal = Follows::new();
+        let mut run = terminal.app.runs[0].clone();
+        run.revision += 1;
+        terminal.hears_of(&run).await;
+        let deleted = SubscriptionEvent::RunDeleted {
+            topic: "runs".into(),
+            run_id: run.id.clone(),
+            project_id: None,
+        };
+        run.revision += 5;
+        let missed = changed(&run).into_notification();
+        terminal.told.send(missed).unwrap();
+        let refused = ProtocolError::not_found("run", run.id.as_str());
+        terminal.answers.send(Err(refused)).unwrap();
+        terminal.hears(deleted).await;
+        assert_eq!(terminal.shown(&run.id), None);
     }
 
     #[tokio::test]

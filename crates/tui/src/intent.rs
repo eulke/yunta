@@ -938,6 +938,11 @@ pub enum News {
     DaemonStatus(DaemonStatusView),
     ProvidersLoaded(Vec<ProviderStatusView>),
     MergeQueueLoaded(MergeQueueStatusView),
+    /// What one project has in the queue changed, and nothing of what the others have.
+    ProjectQueueChanged {
+        project: String,
+        queue: MergeQueueStatusView,
+    },
     MergeQueueActionDone,
     InitiativesLoaded(Vec<InitiativeView>),
     InitiativeUpdated(InitiativeView),
@@ -1069,9 +1074,15 @@ pub fn decode_push_notification(
             revision,
             decisions,
         }))),
-        SubscriptionEvent::MergeQueueChanged { status, .. } => Some(PushOutcome::Deliver(
-            Box::new(News::MergeQueueLoaded(status)),
-        )),
+        SubscriptionEvent::MergeQueueChanged {
+            project_id, status, ..
+        } => Some(PushOutcome::Deliver(Box::new(match project_id {
+            Some(project) => News::ProjectQueueChanged {
+                project,
+                queue: status,
+            },
+            None => News::MergeQueueLoaded(status),
+        }))),
         SubscriptionEvent::InitiativesChanged { .. } => {
             Some(PushOutcome::Deliver(Box::new(News::InitiativesChanged)))
         }

@@ -13,12 +13,41 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc::UnboundedSender;
 use yunta_domain::id::RunId;
+use yunta_protocol::methods::MergeQueueStatusView;
 use yunta_protocol::views::RunView;
 
 use crate::intent::News;
 
-/// What the daemon told of each run since a question: how it is, or `None` once it was deleted.
-type ToldOfRuns = BTreeMap<RunId, Option<RunView>>;
+/// What the daemon told since a question.
+#[derive(Debug, Default)]
+struct Told {
+    /// How each run is, or `None` once it was deleted.
+    runs: BTreeMap<RunId, Option<RunView>>,
+    /// What each project has in the merge queue.
+    queues: BTreeMap<String, MergeQueueStatusView>,
+}
+
+impl Told {
+    /// Whether `run` is still there, as it was told since when that is no older.
+    fn corrects(&self, run: &mut RunView) -> bool {
+        match self.runs.get(&run.id) {
+            Some(None) => return false,
+            // At one revision it was told for its pull request, which went on.
+            Some(Some(since)) if since.progress() >= run.progress() => *run = since.clone(),
+            _ => {}
+        }
+        true
+    }
+
+    fn corrects_the_list(self, runs: &mut Vec<RunView>) {
+        runs.retain_mut(|run| self.corrects(run));
+        for run in self.runs.into_values().flatten() {
+            if runs.iter().all(|listed| listed.id != run.id) {
+                runs.push(run);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Questions(Arc<Mutex<State>>);
@@ -27,7 +56,7 @@ pub(crate) struct Questions(Arc<Mutex<State>>);
 struct State {
     /// How many were asked, which numbers the last one.
     asked: u64,
-    unanswered: BTreeMap<u64, ToldOfRuns>,
+    unanswered: BTreeMap<u64, Told>,
     /// By list on screen, the last question whose answer brings nothing newer.
     shown: BTreeMap<Listed, u64>,
 }
@@ -52,7 +81,7 @@ impl Questions {
         let mut state = self.lock();
         state.asked += 1;
         let number = state.asked;
-        state.unanswered.insert(number, ToldOfRuns::new());
+        state.unanswered.insert(number, Told::default());
         Question {
             questions: self.clone(),
             number,
@@ -62,20 +91,23 @@ impl Questions {
     /// Takes to the app what the daemon says without being asked.
     pub(crate) fn tells(&self, app: &UnboundedSender<News>, news: News) {
         let mut state = self.lock();
-        let of_a_run = match &news {
-            News::RunUpdated(run) => Some((&run.id, Some(run))),
-            News::RunDeleted(run) => Some((run, None)),
+        let asked = state.asked;
+        match &news {
+            News::RunUpdated(run) => state.hears_of(&run.id, Some(run)),
+            News::RunDeleted(run) => state.hears_of(run, None),
+            News::ProjectQueueChanged { project, queue } => {
+                for told in state.unanswered.values_mut() {
+                    told.queues.insert(project.clone(), queue.clone());
+                }
+            }
             News::MergeQueueLoaded(_) => {
-                let asked = state.asked;
                 state.shown.insert(Listed::MergeQueue, asked);
-                None
             }
-            _ => None,
-        };
-        if let Some((id, run)) = of_a_run {
-            for told in state.unanswered.values_mut() {
-                told.insert(id.clone(), run.cloned());
+            // The app asks for them again when it hears so.
+            News::InitiativesChanged => {
+                state.shown.insert(Listed::Initiatives, asked);
             }
+            _ => {}
         }
         // best-effort: the app may be gone.
         let _ = app.send(news);
@@ -87,6 +119,12 @@ impl Questions {
 }
 
 impl State {
+    fn hears_of(&mut self, id: &RunId, run: Option<&RunView>) {
+        for told in self.unanswered.values_mut() {
+            told.runs.insert(id.clone(), run.cloned());
+        }
+    }
+
     /// Whether the answer to the question `number` takes the place of the list on screen.
     fn shows(&mut self, list: Listed, number: u64) -> bool {
         let shown = self.shown.entry(list).or_default();
@@ -99,25 +137,44 @@ impl State {
 impl Question {
     /// Takes `answer` to the app, with what the daemon told meanwhile on top of it. One that
     /// says nothing newer goes nowhere.
-    pub(crate) fn answered(self, app: &UnboundedSender<News>, answer: News) {
+    pub(crate) fn answered(self, app: &UnboundedSender<News>, mut answer: News) {
         let mut state = self.questions.lock();
         let told = state.unanswered.remove(&self.number).unwrap_or_default();
-        let is_news = match &answer {
-            News::RunsLoaded(_) => state.shows(Listed::Runs, self.number),
-            News::MergeQueueLoaded(_) => state.shows(Listed::MergeQueue, self.number),
+        let mut gone = None;
+        let is_news = match &mut answer {
+            News::RunsLoaded(runs) => {
+                told.corrects_the_list(runs);
+                state.shows(Listed::Runs, self.number)
+            }
+            News::MergeQueueLoaded(queue) => {
+                for (project, now) in told.queues {
+                    *queue = queue.clone().with_project(&project, now);
+                }
+                state.shows(Listed::MergeQueue, self.number)
+            }
             News::InitiativesLoaded(_) => state.shows(Listed::Initiatives, self.number),
-            News::RunUpdated(run) => !matches!(told.get(&run.id), Some(None)),
+            News::InitiativeUpdated(_) => {
+                state.shows(Listed::Initiatives, self.number);
+                true
+            }
+            News::RunUpdated(run) => told.corrects(run),
+            News::RunGranted(granted) => told.corrects(&mut granted.run),
+            News::RunStarted { run, .. } => {
+                // The screen that started it hears so all the same.
+                gone = (!told.corrects(run)).then(|| run.id.clone());
+                true
+            }
             _ => true,
         };
         if !is_news {
             return;
         }
-        let answer = match answer {
-            News::RunsLoaded(runs) => News::RunsLoaded(with_what_was_told(runs, told)),
-            answer => answer,
-        };
         // best-effort: the app may be gone.
         let _ = app.send(answer);
+        if let Some(run) = gone {
+            // best-effort: the app may be gone.
+            let _ = app.send(News::RunDeleted(run));
+        }
     }
 }
 
@@ -127,33 +184,23 @@ impl Drop for Question {
     }
 }
 
-fn with_what_was_told(mut runs: Vec<RunView>, told: ToldOfRuns) -> Vec<RunView> {
-    runs.retain(|run| !matches!(told.get(&run.id), Some(None)));
-    for run in told.into_values().flatten() {
-        match runs.iter_mut().find(|listed| listed.id == run.id) {
-            Some(listed) if listed.revision <= run.revision => *listed = run,
-            Some(_) => {}
-            None => runs.push(run),
-        }
-    }
-    runs
-}
-
 #[cfg(test)]
 mod tests {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
     use yunta_domain::merge_queue::MergeQueueMode;
-    use yunta_protocol::methods::MergeQueueStatusView;
+    use yunta_protocol::methods::RunGrantResult;
 
     use super::*;
+    use crate::intent::NewRunId;
+
+    fn run(id: u128) -> RunView {
+        let mut run = crate::state::seeded_app().runs.remove(0);
+        run.id = RunId::from_parts(1_800_000_000_000, id);
+        run
+    }
 
     fn runs(ids: &[u128]) -> News {
-        let run = |id: &u128| {
-            let mut run = crate::state::seeded_app().runs.remove(0);
-            run.id = RunId::from_parts(1_800_000_000_000, *id);
-            run
-        };
-        News::RunsLoaded(ids.iter().map(run).collect())
+        News::RunsLoaded(ids.iter().map(|id| run(*id)).collect())
     }
 
     fn queue(paused: bool) -> News {
@@ -197,6 +244,70 @@ mod tests {
         assert_eq!(heard(&mut app), [(0, true)]);
         questions.asks().answered(&to_app, queue(false));
         assert_eq!(heard(&mut app), [(0, false)]);
+    }
+
+    /// What an action on a run answers can be older than what the daemon told of the run since,
+    /// or be about a run that is no longer there.
+    #[test]
+    fn what_was_told_of_a_run_goes_over_the_answer_to_an_action_on_it() {
+        /// How an action answers with a run, and what the app hears when that run is gone.
+        type Brings<'a> = (&'a dyn Fn(RunView) -> News, &'a [&'a str]);
+        let grants = |run| {
+            let granted = "500 more tokens".to_owned();
+            News::RunGranted(RunGrantResult { run, granted })
+        };
+        let starts = |run| News::RunStarted {
+            screen: NewRunId::Project(None),
+            run,
+        };
+        let brings: [Brings; 3] = [
+            (&News::RunUpdated, &[]),
+            (&grants, &[]),
+            // Its screen hears that it started, and then that it is gone.
+            (&starts, &["run at 4", "deleted"]),
+        ];
+        let says = |news| match news {
+            News::RunUpdated(run) | News::RunStarted { run, .. } => {
+                format!("run at {}", run.revision)
+            }
+            News::RunGranted(granted) => format!("run at {}", granted.run.revision),
+            News::RunDeleted(_) => "deleted".to_owned(),
+            other => panic!("{other:?}"),
+        };
+        for (answer, heard_of_one_gone) in brings {
+            let (questions, (to_app, mut app)) = (Questions::default(), unbounded_channel());
+            let mut heard = || -> Vec<_> {
+                std::iter::from_fn(|| app.try_recv().ok())
+                    .map(says)
+                    .collect()
+            };
+            let asked = questions.asks();
+            let mut moved = run(1);
+            moved.revision = 9;
+            questions.tells(&to_app, News::RunUpdated(moved));
+            asked.answered(&to_app, answer(run(1)));
+            assert_eq!(heard(), ["run at 9", "run at 9"]);
+
+            let asked = questions.asks();
+            questions.tells(&to_app, News::RunDeleted(run(2).id));
+            asked.answered(&to_app, answer(run(2)));
+            assert_eq!(heard()[1..], *heard_of_one_gone);
+        }
+    }
+
+    /// The app asks for the initiatives again when it hears that they changed.
+    #[test]
+    fn initiatives_read_before_they_changed_are_not_shown() {
+        let (questions, (to_app, mut app)) = (Questions::default(), unbounded_channel());
+        let before = questions.asks();
+        questions.tells(&to_app, News::InitiativesChanged);
+        before.answered(&to_app, News::InitiativesLoaded(Vec::new()));
+        assert!(matches!(app.try_recv(), Ok(News::InitiativesChanged)));
+        assert!(app.try_recv().is_err());
+        questions
+            .asks()
+            .answered(&to_app, News::InitiativesLoaded(Vec::new()));
+        assert!(matches!(app.try_recv(), Ok(News::InitiativesLoaded(_))));
     }
 
     /// A wait for the side chat is given up when another takes its place.

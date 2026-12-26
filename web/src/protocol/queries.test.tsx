@@ -104,6 +104,75 @@ function RunReader() {
   return null;
 }
 
+/** `RunReader` on screen, before the daemon answers its two questions, and what is said to it. */
+async function aPageThatWaits() {
+  (globalThis as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket;
+  vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
+  const asked: { method: string; answer: (held: unknown) => void }[] = [];
+  vi.spyOn(yuntaClient, "call").mockImplementation(
+    (method) =>
+      new Promise((resolve) => {
+        asked.push({ method, answer: resolve as (held: unknown) => void });
+      }),
+  );
+  const sockets: MockWebSocket[] = [];
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <RealtimeProvider
+        wsFactory={() => {
+          const sock = new MockWebSocket();
+          sockets.push(sock);
+          return sock as unknown as WebSocket;
+        }}
+      >
+        <RunReader />
+      </RealtimeProvider>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  const tells = (params: unknown) =>
+    act(() => {
+      sockets[0]?.receive({ jsonrpc: "2.0", method: "subscription.event", params });
+    });
+  act(() => {
+    sockets[0]?.open();
+    const { id } = JSON.parse(sockets[0]?.sent[0] ?? "{}") as { id: number };
+    sockets[0]?.receive({
+      jsonrpc: "2.0",
+      id,
+      result: { protocol_version: PROTOCOL_VERSION },
+    });
+  });
+  await waitFor(() => expect(asked).toHaveLength(2));
+  return {
+    queryClient,
+    asked,
+    deletes: (id: string) => tells({ kind: "run_deleted", topic: "runs", run_id: id }),
+    moves: (run: { id: string; revision: number }) =>
+      tells({
+        kind: "run_changed",
+        topic: "runs",
+        change: { run_id: run.id, revision: run.revision, snapshot: run },
+      }),
+    answers: async (list: unknown[], run: unknown) => {
+      for (const { method, answer } of asked.splice(0)) {
+        answer(method === "run.list" ? { items: list } : run);
+      }
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    },
+    shown: () => {
+      const says = (run: RunView) =>
+        [`${run.id.slice(-1)} at ${run.revision}`, run.pull_request?.state]
+          .filter(Boolean)
+          .join(", ");
+      const page = queryClient.getQueryData<{ items: RunView[] }>(queryKeys.runs(false));
+      const run = queryClient.getQueryData<RunView>(queryKeys.run(RUN_A.id));
+      return { list: page?.items.map(says), run: run && says(run) };
+    },
+  };
+}
+
 describe("RealtimeProvider", () => {
   it("subscribes per-run and voice topics mounted before initialize resolves without resubscribe churn on revision bumps", async () => {
     (globalThis as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket;
@@ -369,69 +438,13 @@ describe("RealtimeProvider", () => {
   });
 
   it("takes back nothing the daemon told while a question was on its way", async () => {
-    (globalThis as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket;
-    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
-    const asked: { method: string; answer: (held: unknown) => void }[] = [];
-    vi.spyOn(yuntaClient, "call").mockImplementation(
-      (method) =>
-        new Promise((resolve) => {
-          asked.push({ method, answer: resolve as (held: unknown) => void });
-        }),
-    );
-    const sockets: MockWebSocket[] = [];
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <RealtimeProvider
-          wsFactory={() => {
-            const sock = new MockWebSocket();
-            sockets.push(sock);
-            return sock as unknown as WebSocket;
-          }}
-        >
-          <RunReader />
-        </RealtimeProvider>
-      </QueryClientProvider>,
-    );
-    await waitFor(() => expect(sockets).toHaveLength(1));
-    const tells = (params: unknown) =>
-      act(() => {
-        sockets[0]?.receive({ jsonrpc: "2.0", method: "subscription.event", params });
-      });
-    const moves = (run: { id: string; revision: number }) =>
-      tells({
-        kind: "run_changed",
-        topic: "runs",
-        change: { run_id: run.id, revision: run.revision, snapshot: run },
-      });
-    const answers = async (list: unknown[], run: unknown) => {
-      for (const { method, answer } of asked.splice(0)) {
-        answer(method === "run.list" ? { items: list } : run);
-      }
-      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
-    };
-    const shown = () => {
-      const says = (run: RunView) => `${run.id.slice(-1)} at ${run.revision}`;
-      const page = queryClient.getQueryData<{ items: RunView[] }>(queryKeys.runs(false));
-      const run = queryClient.getQueryData<RunView>(queryKeys.run(RUN_A.id));
-      return { list: page?.items.map(says), run: run && says(run) };
-    };
-    act(() => {
-      sockets[0]?.open();
-      const { id } = JSON.parse(sockets[0]?.sent[0] ?? "{}") as { id: number };
-      sockets[0]?.receive({
-        jsonrpc: "2.0",
-        id,
-        result: { protocol_version: PROTOCOL_VERSION },
-      });
-    });
+    const { queryClient, asked, deletes, moves, answers, shown } = await aPageThatWaits();
     const runB = { ...RUN_A, id: "01JTESTRUN0000000000000002" };
     const runC = { ...RUN_A, id: "01JTESTRUN0000000000000003" };
 
     // The first question is on its way when a run starts and another is deleted.
-    await waitFor(() => expect(asked).toHaveLength(2));
     moves(runC);
-    tells({ kind: "run_deleted", topic: "runs", run_id: runB.id });
+    deletes(runB.id);
     moves({ ...RUN_A, revision: 2 });
     await answers([RUN_A, runB], RUN_A);
     expect(shown()).toEqual({ list: ["3 at 1", "1 at 2"], run: "1 at 2" });
@@ -445,5 +458,37 @@ describe("RealtimeProvider", () => {
     moves({ ...RUN_A, revision: 3 });
     await answers([runC, { ...RUN_A, revision: 2 }], { ...RUN_A, revision: 2 });
     expect(shown()).toEqual({ list: ["3 at 1", "1 at 3"], run: "1 at 3" });
+  });
+
+  it("keeps the newest the daemon told of a run, in whatever order that comes", async () => {
+    const { moves, answers, shown } = await aPageThatWaits();
+    moves({ ...RUN_A, revision: 3 });
+    moves({ ...RUN_A, revision: 2 });
+    await answers([RUN_A], RUN_A);
+    expect(shown()).toEqual({ list: ["1 at 3"], run: "1 at 3" });
+  });
+
+  it("keeps a pull request merged at the revision it was open at", async () => {
+    const at = (state: string) => ({ ...RUN_A, pull_request: { state } });
+    for (const [told, answered] of [
+      ["merged", "open"],
+      ["open", "merged"],
+    ] as const) {
+      const { moves, answers, shown } = await aPageThatWaits();
+      moves(at(told));
+      await answers([at(answered)], at(answered));
+      expect(shown()).toEqual({ list: ["1 at 1, merged"], run: "1 at 1, merged" });
+      cleanup();
+    }
+  });
+
+  it("brings back no run deleted while it was read", async () => {
+    const { queryClient, deletes, answers, shown } = await aPageThatWaits();
+    deletes(RUN_A.id);
+    await answers([RUN_A], RUN_A);
+    expect(shown()).toEqual({ list: [], run: undefined });
+    expect(queryClient.getQueryState(queryKeys.run(RUN_A.id))?.error).toMatchObject({
+      code: "not_found",
+    });
   });
 });

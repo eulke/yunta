@@ -12,6 +12,7 @@ import type {
   VoiceMessage,
 } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
+import { isOlder } from "../../protocol/toldRuns";
 import type { Action, Call, Focus, Link, Opens, Reaction, RunWindow, Written } from "./runWindow";
 
 /** A place nobody recorded as opened is told to the daemon again this many times: 2, 4 and 8 s. */
@@ -439,7 +440,7 @@ export class LiveRun {
   /** The other screens read the run from the cache. */
   private runMoved(run: RunView): void {
     this.queries.setQueryData<RunView>(queryKeys.run(run.id), (held) =>
-      held && held.revision > run.revision ? held : run,
+      held && isOlder(run, held) ? held : run,
     );
   }
 

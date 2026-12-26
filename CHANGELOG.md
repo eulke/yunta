@@ -18,6 +18,8 @@ All notable product releases of Yunta are documented here.
 - Closing or deleting a merge repair removes the branch it worked on. Before, that branch stayed, and the pull request's local branch could be removed in its place.
 - `run.resume` and `run.sync` take `return_after_commit`, as `run.start` does. The screens use it, so a run that goes on shows at once, and the GitHub bridge answers a webhook before GitHub gives up on it. `yunta resume` and `yunta sync` wait for the run to finish, stop or need a decision.
 - A resume sent twice counts once. `run.resume` leaves a run at work as it is, and refuses another model, another runner or more tokens there with `run_not_stopped`. Before, each one was recorded, and its tokens were added again.
+- A late answer never takes a screen back. A run keeps its newest state, a merged pull request stays merged, and a deleted run does not come back.
+- The merge queue of the terminal UI keeps the pull requests of every project when one project changes, and a queue where everything merged no longer says it is paused.
 - The steps New run shows stay under the run's title and say how far it is: which one works, which one waits for you, which one failed, and where a stopped run was.
 - A finding opens with what its reviewer wrote about it. The screens showed its title alone.
 - An agent of a step starts and works while another agent of the same step waits for an answer. Before, its start failed the step.

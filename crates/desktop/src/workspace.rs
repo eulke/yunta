@@ -2164,7 +2164,7 @@ impl DesktopStore {
                 continue;
             }
             if let Some(prev) = existing_by_id.get(&incoming.id) {
-                if prev.revision > incoming.revision {
+                if prev.progress() > incoming.progress() {
                     normalized_runs.push(prev.clone());
                     continue;
                 }
@@ -2355,7 +2355,7 @@ impl DesktopStore {
     /// inserting the run if it is newly created (such as `run.start` or live subscription pushes).
     pub fn apply_run_update(&mut self, run: RunView) {
         // Reject stale out-of-order updates before mutating any derived state.
-        let is_stale = |held: &RunView| held.id == run.id && run.revision < held.revision;
+        let is_stale = |held: &RunView| held.id == run.id && run.progress() < held.progress();
         if self.runs.iter().any(is_stale) {
             return;
         }
@@ -3614,6 +3614,39 @@ mod tests {
         assert_eq!(restored.scroll_offset, 240);
         assert_eq!(restored.cursor_line, 42);
         assert_eq!(restored.cursor_col, 12);
+    }
+
+    /// The forge says a pull request was merged once its run is over, so the run keeps its
+    /// revision, and an answer read before the merge can arrive after it.
+    #[test]
+    fn a_merged_pull_request_stays_merged_whichever_comes_last() {
+        let pull_request = |state: &str| yunta_protocol::views::PullRequestView {
+            number: 7,
+            url: "https://github.com/acme/build/pull/7".to_string(),
+            head_branch: "yunta/retry-backoff".to_string(),
+            base_branch: "main".to_string(),
+            state: state.to_string(),
+            merge_commit: None,
+            stale: false,
+        };
+        let mut store = preview_store();
+        let mut open = store.runs.first().expect("run").clone();
+        open.pull_request = Some(pull_request("open"));
+        let mut merged = open.clone();
+        merged.pull_request = Some(pull_request("merged"));
+        let says = |store: &DesktopStore| {
+            let run = store.runs.iter().find(|run| run.id == open.id);
+            let pull_request = run.and_then(|run| run.pull_request.clone());
+            pull_request.map(|pull_request| pull_request.state)
+        };
+
+        store.apply_run_update(open.clone());
+        assert_eq!(says(&store).as_deref(), Some("open"));
+        store.apply_run_update(merged);
+        store.apply_run_update(open.clone());
+        assert_eq!(says(&store).as_deref(), Some("merged"), "one run read");
+        store.apply_runs_snapshot(vec![open.clone()]);
+        assert_eq!(says(&store).as_deref(), Some("merged"), "a list read");
     }
 
     #[test]

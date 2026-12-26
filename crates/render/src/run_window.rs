@@ -629,8 +629,8 @@ impl RunWindow {
     // What the daemon answers.
 
     /// The run as it is: `run.get`, `run.sync`, or a change pushed on its topic. One older than
-    /// the run held is dropped. One of the same revision takes its place, since the state of a
-    /// pull request moves without a revision.
+    /// the run held is dropped. Another of the same revision takes its place, since the state of
+    /// a pull request moves without a revision.
     pub fn run_read(&mut self, run: RunView, now: Timestamp) -> Reaction {
         let again = self.run_reading.done();
         let mut reaction = if again {
@@ -638,7 +638,7 @@ impl RunWindow {
         } else {
             Reaction::default()
         };
-        let older = |held: &RunView| run.revision < held.revision;
+        let older = |held: &RunView| run.progress() < held.progress();
         if self.run.as_ref().is_some_and(older) {
             return reaction;
         }

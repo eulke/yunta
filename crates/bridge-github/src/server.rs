@@ -817,7 +817,7 @@ fn run_matches_mode(
 
 fn record_run_observation(obs: &mut BTreeMap<RunId, RunView>, run: RunView) {
     match obs.get(&run.id) {
-        Some(prev) if prev.revision > run.revision => {}
+        Some(prev) if prev.progress() > run.progress() => {}
         _ => {
             obs.insert(run.id.clone(), run);
         }

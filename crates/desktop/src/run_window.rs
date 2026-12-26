@@ -820,7 +820,7 @@ impl RunScreen {
 /// Whether the store holds the run otherwise than the window was told. A window can know a newer
 /// one: it reads the run by itself.
 fn moved(told: Option<&RunView>, held: &RunView) -> bool {
-    told.is_none_or(|told| told.revision <= held.revision && told != held)
+    told.is_none_or(|told| told.progress() <= held.progress() && told != held)
 }
 
 fn lower(role: Role, most: Role) -> Role {
