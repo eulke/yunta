@@ -174,6 +174,8 @@ fn agent_at(step: &str, visit: u32) -> SessionView {
         model_name: "GPT 6.2 Sol".into(),
         effort: None,
         took_over: None,
+        stand_in: None,
+        earlier_stand_ins: Vec::new(),
         active: true,
         parked: false,
         backend: SandboxBackend::External,

@@ -13,7 +13,7 @@ use yunta_domain::id::{RunId, SessionId};
 use yunta_domain::outline::RouteStop;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::SessionView;
-use yunta_render::views::session_model;
+use yunta_render::session_model::SessionModelWords;
 
 use super::{RunDetailTab, RunWords, TuiApp, UpdateOutcome};
 use crate::intent::{Effect, TextEditBuffer};
@@ -53,6 +53,8 @@ pub(crate) struct Recipient {
     pub(crate) model: Option<String>,
     /// Which visit of the step this is, from 1.
     pub(crate) visit: u32,
+    /// A sentence for each model that took the place of that one.
+    pub(crate) others: Vec<String>,
 }
 
 impl MessageBox {
@@ -86,6 +88,7 @@ impl TuiApp {
             runner: first.only_runner().map(ToString::to_string),
             model: self.first_model(first),
             visit: 1,
+            others: Vec::new(),
         });
         self.message_box.open = true;
         self.run_detail_tab = RunDetailTab::Voice;
@@ -184,11 +187,15 @@ impl TuiApp {
         if self.awaits_first_agent() {
             return self.message_box.first.clone();
         }
-        self.draft_agent().map(|session| Recipient {
-            step: session.node.to_string(),
-            runner: Some(session.runner.clone()),
-            model: Some(session_model(session)),
-            visit: session.visit,
+        self.draft_agent().map(|session| {
+            let SessionModelWords { pick, others } = SessionModelWords::of(session);
+            Recipient {
+                step: session.node.to_string(),
+                runner: Some(session.runner.clone()),
+                model: Some(pick),
+                visit: session.visit,
+                others,
+            }
         })
     }
 

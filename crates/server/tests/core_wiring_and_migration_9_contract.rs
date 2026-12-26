@@ -635,6 +635,7 @@ async fn voice_isolation_resync_run_deleted_and_topics_contract() {
             turn: None,
             kind: "say".into(),
             text: format!("voice line {i}"),
+            stand_in: None,
         });
     }
 

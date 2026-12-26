@@ -38,8 +38,8 @@ use yunta_protocol::views::{
 };
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
-    BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionSpec, StopReason, Turn, Usage,
+    BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
+    SessionEvent, SessionSpec, StopReason, Turn, Usage,
 };
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -957,11 +957,9 @@ impl ProviderRuntime for ModelAndResumeRecordingDriver {
             let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<SessionEvent>(32);
             let mcp_socket = spec.mcp_socket.clone();
             tokio::spawn(async move {
-                // Emit async ModelResolved (mirrors Claude `system.init`).
+                // Names the model after the session opened, as the `init` of Claude Code does.
                 let _ = ev_tx
-                    .send(SessionEvent::ModelResolved {
-                        model: resolved_model,
-                    })
+                    .send(SessionEvent::Model(ModelReport::of(resolved_model)))
                     .await;
                 while let Some(turn) = turn_rx.recv().await {
                     let ord = turn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

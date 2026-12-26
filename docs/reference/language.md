@@ -107,7 +107,7 @@ Set `limits.judgment_timeout` (default `10m`, e.g. `90s` or `15m`) to bound any 
 
 ### Multi-role reviews and task recovery
 
-- **Independent review roles (`runners`):** Each read-only reviewer role tracks its own report against the reviewed commit and compiled context snapshot. When a quota failure stops the review, matching reports survive a restart. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct confirmed models).
+- **Independent review roles (`runners`):** Each read-only reviewer role tracks its own report against the reviewed commit and compiled context snapshot. When a quota failure stops the review, matching reports survive a restart. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct models, each named by its CLI, [counted when the review ends](#when-a-cli-changes-the-model)).
 - **Interrupted work:** Tasks with a saved edit on the same base can finish through normal checks before spending another model turn unless an open question, reviewer note, or queued steering message remains. Shell exit codes `126` and `127` produce inconclusive results and skip remaining commands in that phase until the binary is restored.
 - **Integration repairs:** Reuse the original session allowance; exceeding it follows `on_failure.cap` rather than authorizing an unbounded session.
 
@@ -155,6 +155,16 @@ A named profile under `providers:` follows the CLI it runs: `cli: claude` takes 
 - The runners in `fallback` take over in order when the account of the first one is refused, each with its own rule.
 - A model a person picks takes the place of the runner the step asks for and leaves its `fallback` list as it is. Reviewers under `independence: provider` or `independence: model` keep their own models unless the pick names their step.
 - [`models_allow`](../guides/organizations.md#allow-models) judges the exact version, whether a rule or a person chose it. A start that needs a list to know the version asks the CLI for it, and is refused when the CLI gives none (`models_not_listed`). A provider's default is refused (`policy_model_pin_required`) when the provider does not say which model it is.
+
+### When a CLI changes the model
+
+A CLI can put another model in the place of the one a session was asked to run. Claude Code and Codex do it when a request is flagged as unsafe. Claude Code also does it when its settings name fallback models and the first one does not answer or is not available on the account. Yunta does not turn that off, and it tells every change it can see.
+
+- **The model you picked stays.** Screens and receipts keep naming it, and say beside it who took over, with the reason when the CLI gives one: `Fable 5.2 · High. Opus 4.8 took over, because Fable 5.2 could not take a request flagged as unsafe`. An answer that another model wrote says so on itself.
+- **A retry or a resume** starts on the model you picked, not on the one that took over.
+- **Spending and permission** follow the model that answers. Each turn counts for the model that ended it, and [`models_allow`](../guides/organizations.md#allow-models) judges a model the CLI moves to.
+- **Reviewers under `independence: model`** must end on different models. When two of them end on one, the step fails and says which: `review failed: logic and compatibility both ran on Haiku 5.5, and this step asks for different models.` A retry runs the later one again, and can take another model for it.
+- **Behind a gateway,** Yunta neither tells nor stops a change to a name it cannot place, such as `corp-large`.
 
 Run `yunta provider status` to see what each runner stands for, and `yunta check --config` to check the file. `yunta migrate --apply --id config.project.auto_models` takes out the versions an earlier starter configuration wrote.
 

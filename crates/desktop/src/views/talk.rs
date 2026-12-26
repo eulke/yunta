@@ -4,13 +4,15 @@
 //! with the agent it is for. One box shows on the page of a run and one in the agent dock, both
 //! over the same draft, so a person goes on in one where they left the other.
 
+use std::collections::BTreeMap;
+
 use gpui::{
     div, prelude::*, AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable,
-    FontWeight, Render, Subscription, Window,
+    FontWeight, HighlightStyle, Render, SharedString, Stateful, StyledText, Subscription, Window,
 };
 use yunta_domain::id::RunId;
 use yunta_protocol::views::RunView;
-use yunta_render::views::session_model;
+use yunta_render::session_model::{AnswerAuthor, AnswerAuthors, SessionModelWords};
 
 use super::components::agent_mark;
 use super::text_input::{TextInput, TextInputEvent};
@@ -231,14 +233,15 @@ pub(crate) fn last_said(
     run: &RunView,
     t: &DesktopTheme,
 ) -> Option<AnyElement> {
-    let (who, agent) = match store.recipient(run) {
-        Recipient::Live(agent) => (
-            format!("{} · {}", agent.runner, session_model(agent)),
-            Some(agent),
-        ),
+    let (who, others, agent) = match store.recipient(run) {
+        Recipient::Live(agent) => {
+            let SessionModelWords { pick, others } = SessionModelWords::of(agent);
+            (format!("{} · {pick}", agent.runner), others, Some(agent))
+        }
         Recipient::Coming(stop) => {
             let runner = stop.only_runner().map(ToString::to_string);
-            (runner.unwrap_or_else(|| stop.label.clone()), None)
+            let who = runner.unwrap_or_else(|| stop.label.clone());
+            (who, Vec::new(), None)
         }
         Recipient::Unchosen | Recipient::Nobody => return None,
     };
@@ -256,6 +259,13 @@ pub(crate) fn last_said(
     last.reverse();
     // A call that something was said after is over.
     let at_work = said().next().filter(is_call);
+    let mut before = AnswerAuthors::default();
+    let authors = stream.into_iter().flatten().filter_map(|entry| {
+        let author = entry.author(&mut before)?;
+        Some((entry.seq, author))
+    });
+    // Of all it said, because the first of a stretch says more than the rest.
+    let authors: BTreeMap<u64, AnswerAuthor> = authors.collect();
     let muted = |id: ElementId, words: String| {
         div()
             .mt(t.scaled(6.))
@@ -292,6 +302,13 @@ pub(crate) fn last_said(
                     ))
                     .child(gpui::Text::new("run-talk-who".into(), who.into())),
             )
+            .children(others.into_iter().enumerate().map(|(at, sentence)| {
+                let id = ElementId::NamedInteger("run-talk-other".into(), at as u64);
+                div()
+                    .text_size(t.scaled(13.))
+                    .text_color(t.ink_muted())
+                    .child(gpui::Text::new(id, sentence.into()))
+            }))
             .when(!heard, |talk| {
                 talk.child(muted(
                     "run-talk-waiting".into(),
@@ -304,6 +321,10 @@ pub(crate) fn last_said(
                     VoiceEntryKind::OperatorSteer => own_words(id, &entry.text, t),
                     VoiceEntryKind::AgentProse => div()
                         .mt(t.scaled(6.))
+                        .children(authors.get(&entry.seq).map(|author| {
+                            let id = ElementId::NamedInteger("run-talk-author".into(), entry.seq);
+                            written_by(id, author, t).text_size(t.scaled(13.))
+                        }))
                         .child(gpui::Text::new(id, entry.text.clone().into())),
                     VoiceEntryKind::ToolCall { .. } | VoiceEntryKind::SystemNotice => {
                         muted(id, entry.text.clone())
@@ -313,6 +334,26 @@ pub(crate) fn last_said(
             .children(at_work.map(|call| muted(said_id(call), call.text.clone()).truncate()))
             .into_any_element(),
     )
+}
+
+/// The line above an answer that another model wrote. Its name reads in full ink and the rest
+/// muted.
+pub(crate) fn written_by(
+    id: ElementId,
+    author: &AnswerAuthor,
+    t: &DesktopTheme,
+) -> Stateful<gpui::Div> {
+    let words = SharedString::from(author.to_string());
+    let name = HighlightStyle {
+        color: Some(t.ink_primary()),
+        ..HighlightStyle::default()
+    };
+    div()
+        .id(id)
+        .role(gpui::Role::Label)
+        .aria_label(words.clone())
+        .text_color(t.ink_muted())
+        .child(StyledText::new(words).with_highlights([(0..author.name.len(), name)]))
 }
 
 fn said_id(entry: &VoiceEntry) -> ElementId {

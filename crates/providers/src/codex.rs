@@ -16,6 +16,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::codec::LinesCodecError;
+use yunta_domain::session_model::SwapCause;
 use yunta_sandbox::confinement::wrap_command;
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
@@ -23,9 +24,9 @@ use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller}
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind, SkillDelivery};
 use crate::launch::{write_launch_files, PrivateFiles};
 use crate::port::{
-    classify_exit_failure, classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker,
-    ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
+    classify_exit_failure, classify_provider_error, name_at, BoxFuture, LastReport, ModelReport,
+    PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl,
+    SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
 };
 use crate::skills::materialize_skills;
 use crate::transport::{
@@ -57,11 +58,74 @@ struct CodexTurnState {
     pending_interrupt: bool,
 }
 
+/// The name Codex has for OpenAI's own servers, whose word on why they moved a request is
+/// evidence. Codex sends the same reason whenever the model a server names is not the one it was
+/// asked for, so behind any other it only says that the server uses another name.
+const OPENAI: &str = "openai";
+
+/// What Codex says of the model of its thread.
+#[derive(Default)]
+struct CodexModel {
+    thread: String,
+    /// The model of the thread itself, which answers in every turn that is not rerouted.
+    own: Option<String>,
+    of_openai: bool,
+    last: LastReport,
+}
+
+impl CodexModel {
+    /// Takes in the answer to `thread/start` or `thread/resume` for `thread`. `pinned` is the
+    /// model provider Yunta made for OpenAI's own servers, when a session runs on a key.
+    fn opened(&mut self, thread: &str, answer: &Value, pinned: Option<&str>) {
+        let says = |key: &str| {
+            let of_the_thread = || name_at(answer, &format!("/thread/{key}"));
+            name_at(answer, &format!("/{key}")).or_else(of_the_thread)
+        };
+        self.thread = thread.to_owned();
+        self.own = says("model");
+        let provider = says("modelProvider");
+        self.of_openai = provider.is_some_and(|it| it == OPENAI || Some(it.as_str()) == pinned);
+        if let Some(own) = &self.own {
+            // The handshake is told by `SessionControl::resolved_model`.
+            self.last.news(ModelReport::of(own));
+        }
+    }
+
+    /// What the notification `method` says of the model, when it is news.
+    fn hears(&mut self, method: &str, params: &Value) -> Option<ModelReport> {
+        let thread = params.get("threadId").and_then(Value::as_str);
+        if thread != Some(self.thread.as_str()) {
+            return None;
+        }
+        let report = match method {
+            // Codex moves one turn, and says nothing when the next one is back.
+            "turn/started" => ModelReport::of(self.own.clone()?),
+            "model/rerouted" => {
+                let model = name_at(params, "/toModel")?;
+                if self.of_openai {
+                    let reason = params.get("reason").and_then(Value::as_str);
+                    ModelReport {
+                        model,
+                        effort: None,
+                        instead_of: name_at(params, "/fromModel"),
+                        because: (reason == Some("highRiskCyberActivity"))
+                            .then_some(SwapCause::Flagged),
+                    }
+                } else {
+                    ModelReport::of(model)
+                }
+            }
+            _ => return None,
+        };
+        self.last.news(report)
+    }
+}
+
 struct CodexControl {
     rpc: JsonRpcClient,
     killer: ProcessGroupKiller,
     thread_id: Arc<Mutex<Option<String>>>,
-    resolved_model: Arc<Mutex<Option<String>>>,
+    model: Arc<Mutex<CodexModel>>,
     effort: Option<String>,
     turn_state: Arc<Mutex<CodexTurnState>>,
     activity: ActivityTracker,
@@ -183,7 +247,7 @@ impl SessionControl for CodexControl {
     }
 
     fn resolved_model(&self) -> Option<String> {
-        self.resolved_model.lock().ok().and_then(|g| g.clone())
+        self.model.lock().ok().and_then(|model| model.own.clone())
     }
 }
 
@@ -347,6 +411,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     let rpc_bg = rpc.clone();
     let killer_bg = killer.clone();
     let turn_state_bg = Arc::clone(&turn_state_arc);
+    let model_arc = Arc::new(Mutex::new(CodexModel::default()));
+    let model_bg = Arc::clone(&model_arc);
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
     let activity_bg = activity.clone();
@@ -406,192 +472,209 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                     )
                     .await;
                 }
-                IncomingJsonRpc::Notification { method, params } => match method.as_str() {
-                    "item/agentMessage/delta" => {
-                        if let Some(delta) = params.get("delta").and_then(Value::as_str) {
-                            turn_text.push_str(delta);
-                            let safe_delta = voice_redactor.push(delta);
-                            if !safe_delta.is_empty() {
-                                // best-effort: emit overlap-redacted streaming voice delta.
-                                let _ = tx_bg.send(SessionEvent::Voice { delta: safe_delta }).await;
+                IncomingJsonRpc::Notification { method, params } => {
+                    let report = model_bg
+                        .lock()
+                        .ok()
+                        .and_then(|mut model| model.hears(&method, &params));
+                    if let Some(report) = report {
+                        crate::activity::end_prose(&tx_bg, voice_redactor.finish()).await;
+                        // best-effort: receiver may have dropped on session close.
+                        let _ = tx_bg.send(SessionEvent::Model(report)).await;
+                    }
+                    match method.as_str() {
+                        "item/agentMessage/delta" => {
+                            if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                                turn_text.push_str(delta);
+                                let safe_delta = voice_redactor.push(delta);
+                                if !safe_delta.is_empty() {
+                                    // best-effort: emit overlap-redacted streaming voice delta.
+                                    let _ =
+                                        tx_bg.send(SessionEvent::Voice { delta: safe_delta }).await;
+                                }
                             }
                         }
-                    }
-                    "item/started" => {
-                        let item = params.get("item").unwrap_or(&params);
-                        let raw_id = item.get("id").and_then(Value::as_str).unwrap_or("");
-                        let id = raw_id.to_string();
-                        let kind = item
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_string();
-                        if kind == "fileChange" && !raw_id.is_empty() {
-                            let started_paths = extract_codex_paths(item);
-                            if !started_paths.is_empty() {
-                                started_file_items.insert(id.clone(), started_paths);
+                        "item/started" => {
+                            let item = params.get("item").unwrap_or(&params);
+                            let raw_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                            let id = raw_id.to_string();
+                            let kind = item
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_string();
+                            if kind == "fileChange" && !raw_id.is_empty() {
+                                let started_paths = extract_codex_paths(item);
+                                if !started_paths.is_empty() {
+                                    started_file_items.insert(id.clone(), started_paths);
+                                }
+                            }
+                            if let Some(event) = tool_event(item, &redactor, false) {
+                                crate::activity::end_prose(&tx_bg, voice_redactor.finish()).await;
+                                // best-effort: tool previews do not affect approval handling.
+                                let _ = tx_bg.send(event).await;
                             }
                         }
-                        if let Some(event) = tool_event(item, &redactor, false) {
-                            crate::activity::end_prose(&tx_bg, voice_redactor.finish()).await;
-                            // best-effort: tool previews do not affect approval handling.
-                            let _ = tx_bg.send(event).await;
-                        }
-                    }
-                    "item/completed" => {
-                        let item = params.get("item").unwrap_or(&params);
-                        let id = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let kind = item
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_string();
-                        let status = item.get("status").and_then(Value::as_str).unwrap_or("");
-                        let is_error = status == "failed" || status == "declined";
-                        started_file_items.remove(&id);
-                        if !is_error && kind == "fileChange" {
-                            if let Some(paths) = pending_file_items.remove(&id) {
-                                for path in paths {
-                                    policy.on_file_written(&path);
+                        "item/completed" => {
+                            let item = params.get("item").unwrap_or(&params);
+                            let id = item
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let kind = item
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_string();
+                            let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                            let is_error = status == "failed" || status == "declined";
+                            started_file_items.remove(&id);
+                            if !is_error && kind == "fileChange" {
+                                if let Some(paths) = pending_file_items.remove(&id) {
+                                    for path in paths {
+                                        policy.on_file_written(&path);
+                                    }
+                                } else {
+                                    for path in extract_codex_paths(item) {
+                                        policy.on_file_written(&path);
+                                    }
                                 }
                             } else {
-                                for path in extract_codex_paths(item) {
-                                    policy.on_file_written(&path);
-                                }
+                                pending_file_items.remove(&id);
                             }
-                        } else {
-                            pending_file_items.remove(&id);
+                            if let Some(event) = tool_event(item, &redactor, true) {
+                                // best-effort: publish the outcome even if the start is missing.
+                                let _ = tx_bg.send(event).await;
+                            }
                         }
-                        if let Some(event) = tool_event(item, &redactor, true) {
-                            // best-effort: publish the outcome even if the start is missing.
-                            let _ = tx_bg.send(event).await;
+                        "thread/tokenUsage/updated" => {
+                            if let Some(delta_usage) =
+                                parse_codex_usage_delta(&params, &mut prev_usage)
+                            {
+                                current_usage
+                                    .get_or_insert_default()
+                                    .saturating_add_assign(delta_usage);
+                                // best-effort: emit monotonic token delta.
+                                let _ = tx_bg.send(SessionEvent::Usage(delta_usage)).await;
+                            }
                         }
-                    }
-                    "thread/tokenUsage/updated" => {
-                        if let Some(delta_usage) = parse_codex_usage_delta(&params, &mut prev_usage)
-                        {
-                            current_usage
-                                .get_or_insert_default()
-                                .saturating_add_assign(delta_usage);
-                            // best-effort: emit monotonic token delta.
-                            let _ = tx_bg.send(SessionEvent::Usage(delta_usage)).await;
-                        }
-                    }
-                    "notice" | "warning" | "codex/event/warning" => {
-                        let msg = params
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("provider notice");
-                        // best-effort: emit advisory notice.
-                        let _ = tx_bg
-                            .send(SessionEvent::Notice {
-                                severity: "warning".to_string(),
-                                message: redactor.redact(msg),
-                            })
-                            .await;
-                    }
-                    "turn/completed" => {
-                        started_file_items.clear();
-                        pending_file_items.clear();
-                        let turn = params.get("turn").unwrap_or(&params);
-                        let status = turn
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("completed");
-                        let logical_turn_id = turn_state_bg
-                            .lock()
-                            .map(|mut st| {
-                                st.active_server_turn_id = None;
-                                st.pending_interrupt = false;
-                                st.logical_turn_id.clone()
-                            })
-                            .unwrap_or_else(|_| "turn".to_string());
-                        let trailing_voice = voice_redactor.finish();
-                        if !trailing_voice.is_empty() {
-                            // best-effort: flush buffered streaming voice tail at turn end.
+                        "notice" | "warning" | "codex/event/warning" => {
+                            let msg = params
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("provider notice");
+                            // best-effort: emit advisory notice.
                             let _ = tx_bg
-                                .send(SessionEvent::Voice {
-                                    delta: trailing_voice,
+                                .send(SessionEvent::Notice {
+                                    severity: "warning".to_string(),
+                                    message: redactor.redact(msg),
                                 })
                                 .await;
                         }
-                        // Redact the full assembled response text so secrets split across deltas cannot leak.
-                        let response_text = redactor.redact(&std::mem::take(&mut turn_text));
-
-                        // Codex reports thread totals before completion, including
-                        // interrupted turns. Only deltas since the last boundary belong here.
-                        // A complete thread snapshot can confirm an earlier partial
-                        // report even if the counters themselves do not advance.
-                        let usage = current_usage.take().map(|mut usage| {
-                            usage.uncertain = prev_usage.uncertain;
-                            usage
-                        });
-                        match status {
-                            "interrupted" | "cancelled" => {
-                                // best-effort: emit interrupted turn end.
+                        "turn/completed" => {
+                            started_file_items.clear();
+                            pending_file_items.clear();
+                            let turn = params.get("turn").unwrap_or(&params);
+                            let status = turn
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("completed");
+                            let logical_turn_id = turn_state_bg
+                                .lock()
+                                .map(|mut st| {
+                                    st.active_server_turn_id = None;
+                                    st.pending_interrupt = false;
+                                    st.logical_turn_id.clone()
+                                })
+                                .unwrap_or_else(|_| "turn".to_string());
+                            let trailing_voice = voice_redactor.finish();
+                            if !trailing_voice.is_empty() {
+                                // best-effort: flush buffered streaming voice tail at turn end.
                                 let _ = tx_bg
-                                    .send(SessionEvent::TurnEnded {
-                                        turn_id: logical_turn_id,
-                                        stop_reason: StopReason::Interrupted,
-                                        usage,
-                                        response_text,
+                                    .send(SessionEvent::Voice {
+                                        delta: trailing_voice,
                                     })
                                     .await;
                             }
-                            "failed" | "error" => {
-                                let err_msg = turn
-                                    .get("error")
-                                    .and_then(|e| {
-                                        e.get("message")
-                                            .and_then(Value::as_str)
-                                            .or_else(|| e.as_str())
-                                    })
-                                    .unwrap_or("codex turn failed");
-                                let redacted = redactor.redact(err_msg);
-                                let named = turn.pointer("/error/codexErrorInfo");
-                                let cause = match named.and_then(Value::as_str) {
-                                    Some("modelNotFound") => SessionFailureCause::RefusedModel {
-                                        message: redacted.clone(),
-                                    },
-                                    _ => classify_provider_error(&redacted),
-                                };
-                                // best-effort: emit failed turn end.
-                                let _ = tx_bg
-                                    .send(SessionEvent::TurnEnded {
-                                        turn_id: logical_turn_id,
-                                        stop_reason: StopReason::Error {
-                                            message: redacted.clone(),
-                                        },
-                                        usage,
-                                        response_text,
-                                    })
-                                    .await;
-                                if cause.is_refusal() && !terminal_bg.swap(true, Ordering::SeqCst) {
-                                    // best-effort: emit terminal failure classification.
+                            // Redact the full assembled response text so secrets split across deltas cannot leak.
+                            let response_text = redactor.redact(&std::mem::take(&mut turn_text));
+
+                            // Codex reports thread totals before completion, including
+                            // interrupted turns. Only deltas since the last boundary belong here.
+                            // A complete thread snapshot can confirm an earlier partial
+                            // report even if the counters themselves do not advance.
+                            let usage = current_usage.take().map(|mut usage| {
+                                usage.uncertain = prev_usage.uncertain;
+                                usage
+                            });
+                            match status {
+                                "interrupted" | "cancelled" => {
+                                    // best-effort: emit interrupted turn end.
                                     let _ = tx_bg
-                                        .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
+                                        .send(SessionEvent::TurnEnded {
+                                            turn_id: logical_turn_id,
+                                            stop_reason: StopReason::Interrupted,
+                                            usage,
+                                            response_text,
+                                        })
+                                        .await;
+                                }
+                                "failed" | "error" => {
+                                    let err_msg = turn
+                                        .get("error")
+                                        .and_then(|e| {
+                                            e.get("message")
+                                                .and_then(Value::as_str)
+                                                .or_else(|| e.as_str())
+                                        })
+                                        .unwrap_or("codex turn failed");
+                                    let redacted = redactor.redact(err_msg);
+                                    let named = turn.pointer("/error/codexErrorInfo");
+                                    let cause = match named.and_then(Value::as_str) {
+                                        Some("modelNotFound") => {
+                                            SessionFailureCause::RefusedModel {
+                                                message: redacted.clone(),
+                                            }
+                                        }
+                                        _ => classify_provider_error(&redacted),
+                                    };
+                                    // best-effort: emit failed turn end.
+                                    let _ = tx_bg
+                                        .send(SessionEvent::TurnEnded {
+                                            turn_id: logical_turn_id,
+                                            stop_reason: StopReason::Error {
+                                                message: redacted.clone(),
+                                            },
+                                            usage,
+                                            response_text,
+                                        })
+                                        .await;
+                                    if cause.is_refusal()
+                                        && !terminal_bg.swap(true, Ordering::SeqCst)
+                                    {
+                                        // best-effort: emit terminal failure classification.
+                                        let _ = tx_bg
+                                            .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
+                                            .await;
+                                    }
+                                }
+                                _ => {
+                                    // best-effort: emit normal turn end.
+                                    let _ = tx_bg
+                                        .send(SessionEvent::TurnEnded {
+                                            turn_id: logical_turn_id,
+                                            stop_reason: StopReason::EndTurn,
+                                            usage,
+                                            response_text,
+                                        })
                                         .await;
                                 }
                             }
-                            _ => {
-                                // best-effort: emit normal turn end.
-                                let _ = tx_bg
-                                    .send(SessionEvent::TurnEnded {
-                                        turn_id: logical_turn_id,
-                                        stop_reason: StopReason::EndTurn,
-                                        usage,
-                                        response_text,
-                                    })
-                                    .await;
-                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
             }
         }
 
@@ -644,7 +727,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     // Perform JSON-RPC initialize / initialized and thread/start or thread/resume handshake;
     // on any error, close stdin and sweep the confined child so failed handshakes never leak processes.
     let timeout = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
-    let handshake: Result<(String, Option<String>, bool), ProviderError> = async {
+    let handshake: Result<(String, bool), ProviderError> = async {
         let _init_res = rpc
             .call(
                 "initialize",
@@ -738,14 +821,6 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                 .await?
         };
 
-        let resolved_model = thread_resp
-            .get("model")
-            .or_else(|| thread_resp.get("thread").and_then(|t| t.get("model")))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-
         let thread_id = thread_resp
             .get("thread")
             .and_then(|t| t.get("id"))
@@ -756,12 +831,18 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             .ok_or_else(|| {
                 ProviderError::Protocol("codex thread/start missing thread.id".to_string())
             })?;
+        if let Ok(mut model) = model_arc.lock() {
+            let pinned = spec.provider.codex_model_provider();
+            let of_openai = pinned.filter(|_| spec.provider.gateway.is_none());
+            let of_openai = of_openai.map(|it| it.provider_key);
+            model.opened(&thread_id, &thread_resp, of_openai.as_deref());
+        }
 
-        Ok((thread_id, resolved_model, native_skills))
+        Ok((thread_id, native_skills))
     }
     .await;
 
-    let (thread_id, resolved_model, native_skills) = match handshake {
+    let (thread_id, native_skills) = match handshake {
         Ok(val) => val,
         Err(err) => {
             if let Ok(mut c) = closed_arc.lock() {
@@ -799,7 +880,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         rpc,
         killer,
         thread_id: thread_id_arc,
-        resolved_model: Arc::new(Mutex::new(resolved_model)),
+        model: model_arc,
         effort: spec.effort.clone(),
         turn_state: turn_state_arc,
         activity,
@@ -1306,6 +1387,73 @@ fn parse_codex_usage_delta(params: &Value, prev: &mut Usage) -> Option<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex moves one turn to another model. Its reason is evidence only when the models are
+    /// OpenAI's own, and another thread is not this session's.
+    #[test]
+    fn a_rerouted_turn_of_codex_is_the_only_one_another_model_answers() {
+        const OWN: &str = "gpt-6.3-astra";
+        const OTHER: &str = "gpt-6.2-sol";
+        let starts = |thread: &str| ("turn/started", json!({"threadId": thread, "turn": {}}));
+        let rerouted = |thread: &str, reason: &str| {
+            let moved = json!({"threadId": thread, "turnId": "t1", "fromModel": OWN, "toModel": OTHER, "reason": reason});
+            ("model/rerouted", moved)
+        };
+        let flagged = "highRiskCyberActivity";
+        let swap = |because| ModelReport {
+            instead_of: Some(OWN.to_owned()),
+            because,
+            ..ModelReport::of(OTHER)
+        };
+        for (case, provider, said, expected) in [
+            (
+                "one turn, then its own again",
+                "openai",
+                vec![
+                    starts("a"),
+                    rerouted("a", flagged),
+                    starts("a"),
+                    starts("a"),
+                ],
+                vec![swap(Some(SwapCause::Flagged)), ModelReport::of(OWN)],
+            ),
+            (
+                "a reason nobody knows",
+                "openai",
+                vec![starts("a"), rerouted("a", "somethingNew")],
+                vec![swap(None)],
+            ),
+            (
+                "OpenAI's own servers, on a key",
+                "yunta_gw_key",
+                vec![starts("a"), rerouted("a", flagged)],
+                vec![swap(Some(SwapCause::Flagged))],
+            ),
+            (
+                "the server of another provider uses another name",
+                "corp",
+                vec![starts("a"), rerouted("a", flagged)],
+                vec![ModelReport::of(OTHER)],
+            ),
+            (
+                "another thread",
+                "openai",
+                vec![starts("b"), rerouted("b", flagged)],
+                vec![],
+            ),
+        ] {
+            let mut model = CodexModel::default();
+            model.opened(
+                "a",
+                &json!({"thread": {"id": "a"}, "model": OWN, "modelProvider": provider}),
+                Some("yunta_gw_key"),
+            );
+            let heard = said
+                .iter()
+                .filter_map(|(method, params)| model.hears(method, params));
+            assert_eq!(heard.collect::<Vec<_>>(), expected, "{case}");
+        }
+    }
 
     #[test]
     fn partial_thread_counters_need_confirmation_even_when_the_delta_is_zero() {

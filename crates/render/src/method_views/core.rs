@@ -6,7 +6,7 @@ use surco_core::{Block, Document, IconKind, KeyValueRow, RichText, TableRow};
 use surco_tokens::Tone;
 use yunta_domain::config::{provider_name, Config, RunnerConfig};
 use yunta_domain::event::Event;
-use yunta_domain::model::{effort_name, Model, ModelRule, ProviderModels};
+use yunta_domain::model::{at_effort, effort_name, Model, ModelRule, ProviderModels};
 use yunta_protocol::methods::{
     readiness_verdict, DecisionResolveResult, RunDeleteResult, RunGrantResult, RunPruneResult,
     WorkflowSaveResult,
@@ -27,9 +27,8 @@ use crate::blocks::{
 use crate::plan::applied_lines;
 use crate::views::{
     by_family, daemon_notice_blocks, daemon_status_rows, decision_kind_label, default_model_name,
-    node_status_tone, render_run_status, takeovers,
+    model_notes, node_status_tone, render_run_status,
 };
-use crate::words::at_effort;
 
 /// Renders registered projects (`yunta project list`).
 #[must_use]
@@ -392,7 +391,7 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
             ],
             srows,
         )];
-        blocks.extend(takeovers(sessions, |session| session.runner.as_str()));
+        blocks.extend(model_notes(sessions, |session| session.runner.as_str()));
         doc = doc.with(section("Sessions", blocks));
     }
 

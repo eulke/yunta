@@ -204,9 +204,11 @@ pub fn find_script_arg(args: &[String]) -> Option<String> {
         .and_then(|w| w.get(1).cloned())
 }
 
-/// The key of the model provider `args` point Codex at, by `-c model_provider="<key>"`, or its own.
+/// The key of the model provider `args` point Codex at, by the last `-c model_provider="<key>"`,
+/// or its own.
 pub fn codex_model_provider(args: &[String]) -> &str {
     args.iter()
+        .rev()
         .find_map(|arg| arg.strip_prefix("model_provider="))
         .map_or("openai", |key| key.trim_matches('"'))
 }

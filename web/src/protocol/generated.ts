@@ -843,7 +843,6 @@ export type EventBody = {
   model_name?: string | null | undefined;
   node: NodePath;
   provider: ProviderId;
-  requested_model?: string | null | undefined;
   resume_handle?: string | null | undefined;
   review_role?: RunnerName | null | undefined;
   runner_name?: RunnerName | null | undefined;
@@ -851,8 +850,12 @@ export type EventBody = {
   task?: TaskId | null | undefined;
   visit: number;
 } | {
+  because?: SwapCause | null | undefined;
+  effort?: string | null | undefined;
+  instead_of?: string | null | undefined;
   kind: "session_model_resolved";
   model: string;
+  model_name: string;
   session: SessionId;
 } | {
   allocation?: TurnAllocation | null | undefined;
@@ -2799,11 +2802,13 @@ export type Receipt = {
 };
 
 export type ReceiptSession = {
+  earlier_stand_ins?: Array<StandInView> | undefined;
   launch: SessionLaunch;
   model: string;
   model_name: string;
   provider: ProviderId;
   sandbox: string;
+  stand_in?: StandInView | null | undefined;
 };
 
 export type RecommendationView = {
@@ -3229,6 +3234,9 @@ export type SessionFailureCause = {
 } | {
   cause: "refused_model";
 } | {
+  cause: "disallowed_model";
+  detail: string;
+} | {
   cause: "refused_final";
   detail: string;
 } | {
@@ -3275,6 +3283,7 @@ export type SessionView = {
   active: boolean;
   backend: SandboxBackend;
   cli?: KnownCli | null | undefined;
+  earlier_stand_ins?: Array<StandInView> | undefined;
   effort?: string | null | undefined;
   id: SessionId;
   model: string;
@@ -3283,6 +3292,7 @@ export type SessionView = {
   parked: boolean;
   provider: string;
   runner: string;
+  stand_in?: StandInView | null | undefined;
   took_over?: TookOverView | null | undefined;
   visit: number;
 };
@@ -3311,6 +3321,13 @@ export type SourceId = string;
 export type StageWaitFor = "merged" | "pr_opened";
 
 export type StaleApprovalPolicy = "sync_before_approval" | "require_reapproval";
+
+export type StandInView = {
+  because?: string | null | undefined;
+  effort?: string | null | undefined;
+  from: string;
+  model_name: string;
+};
 
 export type StatsView = {
   cache_hit_rate: number;
@@ -3393,6 +3410,8 @@ export type SubscriptionEvent = {
 };
 
 export type Surface = "cli" | "tui" | "mcp" | "web" | "desktop" | "bridge" | "engine";
+
+export type SwapCause = "flagged" | "unavailable" | "down";
 
 export type TaskChange = {
   at: string;
@@ -3609,6 +3628,7 @@ export type VoiceMessage = {
   run_id: RunId;
   seq: number;
   session_id: SessionId;
+  stand_in?: StandInView | null | undefined;
   text: string;
   tool_call?: ToolCallView | null | undefined;
   turn?: number | null | undefined;

@@ -1546,6 +1546,23 @@
           "type": "object"
         },
         {
+          "description": "The CLI moved to a model the organization does not allow. `detail` says which one, in the\nplace of which, and the rule.",
+          "properties": {
+            "cause": {
+              "const": "disallowed_model",
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The CLI's own words for why it stopped, as it said them, followed by what the egress\nproxy recorded for the provider's hosts. Nothing in the words decides a cause.",
           "properties": {
             "cause": {

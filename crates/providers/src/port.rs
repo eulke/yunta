@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex};
 pub use futures_util::future::BoxFuture;
 use globset::GlobSet;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use yunta_domain::document::TokenTotals;
 use yunta_domain::launch::SandboxBackend;
+use yunta_domain::session_model::SwapCause;
 use yunta_sandbox::confinement::SandboxError;
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ProcessMark, WatchdogViolation};
@@ -289,10 +291,7 @@ pub enum SessionEvent {
         message: String,
     },
     CapabilityDegraded(DegradedCapability),
-    /// Concrete model identifier resolved asynchronously by a provider after session startup.
-    ModelResolved {
-        model: String,
-    },
+    Model(ModelReport),
     TurnEnded {
         turn_id: String,
         stop_reason: StopReason,
@@ -301,6 +300,59 @@ pub enum SessionEvent {
         response_text: String,
     },
     Ended(SessionEnd),
+}
+
+/// What a CLI says of the model that answers in its session from here on, as it says it. What it
+/// means for the session is read in one place, [`yunta_domain::session_model::SessionModel`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelReport {
+    /// As the CLI, or its gateway, writes it.
+    pub model: String,
+    /// The level it runs at, when the CLI says it.
+    pub effort: Option<String>,
+    /// The model it runs in place of, when the CLI says that it replaced one.
+    pub instead_of: Option<String>,
+    /// Why, when the CLI says it.
+    pub because: Option<SwapCause>,
+}
+
+impl ModelReport {
+    /// A report that says the model and nothing more.
+    #[must_use]
+    pub fn of(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// What a driver reported last of its session's model. A CLI names it in every turn and in every
+/// answer, and only what is new is reported.
+#[derive(Debug, Default)]
+pub(crate) struct LastReport(Option<ModelReport>);
+
+impl LastReport {
+    /// `report`, when it says something the last one did not.
+    pub(crate) fn news(&mut self, report: ModelReport) -> Option<ModelReport> {
+        let known = self.0.take().filter(|last| last.model == report.model);
+        let known = known.unwrap_or_else(|| ModelReport::of(""));
+        let now = ModelReport {
+            model: report.model.clone(),
+            effort: report.effort.clone().or_else(|| known.effort.clone()),
+            instead_of: (report.instead_of.clone()).or_else(|| known.instead_of.clone()),
+            because: report.because.or(known.because),
+        };
+        let is_news = now != known;
+        self.0 = Some(now);
+        is_news.then_some(report)
+    }
+}
+
+/// The name at `pointer` in `message`, without the space around it. `None` when it says none.
+pub(crate) fn name_at(message: &Value, pointer: &str) -> Option<String> {
+    let name = message.pointer(pointer)?.as_str()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// Broker queried by protocol drivers before approving file writes or shell commands,
@@ -489,7 +541,8 @@ pub trait SessionControl: Send + Sync {
     fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>>;
     fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>>;
     fn resume_handle(&self) -> Option<String>;
-    /// Concrete model identifier reported by the provider for this session when known.
+    /// The model the CLI named while the session opened, when it names one that early. What it
+    /// says later comes as [`SessionEvent::Model`].
     fn resolved_model(&self) -> Option<String> {
         None
     }

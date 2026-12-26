@@ -30,6 +30,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{Distinct, PreflightIssue, PreflightIssueKind};
 
 use crate::engine::{provider_bindings, Engine, ProviderBinding, POLICY_REFUSAL_FIX};
+use crate::model_views::is_one_model;
 use crate::reach::{Place, ReachedWorkflows};
 
 /// Why a run cannot go with a model, and what to do instead. Not a launch issue, which is about
@@ -938,7 +939,7 @@ impl<'a> Reviewers<'a> {
             Distinct::Provider => ("different providers", "run on"),
             Distinct::Model => ("different models", "use"),
         };
-        let mut seen: Vec<(&RunnerName, String)> = Vec::new();
+        let mut seen: Vec<(&RunnerName, Option<KnownCli>, String)> = Vec::new();
         for (role, candidate) in &self.starts {
             let Some((id, name)) = self.identity(candidate, host) else {
                 return Some(Problem::of_request(
@@ -949,7 +950,12 @@ impl<'a> Reviewers<'a> {
                     "Pick a model for it.",
                 ));
             };
-            if let Some((other, _)) = seen.iter().find(|(_, its)| *its == id) {
+            let cli = host.cli_of(&candidate.provider);
+            let shares = |(_, its_cli, its): &&(_, Option<KnownCli>, String)| match self.distinct {
+                Distinct::Provider => *its == id,
+                Distinct::Model => is_one_model((*its_cli, its), (cli, &id)),
+            };
+            if let Some((other, ..)) = seen.iter().find(shares) {
                 return Some(Problem::of_request(
                     match self.distinct {
                         Distinct::Provider => "reviewers_share_provider",
@@ -961,7 +967,7 @@ impl<'a> Reviewers<'a> {
                     "Pick another model for one of them.",
                 ));
             }
-            seen.push((role, id));
+            seen.push((role, cli, id));
         }
         None
     }

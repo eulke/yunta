@@ -374,6 +374,7 @@ pub async fn execute_claimed_run_with_steering(
                     turn: None,
                     kind: "worker".to_string(),
                     text: preview,
+                    stand_in: None,
                 },
             )
             .await;

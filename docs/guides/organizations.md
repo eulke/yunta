@@ -83,6 +83,7 @@ A version that comes out stays off until someone adds it, and stops nobody meanw
 - **A whole family or provider:** `claude/opus` and `claude/*` also allow each version that comes out, so people run it that day. An ID with no version in it, such as `gemini-carbon`, is the name of its family too and does the same. The web app says `new versions too` next to those.
 - **What is judged:** the exact version a session would launch, whether a runner's rule or a person chose it. A provider's default is refused when the provider does not say which model it is, so give those runners a version.
 - **A run that already started** meets the list each time it launches a session. A step whose model is off fails and says so, and `retry` takes [another model](recovery.md#go-on-with-another-model) for it. The run then goes on to the next step.
+- **A CLI that changes the model:** Claude Code and Codex can [put another model in the place of the one they were asked for](../reference/language.md#when-a-cli-changes-the-model). Yunta judges it when the CLI says so, which is after the change: it cannot prevent it, and part of an answer can already be there. A model you do not allow stops the session. The runner's fallback goes on, or the step fails and asks a person. Behind a gateway, a name Yunta cannot place is not judged.
 - **An empty list** allows every model.
 
 ## Signed policy bundles (zero per-step network calls)

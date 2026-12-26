@@ -21,8 +21,8 @@ use gpui::{
 
 use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::config::KnownCli;
-use yunta_protocol::views::{NodeRouteView, RunView};
-use yunta_render::views::session_model;
+use yunta_protocol::views::{NodeRouteView, RunView, SeatView};
+use yunta_render::session_model::SessionModelWords;
 
 use crate::actions::{
     ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, FocusComposer, NewSession,
@@ -941,19 +941,23 @@ fn render_state_panel(
     panel.into_any_element()
 }
 
-/// The models the agents of `node` run, each with the CLI of its mark: those of its last visit, or
-/// those it starts with when nothing ran yet.
-fn step_models(run: &RunView, node: &NodeRouteView) -> Vec<(Option<KnownCli>, String)> {
+/// The models the agents of `node` were asked to run, each with the CLI of its mark and who else
+/// answered: those of its last visit, or those it starts with when nothing ran yet.
+fn step_models(run: &RunView, node: &NodeRouteView) -> Vec<(Option<KnownCli>, SessionModelWords)> {
     let ran = run.sessions.iter().filter(|a| a.node == node.path);
     let last = ran.clone().map(|a| a.visit).max();
     let ran = ran.filter(|a| Some(a.visit) == last);
-    let mut models: Vec<_> = ran.map(|a| (a.cli, session_model(a))).collect();
+    let mut models: Vec<_> = ran.map(|a| (a.cli, SessionModelWords::of(a))).collect();
     if models.is_empty() {
         let seats = node.seats.iter();
-        models = seats.map(|seat| (seat.cli, seat.model.clone())).collect();
+        let starts_with = |seat: &SeatView| SessionModelWords {
+            pick: seat.model.clone(),
+            others: Vec::new(),
+        };
+        models = seats.map(|seat| (seat.cli, starts_with(seat))).collect();
     }
     let mut shown = BTreeSet::new();
-    models.retain(|(_, model)| shown.insert(model.clone()));
+    models.retain(|(_, model)| shown.insert(model.to_string()));
     models
 }
 
@@ -1239,18 +1243,19 @@ fn render_session_pane(
                         .child(heading(node.path.to_string(), 13., theme))
                         .children(step_models(run, node).into_iter().enumerate().map(
                             |(at, (cli, model))| {
-                                let id = format!("run-model-{}-{at}", node.path);
+                                let lines = model.lines().enumerate().map(|(line, words)| {
+                                    let id = format!("run-model-{}-{at}-{line}", node.path);
+                                    let words = SharedString::from(words.to_owned());
+                                    gpui::Text::new(SharedString::from(id).into(), words)
+                                });
                                 div()
                                     .flex()
-                                    .items_center()
+                                    .items_start()
                                     .gap(theme.scaled(6.))
                                     .text_size(theme.scaled(12.))
                                     .text_color(theme.ink_muted())
                                     .child(agent_mark(cli, theme, 14., theme.ink_muted()))
-                                    .child(gpui::Text::new(
-                                        SharedString::from(id).into(),
-                                        model.into(),
-                                    ))
+                                    .child(div().flex_1().min_w_0().children(lines))
                             },
                         ))
                         .children(details.into_iter().map(|text| {

@@ -325,8 +325,8 @@ pub(crate) fn build_system_rules(offered: &[yunta_contract::tools::ToolSpec]) ->
 pub(crate) struct ParkedResumeCandidate {
     pub(crate) session_id: SessionId,
     pub(crate) provider: ProviderId,
+    /// The model it was asked to run, whatever its CLI said it runs.
     pub(crate) model: String,
-    pub(crate) requested_model: Option<String>,
     pub(crate) runner_name: Option<RunnerName>,
     pub(crate) resume_handle: Option<String>,
 }
@@ -391,7 +391,6 @@ pub(crate) fn find_parked_resume_candidate(
         task: Option<TaskId>,
         provider: ProviderId,
         model: String,
-        requested_model: Option<String>,
         runner_name: Option<RunnerName>,
         resume_handle: Option<String>,
     }
@@ -443,7 +442,6 @@ pub(crate) fn find_parked_resume_candidate(
                 task,
                 provider,
                 model,
-                requested_model,
                 runner_name,
                 resume_handle,
                 ..
@@ -466,7 +464,6 @@ pub(crate) fn find_parked_resume_candidate(
                         task: current_task.clone(),
                         provider: provider.clone(),
                         model: model.clone(),
-                        requested_model: requested_model.clone(),
                         runner_name: runner_name.clone(),
                         resume_handle: clean_handle,
                     },
@@ -474,16 +471,6 @@ pub(crate) fn find_parked_resume_candidate(
                 if snode == node && (task_id.is_none() || current_task.as_ref() == task_id) {
                     // A new session has already started for this node/task after any earlier resolution.
                     candidate = None;
-                }
-            }
-            EventBody::SessionModelResolved { session, model } => {
-                if let Some(meta) = sessions.get_mut(session) {
-                    meta.model = model.clone();
-                }
-                if let Some(c) = candidate.as_mut() {
-                    if &c.session_id == session {
-                        c.model = model.clone();
-                    }
                 }
             }
             EventBody::SessionClosed {
@@ -535,7 +522,6 @@ pub(crate) fn find_parked_resume_candidate(
                                     session_id: sess,
                                     provider: meta.provider.clone(),
                                     model: meta.model.clone(),
-                                    requested_model: meta.requested_model.clone(),
                                     runner_name: meta.runner_name.clone(),
                                     resume_handle: meta.resume_handle.clone(),
                                 });
@@ -3549,7 +3535,6 @@ nodes:
                 visit: 1,
                 provider: ProviderId::parse("test").unwrap(),
                 model: "auto".into(),
-                requested_model: None,
                 model_name: None,
                 cli: None,
                 effort: None,
@@ -3651,7 +3636,6 @@ nodes:
                     visit: 1,
                     provider: pid.clone(),
                     model: "sonnet".into(),
-                    requested_model: None,
                     model_name: None,
                     cli: None,
                     effort: None,
@@ -3702,7 +3686,6 @@ nodes:
                     visit: 1,
                     provider: pid.clone(),
                     model: "sonnet".into(),
-                    requested_model: None,
                     model_name: None,
                     cli: None,
                     effort: None,
@@ -3819,7 +3802,6 @@ nodes:
                     visit: 2,
                     provider: pid.clone(),
                     model: "sonnet".into(),
-                    requested_model: None,
                     model_name: None,
                     cli: None,
                     effort: None,

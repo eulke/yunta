@@ -20,8 +20,8 @@ use yunta_domain::id::{GateId, OptionId, TaskId};
 use yunta_domain::launch::SandboxBackend;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
-    BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason, Turn, Usage,
+    BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
+    SessionEvent, SessionFailureCause, SessionSpec, StopReason, Turn, Usage,
 };
 
 /// Capacity of the session event channel for test double sessions.
@@ -158,7 +158,7 @@ impl ProtocolTestProvider {
     }
 
     /// Returns a factory closure like [`Self::auto_fulfill_factory`] that also emits a
-    /// concrete resolved model (`SessionEvent::ModelResolved`) for auto-model sessions.
+    /// concrete model (`SessionEvent::Model`) for auto-model sessions.
     pub fn auto_fulfill_with_resolved_model_factory(
         model: impl Into<String>,
     ) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
@@ -293,9 +293,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                         {
                             // best-effort: report concrete handshake/init model for auto-model runs.
                             let _ = events_tx
-                                .send(SessionEvent::ModelResolved {
-                                    model: model.clone(),
-                                })
+                                .send(SessionEvent::Model(ModelReport::of(model)))
                                 .await;
                         }
                         ProtocolTestMode::RefusedBy { provider, cause }

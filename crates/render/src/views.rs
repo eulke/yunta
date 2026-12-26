@@ -18,7 +18,7 @@ use yunta_domain::event::{
     StopReason,
 };
 use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, RunnerName};
-use yunta_domain::model::{name_of, Model, ModelFamily};
+use yunta_domain::model::{at_effort, name_of, Model, ModelFamily};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     DaemonNoticeTone, DaemonStatusView, Distinct, ExecutionRunner, ExecutionStep, LaunchIssueView,
@@ -33,7 +33,7 @@ use crate::blocks::{
     note, problem_callout, prose, ribbon_doc, section, section_toned, table_block, titled_doc,
 };
 use crate::method_views::workflow_place_label;
-use crate::words::at_effort;
+use crate::session_model::SessionModelWords;
 
 pub use crate::method_views::{
     render_doctor_maintenance_report, render_doctor_report, render_method_result,
@@ -332,7 +332,7 @@ pub fn render_run_status(run: &RunView) -> Document {
             ],
             sessions,
         )];
-        blocks.extend(takeovers(&run.sessions, session_label));
+        blocks.extend(model_notes(&run.sessions, session_label));
         doc = doc.with(section("Sessions", blocks));
     }
     if !run.route.nodes.is_empty() {
@@ -1149,34 +1149,23 @@ fn session_label(session: &SessionView) -> &str {
     own.map_or(session.node.as_str(), String::as_str)
 }
 
-/// The lines under a table of `sessions` that say why a fallback's runs its model, each after
-/// its `label`. A cell has no room for the reason, and a table cuts what does not fit.
-pub(crate) fn takeovers<'a>(
+/// The lines under a table of `sessions` that say more of a model than its name and level: what a
+/// fallback runs in place of, and who else answered. Each comes after its `label`, because a cell
+/// has no room for a reason, and a table cuts what does not fit.
+pub(crate) fn model_notes<'a>(
     sessions: impl IntoIterator<Item = &'a SessionView>,
     label: impl Fn(&SessionView) -> &str,
 ) -> Vec<Block> {
     let mut lines: Vec<String> = Vec::new();
     for session in sessions {
-        let line = format!("{}: {}", label(session), session_model(session));
-        if session.took_over.is_some() && !lines.contains(&line) {
+        let words = SessionModelWords::of(session);
+        let line = format!("{}: {words}", label(session));
+        let says_more = session.took_over.is_some() || !words.others.is_empty();
+        if says_more && !lines.contains(&line) {
             lines.push(line);
         }
     }
     lines.into_iter().map(note).collect()
-}
-
-/// The model a session runs: `Opus 5.6 · High`, and for a fallback's what it runs in place of:
-/// `GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota`.
-#[must_use]
-pub fn session_model(session: &SessionView) -> String {
-    let mut words = at_effort(&session.model_name, session.effort.as_deref());
-    if let Some(took_over) = &session.took_over {
-        words.push_str(&format!(
-            ", because {} {}",
-            took_over.from, took_over.because
-        ));
-    }
-    words
 }
 
 /// Summarize the current launch in an interactive terminal.
@@ -1238,6 +1227,9 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
             receipt.delivered_commit.as_deref().unwrap_or("none"),
         ),
         kv("sessions", receipt.sessions.len().to_string()),
+    ];
+    rows.extend(models_of(receipt).map(|words| kv("model", words.to_string())));
+    rows.extend([
         kv(
             "tokens",
             format!(
@@ -1249,7 +1241,7 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
             ),
         ),
         kv("cache hit rate", format!("{cache_hit_pct:.1}%")),
-    ];
+    ]);
     if let Some(target) = &receipt.target {
         append_target_facts(&mut rows, target, Some(receipt.delivered_commit.is_some()));
     }
@@ -1279,6 +1271,17 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
         ));
     }
     titled_doc("Run receipt").with(kv_block(rows))
+}
+
+/// The models of the sessions of `receipt`, each said once.
+fn models_of(receipt: &Receipt) -> impl Iterator<Item = SessionModelWords> {
+    let mut said: Vec<SessionModelWords> = Vec::new();
+    for words in receipt.sessions.iter().map(SessionModelWords::of_receipt) {
+        if !said.contains(&words) {
+            said.push(words);
+        }
+    }
+    said.into_iter()
 }
 
 /// Renders a full pull-request delivery receipt [`Document`] from a canonical [`Receipt`] and
@@ -1575,7 +1578,10 @@ pub fn render_receipt_pr_document(
             col_left("Sandbox"),
             col_left("Launch"),
         ];
-        doc = doc.with(section("Sessions", vec![table_block(cols, rows)]));
+        let mut blocks = vec![table_block(cols, rows)];
+        let notes = models_of(receipt).filter(|words| !words.others.is_empty());
+        blocks.extend(notes.map(|words| note(words.to_string())));
+        doc = doc.with(section("Sessions", blocks));
     }
 
     let total_input = receipt

@@ -10326,6 +10326,7 @@ mod voice_preview_tests {
                 result: Some("hidden💡\n".repeat(3000)),
                 ..Default::default()
             })),
+            stand_in: None,
         };
         redact_voice(&mut message, &SecretRedactor::new(["hidden".into()]));
         assert!(!format!("{message:?}").contains("hidden"));

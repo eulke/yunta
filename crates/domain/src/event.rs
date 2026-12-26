@@ -21,6 +21,7 @@ use crate::id::{
     Timestamp, WorkerId, WorkflowName,
 };
 use crate::model::{ExactModel, ModelPick, PickedModel, RunModels};
+use crate::session_model::ModelSaid;
 
 /// Lifecycle state of a run derived by folding the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -279,6 +280,11 @@ pub enum SessionFailureCause {
     Silent,
     RefusedAuthentication,
     RefusedModel,
+    /// The CLI moved to a model the organization does not allow. `detail` says which one, in the
+    /// place of which, and the rule.
+    DisallowedModel {
+        detail: String,
+    },
     /// The CLI's own words for why it stopped, as it said them, followed by what the egress
     /// proxy recorded for the provider's hosts. Nothing in the words decides a cause.
     RefusedFinal {
@@ -316,7 +322,7 @@ impl SessionFailureCause {
             Self::Silent => "the provider stopped responding".to_string(),
             Self::RefusedAuthentication => "the provider refused the credential".to_string(),
             Self::RefusedModel => "the provider refused the model".to_string(),
-            Self::RefusedFinal { detail } => detail.clone(),
+            Self::DisallowedModel { detail } | Self::RefusedFinal { detail } => detail.clone(),
             Self::Unreachable => "the provider could not be reached".to_string(),
             Self::QuotaExhausted => "the provider account's quota is exhausted".to_string(),
             Self::ContextExhausted => "the session's context window is exhausted".to_string(),
@@ -346,6 +352,7 @@ impl SessionFailureCause {
             | Self::Silent
             | Self::RefusedAuthentication
             | Self::RefusedModel
+            | Self::DisallowedModel { .. }
             | Self::RefusedFinal { .. }
             | Self::Unreachable
             | Self::QuotaExhausted
@@ -554,7 +561,8 @@ impl Failure {
     /// Whether a workflow's `on_failure` may take this failure, under its own key or `*`. A
     /// session the provider account refused, its quota exhausted, or its credential or model
     /// refused, once every runner of the chain was tried, never takes a route or an automatic
-    /// retry: the cause is the account's, not the step's, and a retry meets the same refusal. Its
+    /// retry: the cause is the account's, not the step's, and a retry meets the same refusal. The
+    /// same goes for a session whose CLI moved to a model the organization does not allow. Its
     /// failure decision opens, where a person can pick another model or apply another runner.
     ///
     /// A refused launch does take a route, because a workflow may send it to another node. An
@@ -570,6 +578,7 @@ impl Failure {
                 cause: SessionFailureCause::QuotaExhausted
                     | SessionFailureCause::RefusedAuthentication
                     | SessionFailureCause::RefusedModel
+                    | SessionFailureCause::DisallowedModel { .. }
             }
         )
     }
@@ -1005,13 +1014,12 @@ pub enum EventBody {
         node: NodePath,
         visit: u32,
         provider: ProviderId,
+        /// The model the CLI was asked to run, or `auto` when it chose. What it runs is what it
+        /// says, in [`Self::SessionModelResolved`].
         model: String,
         #[serde(default)]
         resume_handle: Option<String>,
-        /// The model the CLI was asked for (`None` when it chose).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        requested_model: Option<String>,
-        /// What people call the model, when the run fixed its version.
+        /// What people call the model. Absent when the CLI chose.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_name: Option<String>,
         /// The CLI it launched. Absent for an agent Yunta knows nothing about.
@@ -1030,10 +1038,11 @@ pub enum EventBody {
         /// How the CLI was launched: the host config in force, which a run never freezes.
         launch: crate::launch::SessionLaunch,
     },
-    /// Concrete model identifier resolved asynchronously by a provider after session open.
+    /// The CLI of a session said which model answers from here on.
     SessionModelResolved {
         session: SessionId,
-        model: String,
+        #[serde(flatten)]
+        said: ModelSaid,
     },
     TurnStarted {
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -4512,6 +4512,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                 turn: Some(1),
                 kind: "voice".to_string(),
                 text: text.to_string(),
+                stand_in: None,
             },
         };
         tx.send(EpochNotification {
@@ -4601,6 +4602,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
             turn: Some(2),
             kind: "voice".to_string(),
             text: "Still streaming...".to_string(),
+            stand_in: None,
         },
     };
     let _ = tx.send(EpochNotification {
@@ -5661,6 +5663,8 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         model_name: "test".into(),
         effort: None,
         took_over: None,
+        stand_in: None,
+        earlier_stand_ins: Vec::new(),
         active: true,
         parked: false,
         accounting: None,
@@ -9247,6 +9251,7 @@ mod new_run_script {
     use yunta_domain::id::{DecisionId, NodePath, ProjectId, RunId, SessionId, Timestamp};
     use yunta_domain::launch::SandboxBackend;
     use yunta_domain::outline::RouteStopMark;
+    use yunta_domain::session_model::StandInView;
     use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{
@@ -9257,7 +9262,7 @@ mod new_run_script {
     use yunta_protocol::views::{
         DaemonStatusView, DecisionSummaryView, DecisionView, MigrationPlanView, NodeRouteView,
         ProviderModelsView, ProviderStatusView, RunChange, RunView, SessionView, SubscriptionEvent,
-        TookOverView, WorkflowInputKind, WorkflowInputView,
+        TookOverView, VoiceMessage, WorkflowInputKind, WorkflowInputView,
     };
     use yunta_testkit::model_picker::{CaseLists, ListChange};
     use yunta_testkit::new_run::{
@@ -9747,6 +9752,8 @@ mod new_run_script {
             model_name: "GPT 6.2 Sol".to_string(),
             effort: Some("medium".to_string()),
             took_over: None,
+            stand_in: None,
+            earlier_stand_ins: Vec::new(),
             active: true,
             parked: false,
             backend: SandboxBackend::Seatbelt,
@@ -10286,14 +10293,17 @@ mod new_run_script {
         /// The daemon tells its subscribers that `run` changed, as it does each time a run it
         /// drives moves on, and the window takes it.
         fn push_run(&mut self, run: RunView) {
-            let event = SubscriptionEvent::RunChanged {
+            self.push(SubscriptionEvent::RunChanged {
                 topic: format!("run:{}", run.id.as_str()),
                 change: Box::new(RunChange {
                     run_id: run.id.clone(),
                     revision: run.revision,
                     snapshot: run,
                 }),
-            };
+            });
+        }
+
+        fn push(&mut self, event: SubscriptionEvent) {
             let pushed = self.daemon.pushes.send(EpochNotification {
                 generation: self.daemon.generation.load(Ordering::SeqCst),
                 notification: event.into_notification(),
@@ -11903,7 +11913,7 @@ mod new_run_script {
     }
 
     /// The map of a run says the model of each step: the one it starts with, then the one its
-    /// agents run, with why it took over from another.
+    /// agents run, with why it took over from another, and below it who else answered.
     ///
     /// Reached by: `crates/protocol/src/views.rs`
     #[gpui::test]
@@ -11941,12 +11951,86 @@ mod new_run_script {
                 from: "Opus 5.6".to_string(),
                 because: "ran out of quota".to_string(),
             }),
+            stand_in: Some(StandInView {
+                model_name: "GPT 6.1 Terra".to_string(),
+                effort: None,
+                from: "GPT 6.2 Sol".to_string(),
+                because: None,
+            }),
             ..agent("review", "reviewer", 1)
         });
         run.revision += 1;
         desk.push_run(run);
         let runs = "GPT 6.2 Sol · Medium, because Opus 5.6 ran out of quota";
-        assert_eq!(models(&mut desk), [runs]);
+        assert_eq!(models(&mut desk), [runs, "GPT 6.1 Terra took over"]);
+    }
+
+    /// A session keeps the name of the model it was asked to run, and says below it which other
+    /// one took over. The answers of that one say so above themselves, and keep saying so once
+    /// the first model is back.
+    ///
+    /// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/session_model.rs`
+    #[gpui::test]
+    fn an_answer_keeps_the_name_of_the_model_that_wrote_it(cx: &mut TestAppContext) {
+        const FLAGGED: &str = "because GPT 6.2 Sol could not take a request flagged as unsafe";
+        let (mut desk, mut run) = Desk::start_a_fix(cx);
+        let stand_in = StandInView {
+            model_name: "GPT 6.1 Terra".to_string(),
+            effort: None,
+            from: "GPT 6.2 Sol".to_string(),
+            because: Some("could not take a request flagged as unsafe".to_string()),
+        };
+        run.route.stops[0].mark = RouteStopMark::Running;
+        run.revision += 1;
+        run.sessions.push(SessionView {
+            stand_in: Some(stand_in.clone()),
+            ..agent("plan", "builder", 1)
+        });
+        desk.push_run(run.clone());
+        for (seq, text, author) in [
+            (1, "Sol wrote this", None),
+            (2, "Terra wrote this", Some(&stand_in)),
+            (3, "Terra wrote this too", Some(&stand_in)),
+        ] {
+            desk.push(SubscriptionEvent::RunVoice {
+                topic: format!("run:{}/voice", run.id),
+                run_id: run.id.clone(),
+                message: VoiceMessage {
+                    run_id: run.id.clone(),
+                    session_id: SessionId::example(),
+                    seq,
+                    turn: Some(u32::try_from(seq).unwrap()),
+                    kind: "voice".to_string(),
+                    text: text.to_string(),
+                    tool_call: None,
+                    stand_in: author.cloned().map(Box::new),
+                },
+            });
+        }
+        let talk = |desk: &mut Desk| {
+            let painted = desk.painted().into_iter();
+            let talk = painted.filter(|at| at.id.contains("run-talk-"));
+            talk.map(|at| at.says().to_string()).collect::<Vec<_>>()
+        };
+        let answers = [
+            "Sol wrote this".to_string(),
+            format!("GPT 6.1 Terra, {FLAGGED}"),
+            "Terra wrote this".to_string(),
+            "GPT 6.1 Terra, in place of GPT 6.2 Sol".to_string(),
+            "Terra wrote this too".to_string(),
+        ];
+        let who = "builder · GPT 6.2 Sol · Medium".to_string();
+        let runs = format!("GPT 6.1 Terra took over, {FLAGGED}");
+        let expected = [&[who.clone(), runs][..], &answers].concat();
+        assert_eq!(talk(&mut desk), expected);
+
+        let session = run.sessions.first_mut().unwrap();
+        session.earlier_stand_ins.extend(session.stand_in.take());
+        run.revision += 1;
+        desk.push_run(run);
+        let ran = format!("GPT 6.1 Terra answered part of it, {FLAGGED}");
+        let expected = [&[who, ran][..], &answers].concat();
+        assert_eq!(talk(&mut desk), expected);
     }
 
     /// A run that has no agent has nobody to write to: it opens on the decision that waits for

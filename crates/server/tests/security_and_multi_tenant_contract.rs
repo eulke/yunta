@@ -1171,6 +1171,7 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
         turn: None,
         kind: "agent".into(),
         text: "secret proj-b voice".into(),
+        stand_in: None,
     });
     rpc_call(
         &disp,
@@ -1916,6 +1917,7 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
                     turn: None,
                     kind: "worker".into(),
                     text: "hi".into(),
+                    stand_in: None,
                 },
             }),
         ),
@@ -2222,6 +2224,7 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
         turn: None,
         kind: "agent".into(),
         text: "voice before close".into(),
+        stand_in: None,
     });
     assert_eq!(disp.voice().snapshot(&run2.id).len(), 1);
     rpc_local(&disp, "run.close", json!({ "run_id": run2.id }))

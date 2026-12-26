@@ -1162,10 +1162,11 @@
               "description": "How the CLI was launched: the host config in force, which a run never freezes."
             },
             "model": {
+              "description": "The model the CLI was asked to run, or `auto` when it chose. What it runs is what it\nsays, in [`Self::SessionModelResolved`].",
               "type": "string"
             },
             "model_name": {
-              "description": "What people call the model, when the run fixed its version.",
+              "description": "What people call the model. Absent when the CLI chose.",
               "type": [
                 "string",
                 "null"
@@ -1176,13 +1177,6 @@
             },
             "provider": {
               "$ref": "#/$defs/ProviderId"
-            },
-            "requested_model": {
-              "description": "The model the CLI was asked for (`None` when it chose).",
-              "type": [
-                "string",
-                "null"
-              ]
             },
             "resume_handle": {
               "default": null,
@@ -1245,13 +1239,43 @@
           "type": "object"
         },
         {
-          "description": "Concrete model identifier resolved asynchronously by a provider after session open.",
+          "description": "The CLI of a session said which model answers from here on.",
           "properties": {
+            "because": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SwapCause"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why, when the CLI says it."
+            },
+            "effort": {
+              "description": "The level it runs at. Absent when nobody knows it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "instead_of": {
+              "description": "The ID of the model it runs in place of, when the CLI says that it replaced one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "session_model_resolved",
               "type": "string"
             },
             "model": {
+              "description": "The ID, as the CLI or its gateway writes it.",
+              "type": "string"
+            },
+            "model_name": {
+              "description": "What people call it.",
               "type": "string"
             },
             "session": {
@@ -1261,7 +1285,8 @@
           "required": [
             "kind",
             "session",
-            "model"
+            "model",
+            "model_name"
           ],
           "type": "object"
         },
@@ -6124,6 +6149,23 @@
           "type": "object"
         },
         {
+          "description": "The CLI moved to a model the organization does not allow. `detail` says which one, in the\nplace of which, and the rule.",
+          "properties": {
+            "cause": {
+              "const": "disallowed_model",
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The CLI's own words for why it stopped, as it said them, followed by what the egress\nproxy recorded for the provider's hosts. Nothing in the words decides a cause.",
           "properties": {
             "cause": {
@@ -6395,6 +6437,26 @@
         "engine"
       ],
       "type": "string"
+    },
+    "SwapCause": {
+      "description": "Why a CLI put another model in the place of a session's own.",
+      "oneOf": [
+        {
+          "const": "flagged",
+          "description": "A request was flagged as unsafe, and the model does not take those.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "The account cannot use the model.",
+          "type": "string"
+        },
+        {
+          "const": "down",
+          "description": "The model did not answer: overloaded, or an error of its server.",
+          "type": "string"
+        }
+      ]
     },
     "TaskId": {
       "description": "Identifier of a task inside a tasks document or choice inside a plan.",

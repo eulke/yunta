@@ -33,7 +33,7 @@ use crate::engine::{
 };
 use crate::launch_check::LaunchCheck;
 use crate::model_picks::{read, Asked, Reviewers};
-use crate::model_views::{failures_that_wait, reviewers_that_ran, stopped_on, stopped_step};
+use crate::model_views::{failures_that_wait, reviews_done, stopped_on, stopped_step};
 use crate::reach::{loads, Place, RecordedCalls};
 use crate::refusal::launch_refusal;
 
@@ -200,7 +200,7 @@ impl Engine {
         let reached = reach.from(root, name, None);
         let (mut places, _) = reached.places(&config.run);
         for place in places.iter_mut().filter(|place| place.seats.len() > 1) {
-            place.reviewed = reviewers_that_ran(events, state, &place.path);
+            place.reviewed = reviews_done(events, state, &place.path, place.distinct).models();
         }
         let read = read(&Asked {
             picks: std::slice::from_ref(&pick),

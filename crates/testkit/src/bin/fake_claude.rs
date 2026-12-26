@@ -147,12 +147,16 @@ fn main() -> ExitCode {
                     );
                 }
                 TurnAction::StreamedVoice { chunks } => {
+                    // A streamed answer names its model before its first word.
+                    let mut message = json!({ "role": "assistant", "content": [] });
+                    name_model(&mut message, answers.as_deref());
                     emit(
                         &mut stdout,
                         &json!({
                             "type": "stream_event",
                             "session_id": session_id,
-                            "event": { "type": "message_start" }
+                            "parent_tool_use_id": null,
+                            "event": { "type": "message_start", "message": message }
                         }),
                     );
                     let mut full = String::new();

@@ -1,0 +1,154 @@
+{
+  "beside_the_pick": [
+    {
+      "case": "what a person picked, alone",
+      "model_name": "Fable 5.2",
+      "effort": "high",
+      "lines": ["Fable 5.2 · High"]
+    },
+    {
+      "case": "another model runs, and why",
+      "model_name": "Fable 5.2",
+      "effort": "high",
+      "stand_in": {
+        "model_name": "Opus 4.8",
+        "from": "Fable 5.2",
+        "because": "could not take a request flagged as unsafe"
+      },
+      "lines": [
+        "Fable 5.2 · High",
+        "Opus 4.8 took over, because Fable 5.2 could not take a request flagged as unsafe"
+      ]
+    },
+    {
+      "case": "nobody said why",
+      "model_name": "Opus 5.6",
+      "effort": "high",
+      "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6" },
+      "lines": ["Opus 5.6 · High", "Haiku 5.5 took over"]
+    },
+    {
+      "case": "at another level",
+      "model_name": "Opus 5.6",
+      "effort": "xhigh",
+      "stand_in": {
+        "model_name": "Opus 4.6",
+        "effort": "high",
+        "from": "Opus 5.6",
+        "because": "is not available on this account"
+      },
+      "lines": [
+        "Opus 5.6 · Extra high",
+        "Opus 4.6 · High took over, because Opus 5.6 is not available on this account"
+      ]
+    },
+    {
+      "case": "back on its own",
+      "model_name": "GPT 6.3 Astra",
+      "effort": "high",
+      "earlier_stand_ins": [
+        {
+          "model_name": "GPT 6.2 Sol",
+          "from": "GPT 6.3 Astra",
+          "because": "could not take a request flagged as unsafe"
+        }
+      ],
+      "lines": [
+        "GPT 6.3 Astra · High",
+        "GPT 6.2 Sol answered part of it, because GPT 6.3 Astra could not take a request flagged as unsafe"
+      ]
+    },
+    {
+      "case": "two of them",
+      "model_name": "Opus 9.9",
+      "effort": "high",
+      "stand_in": {
+        "model_name": "Haiku 5.5",
+        "from": "Opus 9.9",
+        "because": "is not available on this account"
+      },
+      "earlier_stand_ins": [
+        { "model_name": "Sonnet 5.6", "from": "Opus 9.9", "because": "could not answer" }
+      ],
+      "lines": [
+        "Opus 9.9 · High",
+        "Haiku 5.5 took over, because Opus 9.9 is not available on this account",
+        "Sonnet 5.6 answered part of it, because Opus 9.9 could not answer"
+      ]
+    },
+    {
+      "case": "in the fallback of a role",
+      "model_name": "GPT 6.3 Astra",
+      "effort": "medium",
+      "took_over": { "from": "Opus 5.6", "because": "ran out of quota" },
+      "stand_in": {
+        "model_name": "GPT 6.2 Sol",
+        "from": "GPT 6.3 Astra",
+        "because": "could not take a request flagged as unsafe"
+      },
+      "lines": [
+        "GPT 6.3 Astra · Medium, because Opus 5.6 ran out of quota",
+        "GPT 6.2 Sol took over, because GPT 6.3 Astra could not take a request flagged as unsafe"
+      ]
+    }
+  ],
+  "on_answers": [
+    {
+      "case": "the session's own model writes them",
+      "written_by": [null, null],
+      "words": [null, null]
+    },
+    {
+      "case": "another one from the second on, and back",
+      "written_by": [
+        null,
+        {
+          "model_name": "Opus 4.8",
+          "from": "Fable 5.2",
+          "because": "could not take a request flagged as unsafe"
+        },
+        {
+          "model_name": "Opus 4.8",
+          "from": "Fable 5.2",
+          "because": "could not take a request flagged as unsafe"
+        },
+        null,
+        {
+          "model_name": "Opus 4.8",
+          "from": "Fable 5.2",
+          "because": "could not take a request flagged as unsafe"
+        }
+      ],
+      "words": [
+        null,
+        "Opus 4.8, because Fable 5.2 could not take a request flagged as unsafe",
+        "Opus 4.8, in place of Fable 5.2",
+        null,
+        "Opus 4.8, because Fable 5.2 could not take a request flagged as unsafe"
+      ]
+    },
+    {
+      "case": "the same model for another reason",
+      "written_by": [
+        { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "could not answer" },
+        {
+          "model_name": "Haiku 5.5",
+          "from": "Opus 5.6",
+          "because": "is not available on this account"
+        }
+      ],
+      "words": [
+        "Haiku 5.5, because Opus 5.6 could not answer",
+        "Haiku 5.5, because Opus 5.6 is not available on this account"
+      ]
+    },
+    {
+      "case": "nobody said why",
+      "written_by": [
+        { "model_name": "Haiku 5.5", "from": "Opus 5.6" },
+        { "model_name": "Haiku 5.5", "from": "Opus 5.6" }
+      ],
+      "words": ["Haiku 5.5, in place of Opus 5.6", "Haiku 5.5, in place of Opus 5.6"]
+    }
+  ]
+}

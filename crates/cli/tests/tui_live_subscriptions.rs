@@ -247,6 +247,7 @@ nodes:
             turn: Some(1),
             kind: "voice".into(),
             text: "Checking repository status live".into(),
+            stand_in: None,
         };
         daemon
             .ready_dispatcher()
@@ -282,6 +283,7 @@ nodes:
                         result: (seq == 3).then(|| "passed".into()),
                         ..Default::default()
                     })),
+                    stand_in: None,
                 });
         }
         drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {

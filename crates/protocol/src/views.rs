@@ -17,6 +17,7 @@ use yunta_domain::id::{
     DecisionId, Digest, NodePath, OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp,
 };
 use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
+use yunta_domain::session_model::StandInView;
 
 use crate::error::{ErrorCode, ProtocolError};
 use crate::methods::PreflightMode;
@@ -626,15 +627,24 @@ pub struct SessionView {
     /// The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<KnownCli>,
+    /// The model it was asked to run, whatever its CLI put in its place.
     pub model: String,
-    /// What people call the model: `Opus 5.6`.
+    /// What people call that model: `Opus 5.6`.
     pub model_name: String,
     /// The effort it runs at. Absent when nobody asked for one and its CLI does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Which model it runs in place of, when another one could not go on.
+    /// Which model it runs in place of, when another one could not go on and Yunta launched the
+    /// fallback of its role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took_over: Option<TookOverView>,
+    /// The model its CLI put in the place of `model`, while one runs. In a session that ended,
+    /// the one that ran last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<StandInView>,
+    /// The others that its CLI put there and that answered part of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_stand_ins: Vec<StandInView>,
     pub active: bool,
     pub parked: bool,
     /// The box the session ran in, as its launch recorded it: never the reader's machine.
@@ -730,6 +740,10 @@ pub struct VoiceMessage {
     pub tool_call: Option<Box<ToolCallView>>,
     pub kind: String,
     pub text: String,
+    /// The model that wrote this answer. Absent when the session's own did, and on what is no
+    /// answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<Box<StandInView>>,
 }
 
 /// Position of a live frame in its run, session and turn.
@@ -741,6 +755,7 @@ pub struct VoiceCursor {
     seq: u64,
     prose: bool,
     tool: Option<u64>,
+    stand_in: Option<Box<StandInView>>,
 }
 
 impl VoiceMessage {
@@ -754,6 +769,7 @@ impl VoiceMessage {
             seq: self.seq,
             prose: self.kind == "voice",
             tool: self.tool_call.as_ref().map(|v| v.id),
+            stand_in: self.stand_in.clone(),
         }
     }
 }
@@ -795,13 +811,14 @@ impl VoiceCursor {
             }
     }
 
-    /// Tools, missing frames and turn boundaries interrupt consecutive prose.
+    /// Tools, missing frames, turn boundaries and another author interrupt consecutive prose.
     #[must_use]
     pub fn continues_prose(&self, previous: &Self) -> bool {
         self.prose
             && previous.prose
             && self.same_stream(previous)
             && self.turn == previous.turn
+            && self.stand_in == previous.stand_in
             && previous.seq.checked_add(1) == Some(self.seq)
     }
 }
@@ -1949,6 +1966,7 @@ mod tests {
                 turn: None,
                 kind: "voice".to_string(),
                 text: "hello".to_string(),
+                stand_in: None,
             },
         };
         let voice_notif = voice.clone().into_notification();

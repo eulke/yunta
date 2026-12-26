@@ -228,11 +228,7 @@ impl Candidate {
 impl fmt::Display for ExactModel {
     /// `Opus 5.6 · High`, or the name alone without an effort.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.name)?;
-        match &self.effort {
-            Some(effort) => write!(f, " · {}", effort_name(effort)),
-            None => Ok(()),
-        }
+        f.write_str(&at_effort(&self.name, self.effort.as_deref()))
     }
 }
 
@@ -757,6 +753,15 @@ pub fn effort_name(level: &str) -> String {
         return "Extra high".to_owned();
     }
     capital(level)
+}
+
+/// `Opus 5.6 · High`: what `name` reads at `effort`, or alone without one.
+#[must_use]
+pub fn at_effort(name: &str, effort: Option<&str>) -> String {
+    match effort {
+        Some(effort) => format!("{name} · {}", effort_name(effort)),
+        None => name.to_owned(),
+    }
 }
 
 /// Whether `text`, a runner's `model:`, leaves the model to the provider.

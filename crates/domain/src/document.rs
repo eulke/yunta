@@ -14,6 +14,7 @@ use crate::id::{
     CommandName, Digest, EnvName, FindingId, GateId, IdError, NodePath, OptionId, OutputName,
     PackRef, ProviderId, RunId, Seq, TaskId, Timestamp,
 };
+use crate::session_model::StandInView;
 
 /// Closed set of typed document kinds understood by the engine.
 #[derive(
@@ -1030,8 +1031,14 @@ pub struct AcceptedDeviation {
 pub struct ReceiptSession {
     pub provider: ProviderId,
     pub model: String,
-    /// What people call the model: `Opus 5.6`.
+    /// What people call the model it was asked to run: `Opus 5.6`.
     pub model_name: String,
+    /// The model its CLI put in the place of that one, when one ran last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<StandInView>,
+    /// The others that answered part of the session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_stand_ins: Vec<StandInView>,
     /// The box the session ran in: the sandbox backend, and the read mode it launched with.
     pub sandbox: String,
     /// How the session's CLI was launched, as its `session_opened` recorded it.

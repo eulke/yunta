@@ -135,6 +135,7 @@ impl Update {
             kind: format!("tool_{}", self.phase),
             text,
             tool_call: Some(Box::new(self.view)),
+            stand_in: None,
         }
     }
 }

@@ -6,12 +6,18 @@
 
 use serde_json::{json, Value};
 use yunta_domain::config::Config;
+use yunta_domain::document::{Receipt, ReceiptSession};
+use yunta_domain::id::Digest;
+use yunta_domain::launch::SessionLaunch;
 use yunta_protocol::methods::{Method, PreflightMode, RunRequest};
 use yunta_protocol::views::NodeRouteView;
 use yunta_render::method_views::{
     render_config_value, render_method_result, render_run_node_status,
 };
-use yunta_render::views::{render_launch_plan, render_preflight, render_run_status};
+use yunta_render::views::{
+    render_launch_plan, render_preflight, render_receipt, render_receipt_pr_document,
+    render_run_status,
+};
 use yunta_testkit::new_run::{NewRunScript, Verdict};
 
 /// The text of `document` has each of `lines`, whole and in this order.
@@ -217,11 +223,18 @@ fn a_configuration_says_the_rule_of_each_runner() {
 }
 
 #[test]
-fn a_session_says_its_model_and_whose_place_it_took() {
+fn a_session_says_its_model_whose_place_it_took_and_who_took_its_own() {
     let script = NewRunScript::load().expect("the New run script parses");
     let mut run = script.recent_runs.first().cloned().expect("a recent run");
-    run.sessions = vec![serde_json::from_value(session()).expect("a session")];
-    let words = "GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota";
+    let mut session = session();
+    session["stand_in"] = json!({
+        "model_name": "GPT 6.1 Terra",
+        "from": "GPT 6.2 Sol",
+        "because": "could not take a request flagged as unsafe",
+    });
+    run.sessions = vec![serde_json::from_value(session).expect("a session")];
+    let words = "GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota. GPT 6.1 Terra took \
+                 over, because GPT 6.2 Sol could not take a request flagged as unsafe";
     let status = surco_markdown::page(&render_run_status(&run));
     // In the table, a terminal of 80 columns cuts the reason.
     for said in ["| GPT 6.2 Sol · Medium |", &format!("sort: {words}")] {
@@ -246,4 +259,38 @@ fn a_session_says_its_model_and_whose_place_it_took() {
     for said in ["| GPT 6.2 Sol · Medium |", &format!("builder: {words}")] {
         assert!(step.contains(said), "no `{said}` in:\n{step}");
     }
+}
+
+/// Both texts of a receipt say each model once, and who took over from it.
+///
+/// Reached by: `crates/domain/src/document.rs`, `crates/render/src/session_model.rs`
+#[test]
+fn a_receipt_says_the_models_and_who_took_over() {
+    let mut receipt = Receipt::example();
+    let session = |model_name: &str, stand_in: Option<Value>| -> ReceiptSession {
+        serde_json::from_value(json!({
+            "provider": "claude",
+            "model": "the-id",
+            "model_name": model_name,
+            "stand_in": stand_in,
+            "sandbox": "seatbelt",
+            "launch": SessionLaunch::example(),
+        }))
+        .expect("a session of a receipt")
+    };
+    let opus =
+        json!({ "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "could not answer" });
+    receipt.sessions = vec![
+        session("Fable 5.2", Some(opus.clone())),
+        session("Haiku 5.5", None),
+        session("Fable 5.2", Some(opus)),
+    ];
+    let swapped = "Fable 5.2. Opus 4.8 took over, because Fable 5.2 could not answer";
+    let text = surco_markdown::page(&render_receipt(&receipt));
+    for said in [swapped, "Haiku 5.5"] {
+        assert_eq!(text.matches(said).count(), 1, "`{said}` in:\n{text}");
+    }
+    let page = render_receipt_pr_document(&receipt, &Digest::example(), "ship", &[]);
+    let page = surco_markdown::page(&page);
+    assert_eq!(page.matches(swapped).count(), 1, "{page}");
 }

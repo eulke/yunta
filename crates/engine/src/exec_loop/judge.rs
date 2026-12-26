@@ -26,6 +26,7 @@ use yunta_domain::naming::{
     resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
     WorkspaceVarSpec, WorktreeNamingConfig,
 };
+use yunta_domain::session_model::who_else_answered;
 use yunta_domain::workflow::{NetworkSpec, NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
@@ -2448,6 +2449,11 @@ fn render_receipt_markdown(
                 "- `{}` / `{}` (sandbox: `{}`)\n",
                 s.provider, s.model_name, s.sandbox
             ));
+            // In code, because a gateway can name a model `@maker/model`, and outside of it a
+            // forge reads that as a person.
+            for sentence in who_else_answered(s.stand_in.as_ref(), &s.earlier_stand_ins) {
+                out.push_str(&format!("  - `{sentence}`\n"));
+            }
         }
     }
     let total_input = receipt
@@ -2531,11 +2537,14 @@ fn build_and_store_receipt(
                 session, launch, ..
             } => {
                 let first = seen_sessions.insert(session.clone());
-                if let Some(ran) = models_run.get(session).filter(|_| first) {
+                if let Some(ran) = models_run.of(session).filter(|_| first) {
+                    let own = ran.own();
                     sessions.push(ReceiptSession {
-                        provider: ran.provider.clone(),
-                        model: ran.id.clone(),
-                        model_name: ran.name.clone(),
+                        provider: own.provider.clone(),
+                        model: own.id.clone(),
+                        model_name: own.name.clone(),
+                        stand_in: ran.stand_in_view(),
+                        earlier_stand_ins: ran.earlier_views(),
                         sandbox: receipt_sandbox_label(launch),
                         launch: launch.clone(),
                     });

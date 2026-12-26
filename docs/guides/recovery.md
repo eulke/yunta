@@ -129,7 +129,7 @@ yunta resume <run-id> --model opus:high
 
 ### Rebind a runner after an account failure
 
-A runner whose account runs out of quota, or refuses its credential or its model, with no fallback runner left, fails its node. The failure decision offers `retry`, `rebind`, and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same account. When you change the runner in your configuration after the failure, the decision shows what changed:
+A runner whose account runs out of quota, or refuses its credential or its model, with no fallback runner left, fails its node. So does one whose CLI moved to a model your organization does not allow. The failure decision offers `retry`, `rebind`, and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same refusal. When you change the runner in your configuration after the failure, the decision shows what changed:
 
 ```text
 Claude Code ran out of quota

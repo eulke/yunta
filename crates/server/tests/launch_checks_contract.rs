@@ -366,14 +366,12 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
         .iter()
         .filter_map(|e| match &e.body {
             EventBody::SessionOpened {
-                provider,
-                requested_model,
-                ..
-            } => Some((provider.as_str(), requested_model.as_deref())),
+                provider, model, ..
+            } => Some((provider.as_str(), model.as_str())),
             _ => None,
         })
         .collect();
-    assert_eq!(launched, [("codex", Some("gpt-5.3-codex"))]);
+    assert_eq!(launched, [("codex", "gpt-5.3-codex")]);
     assert_eq!(
         std::fs::read_to_string(fx.tmp.path().join(PROJECT_CONFIG_PATH)).unwrap(),
         config
