@@ -1151,8 +1151,8 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Re-checks grants and live published operations before `initiative.resume` retries failed
-    /// stages, allocating fresh reserved run IDs for retried non-operation stages without
+    /// Re-checks grants and live published operations before a failed initiative tries its failed
+    /// stages again, allocating fresh reserved run IDs for those that are not operations without
     /// modifying already-completed stages.
     pub(super) fn prepare_initiative_resume(
         &self,

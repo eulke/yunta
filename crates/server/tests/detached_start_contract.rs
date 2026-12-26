@@ -12,6 +12,9 @@
 //! of round comes round on its own. An initiative answers its start, and a work item is accepted,
 //! once the runs they start exist.
 //!
+//! A daemon that stops waits for no forge and no container engine that keeps silent, and the one
+//! that starts next removes the tokens it left.
+//!
 //! A test holds the run's first node with a provider whose session opens only once the test
 //! releases it, so whether the call answered before the node ended needs no clock. Each wait is
 //! bounded, so a start that drives inline or a drive that never ends fails the test instead of
@@ -24,10 +27,10 @@
     clippy::indexing_slicing
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +39,10 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
+use yunta_domain::environment::{
+    EnvResetStrategy, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
+    DEFAULT_ENV_MAX_TTL_SECS,
+};
 use yunta_domain::event::{
     Actor, CapKind, DecisionResolutionHow, Event, EventBody, RunStatus, StopReason, Surface,
 };
@@ -62,13 +69,14 @@ use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
 use yunta_protocol::views::{
     PreflightIssueKind, PreflightReport, PullRequestView, RunView, SubscriptionEvent,
 };
+use yunta_sandbox::compose::ComposeBackend;
 use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_server::outbox::WebhookWorkerConfig;
 use yunta_testkit::agent_double::OpenHold;
 use yunta_testkit::parity::until;
-use yunta_workspace::git::HermeticGit;
+use yunta_workspace::git::{HermeticGit, RemoteGitAuth};
 
 /// How long a test waits for a call to answer, a session to open or a run to settle before it
 /// fails: a drive of these workflows takes well under a second, so only a wait that would never
@@ -1328,9 +1336,9 @@ fn rollout(fx: &Fixture) -> (InitiativeState, Vec<(InitiativeStageStatus, String
 }
 
 /// A stage that cannot start fails and says why. The stages that need nothing of it start all the
-/// same, and the initiative has failed once the last of them ends. Resumed, it starts the failed
-/// stage again, and the refusal is the answer when that leaves nothing at work. Whoever follows
-/// the initiatives hears of each.
+/// same, and the initiative has failed once the last of them ends. Resumed or started once more,
+/// it tries the failed stage again, and the refusal is the answer when that leaves nothing at
+/// work. Whoever follows the initiatives hears of each.
 ///
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
@@ -1383,19 +1391,98 @@ async fn a_stage_that_cannot_start_fails_and_holds_up_no_other() {
         goes_on_to_its_end(&fx, &first["notes"]).await;
         within("a round of the initiatives", fx.disp.tick_initiatives()).await;
         assert!(heard_of_the_rollout(&mut told));
-        let (state, stages) = rollout(&fx);
-        assert_eq!(state, InitiativeState::Failed);
-        let [(Failed, _), (NoChanges, _), (Pending, _)] = &stages[..] else {
-            panic!("{stages:#?}");
+        let over = rollout(&fx);
+        assert_eq!(over.0, InitiativeState::Failed);
+        let [(Failed, _), (NoChanges, _), (Pending, _)] = &over.1[..] else {
+            panic!("{over:#?}");
         };
 
-        let resumed = asks("initiative.resume").await;
-        let refused = resumed.expect_err("nothing of it works");
-        assert!(refused.fix.contains(lacks), "{refused:?}");
-        assert!(heard_of_the_rollout(&mut told));
-        assert_eq!(rollout(&fx), (state, stages));
+        for once_more in ["initiative.resume", "initiative.start"] {
+            let refused = asks(once_more).await.expect_err("nothing of it works");
+            assert!(refused.fix.contains(lacks), "{refused:?}");
+            assert!(heard_of_the_rollout(&mut told));
+            assert_eq!(rollout(&fx), over);
+        }
         assert_eq!(fx.engine.list_runs().unwrap().len(), 1);
     }
+}
+
+/// An initiative that failed because it lacked something starts with the same call once that is
+/// there. One that is over does not.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn an_initiative_that_failed_at_its_start_starts_once_it_can() {
+    let fx = fixture();
+    let held = fx.tmp.path().join("repo/.yunta/workflows/held.yaml");
+    let spec = InitiativeSpec {
+        id: "rollout".into(),
+        description: "Tell the release".into(),
+        stages: vec![held_stage("notes", &[])],
+    };
+    fx.engine.initiative_define(&spec).unwrap();
+    let starts = || {
+        let answers = rpc(&fx.disp, "initiative.start", json!({"id": "rollout"}));
+        within("the initiative answering its start", answers)
+    };
+    std::fs::remove_file(&held).unwrap();
+    starts().await.expect_err("its workflow is gone");
+    assert_eq!(rollout(&fx).0, InitiativeState::Failed);
+
+    std::fs::write(&held, HELD_WORKFLOW).unwrap();
+    starts().await.unwrap();
+    let notes = stage_runs(&fx).remove("notes").expect("the stage starts");
+    goes_on_to_its_end(&fx, &notes).await;
+    within("a round of the initiatives", fx.disp.tick_initiatives()).await;
+    assert_eq!(rollout(&fx).0, InitiativeState::Completed);
+    let refused = starts().await.expect_err("it is over");
+    assert!(refused.fix.contains("define it again"), "{refused:?}");
+    assert_eq!(rollout(&fx).0, InitiativeState::Completed);
+}
+
+/// A stage that comes up when the day's spend ceiling is reached waits, and starts in the first
+/// round that finds room under it.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/policy.rs`
+#[tokio::test]
+async fn a_stage_waits_for_room_under_a_spend_ceiling() {
+    use InitiativeStageStatus::{NoChanges, Running};
+
+    let fx = fixture();
+    let spec = InitiativeSpec {
+        id: "rollout".into(),
+        description: "Tell the release".into(),
+        stages: vec![held_stage("notes", &[]), held_stage("news", &["notes"])],
+    };
+    fx.engine.initiative_define(&spec).unwrap();
+    let start = rpc(&fx.disp, "initiative.start", json!({"id": "rollout"}));
+    within("the initiative answering its start", start)
+        .await
+        .unwrap();
+    let first = stage_runs(&fx);
+    goes_on_to_its_end(&fx, &first["notes"]).await;
+
+    let ceiling_at = |cents: u64| {
+        let policy = json!({"policy": {"daily_spend_ceiling_cents": cents}});
+        rpc(&fx.disp, "policy.save", policy)
+    };
+    let round = || within("a round of the initiatives", fx.disp.tick_initiatives());
+    ceiling_at(5).await.unwrap();
+    fx.disp.policy().record_spend_cents(5);
+    round().await;
+    let waits = rollout(&fx);
+    assert_eq!(waits.0, InitiativeState::Running);
+    let [(NoChanges, _), (Running, _)] = &waits.1[..] else {
+        panic!("{waits:#?}");
+    };
+    assert_eq!(stage_runs(&fx), first);
+
+    ceiling_at(500).await.unwrap();
+    round().await;
+    let news = stage_runs(&fx)
+        .remove("news")
+        .expect("the stage that waited starts");
+    goes_on_to_its_end(&fx, &news).await;
 }
 
 /// A stage whose run was closed or deleted fails and says which of the two.
@@ -1947,6 +2034,63 @@ fn a_late_check_says_nothing_of_a_deleted_run() {
     );
 }
 
+/// The files under `dir` that say `text`, and the ones that do not.
+fn files_that_say(dir: &Path, text: &str) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+    let (mut say, mut others) = (BTreeSet::new(), BTreeSet::new());
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            // One that is gone by now says nothing.
+            let holds = std::fs::read(&path).unwrap_or_default();
+            let says = String::from_utf8_lossy(&holds).contains(text);
+            if says { &mut say } else { &mut others }.insert(path);
+        }
+    }
+    (say, others)
+}
+
+/// A daemon can end while a `git` of its own goes on, and then nobody removes the token that
+/// `git` was given. The next daemon does as it starts, and leaves the rest where it is.
+///
+/// Reached by: `crates/workspace/src/git.rs`
+#[tokio::test]
+async fn a_daemon_that_starts_removes_the_tokens_the_one_before_left() {
+    const TOKEN: &str = "a-token-of-the-forge";
+    let fx = fixture();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = format!("http://{}/team/app.git", silent.local_addr().unwrap());
+    let auth = RemoteGitAuth {
+        https_token: Some(TOKEN.into()),
+        token_hosts: vec!["127.0.0.1".into()],
+        ..RemoteGitAuth::default()
+    };
+    let engine = Arc::clone(&fx.engine);
+    let fetches = tokio::task::spawn_blocking(move || {
+        let trees = engine.workspace();
+        trees
+            .git()
+            .run_remote(trees.repo_root(), &["fetch", &remote], &auth)
+    });
+    let data = fx.engine.data_dir();
+    let is_there = || !files_that_say(data, TOKEN).0.is_empty();
+    until("git being given its token", is_there).await;
+    let (_, others) = files_that_say(data, TOKEN);
+
+    serves(&fx.engine, fx.tmp.path());
+    let (left, stay) = files_that_say(data, TOKEN);
+    assert_eq!(left, BTreeSet::new());
+    assert!(others.is_subset(&stay), "{others:#?} {stay:#?}");
+
+    drop(silent);
+    let fetched = within("git ending", fetches).await.unwrap();
+    assert!(fetched.is_err(), "nobody answered it: {fetched:?}");
+}
+
 /// A daemon that stops gives the forge a moment to end what it was asked, and goes on without it.
 ///
 /// Reached by: `crates/engine/src/engine.rs`
@@ -1956,4 +2100,74 @@ async fn a_daemon_that_stops_does_not_wait_for_a_silent_forge() {
     let lets_it = holds_the_next(&fx.slow_forge.last_request);
     within("the daemon going on", fx.disp.tear_down()).await;
     lets_it.send(()).expect("the forge still being asked");
+}
+
+/// A container engine that runs whatever it is asked for on its own port, and does not answer when
+/// it is asked to end a container. It counts how many it was asked for.
+async fn silent_container_engine() -> (ComposeBackend, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked_to_end = Arc::new(AtomicUsize::new(0));
+    let ends = Arc::clone(&asked_to_end);
+    let answers = move |asked: axum::http::Uri| {
+        let ends = Arc::clone(&ends);
+        async move {
+            if asked.path().ends_with("/kill") {
+                ends.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            let on_this_port = json!([{"HostIp": "127.0.0.1", "HostPort": port.to_string()}]);
+            axum::Json(json!({
+                "Id": "container",
+                "Warnings": [],
+                "Warning": "",
+                "NetworkSettings": {"Ports": {"5432/tcp": on_this_port}},
+            }))
+        }
+    };
+    let serves = axum::serve(listener, axum::Router::new().fallback(answers));
+    tokio::spawn(async move { serves.await });
+    let endpoint = format!("http://127.0.0.1:{port}");
+    (ComposeBackend::Bollard { endpoint }, asked_to_end)
+}
+
+/// A daemon that stops asks for the environments of all its runs to be taken down at once, and
+/// goes on when nobody answers it.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/sandbox/src/compose.rs`
+#[tokio::test]
+async fn a_daemon_that_stops_does_not_wait_for_a_silent_container_engine() {
+    let fx = fixture();
+    let (silent, asked_to_end) = silent_container_engine().await;
+    let database = EnvServiceSpec {
+        image: format!("ghcr.io/org/db@sha256:{}", "a".repeat(64)),
+        port: 5432,
+        env: BTreeMap::new(),
+        readiness: None,
+        resources: EnvServiceResources::default(),
+    };
+    let environment = EnvironmentSpec {
+        name: "database".into(),
+        max_total_ttl_secs: DEFAULT_ENV_MAX_TTL_SECS,
+        reset_strategy: EnvResetStrategy::Recreate,
+        seed_command: None,
+        services: BTreeMap::from([("db".into(), database)]),
+    };
+    let environments = fx.engine.compose_envs();
+    environments.set_backend(silent).unwrap();
+    for run in ["one", "another"] {
+        environments
+            .provision_async(run, &environment, &["ghcr.io".into()])
+            .await
+            .unwrap();
+    }
+
+    let disp = Arc::clone(&fx.disp);
+    let stopping = tokio::spawn(async move { disp.tear_down().await });
+    until("both being asked to end", || {
+        asked_to_end.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    tokio::time::pause();
+    within("the daemon going on", stopping).await.unwrap();
 }

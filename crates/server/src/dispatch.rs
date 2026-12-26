@@ -176,6 +176,9 @@ impl PublishedRunEntry {
 #[derive(Debug, Default)]
 struct PublishedRunState {
     entries: BTreeMap<RunId, PublishedRunEntry>,
+    /// The runs that were deleted, for as long as the daemon lives. Whoever read one before may
+    /// still come with that view, and a subscriber would put the run back on their list.
+    deleted: BTreeSet<RunId>,
     next_seq: u64,
 }
 
@@ -184,20 +187,10 @@ impl PublishedRunState {
         self.entries.remove(run_id);
     }
 
-    /// Lets nothing more be told of a run that was deleted. Whoever read it before may still come
-    /// with that view, and a subscriber would put the run back on their list.
+    /// Lets nothing more be told of a run that was deleted.
     fn bury(&mut self, run_id: &RunId) {
-        self.next_seq = self.next_seq.saturating_add(1);
-        let gone = PublishedRunEntry {
-            run_rev: u64::MAX,
-            pull_request: None,
-            decisions_rev: Some(u64::MAX),
-            open_decisions: Vec::new(),
-            is_final: true,
-            order_seq: self.next_seq,
-        };
-        self.entries.insert(run_id.clone(), gone);
-        self.evict_finished_if_over_cap();
+        self.entries.remove(run_id);
+        self.deleted.insert(run_id.clone());
     }
 
     fn evict_finished_if_over_cap(&mut self) {
@@ -652,6 +645,7 @@ impl Dispatcher {
             let _ = yunta_sandbox::bwrap::sweep_stale_markers(engine.data_dir());
         }
         yunta_providers::launch::remove_private_files_left_by_a_crash(engine.data_dir());
+        engine.workspace().git().remove_tokens_left_by_a_crash();
         // Warm the process-wide sandbox backend probe once at dispatcher startup so the
         // first `daemon.status` RPC never blocks an async worker spawning OS probe commands.
         // best-effort: report unavailability lazily on preflight/status if the host cannot sandbox.
@@ -5945,21 +5939,13 @@ impl Dispatcher {
                 )?;
                 let lock = self.initiative_mutex(&p.id);
                 let _guard = lock.lock().await;
-                let (spec, current) = self
+                let (spec, _) = self
                     .engine
                     .store_arc()
                     .get_initiative(&p.id)
                     .map_err(store_err)?
                     .ok_or_else(|| ProtocolError::not_found("initiative", &p.id))?;
-                if current.state == yunta_domain::initiative::InitiativeState::Failed {
-                    self.prepare_initiative_resume(&spec, &current, auth)?;
-                }
-                let view = self.engine.initiative_resume(&p.id)?;
-                self.publish_initiative_change(&view.id, view.state);
-                let view = self
-                    .spawn_running_initiative_stage_runs(&spec, view, actor, auth.remote)
-                    .await?;
-                to_val(view)
+                to_val(self.set_initiative_going(&spec, auth, actor).await?)
             }
             "initiative.abort" => {
                 let p: InitiativeIdParams = parse_params(params)?;
@@ -7547,7 +7533,14 @@ impl Dispatcher {
             .filter(|s| !s.is_empty())
             .unwrap_or("default");
         let finish_err = |err: ProtocolError| -> ProtocolError {
-            let permanent = is_refused_for_good(&err) || err.code == ErrorCode::Forbidden;
+            let permanent = !finds_no_place_yet(&err)
+                && matches!(
+                    err.code,
+                    ErrorCode::NotFound
+                        | ErrorCode::Forbidden
+                        | ErrorCode::Invalid
+                        | ErrorCode::Refused
+                );
             let next_status = if permanent { "failed" } else { "queued" };
             let prune_slot = if permanent { queue_slot_id } else { None };
             // best-effort: atomically release overlap hold and prune permanently failed slot.
@@ -8185,9 +8178,25 @@ impl Dispatcher {
         let lock = self.initiative_mutex(id);
         let _guard = lock.lock().await;
         self.admit_initiative(&spec, auth, workspace, work_item)?;
-        let view = self.engine.initiative_start(id)?;
+        self.set_initiative_going(&spec, auth, actor).await
+    }
+
+    /// Sets an initiative going, for the first time or again, and starts the stages that are
+    /// ready. One that failed tries its failed stages again, and whoever asks needs the grants
+    /// those take.
+    async fn set_initiative_going(
+        &self,
+        spec: &yunta_domain::initiative::InitiativeSpec,
+        auth: &AuthContext,
+        actor: Actor,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let current = self.engine.initiative_get(&spec.id)?;
+        if current.state == yunta_domain::initiative::InitiativeState::Failed {
+            self.prepare_initiative_resume(spec, &current, auth)?;
+        }
+        let view = self.engine.initiative_set_going(&spec.id)?;
         self.publish_initiative_change(&view.id, view.state);
-        self.spawn_running_initiative_stage_runs(&spec, view, actor, auth.remote)
+        self.spawn_running_initiative_stage_runs(spec, view, actor, auth.remote)
             .await
     }
 
@@ -9407,10 +9416,16 @@ fn finds_no_place_yet(error: &ProtocolError) -> bool {
         )
 }
 
-/// Whether a start is refused for what it asks, so that asking again gets the same answer. Not for
-/// a lack of place, nor for a grant that was taken away, which somebody may give back.
+/// Whether a stage is refused for what it asks, so that asking again gets the same answer. Not for
+/// a lack of place, nor for a spend ceiling, which counts anew the next day or month, nor for a
+/// policy that expired or a grant that was taken away, which somebody may give back.
 fn is_refused_for_good(error: &ProtocolError) -> bool {
-    !finds_no_place_yet(error)
+    let waits = finds_no_place_yet(error)
+        || matches!(
+            error.rule.as_deref(),
+            Some("policy_spend_ceiling" | "policy_expired")
+        );
+    !waits
         && matches!(
             error.code,
             ErrorCode::NotFound | ErrorCode::Invalid | ErrorCode::Refused
@@ -9520,6 +9535,9 @@ fn broadcast_run_change(
         }
         return;
     };
+    if tracker.deleted.contains(&run.id) {
+        return;
+    }
     let prev = tracker.entries.get(&run.id);
     if let Some(newest) = prev.filter(|told| told.is_newer_than(run)) {
         if force_decisions && newest.decisions_rev != Some(newest.run_rev) {
@@ -10594,7 +10612,8 @@ mod run_change_tests {
     }
 
     /// Nothing is told of a deleted run, also when the task that drove it comes with the run as
-    /// it left it.
+    /// it left it, after more deletions than the finished runs the daemon remembers and a while in
+    /// which nobody listened.
     #[test]
     fn a_deleted_run_is_not_told_of_again() {
         let (tx, mut rx) = broadcast::channel(16);
@@ -10602,7 +10621,13 @@ mod run_change_tests {
         broadcast_run_change(&tx, &tracker, &run_at(3, true), false);
         assert_eq!(told(&mut rx), ["run at 3", "1 open at 3"]);
 
-        tracker.lock().unwrap().bury(&RunId::example());
+        let mut state = tracker.lock().unwrap();
+        state.bury(&RunId::example());
+        for later in 0..MAX_FINISHED_PUBLISHED_RUNS {
+            state.bury(&RunId::from_parts(later as u64, 0));
+        }
+        state.remove(&RunId::example());
+        drop(state);
         broadcast_run_change(&tx, &tracker, &run_at(4, false), false);
         broadcast_run_change(&tx, &tracker, &run_at(4, false), true);
         assert_eq!(told(&mut rx), Vec::<String>::new());

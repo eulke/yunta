@@ -110,6 +110,9 @@ impl RemoteGitAuth {
     }
 }
 
+/// How the file that holds a token while one `git` runs is named, before its random part.
+const TOKEN_FILE_PREFIX: &str = ".yunta-askpass-tok-";
+
 /// Hermetic `git` runner bound to an isolated scratch config directory.
 #[derive(Debug, Clone)]
 pub struct HermeticGit {
@@ -135,6 +138,22 @@ impl HermeticGit {
             askpass_path,
             path_env: path_var.to_string(),
         })
+    }
+
+    /// Removes the token files a daemon left when it ended with a `git` under way: the guard that
+    /// removes each one never dropped. The daemon calls it once at start, before it runs any `git`
+    /// with a token.
+    pub fn remove_tokens_left_by_a_crash(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.scratch_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(TOKEN_FILE_PREFIX) {
+                // best-effort: a file another process removed first has nothing left to remove.
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Runs `git <args>` in `cwd` with zero ambient git configuration or hooks.
@@ -1500,7 +1519,7 @@ fn write_ephemeral_token_file(
     token: &str,
 ) -> Result<tempfile::TempPath, WorkspaceError> {
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".yunta-askpass-tok-");
+    builder.prefix(TOKEN_FILE_PREFIX);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2023,7 +2042,7 @@ mod tests {
             .filter(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with(".yunta-askpass-tok-")
+                    .starts_with(TOKEN_FILE_PREFIX)
             })
             .collect();
         assert!(

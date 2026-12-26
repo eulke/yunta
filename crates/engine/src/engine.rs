@@ -3176,14 +3176,24 @@ impl Engine {
     /// Takes down what an engine whose runs are let go holds outside its process: its Compose and
     /// Kubernetes environments, the forge's worker and the journal of its store.
     pub async fn tear_down(&self) {
+        /// 5 s: what is left of the 20 s a client waits for a daemon to stop when its runs, its
+        /// listeners and its forge take all the time they have.
+        const ENVIRONMENTS_GO_WITHIN: Duration = Duration::from_secs(5);
         /// 2 s: the worker of a forge that answers ends at once. One that waits for a silent forge
         /// ends when its own request gives up, which the locks of the store do not wait for.
         const FORGE_ENDS_WITHIN: Duration = Duration::from_secs(2);
 
-        // best-effort: tear down active Compose environments provisioned by this engine.
-        let _ = self.compose_envs.release_all_async().await;
-        // best-effort: tear down active Kubernetes environments provisioned by this engine.
-        let _ = self.k8s_envs.release_all_async().await;
+        let gone = tokio::time::timeout(ENVIRONMENTS_GO_WITHIN, async {
+            tokio::join!(
+                self.compose_envs.release_all_async(),
+                self.k8s_envs.release_all_async()
+            )
+        });
+        if gone.await.is_err() {
+            tracing::warn!(
+                "Environments of this daemon outlive it: what runs them does not answer"
+            );
+        }
         let forge = Arc::clone(&self.forge);
         let joined = tokio::task::spawn_blocking(move || forge.shutdown_blocking());
         // best-effort: join the background forge HTTP worker thread off the Tokio runtime.
@@ -17447,28 +17457,56 @@ impl Engine {
         Ok(view)
     }
 
-    /// Starts an initiative, transitioning ready root stages to `Running`.
-    pub fn initiative_start(
+    /// Sets an initiative going, for the first time or again, and marks the stages that wait for
+    /// no other to start. One that failed tries its failed stages again and leaves the finished
+    /// ones alone, and one that goes on already stays as it is.
+    pub fn initiative_set_going(
         &self,
         id: &str,
     ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        use yunta_domain::initiative::{InitiativeStageStatus, InitiativeState};
+
         let now_ms = (self.clock)().as_millis();
         let store = &*self.store;
         let (spec, mut view) = store
             .get_initiative(id)
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
-        view.state = yunta_domain::initiative::InitiativeState::Running;
-        let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
-        for stage_id in ready {
+        let what_happened = match view.state {
+            InitiativeState::Running => return Ok(view),
+            InitiativeState::Completed | InitiativeState::Aborted => {
+                return Err(ProtocolError::invalid(
+                    "initiative_not_resumable",
+                    "a completed or aborted initiative goes on no more; define it again to start it anew",
+                ));
+            }
+            InitiativeState::Defined => "initiative started",
+            InitiativeState::Paused => "initiative resumed",
+            InitiativeState::Failed => {
+                for rt in &mut view.stages {
+                    if rt.status == InitiativeStageStatus::Failed {
+                        rt.status = InitiativeStageStatus::Pending;
+                        rt.attempt = rt.attempt.saturating_add(1);
+                        rt.run_id = None;
+                        rt.work_item_id = None;
+                        rt.operation_status = None;
+                        rt.failure_reason = None;
+                        rt.outputs.clear();
+                    }
+                }
+                "initiative resumed"
+            }
+        };
+        view.state = InitiativeState::Running;
+        for stage_id in yunta_domain::initiative::ready_stage_ids(&spec, &view) {
             if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
-                rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+                rt.status = InitiativeStageStatus::Running;
             }
         }
         view.updated_at_ms = now_ms;
         store.upsert_initiative(&spec, &view).map_err(store_err)?;
         store
-            .append_initiative_event(id, now_ms, "initiative started")
+            .append_initiative_event(id, now_ms, what_happened)
             .map_err(store_err)?;
         Ok(view)
     }
@@ -17516,65 +17554,6 @@ impl Engine {
         store.upsert_initiative(&spec, &view).map_err(store_err)?;
         store
             .append_initiative_event(id, now_ms, "initiative paused")
-            .map_err(store_err)?;
-        Ok(view)
-    }
-
-    /// Resumes a paused initiative or retries failed stages without duplicating completed stages.
-    pub fn initiative_resume(
-        &self,
-        id: &str,
-    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
-        let now_ms = (self.clock)().as_millis();
-        let store = &*self.store;
-        let (spec, mut view) = store
-            .get_initiative(id)
-            .map_err(store_err)?
-            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
-        match view.state {
-            yunta_domain::initiative::InitiativeState::Completed
-            | yunta_domain::initiative::InitiativeState::Aborted => {
-                return Err(ProtocolError::invalid(
-                    "initiative_not_resumable",
-                    "completed or aborted initiatives cannot be resumed",
-                ));
-            }
-            yunta_domain::initiative::InitiativeState::Failed => {
-                for rt in &mut view.stages {
-                    if rt.status == yunta_domain::initiative::InitiativeStageStatus::Failed {
-                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Pending;
-                        rt.attempt = rt.attempt.saturating_add(1);
-                        rt.run_id = None;
-                        rt.work_item_id = None;
-                        rt.operation_status = None;
-                        rt.failure_reason = None;
-                        rt.outputs.clear();
-                    }
-                }
-                view.state = yunta_domain::initiative::InitiativeState::Running;
-                let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
-                for stage_id in ready {
-                    if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
-                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
-                    }
-                }
-            }
-            yunta_domain::initiative::InitiativeState::Paused
-            | yunta_domain::initiative::InitiativeState::Defined => {
-                view.state = yunta_domain::initiative::InitiativeState::Running;
-                let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
-                for stage_id in ready {
-                    if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
-                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
-                    }
-                }
-            }
-            yunta_domain::initiative::InitiativeState::Running => return Ok(view),
-        }
-        view.updated_at_ms = now_ms;
-        store.upsert_initiative(&spec, &view).map_err(store_err)?;
-        store
-            .append_initiative_event(id, now_ms, "initiative resumed")
             .map_err(store_err)?;
         Ok(view)
     }
