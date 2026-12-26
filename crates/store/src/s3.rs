@@ -112,7 +112,7 @@ impl S3IoRuntime {
             // best-effort: caller may drop wait receiver if cancelled.
             let _ = tx.send(fut.await);
         });
-        rx.recv()
+        yunta_blocking::run(|| rx.recv())
             .map_err(|_| StoreError::S3("S3 I/O task terminated without reply".to_string()))?
     }
     async fn run_async<F, T>(&self, fut: F) -> Result<T, StoreError>
@@ -960,6 +960,22 @@ fn parse_digest_from_object_key(key: &str) -> Option<Digest> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// One thread serves both tasks, and the transfer ends when the second has run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn others_go_on_while_a_blob_travels() {
+        let io = S3IoRuntime::new().unwrap();
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let transfer = tokio::spawn(async move {
+            io.block_on_io(async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), told)
+                    .await
+                    .map_err(|_| StoreError::S3("nobody else ran meanwhile".to_string()))
+            })
+        });
+        tokio::spawn(async move { tell.send(7) });
+        assert_eq!(transfer.await.unwrap().unwrap(), Ok(7));
+    }
 
     #[test]
     fn presigned_urls_emit_standard_aws_sigv4_query_parameters() {

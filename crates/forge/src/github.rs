@@ -2,8 +2,9 @@
 //! `backon`, `parse_link_header`, `httpdate`, and `gix-url`.
 //!
 //! Uses a dedicated internal single-threaded Tokio worker so synchronous [`ForgePort`]
-//! calls work safely from sync tests, single-threaded runtimes, and multi-threaded
-//! daemon workers without blocking caller threads or panicking on runtime drop.
+//! calls work from sync tests, single-threaded runtimes, and the daemon's workers without
+//! panicking on runtime drop. A caller's thread waits for the answer through
+//! [`yunta_blocking::run`], so the other tasks of its runtime go on.
 //! Implements per-URL ETag conditional polling (`If-None-Match` -> `304 Not Modified`)
 //! across paginated review endpoints, RFC 8288 `Link` pagination with same-origin
 //! checks, jittered `backon` backoff honoring numeric and HTTP-date `Retry-After`
@@ -450,8 +451,7 @@ impl GitHubForge {
             tx.send(cmd)
                 .map_err(|_| ForgeError::Transport("forge worker channel closed".to_string()))?;
         }
-        reply_rx
-            .recv()
+        yunta_blocking::run(|| reply_rx.recv())
             .map_err(|_| ForgeError::Transport("forge worker dropped reply".to_string()))?
     }
 }

@@ -1,0 +1,14 @@
+[package]
+name = "yunta-blocking"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Work that keeps its thread waiting, beside the tasks that share the runtime."
+
+[dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

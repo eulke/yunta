@@ -244,71 +244,7 @@ impl WorktreeManager {
 
         let mut effective_base = base_sha.to_string();
         if with_changes {
-            let (modified, untracked) = self.git.status_paths(&self.repo_root)?;
-            for rel in modified.into_iter().chain(untracked) {
-                let src = self.repo_root.join(&rel);
-                let dst = tree_path.join(&rel);
-                match std::fs::symlink_metadata(&src) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        let target = std::fs::read_link(&src)?;
-                        ensure_parent_dirs_replacing_non_dirs(&tree_path, &dst)?;
-                        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
-                            if dst_meta.file_type().is_dir() {
-                                // best-effort: replace tracked directory with symlink in snapshot worktree.
-                                let _ = std::fs::remove_dir_all(&dst);
-                            } else {
-                                // best-effort: replace existing file or symlink before recreating link.
-                                let _ = std::fs::remove_file(&dst);
-                            }
-                        }
-                        #[cfg(unix)]
-                        std::os::unix::fs::symlink(&target, &dst)?;
-                        #[cfg(not(unix))]
-                        {
-                            drop(target);
-                            if src.is_file() {
-                                std::fs::copy(&src, &dst)?;
-                            }
-                        }
-                    }
-                    Ok(meta) if meta.file_type().is_file() => {
-                        ensure_parent_dirs_replacing_non_dirs(&tree_path, &dst)?;
-                        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
-                            if dst_meta.file_type().is_dir() {
-                                // best-effort: replace tracked directory with regular file in snapshot worktree.
-                                let _ = std::fs::remove_dir_all(&dst);
-                            } else if dst_meta.file_type().is_symlink() {
-                                // best-effort: unlink prior symlink at destination before copying file.
-                                let _ = std::fs::remove_file(&dst);
-                            }
-                        }
-                        std::fs::copy(&src, &dst)?;
-                    }
-                    Ok(meta) if meta.file_type().is_dir() => {
-                        ensure_parent_dirs_replacing_non_dirs(&tree_path, &dst)?;
-                        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
-                            if !dst_meta.file_type().is_dir() {
-                                // best-effort: replace tracked file or symlink with directory in snapshot worktree.
-                                let _ = std::fs::remove_file(&dst);
-                            }
-                        }
-                        std::fs::create_dir_all(&dst)?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
-                            // Propagate deletions of regular files, symlinks, and directories from the caller's tree.
-                            if dst_meta.file_type().is_dir() {
-                                // best-effort: mirror deleted directory in worktree.
-                                let _ = std::fs::remove_dir_all(&dst);
-                            } else {
-                                // best-effort: mirror deleted file or symlink in worktree.
-                                let _ = std::fs::remove_file(&dst);
-                            }
-                        }
-                    }
-                    Ok(_) | Err(_) => {}
-                }
-            }
+            yunta_blocking::run(|| self.copy_changes_into(&tree_path))?;
             if let Some(snap_sha) = self
                 .git
                 .commit_all(&tree_path, "yunta: snapshot --with-changes base")?
@@ -318,6 +254,77 @@ impl WorktreeManager {
         }
 
         Ok((tree_path, effective_base))
+    }
+
+    /// Copies what the person's checkout holds uncommitted into `tree_path`, preserving symlinks
+    /// verbatim and deleting there what is deleted here.
+    fn copy_changes_into(&self, tree_path: &Path) -> Result<(), WorkspaceError> {
+        let (modified, untracked) = self.git.status_paths(&self.repo_root)?;
+        for rel in modified.into_iter().chain(untracked) {
+            let src = self.repo_root.join(&rel);
+            let dst = tree_path.join(&rel);
+            match std::fs::symlink_metadata(&src) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = std::fs::read_link(&src)?;
+                    ensure_parent_dirs_replacing_non_dirs(tree_path, &dst)?;
+                    if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
+                        if dst_meta.file_type().is_dir() {
+                            // best-effort: replace tracked directory with symlink in snapshot worktree.
+                            let _ = std::fs::remove_dir_all(&dst);
+                        } else {
+                            // best-effort: replace existing file or symlink before recreating link.
+                            let _ = std::fs::remove_file(&dst);
+                        }
+                    }
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&target, &dst)?;
+                    #[cfg(not(unix))]
+                    {
+                        drop(target);
+                        if src.is_file() {
+                            std::fs::copy(&src, &dst)?;
+                        }
+                    }
+                }
+                Ok(meta) if meta.file_type().is_file() => {
+                    ensure_parent_dirs_replacing_non_dirs(tree_path, &dst)?;
+                    if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
+                        if dst_meta.file_type().is_dir() {
+                            // best-effort: replace tracked directory with regular file in snapshot worktree.
+                            let _ = std::fs::remove_dir_all(&dst);
+                        } else if dst_meta.file_type().is_symlink() {
+                            // best-effort: unlink prior symlink at destination before copying file.
+                            let _ = std::fs::remove_file(&dst);
+                        }
+                    }
+                    std::fs::copy(&src, &dst)?;
+                }
+                Ok(meta) if meta.file_type().is_dir() => {
+                    ensure_parent_dirs_replacing_non_dirs(tree_path, &dst)?;
+                    if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
+                        if !dst_meta.file_type().is_dir() {
+                            // best-effort: replace tracked file or symlink with directory in snapshot worktree.
+                            let _ = std::fs::remove_file(&dst);
+                        }
+                    }
+                    std::fs::create_dir_all(&dst)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
+                        // Propagate deletions of regular files, symlinks, and directories from the caller's tree.
+                        if dst_meta.file_type().is_dir() {
+                            // best-effort: mirror deleted directory in worktree.
+                            let _ = std::fs::remove_dir_all(&dst);
+                        } else {
+                            // best-effort: mirror deleted file or symlink in worktree.
+                            let _ = std::fs::remove_file(&dst);
+                        }
+                    }
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// Stable path for an engine-generated task label and run identifier.
@@ -554,7 +561,10 @@ impl WorktreeManager {
             if !existing_ancestors_confined_and_symlink_free(&tree_path, ct, &dst) {
                 continue;
             }
-            if let Some(count) = self.try_mount_linux_overlay(&tree_path, idx, &canon_src, &dst) {
+            let mounted = yunta_blocking::run(|| {
+                self.try_mount_linux_overlay(&tree_path, idx, &canon_src, &dst)
+            });
+            if let Some(count) = mounted {
                 linked = linked.saturating_add(count);
             } else {
                 match HermeticGit::link_warm_cache(&canon_src, &dst) {
@@ -692,23 +702,25 @@ impl WorktreeManager {
             let Ok(raw) = std::fs::read_to_string(&manifest) else {
                 return;
             };
-            for line in raw.lines() {
-                let Some((dst, scratch)) = line.split_once('\t') else {
-                    continue;
-                };
-                let unmounted = std::process::Command::new("fusermount3")
-                    .args(["-u", dst])
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if !unmounted {
-                    // best-effort: fall back to fusermount when fusermount3 is unavailable.
-                    let _ = std::process::Command::new("fusermount")
+            yunta_blocking::run(|| {
+                for line in raw.lines() {
+                    let Some((dst, scratch)) = line.split_once('\t') else {
+                        continue;
+                    };
+                    let unmounted = std::process::Command::new("fusermount3")
                         .args(["-u", dst])
-                        .status();
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if !unmounted {
+                        // best-effort: fall back to fusermount when fusermount3 is unavailable.
+                        let _ = std::process::Command::new("fusermount")
+                            .args(["-u", dst])
+                            .status();
+                    }
+                    // best-effort: clean up overlay upper/work scratch directory after unmount.
+                    let _ = std::fs::remove_dir_all(scratch);
                 }
-                // best-effort: clean up overlay upper/work scratch directory after unmount.
-                let _ = std::fs::remove_dir_all(scratch);
-            }
+            });
             // best-effort: remove overlay sidecar manifest once unmounted.
             let _ = std::fs::remove_file(&manifest);
         }
@@ -796,7 +808,7 @@ impl WorktreeManager {
         let canon_root = std::fs::canonicalize(&self.worktrees_root)?;
         self.unmount_tree_overlays(&canon_tree);
         if canon_tree.exists() {
-            std::fs::remove_dir_all(&canon_tree)?;
+            yunta_blocking::run(|| std::fs::remove_dir_all(&canon_tree))?;
         }
         prune_empty_ancestors(canon_tree.parent(), &canon_root);
         Ok(true)

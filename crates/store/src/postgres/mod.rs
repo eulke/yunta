@@ -431,7 +431,7 @@ impl OwnedIoRuntime {
             // best-effort: caller may have dropped wait receiver on cancellation.
             let _ = tx.send(fut.await);
         })?;
-        rx.recv().map_err(|_| {
+        yunta_blocking::run(|| rx.recv()).map_err(|_| {
             StoreError::Postgres("postgres I/O task terminated without reply".to_string())
         })?
     }
@@ -730,7 +730,7 @@ impl PostgresStore {
         Arc::clone(&self.failed_webhook_deliveries)
     }
 
-    /// Runs an async closure against the internal PostgreSQL pool without blocking the caller's runtime.
+    /// Waits for `fut`, which runs on this store's own runtime, while the caller's goes on.
     pub(crate) fn block_on<F, T>(&self, fut: F) -> Result<T, StoreError>
     where
         F: Future<Output = Result<T, StoreError>> + Send + 'static,
@@ -3505,6 +3505,22 @@ async fn claim_relay_key(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// One thread serves both tasks, and the read ends when the second has run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn others_go_on_while_the_database_answers() {
+        let io = OwnedIoRuntime::new().unwrap();
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let read = tokio::spawn(async move {
+            io.block_on_io(async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), told)
+                    .await
+                    .map_err(|_| StoreError::Postgres("nobody else ran meanwhile".to_string()))
+            })
+        });
+        tokio::spawn(async move { tell.send(7) });
+        assert_eq!(read.await.unwrap().unwrap(), Ok(7));
+    }
 
     /// Reached by: `crates/store/src/postgres/migrations.rs`, `crates/store/src/migrations.rs`
     #[test]

@@ -10253,7 +10253,7 @@ impl Engine {
         let legacy_dir = self.data_dir.join("runs").join(run_id.as_str());
         if legacy_dir.exists() {
             // best-effort: remove ephemeral run session sockets and read-only mounts.
-            let _ = std::fs::remove_dir_all(&legacy_dir);
+            let _ = yunta_blocking::run(|| std::fs::remove_dir_all(&legacy_dir));
         }
         let short_dir = self
             .data_dir
@@ -10263,7 +10263,7 @@ impl Engine {
             return;
         }
         // best-effort: remove ephemeral run session sockets, read-only mounts and conversations.
-        let _ = std::fs::remove_dir_all(&short_dir);
+        let _ = yunta_blocking::run(|| std::fs::remove_dir_all(&short_dir));
     }
 
     fn kept_branches_excluding(
