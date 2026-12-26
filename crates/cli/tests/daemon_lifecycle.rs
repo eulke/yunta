@@ -30,6 +30,7 @@ use yunta_protocol::methods::{Method, RunRequest};
 use yunta_protocol::views::{DaemonStatusView, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::socket::{DaemonLock, LocalDaemon};
+use yunta_store::lock::DatabaseFileLock;
 
 /// The program under test, already started once. macOS assesses a program at its first start, and
 /// cargo writes a new copy at each build: that start alone can outlast the five seconds a client
@@ -1548,6 +1549,99 @@ async fn whoever_waits_over_the_network_hears_from_a_daemon_that_stops() {
     let answer: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     assert_eq!(answer["result"]["status"], "running", "{answered}");
     assert!(daemon.wait().unwrap().success());
+}
+
+/// Puts first in the `PATH` that comes back a `git` that says so at `waits` and stands still while
+/// `holds` is there.
+fn git_that_can_be_held(tmp: &Path, holds: &Path, waits: &Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = std::env::var_os("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git");
+    let first = tmp.join("bin");
+    std::fs::create_dir_all(&first).unwrap();
+    let git = first.join("git");
+    let script = format!(
+        "#!/bin/sh\nif [ -e '{holds}' ]; then\n  : > '{waits}'\n  \
+         while [ -e '{holds}' ]; do sleep 0.05; done\nfi\nexec '{real}' \"$@\"\n",
+        holds = holds.display(),
+        waits = waits.display(),
+        real = real.display(),
+    );
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::join_paths(std::iter::once(first).chain(std::env::split_paths(&path))).unwrap()
+}
+
+/// A request the daemon did not finish before it stopped can still write what it was asked. So
+/// the next daemon finds the locks taken until the process of this one is gone, which waits for
+/// nobody.
+///
+/// Reached by: `crates/cli/src/main.rs`, `crates/server/src/socket.rs`
+#[tokio::test]
+async fn the_locks_of_a_daemon_that_stops_are_free_once_its_process_is_gone() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, data, sock) = init_temp_repo(tmp.path());
+    let _cleanup = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+    let workflow = "version: 1\nnodes:\n  asks: { kind: gate, ask: always, \
+                    options: [{ id: ship, label: Ship }] }\n";
+    std::fs::write(repo.join(".yunta/workflows/asks.yaml"), workflow).unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+    let (holds, waits) = (tmp.path().join("holds"), tmp.path().join("waits"));
+    let mut daemon = Command::new(yunta_bin())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("PATH", git_that_can_be_held(tmp.path(), &holds, &waits))
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start a daemon");
+    wait_for_daemon_ready(&sock, &mut daemon, "a daemon whose git can be held").await;
+    let client = || UnixSocketClient::connect(&sock, "test", "0.1.0", Surface::Cli);
+    let (asks, stops) = (client().await.unwrap(), client().await.unwrap());
+
+    std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+    std::fs::write(&holds, "").unwrap();
+    let start = json!({ "workflow": "asks", "with_changes": true });
+    let asked = tokio::spawn(async move { asks.call_raw(Method::RunStart.name(), start).await });
+    let mut tick = tokio::time::interval(Duration::from_millis(5));
+    while !waits.exists() {
+        tick.tick().await;
+        assert!(!asked.is_finished(), "{:?}", asked.await);
+    }
+    stops
+        .call_raw(Method::DaemonStop.name(), json!({}))
+        .await
+        .unwrap();
+
+    let database = data.join("yunta.db");
+    let is_free = || !DatabaseFileLock::is_locked(&database) || !DaemonLock::is_locked(&sock);
+    let free = async {
+        while !is_free() {
+            tick.tick().await;
+        }
+    };
+    tokio::time::timeout(INTERRUPT_WAIT_BOUND, free)
+        .await
+        .expect("the locks of a daemon that stopped");
+    // The system lets go of the locks of a process while it takes it down.
+    let gone = async {
+        while daemon.try_wait().unwrap().is_none() {
+            tick.tick().await;
+        }
+    };
+    let gone = tokio::time::timeout(Duration::from_secs(1), gone).await;
+    std::fs::remove_file(&holds).unwrap();
+    assert!(gone.is_ok(), "a daemon let go of its locks and lives on");
+    assert!(daemon.wait().unwrap().success());
+    assert!(asked.await.unwrap().is_err());
 }
 
 /// The terminal looks for a daemon that went away. While nobody starts one its looks start none,

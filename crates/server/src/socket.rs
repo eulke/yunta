@@ -255,6 +255,14 @@ impl Default for LocalDaemonOptions {
     }
 }
 
+/// What keeps another daemon off the socket and the database of this one. They come free in this
+/// order: a daemon that waits for `<socket>.lock` opens the database next.
+pub struct DaemonLocks {
+    #[cfg(unix)]
+    _database: Option<yunta_store::lock::DatabaseFileLock>,
+    _socket: DaemonLock,
+}
+
 /// Running local Unix-socket daemon handle.
 pub struct LocalDaemon {
     socket_path: PathBuf,
@@ -262,11 +270,8 @@ pub struct LocalDaemon {
     bound_inode: (u64, u64),
     service: Arc<DaemonService>,
     task: Option<tokio::task::JoinHandle<()>>,
-    /// Database exclusive lock released strictly BEFORE `_lock` (`<socket>.lock`) on shutdown.
-    #[cfg(unix)]
-    _db_lock: Option<yunta_store::lock::DatabaseFileLock>,
-    _lock: Option<DaemonLock>,
-    stopped: bool,
+    /// Until it stops.
+    locks: Option<DaemonLocks>,
 }
 
 impl LocalDaemon {
@@ -688,9 +693,10 @@ impl LocalDaemon {
             bound_inode,
             service,
             task: Some(task),
-            _db_lock: db_lock,
-            _lock: Some(lock),
-            stopped: false,
+            locks: Some(DaemonLocks {
+                _database: db_lock,
+                _socket: lock,
+            }),
         })
     }
 
@@ -710,15 +716,14 @@ impl LocalDaemon {
     }
 
     /// Stops the daemon accept loop, safely removes its Unix socket if still owned, lets go of
-    /// the runs, answers what it was asked, flushes SQLite WAL, releases `yunta.db.lock`, and
-    /// releases `<socket>.lock` strictly last.
+    /// the runs, answers what it was asked and flushes SQLite WAL.
     ///
-    /// Cancellation-safe: `self.stopped` flips to `true` only after socket unlink and storage
-    /// flush complete, so dropping a cancelled `stop()` task still cleans up via `Drop`.
-    pub async fn stop(mut self) {
-        if self.stopped {
-            return;
-        }
+    /// Its locks come back. A run or a request that did not end in time can still write, so
+    /// whoever ends the process keeps them until the process is gone.
+    ///
+    /// Cancellation-safe: the locks leave only after socket unlink and storage flush complete,
+    /// so dropping a cancelled `stop()` task still cleans up via `Drop`.
+    pub async fn stop(mut self) -> Option<DaemonLocks> {
         self.service.request_shutdown();
         if let Some(h) = self.task.take() {
             h.abort();
@@ -732,12 +737,7 @@ impl LocalDaemon {
         self.service.shutdown_and_flush_async().await;
         // And whoever asked for something that ended only now hears how.
         self.clients_leave().await;
-        self.stopped = true;
-        // Release database exclusive lock strictly BEFORE `<socket>.lock` so any
-        // immediate handoff respawn waiting on `<socket>.lock` sees `yunta.db.lock` free.
-        #[cfg(unix)]
-        drop(self._db_lock.take());
-        drop(self._lock.take());
+        self.locks.take()
     }
 
     /// Waits a moment for the clients of a daemon that stops to read their last answers and go.
@@ -753,10 +753,9 @@ impl LocalDaemon {
 
 impl Drop for LocalDaemon {
     fn drop(&mut self) {
-        if self.stopped {
+        if self.locks.is_none() {
             return;
         }
-        self.stopped = true;
         self.service.request_shutdown();
         if let Some(h) = self.task.take() {
             h.abort();
@@ -764,10 +763,6 @@ impl Drop for LocalDaemon {
         #[cfg(unix)]
         remove_socket_if_owned(&self.socket_path, self.bound_inode);
         self.service.flush_sync();
-        // Release database lock strictly BEFORE `<socket>.lock`.
-        #[cfg(unix)]
-        drop(self._db_lock.take());
-        drop(self._lock.take());
     }
 }
 

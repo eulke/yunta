@@ -385,12 +385,16 @@ async fn a_daemon_with_a_request_under_way_is_not_idle() {
     }
 }
 
-/// A daemon that is told to stop says that it will, answers what it was asked before that while
-/// it stops, and then closes the connection.
+/// A daemon that is told to stop says that it will, waits for what it was asked before that,
+/// answers it, and then closes the connection.
 ///
-/// Reached by: `crates/server/src/requests.rs`, `crates/server/src/socket.rs`, `crates/server/src/ws.rs`
+/// Reached by: `crates/server/src/requests.rs`, `crates/server/src/maintenance.rs`, `crates/server/src/socket.rs`, `crates/server/src/ws.rs`
 #[tokio::test]
 async fn a_daemon_that_stops_answers_what_it_was_asked() {
+    /// Longer than a daemon that waits for no request takes to stop, which gives its clients
+    /// 200 ms twice, and shorter than the 2 s it gives its requests.
+    const MEANWHILE: Duration = Duration::from_millis(800);
+
     for over in [Over::Socket, Over::WebSocket] {
         let world = World::opens().await;
         let mut line = world.says_hello(over).await;
@@ -400,9 +404,11 @@ async fn a_daemon_that_stops_answers_what_it_was_asked() {
         assert_eq!(told["result"]["ok"], true, "{over:?}: {told:#}");
 
         let socket = world.daemon.socket_path().to_path_buf();
-        let stops = tokio::spawn(world.daemon.stop());
+        let mut stops = tokio::spawn(world.daemon.stop());
         // By then the daemon said that it stops to whoever asked, and takes nobody new.
         until("the daemon leaving its socket", || !socket.exists()).await;
+        let stopped = tokio::time::timeout(MEANWHILE, &mut stops).await;
+        assert!(stopped.is_err(), "{over:?}: a request is under way");
         drop(pipe);
         let left = line.until_answered(2).await;
         assert_eq!(left["result"]["exit_code"], 0, "{over:?}: {left:#}");
