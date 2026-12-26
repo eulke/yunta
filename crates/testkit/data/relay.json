@@ -652,6 +652,33 @@
       ]
     },
     {
+      "case": "a step that starts over is another conversation, of its second visit",
+      "sessions": [{ "id": 1, "is_over": true }, { "id": 2, "visit": 2 }],
+      "entries": [{ "session": 1, "seq": 1 }, { "session": 2, "seq": 1 }],
+      "reads": [
+        {
+          "name": "builder · build · visit 1",
+          "sessions": [1],
+          "plain": "Opus 5.6",
+          "spoken": "Opus 5.6",
+          "parts": ["[claude] Opus 5.6"],
+          "head": ["[claude] Opus 5.6"],
+          "thread": ["0 Opus 5.6 (pick)"],
+          "goes_on": false
+        },
+        {
+          "name": "builder · build · visit 2",
+          "sessions": [2],
+          "plain": "Opus 5.6",
+          "spoken": "Opus 5.6",
+          "parts": ["[claude] Opus 5.6"],
+          "head": ["[claude] Opus 5.6"],
+          "thread": ["1 Opus 5.6 (pick)"],
+          "goes_on": false
+        }
+      ]
+    },
+    {
       "case": "the answer to a question goes on with the same model, and then the pick is back",
       "sessions": [
         {

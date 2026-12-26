@@ -16,7 +16,7 @@ use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::relay::{conversations, Conversation};
 use yunta_protocol::views::{SessionView, ToolCallView, VoiceMessage};
-use yunta_render::relay::{role_of, Beside, Entry, Relay, Said};
+use yunta_render::relay::{Along, Author, Beside, BesideEntry, Entry, Relay};
 use yunta_render::voice::{details, duration, preview, status, Group};
 
 use super::figure::{in_a_row, models, Inks, Item};
@@ -46,11 +46,10 @@ enum Gutter {
 }
 
 impl Gutter {
-    fn of(said: Option<&Said>) -> Self {
-        if said.is_some_and(Said::along) {
-            Self::Along
-        } else {
-            Self::Empty
+    fn of(beside: Option<&BesideEntry>) -> Self {
+        match beside.and_then(|it| it.along) {
+            Some(_) => Self::Along,
+            None => Self::Empty,
         }
     }
 
@@ -113,16 +112,18 @@ impl<'a> Rows<'a> {
         rows.rows
     }
 
-    fn lay_out(&mut self, beside: &Beside) {
+    fn lay_out(&mut self, all: &Beside) {
         // The conversation the entry before is of.
         let mut last = None;
         let mut messages = self.app.voice.iter().enumerate().peekable();
         while let Some((at, first)) = messages.next() {
-            self.relays(beside.relays_before(at));
-            let said = beside.said(at);
-            let gutter = Gutter::of(said);
+            let beside = all.entry(at);
+            self.relays(beside.map_or(&[], |it| &it.relays));
+            let gutter = Gutter::of(beside);
             let of = self.conversation_of(first);
-            let whose = self.whose(of, last);
+            let is_another = self.conversations.len() > 1 && of != last;
+            let whose = beside.filter(|_| is_another);
+            let whose = whose.map_or_else(String::new, |it| self.whose(it));
             last = of;
             let mut cursor = first.cursor();
             if first.tool_call.is_some() {
@@ -142,15 +143,15 @@ impl<'a> Rows<'a> {
                 cursor = next.cursor();
                 text.push_str(&next.text);
             }
-            let author = said.and_then(|said| said.author.as_ref());
-            if let Some((author, of)) = author.zip(of) {
-                self.head(gutter, of, &author.name, author.is_pick);
+            let author = beside.and_then(|it| Some((it, it.author.as_ref()?)));
+            if let Some((beside, author)) = author {
+                self.head(gutter, beside, author);
             } else {
                 text = format!("{whose}[#{} {}] {text}", first.seq, first.kind);
             }
             self.text(gutter, &text);
         }
-        self.relays(&beside.at_the_end);
+        self.relays(&all.at_the_end);
     }
 
     /// The place of the conversation that `message` is of. `None` for a session the run on display
@@ -162,13 +163,9 @@ impl<'a> Rows<'a> {
 
     /// Whose an entry without an author is, where the one before it is of another conversation:
     /// `builder  implement  `.
-    fn whose(&self, of: Option<usize>, last: Option<usize>) -> String {
-        let of = of.filter(|_| self.conversations.len() > 1 && of != last);
-        let conversation = of.and_then(|of| self.conversations.get(of));
-        conversation.map_or_else(String::new, |conversation| {
-            let step = step_of(conversation, self.theme);
-            format!("{}  {step}  ", role_of(conversation))
-        })
+    fn whose(&self, beside: &BesideEntry) -> String {
+        let BesideEntry { role, visit, .. } = beside;
+        format!("{role}  {}  ", self.theme.words(visit))
     }
 
     fn push(&mut self, gutter: Gutter, words: impl Into<Line<'static>>) {
@@ -186,21 +183,22 @@ impl<'a> Rows<'a> {
     }
 
     /// Who answers below: the role, its step and the model that wrote it.
-    fn head(&mut self, gutter: Gutter, of: usize, name: &str, is_pick: bool) {
-        let Some(conversation) = self.conversations.get(of) else {
-            return;
-        };
+    fn head(&mut self, gutter: Gutter, beside: &BesideEntry, author: &Author) {
+        let BesideEntry { role, visit, .. } = beside;
         let theme = self.theme;
         let quiet = theme.muted();
-        let model = if is_pick { quiet } else { theme.primary() };
+        let model = if author.is_pick {
+            quiet
+        } else {
+            theme.primary()
+        };
         let sep = Span::styled(format!("{} ", theme.sep()), quiet);
         let room = self.width.saturating_sub(sep.width());
-        let name = keep_end(name, room, theme.ellipsis());
+        let name = keep_end(&author.name, room, theme.ellipsis());
         let cut = |words: &str| truncate_to_width(words, self.width, theme.ellipsis());
-        let role = cut(&format!("{} ", role_of(conversation)));
         let items = [
-            vec![Span::styled(role, theme.primary())],
-            vec![Span::styled(cut(&step_of(conversation, theme)), quiet)],
+            vec![Span::styled(cut(&format!("{role} ")), theme.primary())],
+            vec![Span::styled(cut(&theme.words(visit)), quiet)],
             vec![sep, Span::styled(name, model)],
         ];
         self.items(gutter, items);
@@ -215,9 +213,9 @@ impl<'a> Rows<'a> {
     }
 
     /// The line of each change of model, and under it why it happened once the person opens it.
-    fn relays(&mut self, relays: &[Relay]) {
+    fn relays(&mut self, relays: &[(Relay, Along)]) {
         let theme = self.theme;
-        for relay in relays {
+        for (relay, _) in relays {
             let from = self.rows.len();
             let mut items = models(&relay.figure, self.width, Inks::of(theme), theme);
             let label = relay.figure.label();
@@ -300,16 +298,6 @@ impl<'a> Rows<'a> {
             line.push_str(&format!(" {} {issue}", theme.sep()));
         }
         line
-    }
-}
-
-/// `implement`, with the visit of it from the second on.
-fn step_of(conversation: &Conversation<'_, SessionView>, theme: &TuiTheme) -> String {
-    let SessionView { node, visit, .. } = conversation.first();
-    if *visit > 1 {
-        format!("{node} {} visit {visit}", theme.sep())
-    } else {
-        node.to_string()
     }
 }
 

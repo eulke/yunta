@@ -43,7 +43,7 @@ runners:
     provider: claude
     model: claude-opus-5-5
     effort: medium
-    fallback: [builder]
+    fallback: [builder, claude/claude-opus-5-5, claude/claude-haiku-4-5]
   reviewer:
     provider: codex
     effort: medium

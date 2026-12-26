@@ -31,6 +31,7 @@ use crate::actions::{
 use crate::connection::DaemonConnection;
 use crate::new_run::is_new_run;
 use crate::next_model::StoppedPlace;
+use crate::relays::Teller;
 use crate::theme::{mono_font_family, ui_font_family, DesktopTheme, ZOOM_STEP};
 use crate::views::arrival::{is_arriving, way_gone, KeptParts};
 use crate::views::canvas::WorkflowCanvasView;
@@ -40,6 +41,7 @@ use crate::views::factory_views::FactoryWorkspaceView;
 use crate::views::going_on::GoingOnView;
 use crate::views::new_run::NewRunView;
 use crate::views::palette::PaletteOverlay;
+use crate::views::relay::told;
 use crate::views::talk::{last_said, MessageBoxView};
 use crate::views::writing_box::COLUMN_WIDTH;
 use crate::workspace::{
@@ -82,6 +84,7 @@ pub struct TearOffWindow {
     new_run: Entity<NewRunView>,
     message_box: Entity<MessageBoxView>,
     going_on: Entity<GoingOnView>,
+    relays_told: Teller,
     focus: FocusHandle,
     _bounds_persist_task: Option<gpui::Task<()>>,
 }
@@ -220,6 +223,7 @@ impl TearOffWindow {
             new_run,
             message_box,
             going_on,
+            relays_told: Teller::default(),
             focus: cx.focus_handle(),
             _bounds_persist_task: None,
         }
@@ -375,6 +379,8 @@ impl Render for TearOffWindow {
             going_on: &self.going_on,
         };
         let body = render_tab_body(&self.tab, &self.store, &self.connection, hosts, cx);
+        let store = self.store.read(cx);
+        let relay_told = told(self.relays_told.tells(self.tab.page_of(), store));
         let maintenance_banner = maintenance_reason.map(|reason| {
             div()
                 .id("tearoff-maintenance-banner")
@@ -550,6 +556,7 @@ impl Render for TearOffWindow {
                 this.store.read(cx).persist_geometry();
                 cx.quit();
             }))
+            .children(relay_told)
             .child(header)
             .children(maintenance_banner)
             .child(body)
@@ -1104,7 +1111,7 @@ fn render_session_pane(
                 )));
         }
     }
-    if let Some(said) = last_said(s, run, theme) {
+    if let Some(said) = last_said(store, connection, run, cx) {
         col = col.child(said);
     }
     if !run.failures.is_empty() {

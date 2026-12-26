@@ -2,8 +2,9 @@
 //! tool-call rows, `worker_lost` recovery banner, and the box to write to the agent while the page
 //! of the run, which has it too, is not on screen.
 //!
-//! Renders agent prose at `13px/20px` and left-aligned operator steer turns with
-//! a `2px` accent bar (never chat bubbles), scaling smoothly to 10,000+ entries.
+//! Renders agent prose at `13px` under who wrote it, and left-aligned operator steer turns with
+//! a `2px` accent bar (never chat bubbles), scaling smoothly to 10,000+ entries. Each entry is a
+//! row of its own, and [`Talk`] draws the piece of the dashed line that goes beside it.
 
 use std::rc::Rc;
 
@@ -14,16 +15,18 @@ use gpui::{
 use yunta_domain::event::RunStatus;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{RunView, SessionView};
-use yunta_render::relay::{conversation_of, Beside, Relay};
+use yunta_render::relay::{conversation_of, Along, Beside, BesideEntry, Relay};
 
 use crate::connection::DaemonConnection;
+use crate::relays::{key_of, Relays};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::model_figure;
-use crate::views::talk::{written_by, MessageBoxView};
+use crate::views::relay::{RelayRow, Signed, Talk, HALF_GAP, INDENT};
+use crate::views::talk::MessageBoxView;
 use crate::workspace::{DesktopStore, FocusedPane, Recipient, VoiceEntry, VoiceEntryKind};
 use yunta_render::voice::Group;
 
-/// Agent dock header height in logical pixels (`32px`).
+/// Agent dock header height in logical pixels (`32px`), with the figure of the agent on one line.
 const AGENT_HEADER_PX: f32 = 32.0;
 
 /// Overdraw buffer in logical pixels for virtualized variable-height voice rows (`320px`).
@@ -37,25 +40,37 @@ enum DockRow {
         sequence: u64,
         expanded: bool,
         length: usize,
-        /// Who wrote it, when a person did not pick that model.
-        author: Option<String>,
+        /// Who wrote it, when it is an answer.
+        signed: Option<Signed>,
+        along: Option<Along>,
     },
-    /// Another model comes in here, and why.
-    Relay { sentence: String },
+    /// Another model comes in here.
+    Relay {
+        relay: Relay,
+        along: Along,
+        open: bool,
+    },
     Group {
         index: usize,
         stats: Group,
         open: bool,
+        along: Option<Along>,
     },
 }
 
-fn dock_rows(stream: &[VoiceEntry], sessions: &[SessionView]) -> Vec<DockRow> {
+fn dock_rows(stream: &[VoiceEntry], sessions: &[SessionView], relays: &Relays) -> Vec<DockRow> {
     let mut rows = Vec::with_capacity(stream.len());
     let entries = stream.iter().enumerate();
     let entries = entries.filter_map(|(at, entry)| entry.of_conversation(at));
     let beside = Beside::of(sessions, &entries.collect::<Vec<_>>());
-    let relay = |relay: &Relay| DockRow::Relay {
-        sentence: relay.sentence.clone(),
+    let relay = |(relay, along): &(Relay, Along)| DockRow::Relay {
+        relay: relay.clone(),
+        along: *along,
+        open: relays.is_open(&key_of(relay)),
+    };
+    let signed = |beside: &BesideEntry| {
+        let author = beside.author.as_ref()?;
+        Some(Signed::new(&beside.role, &beside.visit, author))
     };
     let mut start = 0;
     while let Some(first) = stream.get(start) {
@@ -72,7 +87,8 @@ fn dock_rows(stream: &[VoiceEntry], sessions: &[SessionView]) -> Vec<DockRow> {
         let Some(group) = stream.get(start..end) else {
             break;
         };
-        rows.extend(beside.relays_before(start).iter().map(relay));
+        let before = beside.entry(start).into_iter().flat_map(|it| &it.relays);
+        rows.extend(before.map(relay));
         if group.len() > 1 {
             let mut stats = Group::default();
             for row in group {
@@ -85,10 +101,13 @@ fn dock_rows(stream: &[VoiceEntry], sessions: &[SessionView]) -> Vec<DockRow> {
                     || stats.running + stats.failed + stats.incomplete > 0
                     || group.iter().any(|row| row.expanded)
             });
+            // Closed, it is in the place of all its calls.
+            let last = beside.entry(end - 1).and_then(|it| it.along);
             rows.push(DockRow::Group {
                 index: start,
                 stats,
                 open,
+                along: last.map(|last| if open { Along::Through } else { last }),
             });
             if !open {
                 start = end;
@@ -96,14 +115,14 @@ fn dock_rows(stream: &[VoiceEntry], sessions: &[SessionView]) -> Vec<DockRow> {
             }
         }
         for (offset, row) in group.iter().enumerate() {
+            let beside = beside.entry(start + offset);
             rows.push(DockRow::Entry {
                 index: start + offset,
                 sequence: row.cursor.as_ref().map_or(row.seq, |c| c.sequence()),
                 expanded: row.expanded,
                 length: row.text.len(),
-                author: beside
-                    .other_author(start + offset)
-                    .map(|author| author.name.clone()),
+                signed: beside.and_then(signed),
+                along: beside.and_then(|beside| beside.along),
             });
         }
         start = end;
@@ -182,7 +201,10 @@ impl Render for AgentDockView {
             let run = s.active_run().cloned();
             let rows = run
                 .as_ref()
-                .and_then(|r| Some(dock_rows(s.voice_streams.get(&r.id)?, &r.sessions)))
+                .and_then(|r| {
+                    let stream = s.voice_streams.get(&r.id)?;
+                    Some(dock_rows(stream, &r.sessions, &s.relays))
+                })
                 .unwrap_or_default();
             (
                 s.theme,
@@ -234,6 +256,7 @@ impl Render for AgentDockView {
             || div().child("No agent selected").into_any_element(),
             |conversation| {
                 model_figure("agent-dock-model", &conversation.head(), 16., &theme)
+                    .debug_selector(|| "agent-dock-model".into())
                     .into_any_element()
             },
         );
@@ -242,23 +265,27 @@ impl Render for AgentDockView {
         let run_for_interrupt = active_run.as_ref().map(|r| r.id.clone());
 
         let header = div()
+            .debug_selector(|| "agent-dock-head".into())
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .h(theme.scaled(AGENT_HEADER_PX))
+            .min_h(theme.scaled(AGENT_HEADER_PX))
             .px(theme.space(surco_tokens::Space::Md))
+            .py(theme.space(surco_tokens::Space::Xs))
             .bg(theme.surface_subtle())
             .border_b_1()
             .border_color(theme.border_subtle())
             .child(
                 div()
+                    .min_w_0()
                     .flex()
-                    .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .gap(theme.space(surco_tokens::Space::Sm))
+                    .gap_x(theme.space(surco_tokens::Space::Sm))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .font_family(mono_font_family())
                             .text_size(theme.scaled(12.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -271,6 +298,7 @@ impl Render for AgentDockView {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child(model),
@@ -279,7 +307,9 @@ impl Render for AgentDockView {
             .child(
                 div()
                     .id("agent-interrupt-btn")
+                    .debug_selector(|| "agent-interrupt-btn".into())
                     .when(can_control, |el| el.cursor_pointer())
+                    .flex_shrink_0()
                     .px(theme.space(surco_tokens::Space::Sm))
                     .py(theme.space(surco_tokens::Space::Xxs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
@@ -375,46 +405,64 @@ impl Render for AgentDockView {
                     .into_any_element()
             } else {
                 let store_for_list = self.store.clone();
+                let connection = self.connection.clone();
                 list(self.list_state.clone(), move |idx, _, cx| {
                     let s = store_for_list.read(cx);
                     let list_theme = s.theme;
+                    let talk = Talk {
+                        id: "voice",
+                        letter: 13.,
+                        side: list_theme.space(surco_tokens::Space::Md),
+                        surface: list_theme.surface_subtle(),
+                        mark: list_theme.surface_base(),
+                        theme: list_theme,
+                    };
                     let entries = s
                         .voice_streams
                         .get(&run_id)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     match rows.get(idx).cloned() {
-                        Some(DockRow::Entry { index, author, .. }) => {
-                            entries.get(index).map_or_else(
-                                || div().into_any_element(),
-                                |entry| {
-                                    render_voice_row(
-                                        index,
-                                        entry,
-                                        author.as_deref(),
-                                        &run_id,
-                                        &list_theme,
-                                        store_for_list.clone(),
-                                        cx,
-                                    )
-                                },
-                            )
+                        Some(DockRow::Entry {
+                            index,
+                            signed,
+                            along,
+                            ..
+                        }) => entries.get(index).map_or_else(
+                            || div().into_any_element(),
+                            |entry| {
+                                let (air, content) = voice_row(
+                                    index,
+                                    entry,
+                                    signed.as_ref(),
+                                    &talk,
+                                    &run_id,
+                                    store_for_list.clone(),
+                                );
+                                talk.row(index, along, air, content).into_any_element()
+                            },
+                        ),
+                        Some(DockRow::Relay { relay, along, .. }) => RelayRow {
+                            talk,
+                            run: run_id.clone(),
+                            relay,
+                            along,
+                            store: store_for_list.clone(),
+                            connection: connection.clone(),
                         }
-                        Some(DockRow::Relay { sentence }) => div()
-                            .px(list_theme.space(surco_tokens::Space::Md))
-                            .py(list_theme.space(surco_tokens::Space::Xs))
-                            .text_size(list_theme.scaled(12.))
-                            .text_color(list_theme.ink_muted())
-                            .child(SharedString::from(sentence))
-                            .into_any_element(),
-                        Some(DockRow::Group { index, stats, open }) => {
+                        .into_any_element(),
+                        Some(DockRow::Group {
+                            index,
+                            stats,
+                            open,
+                            along,
+                        }) => {
                             let rid = run_id.clone();
                             let store = store_for_list.clone();
-                            div()
+                            let group = beside_line(&list_theme)
                                 .id(("voice-group", index))
                                 .cursor_pointer()
-                                .px(list_theme.space(surco_tokens::Space::Md))
-                                .py(list_theme.space(surco_tokens::Space::Sm))
+                                .py(list_theme.space(surco_tokens::Space::Xs))
                                 .text_size(list_theme.scaled(12.))
                                 .text_color(if stats.failed > 0 {
                                     list_theme.tone_danger_fg()
@@ -438,8 +486,9 @@ impl Render for AgentDockView {
                                     "{}  {}",
                                     if open { "▾" } else { "▸" },
                                     stats.summary()
-                                ))
-                                .into_any_element()
+                                ));
+                            let air = list_theme.space(surco_tokens::Space::Xs);
+                            talk.row(index, along, air, group).into_any_element()
                         }
                         None => div().into_any_element(),
                     }
@@ -501,69 +550,60 @@ impl Render for AgentDockView {
     }
 }
 
-fn render_voice_row(
+/// A row that a person presses, with its words at the indent of the conversation and its
+/// background clear of the line.
+fn beside_line(t: &DesktopTheme) -> gpui::Div {
+    let air = t.space(surco_tokens::Space::Sm);
+    div()
+        .ml(t.scaled(INDENT) - air)
+        .px(air)
+        .rounded(t.radius(surco_tokens::RadiusStep::Xs))
+}
+
+/// What the entry `idx` shows, with the air over and under it.
+fn voice_row(
     idx: usize,
-    entry: &crate::workspace::VoiceEntry,
-    author: Option<&str>,
+    entry: &VoiceEntry,
+    signed: Option<&Signed>,
+    talk: &Talk,
     run_id: &yunta_domain::id::RunId,
-    theme: &DesktopTheme,
     store: Entity<DesktopStore>,
-    cx: &gpui::App,
-) -> gpui::AnyElement {
-    let source = entry.source.as_ref().map(|id| {
-        store
-            .read(cx)
-            .runs
-            .iter()
-            .find(|r| &r.id == run_id)
-            .and_then(|r| r.sessions.iter().find(|a| &a.id == id))
-            .map_or_else(
-                || id.to_string(),
-                |a| format!("{} · visit {}", a.node, a.visit),
-            )
-    });
+) -> (gpui::Pixels, gpui::Div) {
+    let theme = &talk.theme;
+    let (half_gap, close, closest) = (
+        theme.scaled(HALF_GAP),
+        theme.space(surco_tokens::Space::Xs),
+        theme.space(surco_tokens::Space::Xxs),
+    );
     match &entry.kind {
-        VoiceEntryKind::AgentProse => div()
-            .px(theme.space(surco_tokens::Space::Md))
-            .py(theme.space(surco_tokens::Space::Sm))
-            .text_size(theme.scaled(13.0))
-            .line_height(theme.code_line_px())
-            .text_color(theme.ink_body())
-            .children(source.map(|label| {
-                div()
-                    .text_size(theme.scaled(11.))
-                    .text_color(theme.ink_muted())
-                    .child(label)
-            }))
-            .children(author.map(|author| {
-                let id = ("voice-author", idx).into();
-                written_by(id, author, theme).text_size(theme.scaled(11.))
-            }))
-            .child(SharedString::from(entry.text.clone()))
-            .into_any_element(),
-        VoiceEntryKind::OperatorSteer => div()
-            .mx(theme.space(surco_tokens::Space::Md))
-            .my(theme.space(surco_tokens::Space::Xs))
-            .pl(theme.space(surco_tokens::Space::Sm))
-            .border_l_2()
-            .border_color(theme.control_selected_border())
-            .flex()
-            .flex_col()
-            .gap(theme.space(surco_tokens::Space::Xxs))
-            .child(
-                div()
-                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.ink_muted())
-                    .child("You"),
-            )
-            .child(
-                div()
-                    .text_size(theme.scaled(13.0))
-                    .text_color(theme.ink_primary())
-                    .child(SharedString::from(entry.text.clone())),
-            )
-            .into_any_element(),
+        VoiceEntryKind::AgentProse => {
+            let words = gpui::Text::new(("voice-said", idx).into(), entry.text.clone().into());
+            (half_gap, talk.answer(idx, signed, words))
+        }
+        VoiceEntryKind::OperatorSteer => {
+            let steer = div()
+                .ml(theme.scaled(INDENT))
+                .pl(theme.space(surco_tokens::Space::Sm))
+                .border_l_2()
+                .border_color(theme.control_selected_border())
+                .flex()
+                .flex_col()
+                .gap(theme.space(surco_tokens::Space::Xxs))
+                .child(
+                    div()
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.ink_muted())
+                        .child("You"),
+                )
+                .child(
+                    div()
+                        .text_size(theme.scaled(13.0))
+                        .text_color(theme.ink_primary())
+                        .child(SharedString::from(entry.text.clone())),
+                );
+            (close, steer)
+        }
         VoiceEntryKind::ToolCall {
             tool,
             argument,
@@ -574,86 +614,77 @@ fn render_voice_row(
             let rid = run_id.clone();
             let expanded = entry.expanded;
             let caret = if expanded { "▾" } else { "▸" };
-            let mut container = div()
-                .w_full()
-                .min_w_0()
-                .px(theme.space(surco_tokens::Space::Md))
-                .py(theme.space(surco_tokens::Space::Xxs))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id(("voice-tool-row", idx))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .min_h(theme.scaled(28.0))
-                        .px(theme.space(surco_tokens::Space::Sm))
-                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                        .hover(|s| s.bg(theme.surface_raised()))
-                        .on_click(move |_, _, cx| {
-                            store.update(cx, |s, cx| {
-                                s.toggle_voice_tool_expanded(&rid, idx);
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(theme.space(surco_tokens::Space::Sm))
-                                .overflow_hidden()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                        .text_color(theme.ink_muted())
-                                        .child(caret),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme.scaled(12.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.ink_primary())
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(SharedString::from(tool.clone())),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(mono_font_family())
-                                        .text_size(theme.mono_compact_px())
-                                        .text_color(theme.ink_muted())
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(SharedString::from(argument.clone())),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                .text_color(match status.as_str() {
-                                    "failed" => theme.tone_danger_fg(),
-                                    "finished" => theme.tone_success_fg(),
-                                    _ => theme.ink_muted(),
-                                })
-                                .flex_shrink_0()
-                                .ml(theme.space(surco_tokens::Space::Sm))
-                                .child(SharedString::from(duration.as_ref().map_or_else(
-                                    || status.clone(),
-                                    |time| format!("{status} · {time}"),
-                                ))),
-                        ),
-                );
+            let mut container = div().w_full().min_w_0().flex().flex_col().child(
+                beside_line(theme)
+                    .id(("voice-tool-row", idx))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .min_h(theme.scaled(28.0))
+                    .hover(|s| s.bg(theme.surface_raised()))
+                    .on_click(move |_, _, cx| {
+                        store.update(cx, |s, cx| {
+                            s.toggle_voice_tool_expanded(&rid, idx);
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space(surco_tokens::Space::Sm))
+                            .overflow_hidden()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                    .text_color(theme.ink_muted())
+                                    .child(caret),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.scaled(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.ink_primary())
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(SharedString::from(tool.clone())),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.mono_compact_px())
+                                    .text_color(theme.ink_muted())
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(SharedString::from(argument.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                            .text_color(match status.as_str() {
+                                "failed" => theme.tone_danger_fg(),
+                                "finished" => theme.tone_success_fg(),
+                                _ => theme.ink_muted(),
+                            })
+                            .flex_shrink_0()
+                            .ml(theme.space(surco_tokens::Space::Sm))
+                            .child(SharedString::from(duration.as_ref().map_or_else(
+                                || status.clone(),
+                                |time| format!("{status} · {time}"),
+                            ))),
+                    ),
+            );
             if expanded {
                 container = container.child(
                     div()
                         .mt(theme.space(surco_tokens::Space::Xxs))
-                        .ml(theme.space(surco_tokens::Space::Md))
+                        .ml(theme.scaled(INDENT))
                         .p(theme.space(surco_tokens::Space::Sm))
                         .bg(theme.surface_base())
                         .border_l_1()
@@ -664,22 +695,26 @@ fn render_voice_row(
                         .child(SharedString::from(output.clone())),
                 );
             }
-            container.into_any_element()
+            (closest, container)
         }
-        VoiceEntryKind::SystemNotice => div()
-            .px(theme.space(surco_tokens::Space::Md))
-            .py(theme.space(surco_tokens::Space::Xs))
-            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-            .text_color(theme.ink_muted())
-            .child(SharedString::from(entry.text.clone()))
-            .into_any_element(),
+        VoiceEntryKind::SystemNotice => {
+            let notice = div()
+                .pl(theme.scaled(INDENT))
+                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                .text_color(theme.ink_muted())
+                .child(SharedString::from(entry.text.clone()));
+            (close, notice)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preview::relays::{said, session, stand_in};
+    use yunta_domain::config::KnownCli;
     use yunta_domain::id::{RunId, SessionId};
+    use yunta_domain::session_model::RelayCause;
     use yunta_protocol::views::{ToolCallView, VoiceMessage};
 
     /// Reached by: `crates/desktop/src/workspace.rs`, `crates/render/src/voice.rs`
@@ -705,7 +740,7 @@ mod tests {
             })
             .collect();
         assert!(matches!(
-            dock_rows(&calls, &[]).as_slice(),
+            dock_rows(&calls, &[], &Relays::default()).as_slice(),
             [
                 DockRow::Group { open: false, .. },
                 DockRow::Entry { index: 3, .. }
@@ -717,6 +752,59 @@ mod tests {
             );
             first.expanded = true;
         }
-        assert_eq!(dock_rows(&calls, &[]).len(), 5);
+        assert_eq!(dock_rows(&calls, &[], &Relays::default()).len(), 5);
+    }
+
+    /// The stream holds what two reviewers say as it comes. Each one keeps its own relays and its
+    /// own line, past the entries of the other, and a relay nobody has spoken after is the last
+    /// row.
+    ///
+    /// Reached by: `crates/render/src/relay.rs`
+    #[test]
+    fn two_conversations_keep_their_own_relays_and_lines() {
+        let seat = |id, runner| session(id, "review", runner, KnownCli::Claude, "Opus 5.6");
+        let mut first = seat("01ARZ3NDEKTSV4RRFFQ69G5FT1", "reviewer");
+        let mut other = seat("01ARZ3NDEKTSV4RRFFQ69G5FT2", "reviewer-alt");
+        let opus = stand_in(&first, "Opus 4.8", RelayCause::Flagged);
+        first.earlier_stand_ins = vec![opus.clone()];
+        other.stand_in = Some(opus.clone());
+        let answer = |seq| vec![VoiceEntry::agent(seq, "An answer.")];
+        let call = vec![VoiceEntry::tool(3, "Read", "src/lib.rs", "finished", "")];
+        let stream = [
+            said(&first, None, answer(1)),
+            said(&first, Some(&opus), answer(2)),
+            said(&other, None, answer(1)),
+            said(&first, Some(&opus), call),
+            said(&first, None, answer(4)),
+            said(&first, Some(&opus), answer(5)),
+            said(&first, None, answer(6)),
+        ];
+        let sessions = [first, other];
+        let rows = dock_rows(&stream.concat(), &sessions, &Relays::default());
+        let rows = rows.iter().map(|row| match row {
+            DockRow::Entry { index, along, .. } => (format!("{index}"), *along),
+            DockRow::Relay { relay, along, .. } => {
+                let of = sessions.iter().position(|it| it.id == relay.session);
+                (format!("relay {of:?} {}", relay.nth), Some(*along))
+            }
+            DockRow::Group { .. } => ("group".to_owned(), None),
+        });
+        let rows: Vec<_> = rows.collect();
+        let seen: Vec<_> = rows.iter().map(|(what, along)| (&**what, *along)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("0", None),
+                ("relay Some(0) 0", Some(Along::Through)),
+                ("1", Some(Along::Through)),
+                ("2", None),
+                ("3", Some(Along::Ends)),
+                ("4", None),
+                ("relay Some(0) 1", Some(Along::Through)),
+                ("5", Some(Along::Ends)),
+                ("6", None),
+                ("relay Some(1) 0", Some(Along::GoesOn)),
+            ]
+        );
     }
 }

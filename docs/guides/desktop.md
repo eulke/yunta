@@ -21,7 +21,7 @@ Open a completed run and choose **Verify receipt**. **Finished** describes the r
 - To use your own local repository, choose **Connect repository**. Enter the path or drop the Git folder on the sidebar. Choose **New run** to write the first request.
 - To use a team server, choose **Join a team**, then **Connect Remote Server**. You can also select a server at launch.
 
-For an offline walkthrough, use `yunta-desktop --preview`. Open **Review changes** and compare the Retry-After question with the proof for the 30-second cap.
+For an offline walkthrough, use `yunta-desktop --preview`. Open **Review changes** and compare the Retry-After question with the proof for the 30-second cap. The run about the CSV export shows [what a change of model looks like](#when-another-model-answers).
 
 ## Launching
 
@@ -120,6 +120,15 @@ Choose **Agent** on a run or press **Alt+Cmd+B** or **Alt+Ctrl+B** to follow liv
 
 On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or use **Open in $EDITOR** (terminal editors such as `vim`, `nvim`, `nano`, `hx`, and `emacs -nw` open directly inside the embedded terminal dock). A Windows or remote connection offers a read-only file inspector. Select the connection in the status bar or your role in Inbox to change servers.
 
+### When another model answers
+
+Above each answer stand its role, its step and the model that wrote it, such as `builder  implement · Opus 5.6`. That model can change in the middle of the work. The runner's `fallback` takes over when an account runs out of quota or a request is flagged, and with nobody left there a CLI can go on with another model by itself.
+
+The conversation shows the change in a line of its own, `Opus 5.6 → Opus 4.8  flagged request`, on the page of the run, in the Agent dock and in a window of its own. A dashed line runs beside everything the other model writes and ends where the first one is back.
+
+- Open the line to read what happened: `Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.`
+- After a flagged request, **Choose who takes over** opens the list of that runner in **Settings**, for the project of the run. Whoever you put there takes the next one, before the CLI chooses. The link does not show for a reviewer that must differ from the others, whom nobody takes over from, or when you cannot change the project's configuration.
+
 ## Start or edit work
 
 Choose **New run** or press **Cmd+N** or **Ctrl+N**. Write what the run is for, then choose **Start run** or press **Cmd+Enter** or **Ctrl+Enter**. The title names the project the run works in and the branch it starts from. Choose either one to change it. With workspaces, the project list shows the projects of each one and leads to **Manage workspaces**.
@@ -137,6 +146,7 @@ The line under the box says what the run does and when it asks you. The steps be
 - When a model, or one it falls back to, cannot launch on the daemon's machine, or a step names a runner the configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. **System** opens **Providers**, which lists the models of each one by family, its default and the runners that use it. There, **Probe** checks a provider's setup and **Test with one turn** sends it one paid turn after you confirm.
 - When an administrator adds a runner in Settings, **Back to New run** returns to the request and checks it again.
 - The run takes the place of the screen as soon as the daemon accepts the request, with a box to write to its agent. You can leave the screen or switch daemons meanwhile.
+- A start checks everything again, and can find what the screen had not said, such as a model its provider does not list. The status bar of the run's page says it, on up to three lines.
 - While the app runs, each daemon, workspace and project keeps its own text and choices. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
 
 ### Choose the models of a run
@@ -163,7 +173,7 @@ Open **Settings** with **Cmd+,** or **Ctrl+,**. **Project** follows the project 
 Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. A workflow asks for a runner by name, so this is where a project decides its models.
 
 - Open the model of a runner to change it. **Latest version** holds the rules: **Default** leaves the choice to the CLI, and a family such as **Opus** moves to each new version your organization allows. **Fixed version** stays on one version until you change it, and takes an ID you type when the provider does not list it. **Effort** offers the levels of the model the rule stands for. The last line of the panel shows what is written in the file.
-- Open **If it can't run** to choose the runners or providers that take over, in order. From two on, the arrows of a row move it. These take over when a provider refuses the account, out of quota for example. A [model written in the file](../reference/language.md#fallbacks-and-picks) shows its name and level, and moves and goes as a runner does. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
+- Open **If it can't run** to choose who takes over, in order: other runners, or a model of any provider. **Another model** opens the models, with a search. Pick one to add it at the end of the list, at the [level of the runner](../reference/language.md#fallbacks-and-picks). From two on, the arrows of a row move it. They take over when a provider refuses the account, out of quota for example, and when a request is flagged. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
 - **Add runner** asks for a name and a model. The **×** of a row removes a runner of this layer, and asks first when another runner falls back to it.
 - A row says when a newer version than its fixed one is out.
 

@@ -17,7 +17,7 @@ use wasm_bindgen_cli_support::Bindgen;
 use crate::{schema, sdk, tokens, workspace_root, Mode};
 
 /// Maximum compressed lazy `domain-wasm` download budget in bytes (360 KiB): the module weighs
-/// about 351 KiB built without `wasm-opt`, as CI builds it, and the rest is room for the
+/// about 352 KiB built without `wasm-opt`, as CI builds it, and the rest is room for the
 /// messages of the domain's next rules. A dependency that does not belong in the browser costs
 /// far more than that room, which is what the budget catches.
 const MAX_DOMAIN_WASM_GZIP_BYTES: usize = 360 * 1024;

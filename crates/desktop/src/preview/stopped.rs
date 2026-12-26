@@ -3,16 +3,15 @@
 
 use std::collections::BTreeMap;
 
-use yunta_domain::document::TokenTotals;
 use yunta_domain::event::{DecisionKind, FailureKind, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, RunnerName, Timestamp};
-use yunta_domain::outline::{RouteStop, RouteStopKind as Kind, RouteStopMark as Mark};
+use yunta_domain::outline::{RouteStopKind as Kind, RouteStopMark as Mark};
 use yunta_protocol::views::{
     DecisionMenuEntry, DecisionSummaryView, DecisionView, NodeFailureView, NodeRouteView,
-    RouteView, RunView, StoppedSessionView, UsageView,
+    RouteView, RunView, StoppedSessionView,
 };
 
-use super::models;
+use super::{models, sample_run, stop};
 
 const ASKS: &str = "01ARZ3NDEKTSV4RRFFQ69G5FR1";
 const STOPPED: &str = "01ARZ3NDEKTSV4RRFFQ69G5FR2";
@@ -108,12 +107,6 @@ fn session() -> StoppedSessionView {
 }
 
 fn run(id: &str, request: &str) -> RunView {
-    let stop = |kind, label: &str, mark| RouteStop {
-        kind,
-        label: label.to_owned(),
-        mark,
-        runners: Vec::new(),
-    };
     let node = |path: &str, kind: &str, seats: &[&str], ran: bool| NodeRouteView {
         review_roles: BTreeMap::new(),
         seats: seats.iter().map(|runner| models::seat(runner)).collect(),
@@ -126,19 +119,9 @@ fn run(id: &str, request: &str) -> RunView {
         parked_by: None,
     };
     RunView {
-        id: run_id(id),
-        target: None,
-        revision: 3,
-        workflow: "yunta/fragua".to_owned(),
-        project: Some(super::new_run::PROJECT.to_owned()),
         status: RunStatus::Stopped,
         stop_reason: Some(StopReason::Person),
         stopped_on: Some(session()),
-        outcome: None,
-        request: Some(request.to_owned()),
-        base_sha: "4a91c8e".to_owned(),
-        head_commit: "4a91c8e".to_owned(),
-        branch: None,
         route: RouteView {
             stops: vec![
                 stop(Kind::Agent, STEP, Mark::Failed),
@@ -160,8 +143,6 @@ fn run(id: &str, request: &str) -> RunView {
                 ),
             ],
         },
-        tasks: Vec::new(),
-        decisions: Vec::new(),
         failures: vec![NodeFailureView {
             node: step(),
             visit: 1,
@@ -170,21 +151,7 @@ fn run(id: &str, request: &str) -> RunView {
             exit_code: None,
             retry_at: None,
         }],
-        corrects: None,
-        findings: Vec::new(),
-        sessions: Vec::new(),
-        usage: UsageView {
-            tokens: TokenTotals::default(),
-            weighted_tokens: 0,
-            cap: 1_000_000,
-            cache_hit_rate: 0.,
-        },
-        trees: Vec::new(),
-        delivery: Vec::new(),
-        pull_request: None,
-        receipt: None,
-        worker_recovery: None,
-        work_item_fingerprint: None,
+        ..sample_run(run_id(id), request)
     }
 }
 

@@ -23,14 +23,7 @@ import { Button } from "../../components/ui";
 import { useNow } from "../../lib/useNow";
 import { useProviders } from "../../protocol/queries";
 import { LookForNew, ModelList, ModelSection } from "../models/ModelList";
-import {
-  CHOOSE_A_MODEL,
-  type ModelRef,
-  type PickerAction,
-  type Row,
-  SEARCH_MODELS,
-  shownRows,
-} from "../models/modelPicker";
+import { CHOOSE_A_MODEL, type PickerAction, SEARCH_MODELS, shownRows } from "../models/modelPicker";
 import { ProviderMark } from "../models/ProviderMark";
 import {
   ADD_RUNNER,
@@ -404,12 +397,15 @@ function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
   });
   const { title, entries, moves, empty, add, others, models } = view;
   const last = entries.length - 1;
+  /** The button of the entry that comes in last. */
+  const added = `remove ${entries.length}`;
   const take = (action: RunnersAction, ...controls: (string | undefined)[]) => {
     lands.current = controls.filter((which) => which !== undefined);
     act(action);
   };
+  // The buttons of an entry go by its place, because two entries of a list can read the same.
   const control = (
-    { name }: FallbackRow,
+    at: number,
     what: "up" | "down" | "remove",
     label: string,
     icon: ReactNode,
@@ -420,7 +416,7 @@ function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
     <button
       type="button"
       className="picker-icon"
-      data-control={`${what} ${name}`}
+      data-control={`${what} ${at}`}
       aria-label={label}
       aria-disabled={!can}
       onClick={() => can && press()}
@@ -449,33 +445,34 @@ function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
                 {moves ? (
                   <>
                     {control(
-                      entry,
+                      at,
                       "up",
                       `Move ${entry.name} up`,
                       <ArrowUp aria-hidden />,
                       at > 0,
-                      () => take({ kind: "move_fallback_up", at }, `up ${entry.name}`),
+                      () => take({ kind: "move_fallback_up", at }, `up ${at - 1}`),
                     )}
                     {control(
-                      entry,
+                      at,
                       "down",
                       `Move ${entry.name} down`,
                       <ArrowDown aria-hidden />,
                       at < last,
-                      () => take({ kind: "move_fallback_down", at }, `down ${entry.name}`),
+                      () => take({ kind: "move_fallback_down", at }, `down ${at + 1}`),
                     )}
                   </>
                 ) : null}
-                {control(entry, "remove", `Remove ${entry.name}`, <X aria-hidden />, true, () => {
-                  const next = entries[at + 1] ?? entries[at - 1];
+                {control(at, "remove", `Remove ${entry.name}`, <X aria-hidden />, true, () =>
                   take(
                     { kind: "remove_fallback", at },
-                    next && `remove ${next.name}`,
+                    // The next one takes its place. The last one leaves the one before it.
+                    `remove ${at}`,
+                    `remove ${at - 1}`,
                     `add ${entry.name}`,
                     others[0] && `add ${others[0].name}`,
                     OPENS_MODELS,
-                  );
-                })}
+                  ),
+                )}
               </li>
             ))}
           </ol>
@@ -498,7 +495,7 @@ function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
                     take(
                       { kind: "add_fallback", runner: other.name },
                       next && `add ${next.name}`,
-                      `remove ${other.name}`,
+                      added,
                     )
                   }
                 >
@@ -529,9 +526,7 @@ function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
             <ModelsToAdd
               models={models}
               onAct={(action) => act({ kind: "fallback_models", action })}
-              onAdd={(action, { label }) =>
-                take({ kind: "fallback_models", action }, `remove ${label}`, OPENS_MODELS)
-              }
+              onAdd={(action) => take({ kind: "fallback_models", action }, added, OPENS_MODELS)}
             />
           )}
         </div>
@@ -549,8 +544,8 @@ function ModelsToAdd({
 }: {
   models: FallbackModels;
   onAct: (action: PickerAction) => void;
-  /** The person takes `row`, and the models close. */
-  onAdd: (action: PickerAction, row: Row<ModelRef>) => void;
+  /** The person takes one, and the models close. */
+  onAdd: (action: PickerAction) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [held, setHeld] = useState<number>();
@@ -564,7 +559,7 @@ function ModelsToAdd({
       field?.focus();
       field?.select();
     } else if (event.key === "Enter" && at === field) {
-      if (enters && search.trim()) onAdd({ kind: "take_first_match" }, enters);
+      if (enters && search.trim()) onAdd({ kind: "take_first_match" });
     } else if (step) {
       const rows = [...(box.current?.querySelectorAll<HTMLElement>("[role=radio]") ?? [])];
       const next = rows.indexOf(at) + step;
@@ -600,10 +595,7 @@ function ModelsToAdd({
             enters={enters}
             adds
             onFold={() => onAct({ kind: "fold_older", provider: section.provider })}
-            onPick={(picks) => {
-              const row = shownRows(section).find((each) => each.picks === picks);
-              if (row) onAdd({ kind: "pick", picks }, row);
-            }}
+            onPick={(picks) => onAdd({ kind: "pick", picks })}
           />
         ))}
         {noMatch === null ? null : <p className="picker-empty">{noMatch}</p>}

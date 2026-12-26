@@ -662,6 +662,36 @@ describe("SettingsPage", () => {
       expect(document.activeElement).toBe(button(/^If builder can't run: /));
     });
 
+    it("keep the person on the entry they move, though another one reads the same", async () => {
+      const { call } = mountRunners({
+        builder: {
+          provider: "claude",
+          model: "opus",
+          fallback: ["codex", "codex/auto:default", "triage"],
+        },
+        triage: { provider: "claude", model: "haiku" },
+      });
+      await openRunners();
+      await userEvent.click(button(/^If builder can't run: /));
+      const [first] = screen.getAllByRole("button", { name: "Move Codex default down" });
+      if (first) await userEvent.click(first);
+      await userEvent.keyboard("{Enter}");
+      await waitFor(() =>
+        expect(call).toHaveBeenLastCalledWith(
+          "config.edit",
+          expect.objectContaining({
+            edits: [
+              {
+                op: "set",
+                path: ["runners", "builder", "fallback"],
+                value: ["codex/auto:default", "triage", "codex"],
+              },
+            ],
+          }),
+        ),
+      );
+    });
+
     it.each<[string, string, "admin" | "runner"]>([
       ["the address names one that is not there", "spare", "admin"],
       ["the person may only read them", "builder", "runner"],

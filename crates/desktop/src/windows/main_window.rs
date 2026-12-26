@@ -31,6 +31,7 @@ use crate::geometry::{
     FOCUS_FRAME_BREAKPOINT_PX, MAX_BOTTOM_DOCK_PX, MAX_LEFT_DOCK_PX, MAX_RIGHT_DOCK_PX,
     MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX, MIN_RIGHT_DOCK_PX,
 };
+use crate::relays::Teller;
 use crate::terminal::TerminalPane;
 use crate::theme::{mono_font_family, ui_font_family, ZOOM_STEP};
 use crate::views::canvas::WorkflowCanvasView;
@@ -40,6 +41,7 @@ use crate::views::factory_views::FactoryWorkspaceView;
 use crate::views::going_on::GoingOnView;
 use crate::views::new_run::NewRunView;
 use crate::views::palette::PaletteOverlay;
+use crate::views::relay::told;
 use crate::views::session_view::AgentDockView;
 use crate::views::talk::MessageBoxView;
 use crate::views::text_input::{TextInput, TextInputEvent};
@@ -60,7 +62,8 @@ const PANE_TAB_STRIP_PX: f32 = 32.0;
 /// Breadcrumb row height in logical pixels (`24px`).
 const BREADCRUMB_HEIGHT_PX: f32 = 24.0;
 
-/// Leave room around the 18px line for connection and refresh controls.
+/// Leave room around the 18px line for connection and refresh controls. A notice that wraps makes
+/// the row taller.
 const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
 
 /// Maximum number of frame durations retained in the ring buffer (`1,000`).
@@ -188,6 +191,7 @@ pub struct MainWindow {
     was_compact: bool,
     explorer: bool,
     focus_mode: bool,
+    relays_told: Teller,
     active_drag: Option<DockResizeDrag>,
     tab_overflow_open: bool,
     armed_delete_run: Option<(yunta_domain::id::RunId, String, Instant)>,
@@ -482,6 +486,7 @@ impl MainWindow {
             was_compact: initial_compact,
             explorer: false,
             focus_mode: false,
+            relays_told: Teller::default(),
             active_drag: None,
             tab_overflow_open: false,
             armed_delete_run: None,
@@ -2943,8 +2948,8 @@ impl Render for MainWindow {
             div()
                 .id("drawer-backdrop")
                 .absolute()
-                .top(theme.scaled(TITLEBAR_HEIGHT_PX))
-                .bottom(theme.scaled(STATUS_BAR_HEIGHT_PX))
+                .top_0()
+                .bottom_0()
                 .left_0()
                 .right_0()
                 .bg(theme.surface_scrim())
@@ -2961,8 +2966,8 @@ impl Render for MainWindow {
             div()
                 .id("compact-left-drawer")
                 .absolute()
-                .top(theme.scaled(TITLEBAR_HEIGHT_PX))
-                .bottom(theme.scaled(STATUS_BAR_HEIGHT_PX))
+                .top_0()
+                .bottom_0()
                 .left_0()
                 .shadow(theme.shadow(theme.tokens.shadows.md))
                 .child(self.render_left_dock(cx))
@@ -2971,8 +2976,8 @@ impl Render for MainWindow {
             div()
                 .id("compact-right-drawer")
                 .absolute()
-                .top(theme.scaled(TITLEBAR_HEIGHT_PX))
-                .bottom(theme.scaled(STATUS_BAR_HEIGHT_PX))
+                .top_0()
+                .bottom_0()
                 .right_0()
                 .w(px(right_px.min(340.0)))
                 .shadow(theme.shadow(theme.tokens.shadows.md))
@@ -2980,6 +2985,9 @@ impl Render for MainWindow {
         });
         let status_bar = self.render_status_bar(cx);
         let popover = self.render_popovers(cx);
+        let store = self.store.read(cx);
+        let told_here = store.told_in_the_main_window(right_open);
+        let relay_told = told(self.relays_told.tells(told_here, store));
 
         let root = div()
             .id("yunta-main-window-root")
@@ -3274,10 +3282,12 @@ impl Render for MainWindow {
                 cx.quit();
             }))
             .child(titlebar)
+            .children(relay_told)
             .children(maintenance_banner)
             .children(notice)
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .flex()
                     .flex_row()
@@ -3286,12 +3296,12 @@ impl Render for MainWindow {
                     .children(left_splitter)
                     .child(center)
                     .children(right_splitter)
-                    .children(right_dock),
+                    .children(right_dock)
+                    .children(mask)
+                    .children(left_drawer)
+                    .children(right_drawer),
             )
             .child(status_bar)
-            .children(mask)
-            .children(left_drawer)
-            .children(right_drawer)
             .children(popover)
             .child(self.palette.clone())
             .child(self.confirmation.clone());

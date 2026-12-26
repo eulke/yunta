@@ -3,7 +3,9 @@
 //!
 //! `yunta_domain::relay` joins the sessions of a run into conversations and says who answers in
 //! each. Here [`Thread`] puts what was said in order, with a [`Relay`] wherever another model
-//! comes in, and [`step_agents`] gives the figure of each seat of a step.
+//! comes in, and [`step_agents`] gives the figure of each seat of a step. [`Shown::all`] adds how
+//! far the line along a stretch goes beside each thing, and [`Beside`] says all of it for a screen
+//! that has the entries of a whole run as they came.
 //!
 //! No screen looks for the author of an answer by its number: two sessions of one conversation
 //! repeat a `seq`, so a [`Said`] names its entry by its place in what the screen gave.
@@ -81,6 +83,9 @@ pub enum ThreadLine {
 pub struct Relay {
     /// The session where it answers.
     pub session: SessionId,
+    /// How many relays that session had before it. With the session it says which one this is,
+    /// while more comes in.
+    pub nth: usize,
     /// The model that stopped and the one that goes on, with why in its label.
     pub figure: Figure,
     /// What happened, in whole sentences.
@@ -109,6 +114,55 @@ impl Said {
     #[must_use]
     pub const fn along(&self) -> bool {
         self.relay.is_some()
+    }
+}
+
+/// How far the line along a stretch goes beside one thing of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Along {
+    /// More of the stretch follows, or another model comes in.
+    Through,
+    /// It is the last thing of the stretch.
+    Ends,
+    /// It is the last thing so far, and its model is at work.
+    GoesOn,
+}
+
+/// A line of a thread among the ones a screen shows, with how far the line of its stretch goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shown {
+    Relay(Relay, Along),
+    /// `None` for what is of no stretch.
+    Said(Said, Option<Along>),
+}
+
+impl Shown {
+    /// `lines`, which a screen shows one after the other. `goes_on` is the one of their thread.
+    #[must_use]
+    pub fn all(lines: Vec<ThreadLine>, goes_on: bool) -> Vec<Self> {
+        let is_along = |line: &ThreadLine| match line {
+            ThreadLine::Relay(_) => true,
+            ThreadLine::Said(said) => said.along(),
+        };
+        let mut after = None;
+        let shown = lines.into_iter().rev().map(|line| {
+            let next = after.replace(is_along(&line));
+            let along = match next {
+                Some(true) => Along::Through,
+                None if goes_on => Along::GoesOn,
+                Some(false) | None => Along::Ends,
+            };
+            match line {
+                ThreadLine::Relay(relay) => Self::Relay(relay, along),
+                ThreadLine::Said(said) => {
+                    let along = said.along().then_some(along);
+                    Self::Said(said, along)
+                }
+            }
+        });
+        let mut shown: Vec<_> = shown.collect();
+        shown.reverse();
+        shown
     }
 }
 
@@ -213,6 +267,14 @@ impl Thread {
                 })
             }));
         }
+        let mut had: BTreeMap<SessionId, usize> = BTreeMap::new();
+        for line in &mut lines {
+            if let ThreadLine::Relay(relay) = line {
+                let had = had.entry(relay.session.clone()).or_default();
+                relay.nth = *had;
+                *had += 1;
+            }
+        }
         Self {
             lines,
             goes_on: conversation.last().active && !now.is_pick(),
@@ -243,10 +305,22 @@ impl Thread {
 /// conversation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Beside {
-    relays: BTreeMap<usize, Vec<Relay>>,
-    said: BTreeMap<usize, Said>,
+    entries: BTreeMap<usize, BesideEntry>,
     /// Where another model came in and has said nothing yet.
-    pub at_the_end: Vec<Relay>,
+    pub at_the_end: Vec<(Relay, Along)>,
+}
+
+/// What goes beside one entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BesideEntry {
+    /// The relays that go before it, with how far the line goes under each.
+    pub relays: Vec<(Relay, Along)>,
+    /// The role and the visit that its conversation is of.
+    pub role: String,
+    pub visit: String,
+    /// Who wrote it, when it is an answer.
+    pub author: Option<Author>,
+    pub along: Option<Along>,
 }
 
 impl Beside {
@@ -254,15 +328,21 @@ impl Beside {
     pub fn of(sessions: &[SessionView], entries: &[Entry<'_>]) -> Self {
         let mut beside = Self::default();
         for conversation in conversations(sessions) {
+            let (role, visit) = (role_of(&conversation), visit_of(&conversation));
+            let Thread { lines, goes_on } = Thread::of(&conversation, entries);
             let mut waiting = Vec::new();
-            for line in Thread::of(&conversation, entries).lines {
+            for line in Shown::all(lines, goes_on) {
                 match line {
-                    ThreadLine::Relay(relay) => waiting.push(relay),
-                    ThreadLine::Said(said) => {
-                        if !waiting.is_empty() {
-                            beside.relays.insert(said.at, std::mem::take(&mut waiting));
-                        }
-                        beside.said.insert(said.at, said);
+                    Shown::Relay(relay, along) => waiting.push((relay, along)),
+                    Shown::Said(said, along) => {
+                        let entry = BesideEntry {
+                            relays: std::mem::take(&mut waiting),
+                            role: role.to_owned(),
+                            visit: visit.clone(),
+                            author: said.author,
+                            along,
+                        };
+                        beside.entries.insert(said.at, entry);
                     }
                 }
             }
@@ -274,24 +354,10 @@ impl Beside {
         beside
     }
 
-    /// The relays that go before the entry `at`.
+    /// What goes beside the entry `at`. `None` for one of no session that the run has.
     #[must_use]
-    pub fn relays_before(&self, at: usize) -> &[Relay] {
-        self.relays.get(&at).map_or(&[], Vec::as_slice)
-    }
-
-    /// What its conversation says of the entry `at`: who wrote it, and whether another model than
-    /// the pick is at work there. `None` for one of no session of the run.
-    #[must_use]
-    pub fn said(&self, at: usize) -> Option<&Said> {
-        self.said.get(&at)
-    }
-
-    /// Who wrote the answer `at`, when a person did not pick that model.
-    #[must_use]
-    pub fn other_author(&self, at: usize) -> Option<&Author> {
-        let author = self.said(at)?.author.as_ref();
-        author.filter(|author| !author.is_pick)
+    pub fn entry(&self, at: usize) -> Option<&BesideEntry> {
+        self.entries.get(&at)
     }
 }
 
@@ -438,6 +504,7 @@ fn swap(session: &SessionView, runner: &str, stand_in: &StandInView, is_back: bo
     let is_flagged = stand_in.because == Some(RelayCause::Flagged);
     Relay {
         session: session.id.clone(),
+        nth: 0,
         figure: Figure::relay(from, to, label_of(stand_in.because)),
         sentence: stand_in.sentence(&cli_name(session), is_back),
         list_of: (is_flagged && session.distinct.is_none()).then(|| runner.to_owned()),
@@ -463,6 +530,7 @@ fn takeover(role: &str, before: &SessionView, next: &SessionView) -> Relay {
     let label = label_of_session(took_over);
     Relay {
         session: next.id.clone(),
+        nth: 0,
         figure: Figure::relay((from, before.cli), (to, next.cli), label),
         sentence: format!(
             "{why} {role} goes on with {to}{on}, which gets the files as they are and a summary."
@@ -490,11 +558,17 @@ pub fn role_of<'a>(conversation: &Conversation<'a, SessionView>) -> &'a str {
     reviewer.unwrap_or(&first.runner)
 }
 
-/// `builder · implement · visit 1`, which a conversation keeps whoever takes over.
+/// The visit that `conversation` is of, as an answer says it: `implement`, and from the second one
+/// on `implement · visit 2`. A session that goes on after an answer or a restart opens a visit of
+/// its own, and is still of the one where its conversation began.
 #[must_use]
-pub fn name_of(conversation: &Conversation<'_, SessionView>) -> String {
+pub fn visit_of(conversation: &Conversation<'_, SessionView>) -> String {
     let SessionView { node, visit, .. } = conversation.first();
-    format!("{} · {node} · visit {visit}", role_of(conversation))
+    if *visit > 1 {
+        format!("{node} · visit {visit}")
+    } else {
+        node.to_string()
+    }
 }
 
 /// The conversation of `sessions` that the session `id` is of.
@@ -635,6 +709,17 @@ mod tests {
         entries.collect()
     }
 
+    /// `builder · build · visit 1`, where an answer leaves out the first visit.
+    fn name(conversation: &Conversation<'_, SessionView>) -> String {
+        let visit = visit_of(conversation);
+        let first = if visit.contains(" · visit ") {
+            ""
+        } else {
+            " · visit 1"
+        };
+        format!("{} · {visit}{first}", role_of(conversation))
+    }
+
     /// The number a case gives the session `id`.
     fn number(id: &SessionId) -> u8 {
         let mut numbers = 0..=u8::MAX;
@@ -733,7 +818,7 @@ mod tests {
                 let figure = conversation.figure();
                 let thread = Thread::of(&conversation, &entries);
                 Reads {
-                    name: name_of(&conversation),
+                    name: name(&conversation),
                     sessions: conversation.sessions().map(|it| number(&it.id)).collect(),
                     plain: figure.to_string(),
                     spoken: figure.spoken(),
@@ -768,8 +853,15 @@ mod tests {
                 at.parse::<usize>().expect("an entry has its place")
             };
             in_order.sort_by_key(place);
-            let said = (0..entries.len() + 1).filter_map(|at| beside.said(at));
-            let said = said.map(|said| line(&ThreadLine::Said(said.clone())));
+            let said = (0..entries.len() + 1).filter_map(|at| {
+                let BesideEntry { author, along, .. } = beside.entry(at)?;
+                let said = Said {
+                    at,
+                    author: author.clone(),
+                    relay: along.map(|_| 0),
+                };
+                Some(line(&ThreadLine::Said(said)))
+            });
             assert_eq!(said.collect::<Vec<_>>(), in_order, "{}", of.case);
         }
     }
@@ -844,6 +936,65 @@ mod tests {
             last.iter().map(figure).collect::<Vec<_>>(),
             ["Opus 5.6 → GPT 6.3 Astra", "1"]
         );
+    }
+
+    /// A screen that has what a run said as it came tells each relay of a session from the others,
+    /// and says how far the line along a stretch goes: past everything of it, a tool call too, to
+    /// where another model comes in or to the last thing of it.
+    ///
+    /// Reached by: `crates/desktop/src/views/session_view.rs`, `crates/desktop/src/views/talk.rs`
+    #[test]
+    fn a_line_goes_along_its_stretch() {
+        let opus = json!({ "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" });
+        let sessions = [
+            session(&json!({ "id": 1, "earlier_stand_ins": [opus] })),
+            session(&json!({ "id": 2, "node": "review", "stand_in": opus })),
+        ];
+        let (stands_in, [first, other]) = (sessions[1].stand_in.as_ref(), &sessions);
+        let own = Some(Writer::OwnModel);
+        let by_opus = Some(Writer::of_answer(stands_in));
+        let entries = [
+            (first, own),
+            (first, by_opus),
+            (other, own),
+            (first, None),
+            (first, own),
+            (first, by_opus),
+            (first, own),
+        ];
+        let entries = entries
+            .into_iter()
+            .enumerate()
+            .map(|(at, (of, writer))| Entry {
+                at,
+                session: &of.id,
+                seq: at as u64,
+                writer,
+            });
+        let beside = Beside::of(&sessions, &entries.collect::<Vec<_>>());
+        let relays = |relays: &[(Relay, Along)]| {
+            let which =
+                |(relay, along): &(Relay, Along)| (number(&relay.session), relay.nth, *along);
+            relays.iter().map(which).collect::<Vec<_>>()
+        };
+        let ends = Some(Along::Ends);
+        let seen = (0..7).map(|at| {
+            let entry = beside.entry(at).expect("it is of a session of the run");
+            (relays(&entry.relays), entry.along)
+        });
+        assert_eq!(
+            seen.collect::<Vec<_>>(),
+            [
+                (Vec::new(), None),
+                (vec![(1, 0, Along::Through)], Some(Along::Through)),
+                (Vec::new(), None),
+                (Vec::new(), ends),
+                (Vec::new(), None),
+                (vec![(1, 1, Along::Through)], ends),
+                (Vec::new(), None),
+            ]
+        );
+        assert_eq!(relays(&beside.at_the_end), [(2, 0, Along::GoesOn)]);
     }
 
     /// A worker sends its own events, so a link can say anything.

@@ -419,15 +419,6 @@ pub struct ShownDock {
     pub action: Option<String>,
 }
 
-impl ScriptCase {
-    /// Whether it opens the models a list of fallbacks can take, which the models of the screens
-    /// have and no screen draws.
-    #[must_use]
-    pub fn opens_the_models_of_a_list(&self) -> bool {
-        self.steps.contains(&Step::AnotherModel {})
-    }
-}
-
 impl ModelPickerScript {
     /// The script every picker outside New run runs.
     ///

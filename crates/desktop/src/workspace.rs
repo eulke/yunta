@@ -51,6 +51,7 @@ use crate::geometry::{
 use crate::new_run::{NewRuns, StartAccess};
 use crate::next_model::{NextPick, ResumeReview, StoppedPlace};
 use crate::preview::build_preview_dataset;
+use crate::relays::Relays;
 use crate::theme::DesktopTheme;
 use crate::workspaces_model::{
     effective_project_access, InitiativePanelState, WorkInboxState, WorkspaceAdminState,
@@ -833,6 +834,14 @@ pub struct EditorTab {
 }
 
 impl EditorTab {
+    /// The run whose page it shows.
+    pub(crate) fn page_of(&self) -> Option<&RunId> {
+        match &self.kind {
+            TabKind::Session { run_id } => Some(run_id),
+            _ => None,
+        }
+    }
+
     /// Creates a tab showing the live session overview for `run`.
     #[must_use]
     pub fn session(run: &RunView) -> Self {
@@ -1521,6 +1530,7 @@ pub struct DesktopStore {
     pub migration_plan: Option<MigrationPlanView>,
     pub migration_plan_error: Option<String>,
     pub(crate) new_runs: NewRuns,
+    pub(crate) relays: Relays,
     pub init_preview: Option<ProjectInitView>,
     pub init_preview_loading: bool,
     pub init_submitting: bool,
@@ -1609,12 +1619,20 @@ pub struct DesktopStore {
     /// The runners of the project the app is on, as its configuration resolves. `None` until the
     /// daemon says them.
     pub(crate) project_runners: Option<ProjectRunners>,
-    /// Whether Settings opens at the runners, the next time it paints.
-    pub(crate) settings_at_runners: bool,
+    /// Where Settings opens, the next time it paints.
+    pub(crate) settings_at: Option<SettingsAt>,
     /// The last probe asked for each provider, painted on its card in the Providers view.
     pub provider_probes: BTreeMap<String, ProviderProbe>,
     pub work_subtab: WorkSubtab,
     pub work_status_filter: Option<RunStatus>,
+}
+
+/// A part of Settings that something outside it leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SettingsAt {
+    Runners,
+    /// The list of who takes over from this runner, open.
+    FallbacksOf(String),
 }
 
 /// Where the probe of one provider stands in the Providers view.
@@ -1670,6 +1688,7 @@ impl DesktopStore {
             migration_plan: None,
             migration_plan_error: None,
             new_runs: NewRuns::default(),
+            relays: Relays::default(),
             init_preview: None,
             init_preview_loading: false,
             init_submitting: false,
@@ -1751,7 +1770,7 @@ impl DesktopStore {
             providers: Vec::new(),
             provider_models: ModelLists::default(),
             project_runners: None,
-            settings_at_runners: false,
+            settings_at: None,
             provider_probes: BTreeMap::new(),
             work_subtab: WorkSubtab::MergeQueue,
             work_status_filter: None,
@@ -2774,11 +2793,10 @@ impl DesktopStore {
     /// Whether the main window shows the page of `run`.
     #[must_use]
     pub fn main_window_shows_run(&self, run: &RunId) -> bool {
-        let shows =
-            |tab: &EditorTab| matches!(&tab.kind, TabKind::Session { run_id } if run_id == run);
         self.active_session().is_some_and(|session| {
-            session.active_tab().is_some_and(shows)
-                || session.split_right_tab.as_ref().is_some_and(shows)
+            let tabs = session.active_tab().into_iter();
+            let mut tabs = tabs.chain(&session.split_right_tab);
+            tabs.any(|tab| tab.page_of() == Some(run))
         })
     }
 
@@ -3663,6 +3681,7 @@ impl DesktopStore {
         self.open_decisions.clear();
         self.loaded_decisions.clear();
         self.voice_streams.clear();
+        self.relays.clear();
         self.file_trees.clear();
         self.cached_file_contents.clear();
         self.workflow_editors.clear();
