@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::config::{Config, HostConfig};
-use yunta_domain::fold::{RunState, TakenSeat};
+use yunta_domain::fold::RunState;
 use yunta_domain::id::{NodePath, ProviderId, RunId, RunnerName, WorkflowName};
 use yunta_domain::model::{Candidate, PickedModel, RunModels};
 use yunta_domain::workflow::Seat;
@@ -104,13 +104,13 @@ impl Engine {
         config: &Config,
     ) -> Result<Vec<Candidate>, ProtocolError> {
         let models = &state.models;
-        if let Some(TakenSeat { step, runner }) = &given.seat {
+        if let Some(runner) = &params.runner_override {
+            let Some(step) = &given.step else {
+                return Ok(models.line_of_a_runner(config, config.run.default_loads, runner));
+            };
             let events = self.events_for_run(&params.run_id)?;
             let loads = self.loads_of_step(&params.run_id, &events, state, step);
             return Ok(models.line(config, loads, step, &Seat::alone(runner.clone())));
-        }
-        if let Some(runner) = &params.runner_override {
-            return Ok(models.line_of_a_runner(config, config.run.default_loads, runner));
         }
         if !given.picks.is_empty() {
             let picks = given.picks.iter();

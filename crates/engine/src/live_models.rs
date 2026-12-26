@@ -7,8 +7,9 @@
 //!
 //! - A pick that names nothing is for the session the run stopped on, the one the person is asked
 //!   about.
-//! - A runner takes the seat of that session's step ([`TakenSeat`]) and brings its own fallbacks.
-//!   Several reviewers have no single seat, so there a person picks a model for one of them.
+//! - A runner takes the seat of that session's step ([`RunState::taken_seats`]) and brings its own
+//!   fallbacks. Several reviewers have no single seat, so there a person picks a model for one of
+//!   them.
 //! - A failed step whose question is open takes its model with the answer. A resume only goes back
 //!   to the question, so one that picks for that step is refused. One that picks for a runner is
 //!   for its other sessions too: the resume keeps it, and a later retry takes it.
@@ -22,8 +23,8 @@ use std::collections::BTreeMap;
 
 use yunta_domain::config::LoadsPolicy;
 use yunta_domain::event::{DecisionKind, Event, EventBody};
-use yunta_domain::fold::{RunState, TakenSeat};
-use yunta_domain::id::{NodePath, OptionId, RunId, RunnerName, WorkflowName};
+use yunta_domain::fold::RunState;
+use yunta_domain::id::{NodePath, OptionId, RunId, WorkflowName};
 use yunta_domain::model::{ModelPick, Origin, PickedModel, RunModels};
 use yunta_domain::workflow::{Seat, Workflow};
 use yunta_protocol::error::ProtocolError;
@@ -46,9 +47,9 @@ use crate::refusal::launch_refusal;
 #[derive(Debug, Default)]
 pub(crate) struct ToGoOn {
     pub(crate) picks: Vec<PickedModel>,
-    /// The seat that the runner they resume with takes. `None` without a runner, and when the run
-    /// goes back to no session.
-    pub(crate) seat: Option<TakenSeat>,
+    /// The step whose seat the runner they resume with takes. `None` without a runner, and when
+    /// the run goes back to no session.
+    pub(crate) step: Option<NodePath>,
     /// What a launch report would say of the model or the runner they gave.
     pub(crate) warnings: Vec<String>,
 }
@@ -136,23 +137,28 @@ impl Engine {
         of_step().unwrap_or(state.config.default_loads)
     }
 
-    /// The seat `runner` takes when a person resumes the run of `state` with it, or why it can take
-    /// none: several reviewers have no single one. `None` when the run goes back to no session.
-    fn seat_to_take(
+    /// The step whose seat a runner takes when a person resumes the run of `state` with it, or why
+    /// it can take none: several reviewers have no single one. `None` when the run goes back to no
+    /// session.
+    fn step_to_take(
         &self,
         run_id: &RunId,
         events: &[Event],
         state: &RunState,
-        runner: &RunnerName,
-    ) -> Result<Option<TakenSeat>, ProtocolError> {
+    ) -> Result<Option<NodePath>, ProtocolError> {
         let found = || {
             let step = step_to_go_back_to(events, state)?;
             let workflow = self.workflow_of_step(run_id, events, state, &step)?;
             let node = workflow.nodes.get(&step.leaf())?;
-            Some((
-                seats(&step, node, &workflow.defaults, &state.config, None),
-                step,
-            ))
+            let of_the_workflow = BTreeMap::new();
+            let seats = seats(
+                &step,
+                node,
+                &workflow.defaults,
+                &state.config,
+                &of_the_workflow,
+            );
+            Some((seats, step))
         };
         let Some((seats, step)) = found() else {
             return Ok(None);
@@ -167,10 +173,7 @@ impl Engine {
                 ),
             ));
         }
-        Ok((!seats.is_empty()).then(|| TakenSeat {
-            step,
-            runner: runner.clone(),
-        }))
+        Ok((!seats.is_empty()).then_some(step))
     }
 
     /// What `params` gives the run of `state` to go on with, or why it cannot: a model, a runner,
@@ -181,12 +184,12 @@ impl Engine {
         state: &RunState,
     ) -> Result<ToGoOn, ProtocolError> {
         let Some(pick) = &params.model else {
-            let Some(runner) = &params.runner_override else {
+            if params.runner_override.is_none() {
                 return Ok(ToGoOn::default());
-            };
+            }
             let events = self.events_for_run(&params.run_id)?;
             let mut given = ToGoOn {
-                seat: self.seat_to_take(&params.run_id, &events, state, runner)?,
+                step: self.step_to_take(&params.run_id, &events, state)?,
                 ..ToGoOn::default()
             };
             given.warnings = self.warnings_of_the_runner(params, state, &given)?;
@@ -363,7 +366,7 @@ impl Engine {
         Ok(ToGoOn {
             picks: picked.picks,
             warnings: read.warnings,
-            seat: None,
+            step: None,
         })
     }
 }

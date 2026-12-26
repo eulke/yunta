@@ -213,13 +213,7 @@ pub(crate) fn seat_views(
     defaults: &WorkflowDefaults,
     state: &RunState,
 ) -> Vec<SeatView> {
-    let seats = seats(
-        step,
-        node,
-        defaults,
-        &state.config,
-        state.taken_seat.as_ref(),
-    );
+    let seats = seats(step, node, defaults, &state.config, &state.taken_seats);
     let loads = loads(node, defaults, &state.config);
     let view = |seat: Seat| {
         let (model, picked) = start_of(step, loads, &seat, state)?;
@@ -540,13 +534,7 @@ pub(crate) fn stopped_on(
     state: &RunState,
     host: &HostConfig,
 ) -> Option<StoppedSessionView> {
-    let seats = seats(
-        step,
-        node,
-        defaults,
-        &state.config,
-        state.taken_seat.as_ref(),
-    );
+    let seats = seats(step, node, defaults, &state.config, &state.taken_seats);
     let loads = loads(node, defaults, &state.config);
     let distinct = distinct(&node.kind);
     let finished = reviews_done(events, state, step, distinct).models();

@@ -591,7 +591,7 @@ pub async fn execute_run_agent(
         if !ensure_candidate()? {
             return Ok(false);
         }
-        let (workflow, taken) = (&checked.workflow, state.taken_seat.as_ref());
+        let (workflow, taken) = (&checked.workflow, &state.taken_seats);
         let place = crate::reach::place(node.clone(), wf_node, workflow, &state.config, taken);
         let is_whole = |place: &Place| place.seats.len() == agent_node.runners.len();
         let Some(mut place) = place.filter(is_whole) else {
@@ -1264,6 +1264,12 @@ impl OpenTaskSession {
         Some(format!("[{rule}] {moved} {}", capital(&message)))
     }
 
+    /// Whether it left the person a decision that whoever goes on with its work starts with.
+    fn asked_the_person(&self) -> bool {
+        let tools = self.tool_state.lock();
+        tools.is_ok_and(|tools| tools.parked_decision.is_some())
+    }
+
     /// A warm repair belongs to this session. Only the runner chain can hand work to another
     /// provider, so a refusal here fails the visit with the account's cause.
     pub(super) async fn repair_integration(
@@ -1875,13 +1881,7 @@ impl OpenTaskSession {
                 }
             }
 
-            if self
-                .tool_state
-                .lock()
-                .ok()
-                .and_then(|g| g.parked_decision.clone())
-                .is_some()
-            {
+            if self.asked_the_person() {
                 return Ok(SessionExit::Visit(VisitOutcome::Parked));
             }
 
@@ -4287,12 +4287,17 @@ async fn run_assigned_session(
                         &open.last_red_criteria,
                         &open.last_response_text,
                     ));
+                    let asked_the_person = open.asked_the_person();
                     if let Some(change) = open
                         .close_lost(engine, detail, Some(cause))
                         .await?
                         .into_login_change()
                     {
                         return Ok(VisitOutcome::Failed(change.into_failure()));
+                    }
+                    if asked_the_person {
+                        // The visit after the answer goes on with the next one of the line.
+                        return Ok(VisitOutcome::Parked);
                     }
                     break;
                 }

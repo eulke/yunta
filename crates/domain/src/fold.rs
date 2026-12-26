@@ -11,8 +11,8 @@ use serde_with::serde_as;
 use crate::config::RunConfig;
 use crate::document::{FindingSeverity, TokenTotals};
 use crate::event::{
-    ActorKind, CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event,
-    EventBody, Failure, NoteKey, RunOutcome, RunStatus, RunTarget, StopReason,
+    CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody,
+    Failure, NoteKey, RunOutcome, RunStatus, RunTarget, StopReason,
 };
 use crate::grant::GrantScope;
 use crate::id::{
@@ -105,14 +105,6 @@ pub struct ActiveCallFrame {
     pub prompt_files: BTreeMap<String, Digest>,
 }
 
-/// A runner that a person resumed a run with, in the one seat of the step the run went back to.
-/// Not a pick, which gives a runner another model and leaves it in its seat.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TakenSeat {
-    pub step: NodePath,
-    pub runner: RunnerName,
-}
-
 /// Complete deterministic run state derived purely by folding recorded events.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,9 +183,11 @@ pub struct RunState {
     /// The versions the run fixed and the models people picked for it.
     #[serde(default)]
     pub models: crate::model::RunModels,
-    /// Until its step finishes or a person resumes again. A restart of the daemon leaves it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub taken_seat: Option<TakenSeat>,
+    /// The runner a person resumed with in the one seat of each of these steps. It has the seat
+    /// until the step finishes or a person names another: a resume that names none and a restart
+    /// of the daemon leave it there. Not a pick, which gives a runner another model in its seat.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub taken_seats: BTreeMap<NodePath, RunnerName>,
     /// Engine-assigned merge-queue item identifier when this run is an authentic repair child.
     #[serde(default)]
     pub merge_repair_item_id: Option<String>,
@@ -253,7 +247,7 @@ impl Default for RunState {
             ask_always: false,
             runner_overrides: BTreeMap::new(),
             models: crate::model::RunModels::default(),
-            taken_seat: None,
+            taken_seats: BTreeMap::new(),
             merge_repair_item_id: None,
             worker_interruptions: BTreeMap::new(),
             active_calls: BTreeMap::new(),
@@ -441,9 +435,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             runner_override,
             step,
         } => {
-            if event.actor.kind != ActorKind::Engine {
-                let taken = step.clone().zip(runner_override.clone());
-                state.taken_seat = taken.map(|(step, runner)| TakenSeat { step, runner });
+            if let Some((step, runner)) = step.clone().zip(runner_override.clone()) {
+                state.taken_seats.insert(step, runner);
             }
             state.stop_reason = None;
             // A restart owns no previous processes. Outstanding charges and
@@ -549,10 +542,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             if state.writer_lease_held_by.as_ref() == Some(node) {
                 state.writer_lease_held_by = None;
             }
-            state.taken_seat.take_if(|taken| taken.step == *node);
-            state
-                .active_calls
-                .retain(|p, _| p != node && p.strip_prefix(node).is_none());
+            let goes_on = |path: &NodePath| path != node && path.strip_prefix(node).is_none();
+            state.taken_seats.retain(|step, _| goes_on(step));
+            state.active_calls.retain(|call, _| goes_on(call));
         }
         EventBody::NodeFailed {
             node,
@@ -1300,6 +1292,43 @@ mod tests {
         let round_tripped: RunState =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         assert_eq!(round_tripped, state);
+    }
+
+    /// Each step keeps the runner a person resumed with there until it finishes, or the call it is
+    /// in does. A resume for another step takes nothing from it, and neither does one that names no
+    /// runner.
+    #[test]
+    fn a_step_keeps_the_runner_a_person_resumed_with() {
+        let step = |path: &str| NodePath::parse(path).unwrap();
+        let resumes = |path: Option<&str>| EventBody::RunResumed {
+            runner_override: path.map(|_| RunnerName::parse("spare").unwrap()),
+            step: path.map(step),
+        };
+        let finishes = |path: &str| EventBody::NodeFinished {
+            node: step(path),
+            visit: 1,
+            outputs: BTreeMap::new(),
+        };
+        let mut state = RunState::default();
+        for (body, taken) in [
+            (resumes(Some("build")), &["build"][..]),
+            (resumes(Some("ship/draft")), &["build", "ship/draft"]),
+            (resumes(None), &["build", "ship/draft"]),
+            (finishes("ship"), &["build"]),
+            (finishes("build"), &[]),
+        ] {
+            let seq = Seq::new(state.last_seq + 1).unwrap();
+            let event = Event {
+                run: RunId::example(),
+                seq,
+                at: Timestamp::from_millis(1),
+                actor: Actor::person("alice", Surface::Cli),
+                body,
+            };
+            state = fold(state, &event);
+            let steps: Vec<&str> = state.taken_seats.keys().map(NodePath::as_str).collect();
+            assert_eq!(steps, taken, "{:?}", event.body);
+        }
     }
 
     /// A rebound runner replaces the frozen definition, so every later launch of it reads the new

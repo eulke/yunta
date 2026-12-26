@@ -5182,7 +5182,7 @@ impl Engine {
             ask_always: false,
             runners: &no_overrides,
             picked_steps: Vec::new(),
-            taken_seat: None,
+            taken_seats: None,
             recorded: None,
         };
         let reachable = reach.from(wf.clone(), Some(wf_name_raw), None);
@@ -7264,7 +7264,7 @@ impl Engine {
             picked_steps: (req.models.iter())
                 .filter_map(|pick| pick.step.as_ref())
                 .collect(),
-            taken_seat: None,
+            taken_seats: None,
             recorded: None,
         }
     }
@@ -10805,7 +10805,7 @@ impl Engine {
             picked_steps: (state.models.picks.iter())
                 .filter_map(|pick| pick.step.as_ref())
                 .collect(),
-            taken_seat: state.taken_seat.as_ref(),
+            taken_seats: Some(&state.taken_seats),
             recorded: Some(recorded),
         }
     }
@@ -10953,7 +10953,8 @@ impl Engine {
         let roots = self
             .workflow_for_node_path(run_id, events, node)
             .and_then(|workflow| {
-                let (step, taken) = (workflow.nodes.get(&node.leaf())?, state.taken_seat.as_ref());
+                let step = workflow.nodes.get(&node.leaf())?;
+                let taken = &state.taken_seats;
                 Some(seats(node, step, &workflow.defaults, &state.config, taken))
             })
             .unwrap_or_default();
@@ -11517,7 +11518,7 @@ impl Engine {
         let given = self.checked_resume(params)?;
         let picked = given.picks.first().map(|pick| pick.model.clone());
         let warnings = given.warnings.clone();
-        let step = given.seat.as_ref().map(|seat| seat.step.clone());
+        let step = given.step.clone();
         let mut batch = Vec::new();
         if let Some(amount) = params.grant_tokens {
             batch.push((

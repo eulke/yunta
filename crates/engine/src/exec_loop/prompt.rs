@@ -81,7 +81,7 @@ pub(crate) fn line_of_the_step(
     node: &Node,
     workflow: &Workflow,
 ) -> Result<Vec<ResolvedRunner>, ProtocolError> {
-    let taken = state.taken_seat.as_ref();
+    let taken = &state.taken_seats;
     let place = place(path.clone(), node, workflow, &state.config, taken);
     let line = place.and_then(|place| {
         let seat = place.seats.first()?;

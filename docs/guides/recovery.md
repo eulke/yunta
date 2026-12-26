@@ -81,7 +81,7 @@ yunta resume <run-id>
 
 `yunta resume <run-id>` starts the step the run stopped on again, on the first model its runner asks for. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to give that step to another runner of your configuration. Use one or the other. The command follows the run until it settles, as `yunta run` does, and `Ctrl+C` stops following while the run goes on. Either way the worktree stays as it is, and the tasks that are done stay done.
 
-- **Who has the step:** A runner you name with `--runner` keeps the step until it finishes or you resume again, through a retry and through a restart of the daemon. Only its own fallbacks come after it, never the ones of the runner it replaced.
+- **Who has the step:** A runner you name with `--runner` keeps the step until it finishes or you name another one, through a retry, a plain `yunta resume` and a restart of the daemon. Only its own fallbacks come after it, never the ones of the runner it replaced.
 - **Steps with several reviewers:** `--runner` is refused with `runner_for_reviewers`, because each reviewer has a runner of its own. Pick a model for one of them, as `--model review@logic=codex/gpt-6.3-astra`.
 
 ### Multiple open decisions and binary Git conflicts
@@ -91,7 +91,7 @@ yunta resume <run-id>
 
 ### Native session resume vs. Handover Digest
 
-A step goes on with work that was cut in two cases: you answered what its session asked, or the daemon restarted while it worked. It goes on where the work was, with the model that was at work, also when that one had taken over from another. When the session was lost because its model could not go on, the next fallback takes it, and with no fallback left the step fails and asks you. Any other start of a step, such as a retry, a resume or a route back to it, begins with the first model its runner asks for.
+A step goes on with work that was cut in two cases: you answered what its session asked, or the daemon restarted while it worked. It goes on where the work was, with the model that was at work, also when that one had taken over from another. When the session was lost because its model could not go on, the next fallback takes it, and with no fallback left the step fails and asks you. If that session had asked you something, nobody takes it before you answer, and the next one opens with your answer. Any other start of a step, such as a retry, a resume or a route back to it, begins with the first model its runner asks for.
 
 - **In the same conversation:** Yunta resumes the provider natively through its `resume_handle` and delivers a concise turn: your answer, or that Yunta restarted. A reviewer in a step with several starts a new conversation instead, because what it read before the restart can have changed.
 - **In a new one:** If native resume is unavailable or fails on the first turn, Yunta records `capability_degraded` (`capability: "resume"`) and opens a fresh confined session over the intact worktree.

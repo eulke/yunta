@@ -137,6 +137,9 @@ pub enum TurnWork {
     WaitForInterrupt,
     /// Nothing: its model does not take the request, because it was flagged as unsafe.
     Refused,
+    /// The questions of [`ProtocolTestMode::AskQuestions`], and then a request that ends as
+    /// [`Self::Refused`].
+    AskThenRefused,
 }
 
 /// Shared observer recording every prompt and steer turn delivered to [`ProtocolTestProvider`].
@@ -332,7 +335,10 @@ impl ProviderRuntime for ProtocolTestProvider {
                             until(&interrupted, &interrupt_notify).await;
                             Some(StopReason::Interrupted)
                         }
-                        TurnWork::Refused => {
+                        TurnWork::Refused | TurnWork::AskThenRefused => {
+                            if said.work == TurnWork::AskThenRefused {
+                                ask_the_person(&spec, &events_tx).await;
+                            }
                             Some(StopReason::Failed(SessionFailureCause::FlaggedRequest {
                                 message: "API Error: safeguards flagged this message".to_owned(),
                             }))
@@ -451,15 +457,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                                     delta: "asking clarifying questions\n".to_string(),
                                 })
                                 .await;
-                            if let Err(err) = ask_questions_via_socket(&spec).await {
-                                // best-effort: notify receiver if test session is still open.
-                                let _ = events_tx
-                                    .send(SessionEvent::Notice {
-                                        severity: "warn".to_string(),
-                                        message: err,
-                                    })
-                                    .await;
-                            }
+                            ask_the_person(&spec, &events_tx).await;
                             // best-effort: notify receiver if test session is still open.
                             let _ = events_tx
                                 .send(SessionEvent::TurnEnded {
@@ -613,6 +611,15 @@ async fn replace_login(spec: &SessionSpec, contents: &str) {
     {
         // best-effort: a test asserting the replacement sees it fail.
         let _ = tokio::fs::write(&login.file.target, contents).await;
+    }
+}
+
+/// Asks the questions of [`ProtocolTestMode::AskQuestions`] in the session of `spec`.
+async fn ask_the_person(spec: &SessionSpec, says: &mpsc::Sender<SessionEvent>) {
+    if let Err(message) = ask_questions_via_socket(spec).await {
+        let severity = "warn".to_owned();
+        // best-effort: notify receiver if test session is still open.
+        let _ = (says.send(SessionEvent::Notice { severity, message })).await;
     }
 }
 

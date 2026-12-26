@@ -1725,7 +1725,8 @@ pub struct ExecutionRunner {
     /// The effort its configuration asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// What takes over when this one's provider refuses the account, in order.
+    /// Who takes over when this one cannot go on, as a session tries them: its list, then the
+    /// lists of the runners in it. One that would launch what an earlier one does is not there.
     pub fallback: Vec<ExecutionFallback>,
     /// Why no session of this runner starts, by what the step `loads`: the organization's policy
     /// refuses the runner, or this machine cannot launch its provider or one it falls back to.

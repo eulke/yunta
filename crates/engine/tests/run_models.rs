@@ -730,14 +730,7 @@ runners:
             }
         })
         .collect();
-    let astra = "GPT 6.3 Astra · Medium";
-    assert_eq!(
-        next,
-        [
-            format!("Codex default: {astra}"),
-            format!("GPT 6.3 Astra: {astra}")
-        ]
-    );
+    assert_eq!(next, ["Codex default: GPT 6.3 Astra · Medium"]);
     apart(
         &engine,
         ProtocolTestMode::AlwaysQuotaExhausted,
@@ -753,6 +746,54 @@ runners:
         ],
         "the two entries are one model, which is tried once"
     );
+}
+
+/// Who takes over, as a report of a start says it, is whom the run tries, in the same order: the
+/// lists of the runners in a list come after it, and what an earlier one launches is not there
+/// again.
+///
+/// Reached by: `crates/engine/src/execution.rs`, `crates/domain/src/model.rs`
+#[tokio::test]
+async fn a_report_says_who_takes_over_as_the_run_tries_them() {
+    let project = Project::new(&[("build", BUILD)]);
+    project.configure(
+        "version: 1
+runners:
+  builder:
+    provider: claude
+    model: opus
+    effort: high
+    fallback: [claude/claude-opus-5-6, second, codex/gpt-astra:medium, codex/gpt-astra]
+  second: { provider: codex, model: gpt-astra, effort: medium, fallback: [claude/haiku, builder] }
+",
+    );
+    let engine = project.engine(ProtocolTestMode::AlwaysQuotaExhausted);
+    let plan = preflight(&engine, &request("build", &[])).execution;
+    let runner = |name: &str| {
+        let mut runners = plan.runners.iter();
+        runners.find(|each| each.name.as_str() == name).unwrap()
+    };
+    let builder = runner("builder");
+    let next = builder.fallback.iter().map(|next| match next {
+        ExecutionFallback::Runner { name } => &runner(name.as_str()).model,
+        ExecutionFallback::Model { model, .. } => model,
+    });
+    let said = std::iter::once(&builder.model).chain(next);
+    let said: Vec<_> = said.map(|it| it.as_ref().unwrap().to_string()).collect();
+    let expected = [
+        "Opus 5.6 · High",
+        "GPT 6.3 Astra · Medium",
+        "GPT 6.3 Astra · High",
+        "Haiku 5.5 · Medium",
+    ];
+    assert_eq!(said, expected);
+
+    let run = start(&engine, "build", &[]).await;
+    let tried = run.sessions.iter().map(|session| {
+        let effort = session.effort.as_deref();
+        yunta_domain::model::at_effort(&session.model_name, effort)
+    });
+    assert_eq!(tried.collect::<Vec<_>>(), expected);
 }
 
 /// A rebind is judged by what the run still launches, as a start is: a model the organization
@@ -1359,6 +1400,49 @@ async fn the_one_that_asked_goes_on_with_the_answer() {
     let since = asked_of_the_clis(&engine, &run).split_off(took_over.len());
     assert_eq!(since, ["build: gpt-6.3-astra"]);
     assert_eq!(links(&run), [None, Some(0), Some(1)]);
+}
+
+/// A model can ask the person something and have its next request, in the same turn, turned down.
+/// The step waits for the answer all the same, and whoever goes on starts with it: the next one of
+/// the list, or the model a person picks when nobody is next.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/cut.rs`
+#[tokio::test]
+async fn nobody_goes_on_before_the_person_answers_what_the_last_model_asked() {
+    let asks = ProtocolTestMode::Saying {
+        provider: "claude".to_owned(),
+        turns: vec![SaidInTurn {
+            work: TurnWork::AskThenRefused,
+            ..SaidInTurn::default()
+        }],
+    };
+    for (runner, picks) in [("backed", None), ("builder", Some("codex/gpt-6.3-astra"))] {
+        let project = Project::new(&[("build", &build_on(runner))]);
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        let trace = TestProviderTrace::new();
+        let factory = ProtocolTestProvider::factory(asks.clone(), Arc::clone(&trace));
+        engine.set_provider_factory(factory);
+        let run = start(&engine, "build", &[]).await;
+        assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+        assert_eq!(
+            asked_of_the_clis(&engine, &run),
+            ["build: claude-opus-5-6"],
+            "{runner}: nobody has the answer yet"
+        );
+
+        let mut run = answer_the_questions(&engine, &run).await;
+        if picks.is_some() {
+            run = answer(&engine, &run, "retry", picks).await.unwrap();
+        }
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        assert_eq!(
+            asked_of_the_clis(&engine, &run),
+            ["build: claude-opus-5-6", "build: gpt-6.3-astra"]
+        );
+        let prompts = trace.received_prompts.lock().unwrap();
+        let last = prompts.last().unwrap();
+        assert!(last.contains("resolved as `answer`"), "{runner}: {last}");
+    }
 }
 
 /// A person can give another model to a step that waits for their answer. The answer goes to that
@@ -2772,8 +2856,8 @@ async fn a_runner_for_a_step_with_several_reviewers_is_refused() {
 }
 
 /// A runner a person resumes with has the seat of the step the run goes back to, for every reader:
-/// the map says it, and the question of the step is about it. The step after it is its own role's
-/// again, and so is the same step when the person resumes without naming a runner.
+/// the map says it, and the question of the step is about it. A resume that names no runner leaves
+/// it there, and one that names the step's own gives it back. The step after it is its own role's.
 ///
 /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/reach.rs`, `crates/engine/src/model_views.rs`
 #[tokio::test]
@@ -2781,33 +2865,36 @@ async fn a_runner_a_resume_names_has_the_seat_until_the_step_is_done() {
     let steps = BUILD.to_owned()
         + "  polish: { kind: agent, after: [build], prompt: Polish it, outputs: { summary: text } }\n";
     let project = Project::new(&[("steps", &steps)]);
-    let engine = project.engine(quota_spent(2));
-    let run = start(&engine, "steps", &[]).await;
-    let stopped = answer(&engine, &run, "stop", None).await.unwrap();
-    let run = resume(&engine, &stopped, Some("spare"), None)
-        .await
-        .unwrap();
-    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
-    assert_eq!(seats(&run, "build"), ["spare: GPT 6.3 Astra · Medium"]);
-    assert_eq!(seats(&run, "polish"), ["builder: Opus 5.6 · High"]);
-    assert_eq!(
-        failure(&engine, &run).question,
-        "Codex ran out of quota\nThe build step was using GPT 6.3 Astra, and spare has no \
-         fallback. Wait and retry, or go on with another model."
-    );
+    for (named, builds) in [
+        (None, "build: gpt-6.3-astra"),
+        (Some("builder"), "build: claude-opus-5-6"),
+    ] {
+        let engine = project.engine(quota_spent(2));
+        let run = start(&engine, "steps", &[]).await;
+        let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+        let run = resume(&engine, &stopped, Some("spare"), None)
+            .await
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+        assert_eq!(seats(&run, "build"), ["spare: GPT 6.3 Astra · Medium"]);
+        assert_eq!(seats(&run, "polish"), ["builder: Opus 5.6 · High"]);
+        assert_eq!(
+            failure(&engine, &run).question,
+            "Codex ran out of quota\nThe build step was using GPT 6.3 Astra, and spare has no \
+             fallback. Wait and retry, or go on with another model."
+        );
 
-    let stopped = answer(&engine, &run, "stop", None).await.unwrap();
-    assert_eq!(
-        stopped.stopped_on.as_ref().unwrap().runner.as_str(),
-        "spare"
-    );
-    let after = asked_of_the_clis(&engine, &run).len();
-    let run = resume(&engine, &stopped, None, None).await.unwrap();
-    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
-    assert_eq!(
-        asked_of_the_clis(&engine, &run).split_off(after),
-        ["build: claude-opus-5-6", "polish: claude-opus-5-6"]
-    );
+        let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+        let on = stopped.stopped_on.as_ref().unwrap();
+        assert_eq!(on.runner.as_str(), "spare");
+        let after = asked_of_the_clis(&engine, &run).len();
+        let run = resume(&engine, &stopped, named, None).await.unwrap();
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        assert_eq!(
+            asked_of_the_clis(&engine, &run).split_off(after),
+            [builds, "polish: claude-opus-5-6"]
+        );
+    }
 
     let engine = project.engine(quota_spent(1));
     let run = start(&engine, "steps", &[]).await;
@@ -2824,6 +2911,47 @@ async fn a_runner_a_resume_names_has_the_seat_until_the_step_is_done() {
             "polish: claude-opus-5-6"
         ]
     );
+}
+
+/// A model a person picks for a step that another runner has is for that one: what the resume says
+/// goes on is what runs, whether the step failed or waits for an answer.
+///
+/// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/live_models.rs`, `crates/engine/src/exec_loop/cut.rs`
+#[tokio::test]
+async fn a_model_picked_after_a_resume_on_another_runner_is_the_one_that_runs() {
+    for asks in [false, true] {
+        let project = Project::new(&[("build", BUILD)]);
+        let engine = project.engine(quota_spent(2));
+        let run = start(&engine, "build", &[]).await;
+        let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+        if asks {
+            from_here_on(&engine, ProtocolTestMode::AskQuestions);
+        }
+        let run = resume(&engine, &stopped, Some("spare"), None)
+            .await
+            .unwrap();
+        let picks = Some("codex/gpt-6.2-sol");
+        let run = if asks {
+            let run = resume(&engine, &run, None, picks).await.unwrap();
+            answer_the_questions(&engine, &run).await
+        } else {
+            let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+            resume(&engine, &stopped, None, picks).await.unwrap()
+        };
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        assert_eq!(
+            asked_of_the_clis(&engine, &run),
+            [
+                "build: claude-opus-5-6",
+                "build: gpt-6.3-astra",
+                "build: gpt-6.2-sol"
+            ]
+        );
+        let read = conversations(&run.sessions);
+        let read: Vec<_> = read.iter().map(|it| it.figure().to_string()).collect();
+        let changed = "GPT 6.3 Astra → GPT 6.2 Sol (changed by a person)";
+        assert_eq!(read.last().unwrap() == changed, asks, "{read:?}");
+    }
 }
 
 /// Stops the daemon of `engine` in the middle of the first session of `work` that speaks, and

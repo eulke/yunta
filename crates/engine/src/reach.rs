@@ -16,7 +16,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use yunta_domain::config::{Config, KnownCli, LoadsPolicy, RunConfig};
-use yunta_domain::fold::TakenSeat;
 use yunta_domain::id::{NodeId, NodePath, RunnerName};
 use yunta_domain::model::{Candidate, ExactModel, RunModels};
 use yunta_domain::workflow::{Independence, Node, NodeKind, Seat, Workflow, WorkflowDefaults};
@@ -39,7 +38,8 @@ pub(crate) struct Reach<'a> {
     pub(crate) runners: &'a BTreeMap<String, RunnerName>,
     /// The steps people pick a model for.
     pub(crate) picked_steps: Vec<&'a NodePath>,
-    pub(crate) taken_seat: Option<&'a TakenSeat>,
+    /// The runners people resumed a live run with, by the step whose seat they have.
+    pub(crate) taken_seats: Option<&'a BTreeMap<NodePath, RunnerName>>,
     /// The workflows the calls of a live run recorded, by the call's path and by name.
     pub(crate) recorded: Option<&'a RecordedCalls>,
 }
@@ -60,7 +60,7 @@ pub(crate) struct ReachedWorkflows {
     /// Each call of the workflow at the same position: its node and the position of the
     /// workflow it runs.
     calls: Vec<Vec<(NodeId, usize)>>,
-    taken_seat: Option<TakenSeat>,
+    taken_seats: BTreeMap<NodePath, RunnerName>,
     /// Why a call was not followed, in the order the walk met them.
     pub(crate) refusals: Vec<ProtocolError>,
 }
@@ -117,7 +117,7 @@ impl Reach<'_> {
         at: Option<&NodePath>,
     ) -> ReachedWorkflows {
         let mut reached = ReachedWorkflows {
-            taken_seat: self.taken_seat.cloned(),
+            taken_seats: self.taken_seats.cloned().unwrap_or_default(),
             ..ReachedWorkflows::default()
         };
         let depth = at.map_or(0, |path| u32::try_from(path.depth()).unwrap_or(u32::MAX));
@@ -184,7 +184,7 @@ impl Reach<'_> {
         };
         self.runners.keys().any(runner_of)
             || self.picked_steps.iter().any(|step| covers(step))
-            || self.taken_seat.is_some_and(|taken| covers(&taken.step))
+            || (self.taken_seats).is_some_and(|taken| taken.keys().any(covers))
             || self
                 .recorded
                 .is_some_and(|calls| calls.by_path.keys().any(covers))
@@ -238,7 +238,7 @@ impl ReachedWorkflows {
             };
             for (id, node) in &workflow.nodes {
                 let path = below(prefix.as_ref(), id);
-                let taken = self.taken_seat.as_ref();
+                let taken = &self.taken_seats;
                 let Some(place) = place(path, node, workflow, config, taken) else {
                     continue;
                 };
@@ -265,7 +265,7 @@ impl ReachedWorkflows {
         for (workflow, prefix) in self.workflows.iter().zip(&self.at) {
             for (id, node) in &workflow.nodes {
                 let path = below(prefix.as_ref(), id);
-                let taken = self.taken_seat.as_ref();
+                let taken = &self.taken_seats;
                 let Some(place) = place(path, node, workflow, &config.run, taken) else {
                     continue;
                 };
@@ -286,7 +286,7 @@ pub(crate) fn place(
     node: &Node,
     workflow: &Workflow,
     config: &RunConfig,
-    taken: Option<&TakenSeat>,
+    taken: &BTreeMap<NodePath, RunnerName>,
 ) -> Option<Place> {
     node.runs_session().then(|| Place {
         loads: loads(node, &workflow.defaults, config),
@@ -310,17 +310,17 @@ pub(crate) fn loads(node: &Node, defaults: &WorkflowDefaults, config: &RunConfig
 }
 
 /// The sessions a visit of `node`, at `path`, opens: the one of the runner a person resumed with
-/// when that is `taken` there, else the ones the workflow says, and the default one when it names
-/// no runner.
+/// when it has `taken` that step, else the ones the workflow says, and the default one when it
+/// names no runner.
 pub(crate) fn seats(
     path: &NodePath,
     node: &Node,
     defaults: &WorkflowDefaults,
     config: &RunConfig,
-    taken: Option<&TakenSeat>,
+    taken: &BTreeMap<NodePath, RunnerName>,
 ) -> Vec<Seat> {
-    if let Some(taken) = taken.filter(|taken| taken.step == *path) {
-        return vec![Seat::alone(taken.runner.clone())];
+    if let Some(runner) = taken.get(path) {
+        return vec![Seat::alone(runner.clone())];
     }
     let named = node.seats(defaults);
     if !named.is_empty() || !node.runs_session() {

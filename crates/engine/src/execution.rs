@@ -13,7 +13,7 @@ use std::sync::Mutex;
 
 use yunta_domain::config::{provider_name, Config, HostConfig, LoadsPolicy, RunnerConfig};
 use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
-use yunta_domain::model::{Candidate, ExactModel, Fallback, Origin, RunModels};
+use yunta_domain::model::{Candidate, ExactModel, Origin, RunModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Seat;
 use yunta_protocol::views::{
@@ -136,7 +136,7 @@ pub(crate) fn plan(
         let refused_by_policy = |loads| {
             let org = request.policy?;
             let mut launches = (request.models).line_of_a_runner(cfg, loads, name);
-            if !falls_back(&plan.steps, name, Some(loads)) {
+            if !falls_back(&plan.steps, name, loads) {
                 launches.truncate(1);
             }
             let judged = launches_judged(launches, request.providers, org);
@@ -153,29 +153,42 @@ pub(crate) fn plan(
             let mut providers = providers_in(&plan.steps, cfg, name, loads).into_iter();
             refused_by_policy(loads).or_else(|| providers.find_map(&mut through))
         };
-        let versions = request.models.runners.get(name);
-        let takes_over = |each: &Fallback| match each {
-            Fallback::Runner(name) => ExecutionFallback::Runner { name: name.clone() },
-            Fallback::Model(model) => {
-                let runs = model.in_place_of(runner, &cfg.host);
-                let exact = versions.and_then(|versions| versions.fallback.get(model));
-                ExecutionFallback::Model {
-                    provider: cfg.host.launches_as(&runs.provider),
-                    rule: request.providers.rule_of(&runs),
-                    model: said(name, &Origin::Fallback(model.clone()), exact),
-                    effort: runs.effort,
+        let takes_over = |next: &Candidate| {
+            let name = next.runner.clone();
+            let Origin::Fallback(model) = &next.origin else {
+                return Some(ExecutionFallback::Runner { name });
+            };
+            let runs = next.definition(cfg)?;
+            let versions = request.models.runners.get(&name);
+            let exact = versions.and_then(|versions| versions.fallback.get(model));
+            Some(ExecutionFallback::Model {
+                provider: cfg.host.launches_as(&runs.provider),
+                rule: request.providers.rule_of(&runs),
+                model: said(&name, &next.origin, exact),
+                effort: runs.effort,
+            })
+        };
+        let mut fallback = Vec::new();
+        for &loads in &loads {
+            if !falls_back(&plan.steps, name, loads) {
+                continue;
+            }
+            let line = request.models.line_of_a_runner(cfg, loads, name);
+            for next in line.iter().skip(1).filter_map(takes_over) {
+                if !fallback.contains(&next) {
+                    fallback.push(next);
                 }
             }
-        };
+        }
+        let versions = request.models.runners.get(name);
         let own = versions.and_then(|versions| versions.own.as_ref());
-        let fallback = (runner.fallback.iter()).filter(|_| falls_back(&plan.steps, name, None));
         plan.runners.push(ExecutionRunner {
             name: name.clone(),
             provider: cfg.host.launches_as(&runner.provider),
             rule: request.providers.rule_of(runner),
             model: said(name, &Origin::Runner, own),
             effort: runner.effort.clone(),
-            fallback: fallback.map(takes_over).collect(),
+            fallback,
             blocked: (loads.iter())
                 .filter_map(|&loads| Some((loads, stop_at(loads)?)))
                 .collect(),
@@ -245,12 +258,12 @@ pub(crate) fn block(
     }
 }
 
-/// Whether the list of `runner` takes over in the `steps` that use it, of those that load `loads`
-/// when it is given. It does not in one whose reviewers must differ. A runner no step uses is
-/// told whole: a person can still give it one.
-fn falls_back(steps: &[ExecutionStep], runner: &RunnerName, loads: Option<LoadsPolicy>) -> bool {
+/// Whether the list of `runner` takes over in the `steps` that load `loads` and use it. It does not
+/// in one whose reviewers must differ. A runner none of them uses is told whole: a person can still
+/// give it one.
+fn falls_back(steps: &[ExecutionStep], runner: &RunnerName, loads: LoadsPolicy) -> bool {
     let mut on_it = (steps.iter())
-        .filter(|step| loads.is_none_or(|loads| step.loads == loads))
+        .filter(|step| step.loads == loads)
         .filter(|step| step.seats.iter().any(|seat| seat.runner == *runner))
         .peekable();
     on_it.peek().is_none() || on_it.any(|step| step.distinct.is_none())
@@ -264,7 +277,7 @@ fn providers_in(
     loads: LoadsPolicy,
 ) -> Vec<ProviderId> {
     let mut providers = runner_providers(cfg, runner);
-    if !falls_back(steps, runner, Some(loads)) {
+    if !falls_back(steps, runner, loads) {
         providers.truncate(1);
     }
     providers

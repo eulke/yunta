@@ -2792,7 +2792,7 @@
                 ]
               },
               "fallback": {
-                "description": "What takes over when this one's provider refuses the account, in order.",
+                "description": "Who takes over when this one cannot go on, as a session tries them: its list, then the\nlists of the runners in it. One that would launch what an earlier one does is not there.",
                 "items": {
                   "$ref": "#/$defs/ExecutionFallback"
                 },
