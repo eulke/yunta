@@ -307,56 +307,82 @@ it("shows a file path in the row and retains the complete input inside", () => {
   expect(screen.getByText(args)).toBeTruthy();
 });
 
-// A swap changes neither the pick nor the answers written before it, and nothing after it changes
-// who wrote what: not the way back to the first model, not the end of the session.
+/** An answer of `session_id`, by its own model or by `stand_in`. */
+const says = (
+  seq: number,
+  text: string,
+  stand_in?: StandInView,
+  session_id = "one",
+): VoiceMessage => ({
+  run_id: "task",
+  session_id,
+  turn: seq,
+  seq,
+  kind: "voice",
+  text,
+  stand_in,
+});
+const authorOf = (text: string) => screen.getByText(text).previousElementSibling?.textContent;
+
+// A swap changes no answer written before it, and nothing after it changes who wrote what: not the
+// way back to the first model, not the end of the session.
 //
-// Reached by: `web/src/features/models/sessionModel.ts`, `web/src/features/models/ModelInUse.tsx`
-it("keeps the author of each answer, and the model a person picked at the head", () => {
+// Reached by: `web/src/features/models/relay.ts`, `web/src/features/models/ModelInUse.tsx`
+it("keeps the author of each answer, and says who answers now at the head", () => {
   const stand_in: StandInView = {
     model_name: "Opus 4.8",
     from: "Fable 5.2",
     because: "flagged",
   };
-  const says = (seq: number, text: string, author?: StandInView): VoiceMessage => ({
-    run_id: "task",
-    session_id: "one",
-    turn: seq,
-    seq,
-    kind: "voice",
-    text,
-    stand_in: author,
-  });
   frames.push(
     says(1, "Fable wrote this"),
     says(2, "Opus wrote this", stand_in),
     call(3, 3, "tool_finished", "test api"),
     says(4, "And this", stand_in),
-    says(5, "Fable is back"),
   );
   const talk = (active: boolean, model: Partial<RunView["sessions"][number]>) => {
     const session = { ...sessions[0], active, model_name: "Fable 5.2", ...model };
     const run = { id: "task", status: active ? "running" : "finished", sessions: [session] };
     return <RunConversation run={run as RunView} connected shown canRun showEvents={vi.fn()} />;
   };
-  const authorOf = (text: string) => screen.getByText(text).previousElementSibling?.textContent;
   const theyKeepTheirAuthors = () => {
     expect(authorOf("Fable wrote this")).toBe("testerstep-0 · Fable 5.2");
-    expect(authorOf("Opus wrote this")).toBe(
-      "testerstep-0 · Opus 4.8, because Fable 5.2 does not take requests flagged as unsafe",
-    );
-    expect(authorOf("And this")).toBe("testerstep-0 · Opus 4.8, in place of Fable 5.2");
-    expect(authorOf("Fable is back")).toBe("testerstep-0 · Fable 5.2");
+    expect(authorOf("Opus wrote this")).toBe("testerstep-0 · Opus 4.8");
+    expect(authorOf("And this")).toBe("testerstep-0 · Opus 4.8");
   };
+  const whatHappened = () => screen.getAllByText(/Claude Code/).map((line) => line.textContent);
+  const flagged = "Fable 5.2 does not take requests flagged as unsafe. Claude Code chose Opus 4.8";
 
   const view = render(talk(true, { stand_in }));
   theyKeepTheirAuthors();
-  const because = "because Fable 5.2 does not take requests flagged as unsafe";
-  expect(screen.getByText("Fable 5.2 · High").textContent).toBe(
-    `Fable 5.2 · HighOpus 4.8 took over, ${because}`,
-  );
+  expect(whatHappened()).toEqual([`${flagged}.`]);
+  expect(screen.getByRole("img", { name: "Fable 5.2 then Opus 4.8" })).toBeTruthy();
+  frames.push(says(5, "Fable is back"));
   view.rerender(talk(false, { earlier_stand_ins: [stand_in] }));
   theyKeepTheirAuthors();
-  expect(screen.getByText("Fable 5.2 · High").textContent).toBe(
-    `Fable 5.2 · HighOpus 4.8 answered part of it, ${because}`,
-  );
+  expect(authorOf("Fable is back")).toBe("testerstep-0 · Fable 5.2");
+  expect(whatHappened()).toEqual([`${flagged} for this one.`]);
+  expect(screen.getByText("Fable 5.2 · High")).toBeTruthy();
+  expect(screen.queryByRole("img", { name: /Opus 4.8/ })).toBeNull();
+});
+
+// Reached by: `web/src/features/models/relay.ts`
+it("says where the next model of a role goes on with the work of a session", () => {
+  const goes_on = { goes_on_from: "one", took_over: { from: "Opus 5.6", because: "out_of_quota" } };
+  const next = { ...sessions[1], node: "step-0", cli: "codex", model_name: "GPT 6.2 Sol" };
+  const run = {
+    id: "task",
+    status: "running",
+    sessions: [
+      { ...sessions[0], active: false },
+      { ...next, ...goes_on },
+    ],
+  } as unknown as RunView;
+  frames.push(says(1, "Opus wrote this"), says(1, "Sol wrote this", undefined, "two"));
+  render(<RunConversation run={run} connected shown canRun showEvents={vi.fn()} />);
+  expect(authorOf("Sol wrote this")).toBe("testerstep-0 · GPT 6.2 Sol");
+  expect(screen.getByRole("img", { name: "Opus 5.6 then GPT 6.2 Sol · High" })).toBeTruthy();
+  const goesOn =
+    "Opus 5.6 ran out of quota. tester goes on with GPT 6.2 Sol, which gets the files as they are and a summary.";
+  expect(screen.getByText(goesOn)).toBeTruthy();
 });

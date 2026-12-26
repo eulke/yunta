@@ -207,26 +207,25 @@ test("keeps the model a person picked when its CLI goes on with another, and say
   await yunta.start({ flagged: "claude-opus-5-6" });
   await newRunOf(page, "tidy");
   await start(page);
-  const because = "because Opus 5.6 does not take requests flagged as unsafe";
-  await finishedOn(page, { tidy: `Opus 5.6 · HighHaiku 5.5 took over, ${because}` });
+  await finishedOn(page, { tidy: "Opus 5.6 → Haiku 5.5" });
 
   // A cell that gives its room away to the other columns breaks a name by its letters.
   await page.getByText("Token usage by session").click();
-  const cell = page.getByRole("cell", { name: "Opus 5.6 · High", exact: true });
-  const lines = await cell.getByText("Opus 5.6 · High").evaluate((it) => {
+  const cell = page.getByRole("cell", { name: "Opus 5.6 then Haiku 5.5", exact: true });
+  const lines = await cell.getByText("Haiku 5.5").evaluate((it) => {
     const words = document.createRange();
     words.selectNodeContents(it.lastChild ?? it);
     return words.getClientRects().length;
   });
   expect(lines).toBe(1);
-  await expect(
-    page.getByText(`tidy: Opus 5.6 · High. Haiku 5.5 took over, ${because}`),
-  ).toBeVisible();
 
   await page.getByRole("tab", { name: "Live" }).click();
   const answers = page.getByRole("tabpanel", { name: "Live" });
   await expect(answers).toContainText("tidy · Opus 5.6I read the request.");
-  await expect(answers).toContainText(`tidy · Haiku 5.5, ${because}The summary is in.`);
+  await expect(answers).toContainText(
+    "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Haiku 5.5.",
+  );
+  await expect(answers).toContainText("tidy · Haiku 5.5The summary is in.");
 });
 
 test("goes on with another model when the one in use runs out of quota", async ({

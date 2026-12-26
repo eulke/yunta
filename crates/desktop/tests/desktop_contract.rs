@@ -5663,7 +5663,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         model_name: "test".into(),
         effort: None,
         goes_on_from: None,
-            took_over: None,
+        took_over: None,
         stand_in: None,
         earlier_stand_ins: Vec::new(),
         active: true,
@@ -10356,6 +10356,38 @@ mod new_run_script {
             self.settle();
         }
 
+        /// The agent of `session` answers, by its own model or by `stand_in`.
+        fn push_answer(
+            &mut self,
+            run: &RunView,
+            session: &SessionId,
+            seq: u64,
+            text: &str,
+            stand_in: Option<&StandInView>,
+        ) {
+            self.push(SubscriptionEvent::RunVoice {
+                topic: format!("run:{}/voice", run.id),
+                run_id: run.id.clone(),
+                message: VoiceMessage {
+                    run_id: run.id.clone(),
+                    session_id: session.clone(),
+                    seq,
+                    turn: Some(u32::try_from(seq).unwrap()),
+                    kind: "voice".to_string(),
+                    text: text.to_string(),
+                    tool_call: None,
+                    stand_in: stand_in.cloned().map(Box::new),
+                },
+            });
+        }
+
+        /// What the page of a run says of its agent and of the last things said, in order.
+        fn talk_of_run(&mut self) -> Vec<String> {
+            let painted = self.painted().into_iter();
+            let talk = painted.filter(|at| at.id.contains("run-talk-"));
+            talk.map(|at| at.says().to_string()).collect()
+        }
+
         /// The runs the screen asked `run.preflight` about since the last look.
         fn sent_runs(&self) -> Vec<RunRequest> {
             let sent = self.daemon.sent.lock().unwrap().split_off(0);
@@ -11956,10 +11988,10 @@ mod new_run_script {
         assert!(waits(&mut desk), "the agent said nothing yet");
     }
 
-    /// The map of a run says the model of each step: the one it starts with, then the one its
-    /// agents run, with why it took over from another, and below it who else answered.
+    /// The map of a run says the model of each step: the one it starts with, then, once an agent
+    /// has its seat, the one a person picked and the one that answers.
     ///
-    /// Reached by: `crates/protocol/src/views.rs`
+    /// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/relay.rs`
     #[gpui::test]
     fn the_map_of_a_run_says_the_models_of_its_steps(cx: &mut TestAppContext) {
         let (mut desk, mut run) = Desk::start_a_fix(cx);
@@ -11990,33 +12022,37 @@ mod new_run_script {
             ["Opus 5.6 · High", "Antigravity default"]
         );
 
+        run.route.nodes.last_mut().unwrap().visits = 1;
         run.sessions.push(SessionView {
+            model_name: "Opus 5.6".to_string(),
+            active: false,
+            ..agent("review", "reviewer", 1)
+        });
+        run.sessions.push(SessionView {
+            id: SessionId::from_parts(7, 1),
+            goes_on_from: Some(SessionId::example()),
             took_over: Some(TookOverView {
                 from: "Opus 5.6".to_string(),
                 because: RelayCause::OutOfQuota,
-            }),
-            stand_in: Some(StandInView {
-                model_name: "GPT 6.1 Terra".to_string(),
-                effort: None,
-                from: "GPT 6.2 Sol".to_string(),
-                because: None,
             }),
             ..agent("review", "reviewer", 1)
         });
         run.revision += 1;
         desk.push_run(run);
-        let runs = "GPT 6.2 Sol · Medium, because Opus 5.6 ran out of quota";
-        assert_eq!(models(&mut desk), [runs, "GPT 6.1 Terra took over"]);
+        assert_eq!(
+            models(&mut desk),
+            ["Opus 5.6 then GPT 6.2 Sol", "Antigravity default"]
+        );
     }
 
-    /// A session keeps the name of the model it was asked to run, and says below it which other
-    /// one took over. The answers of that one say so above themselves, and keep saying so once
-    /// the first model is back.
+    /// The page of a run says who answers now beside its agent, and what happened where another
+    /// model goes on. Each answer of that one has its name above, and keeps it once the first
+    /// model is back.
     ///
-    /// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/session_model.rs`
+    /// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/relay.rs`
     #[gpui::test]
     fn an_answer_keeps_the_name_of_the_model_that_wrote_it(cx: &mut TestAppContext) {
-        const FLAGGED: &str = "because GPT 6.2 Sol does not take requests flagged as unsafe";
+        const FLAGGED: &str = "GPT 6.2 Sol does not take requests flagged as unsafe.";
         let (mut desk, mut run) = Desk::start_a_fix(cx);
         let stand_in = StandInView {
             model_name: "GPT 6.1 Terra".to_string(),
@@ -12031,50 +12067,84 @@ mod new_run_script {
             ..agent("plan", "builder", 1)
         });
         desk.push_run(run.clone());
-        for (seq, text, author) in [
-            (1, "Sol wrote this", None),
-            (2, "Terra wrote this", Some(&stand_in)),
-            (3, "Terra wrote this too", Some(&stand_in)),
-        ] {
-            desk.push(SubscriptionEvent::RunVoice {
-                topic: format!("run:{}/voice", run.id),
-                run_id: run.id.clone(),
-                message: VoiceMessage {
-                    run_id: run.id.clone(),
-                    session_id: SessionId::example(),
-                    seq,
-                    turn: Some(u32::try_from(seq).unwrap()),
-                    kind: "voice".to_string(),
-                    text: text.to_string(),
-                    tool_call: None,
-                    stand_in: author.cloned().map(Box::new),
-                },
-            });
-        }
-        let talk = |desk: &mut Desk| {
-            let painted = desk.painted().into_iter();
-            let talk = painted.filter(|at| at.id.contains("run-talk-"));
-            talk.map(|at| at.says().to_string()).collect::<Vec<_>>()
+        let one = SessionId::example();
+        desk.push_answer(&run, &one, 1, "Sol wrote this", None);
+        desk.push_answer(&run, &one, 2, "Terra wrote this", Some(&stand_in));
+        desk.push_answer(&run, &one, 3, "Terra wrote this too", Some(&stand_in));
+        let talk = |who: &str, sentence: &str| {
+            [
+                who,
+                "Sol wrote this",
+                sentence,
+                "GPT 6.1 Terra",
+                "Terra wrote this",
+                "GPT 6.1 Terra",
+                "Terra wrote this too",
+            ]
+            .map(str::to_string)
         };
-        let answers = [
-            "Sol wrote this".to_string(),
-            format!("GPT 6.1 Terra, {FLAGGED}"),
-            "Terra wrote this".to_string(),
-            "GPT 6.1 Terra, in place of GPT 6.2 Sol".to_string(),
-            "Terra wrote this too".to_string(),
-        ];
-        let who = "builder · GPT 6.2 Sol · Medium".to_string();
-        let runs = format!("GPT 6.1 Terra took over, {FLAGGED}");
-        let expected = [&[who.clone(), runs][..], &answers].concat();
-        assert_eq!(talk(&mut desk), expected);
+        let chose = format!("{FLAGGED} Codex chose GPT 6.1 Terra.");
+        let expected = talk("builder · GPT 6.2 Sol then GPT 6.1 Terra", &chose);
+        assert_eq!(desk.talk_of_run(), expected);
 
         let session = run.sessions.first_mut().unwrap();
         session.earlier_stand_ins.extend(session.stand_in.take());
         run.revision += 1;
         desk.push_run(run);
-        let ran = format!("GPT 6.1 Terra answered part of it, {FLAGGED}");
-        let expected = [&[who, ran][..], &answers].concat();
-        assert_eq!(talk(&mut desk), expected);
+        let chose = format!("{FLAGGED} Codex chose GPT 6.1 Terra for this one.");
+        let expected = talk("builder · GPT 6.2 Sol · Medium", &chose);
+        assert_eq!(desk.talk_of_run(), expected);
+    }
+
+    /// Two sessions of one conversation repeat a `seq`: neither answer takes the author of the
+    /// other, and both are there.
+    ///
+    /// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/relay.rs`
+    #[gpui::test]
+    fn two_sessions_that_repeat_a_number_keep_their_authors(cx: &mut TestAppContext) {
+        let (mut desk, mut run) = Desk::start_a_fix(cx);
+        let stand_in = StandInView {
+            model_name: "Opus 4.8".to_string(),
+            effort: None,
+            from: "Opus 5.6".to_string(),
+            because: Some(RelayCause::Down),
+        };
+        let (one, two) = (SessionId::example(), SessionId::from_parts(7, 1));
+        run.route.stops[0].mark = RouteStopMark::Running;
+        run.revision += 1;
+        run.sessions.push(SessionView {
+            provider: "claude".to_string(),
+            cli: Some(KnownCli::Claude),
+            model_name: "Opus 5.6".to_string(),
+            stand_in: Some(stand_in.clone()),
+            active: false,
+            ..agent("plan", "builder", 1)
+        });
+        run.sessions.push(SessionView {
+            id: two.clone(),
+            goes_on_from: Some(one.clone()),
+            took_over: Some(TookOverView {
+                from: "Opus 5.6".to_string(),
+                because: RelayCause::OutOfQuota,
+            }),
+            ..agent("plan", "builder", 1)
+        });
+        desk.push_run(run.clone());
+        desk.push_answer(&run, &one, 1, "Opus wrote this", Some(&stand_in));
+        desk.push_answer(&run, &two, 1, "Sol wrote this", None);
+        assert_eq!(
+            desk.talk_of_run(),
+            [
+                "builder · Opus 5.6 then GPT 6.2 Sol · Medium",
+                "Opus 5.6 did not answer. Claude Code chose Opus 4.8.",
+                "Opus 4.8",
+                "Opus wrote this",
+                "Opus 5.6 ran out of quota. builder goes on with GPT 6.2 Sol, which gets the \
+                 files as they are and a summary.",
+                "GPT 6.2 Sol",
+                "Sol wrote this",
+            ]
+        );
     }
 
     /// A run that has no agent has nobody to write to: it opens on the decision that waits for

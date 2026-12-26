@@ -2,9 +2,9 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { YuntaRpcError } from "../../protocol/client";
-import type { RunView } from "../../protocol/generated";
+import type { Event, RunView } from "../../protocol/generated";
 import { RunReceipt } from "./RunReceipt";
-import { focusStep, reviewLabel, statusOf, stepState } from "./runView";
+import { eventTitle, focusStep, reviewLabel, statusOf, stepState } from "./runView";
 
 const mocks = vi.hoisted(() => ({ receipt: vi.fn(), verify: vi.fn() }));
 vi.mock("../../protocol/queries", () => ({
@@ -40,14 +40,47 @@ describe("Run status and evidence", () => {
       "Failed · review",
     );
   });
-  it("says the models a run asked for, each once, and the ones that took over", () => {
-    const opus = { provider: "claude", model_name: "Opus 9.9" };
+  // An event says what a CLI said, as it said it: that it moved, or only the name it runs.
+  it("says that a CLI moved to another model only when the CLI claims it", () => {
+    const run = { decisions: [], sessions: [{ id: "s", cli: "claude", provider: "claude" }] };
+    const says = (body: object) =>
+      eventTitle(
+        { body: { kind: "session_model_resolved", session: "s", ...body } } as Event,
+        run as unknown as RunView,
+      );
+    const opus = { model: "claude-opus-4-8", model_name: "Opus 4.8" };
+    expect(says({ ...opus, instead_of: "claude-opus-5-6", because: "flagged" })).toBe(
+      "Claude Code moved to Opus 4.8 · flagged request",
+    );
+    expect(says({ ...opus, instead_of: "claude-opus-5-6" })).toBe(
+      "Claude Code moved to Opus 4.8 · no reason given",
+    );
+    expect(says({ model: "corp-large", model_name: "Corp Large" })).toBe(
+      "Claude Code says it runs Corp Large",
+    );
+  });
+  it("says who answered in each conversation of a receipt, each figure once, and why", () => {
+    const opus = { node: "draft", provider: "claude", model_name: "Opus 9.9" };
     const stand_in = {
       model_name: "Haiku 5.5",
       from: "Opus 9.9",
       because: "unavailable",
     };
-    const sessions = [opus, opus, { ...opus, stand_in }];
+    const next = {
+      ...opus,
+      id: "e",
+      provider: "codex",
+      model_name: "GPT 6.2 Sol",
+      goes_on_from: "d",
+      took_over: { from: "Opus 9.9", because: "out_of_quota" },
+    };
+    const sessions = [
+      { ...opus, id: "a" },
+      { ...opus, id: "b" },
+      { ...opus, id: "c", stand_in },
+      { ...opus, id: "d" },
+      next,
+    ];
     mocks.receipt.mockReturnValue({
       isSuccess: true,
       data: { through: 10, log_digest: "abcdef", created_at: 100, sessions },
@@ -57,7 +90,8 @@ describe("Run status and evidence", () => {
     const models = within(screen.getByRole("list")).getAllByRole("listitem");
     expect(models.map((model) => model.textContent)).toEqual([
       "Opus 9.9",
-      "Opus 9.9Haiku 5.5 took over, because Opus 9.9 is not available on this account",
+      "Opus 9.9 → Haiku 5.5 not available",
+      "Opus 9.9 → GPT 6.2 Sol out of quota",
     ]);
   });
   it("distinguishes missing, unreadable, failed, pending and verified receipts", async () => {
