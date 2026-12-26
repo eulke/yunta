@@ -27045,7 +27045,7 @@
                 "type": "object"
               },
               {
-                "description": "The CLI moved to a model the organization does not allow. `detail` says which one, in the\nplace of which, and the rule.",
+                "description": "The CLI moved to `stand_in`, a model that the organization does not allow. `detail` says it\nin whole sentences, with the rule.",
                 "properties": {
                   "cause": {
                     "const": "disallowed_model",
@@ -27053,10 +27053,14 @@
                   },
                   "detail": {
                     "type": "string"
+                  },
+                  "stand_in": {
+                    "$ref": "#/$defs/StandInView"
                   }
                 },
                 "required": [
                   "cause",
+                  "stand_in",
                   "detail"
                 ],
                 "type": "object"
@@ -27251,6 +27255,42 @@
               "require_reapproval"
             ],
             "type": "string"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
+            "properties": {
+              "because": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
+              },
+              "effort": {
+                "description": "The level it runs at. Absent when nobody knows it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
+            ],
+            "type": "object"
           },
           "StepId": {
             "description": "Deterministic idempotency identifier computed by `next` for every step (`YUNTA_STEP` and `Yunta-Step`).",
@@ -27914,6 +27954,15 @@
             ],
             "type": "object"
           },
+          "KnownCli": {
+            "description": "Known built-in provider CLI identifier.",
+            "enum": [
+              "claude",
+              "codex",
+              "antigravity"
+            ],
+            "type": "string"
+          },
           "LaunchGateway": {
             "description": "Where a launch's model traffic went instead of the CLI's public hosts. Carries what a reader\nneeds to redact it for a remote caller without a config lookup.",
             "properties": {
@@ -27992,6 +28041,17 @@
           "ReceiptSession": {
             "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
             "properties": {
+              "cli": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/KnownCli"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The CLI of `provider`. Absent for an agent Yunta knows nothing about."
+              },
               "earlier_stand_ins": {
                 "description": "The others that answered part of the session.",
                 "items": {
@@ -28837,6 +28897,15 @@
             ],
             "type": "object"
           },
+          "KnownCli": {
+            "description": "Known built-in provider CLI identifier.",
+            "enum": [
+              "claude",
+              "codex",
+              "antigravity"
+            ],
+            "type": "string"
+          },
           "LaunchGateway": {
             "description": "Where a launch's model traffic went instead of the CLI's public hosts. Carries what a reader\nneeds to redact it for a remote caller without a config lookup.",
             "properties": {
@@ -29000,6 +29069,17 @@
           "ReceiptSession": {
             "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
             "properties": {
+              "cli": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/KnownCli"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The CLI of `provider`. Absent for an agent Yunta knows nothing about."
+              },
               "earlier_stand_ins": {
                 "description": "The others that answered part of the session.",
                 "items": {
@@ -59262,7 +59342,7 @@
                 "type": "object"
               },
               {
-                "description": "The CLI moved to a model the organization does not allow. `detail` says which one, in the\nplace of which, and the rule.",
+                "description": "The CLI moved to `stand_in`, a model that the organization does not allow. `detail` says it\nin whole sentences, with the rule.",
                 "properties": {
                   "cause": {
                     "const": "disallowed_model",
@@ -59270,10 +59350,14 @@
                   },
                   "detail": {
                     "type": "string"
+                  },
+                  "stand_in": {
+                    "$ref": "#/$defs/StandInView"
                   }
                 },
                 "required": [
                   "cause",
+                  "stand_in",
                   "detail"
                 ],
                 "type": "object"
@@ -59468,6 +59552,42 @@
               "require_reapproval"
             ],
             "type": "string"
+          },
+          "StandInView": {
+            "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
+            "properties": {
+              "because": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RelayCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What kept that one from answering. Absent when the CLI gave no reason."
+              },
+              "effort": {
+                "description": "The level it runs at. Absent when nobody knows it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "description": "What people call the one it replaced: `Fable 5.2`.",
+                "type": "string"
+              },
+              "model_name": {
+                "description": "What people call it: `Opus 4.8`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_name",
+              "from"
+            ],
+            "type": "object"
           },
           "StepId": {
             "description": "Deterministic idempotency identifier computed by `next` for every step (`YUNTA_STEP` and `Yunta-Step`).",

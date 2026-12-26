@@ -2820,6 +2820,7 @@ export type Receipt = {
 };
 
 export type ReceiptSession = {
+  cli?: KnownCli | null | undefined;
   earlier_stand_ins?: Array<StandInView> | undefined;
   goes_on_from?: SessionId | null | undefined;
   id: SessionId;
@@ -3307,6 +3308,7 @@ export type SessionFailureCause = {
 } | {
   cause: "disallowed_model";
   detail: string;
+  stand_in: StandInView;
 } | {
   cause: "refused_final";
   detail: string;
