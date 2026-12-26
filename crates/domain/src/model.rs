@@ -986,6 +986,7 @@ fn is_digits(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{parse_config, resolve_layers, ConfigScope};
 
     const CLAUDE: Option<KnownCli> = Some(KnownCli::Claude);
     const CODEX: Option<KnownCli> = Some(KnownCli::Codex);
@@ -1649,6 +1650,79 @@ mod tests {
         run.picks.push(picked(None, "any", None, "claude-opus-5-5"));
         let first = models(&run, LoadsPolicy::Person).swap_remove(0);
         assert_eq!(first.as_deref(), Some("claude-opus-5-5"));
+    }
+
+    /// The run `runners`, the lines under `runners:`, freeze.
+    fn frozen(runners: &str) -> RunConfig {
+        let yaml = format!("version: 1\nrunners:\n{runners}");
+        let layer = parse_config(&yaml, ConfigScope::Project);
+        resolve_layers(&[layer.unwrap_or_else(|why| panic!("{yaml}\n{why:?}"))]).run
+    }
+
+    /// What a session of `builder` launches with in a run of `config`, in order:
+    /// `builder: claude opus high`.
+    fn line(config: &RunConfig, run: &RunModels) -> Vec<String> {
+        let seat = seat("builder", "builder");
+        let launches = run.candidates(config, config.default_loads, &step("build"), &seat);
+        let said = |each: &Candidate| {
+            let words = [each.model.as_deref(), each.effort.as_deref()];
+            let launch: Vec<&str> = words.into_iter().flatten().collect();
+            format!("{}: {} {}", each.runner, each.provider, launch.join(" "))
+        };
+        launches.iter().map(said).collect()
+    }
+
+    /// The list of a runner holds roles and models. A model takes over in the runner's own place,
+    /// at the runner's level unless it says one, and has no list of its own.
+    #[test]
+    fn a_model_in_a_list_takes_over_in_the_place_of_its_runner() {
+        for (runners, expected) in [
+            (
+                "  builder: { provider: claude, model: opus, effort: high, \
+                 fallback: [codex/gpt-6.3-astra, spare, antigravity/gemini-neon:low] }
+  spare: { provider: codex, model: gpt-sol, fallback: [claude/haiku] }",
+                &[
+                    "builder: claude opus high",
+                    "builder: codex gpt-6.3-astra high",
+                    "spare: codex gpt-sol",
+                    "builder: antigravity gemini-neon low",
+                    "spare: claude haiku",
+                ][..],
+            ),
+            (
+                "  builder: { provider: claude, model: opus, effort: high, \
+                 fallback: [claude/opus, claude/opus:low, spare, codex/gpt-astra:default] }
+  spare: { provider: codex, model: gpt-astra }",
+                &[
+                    "builder: claude opus high",
+                    "builder: claude opus low",
+                    "spare: codex gpt-astra",
+                ],
+            ),
+        ] {
+            assert_eq!(line(&frozen(runners), &RunModels::default()), expected);
+        }
+    }
+
+    /// A pick replaces what the runner stands for. The models of its list keep the level the
+    /// configuration gives them, and one that launches what the person picked is not tried twice.
+    #[test]
+    fn a_pick_goes_before_the_models_of_the_list() {
+        let config = frozen(
+            "  builder: { provider: claude, model: opus, effort: high, \
+             fallback: [claude/claude-haiku-5-5, claude/claude-haiku-5-5:default] }",
+        );
+        let run = RunModels {
+            picks: vec![picked(None, "builder", None, "claude-haiku-5-5")],
+            ..RunModels::default()
+        };
+        assert_eq!(
+            line(&config, &run),
+            [
+                "builder: claude claude-haiku-5-5",
+                "builder: claude claude-haiku-5-5 high"
+            ]
+        );
     }
 
     #[test]

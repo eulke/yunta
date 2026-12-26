@@ -468,6 +468,36 @@ async fn a_picked_model_that_cannot_go_on_leaves_the_step_to_the_fallback() {
     }
 }
 
+/// The list of a runner takes a model as it takes another runner. When the account of the runner
+/// is refused, the model goes on in its place, at its level, and the session says which one it
+/// took over from.
+///
+/// Reached by: `crates/domain/src/config.rs`, `crates/domain/src/model.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn a_model_in_the_list_of_a_runner_goes_on_in_its_place() {
+    let project = Project::new(&[("build", BUILD)]);
+    project.configure(
+        "version: 1
+runners:
+  builder: { provider: claude, model: opus, effort: high, fallback: [codex/gpt-astra] }
+",
+    );
+    let message = "refused by the account".to_owned();
+    let cause = SessionFailureCause::QuotaExhausted { message };
+    let engine = project.engine(refused_by("claude", cause));
+    let run = start(&engine, "build", &[]).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(
+        ran(&run),
+        [
+            "build builder: Opus 5.6 high",
+            "build builder: GPT 6.3 Astra high"
+        ]
+    );
+    let took = run.sessions[1].took_over.as_ref().expect("a takeover");
+    assert_eq!(took.from, "Opus 5.6");
+}
+
 /// The sessions of Claude Code run in `claude` from here on, and those of the others in `others`.
 fn apart(engine: &Engine, claude: ProtocolTestMode, others: ProtocolTestMode) {
     let claude = ProtocolTestProvider::factory(claude, TestProviderTrace::new());
