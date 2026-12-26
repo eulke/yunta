@@ -665,7 +665,7 @@ async fn a_model_the_organization_does_not_allow_stops_the_session_that_moved_to
     let backed = BUILD.replace("runner: builder", "runner: backed");
     let project = Project::new(&[("build", &retried), ("backed", &backed)]);
     let unavailable = || moves(OPUS, HAIKU, Some(SwapCause::Unavailable));
-    let rule = "model `claude-haiku-5-5` is not allowed by organization policy";
+    let rule = "Model `claude-haiku-5-5` is not allowed by organization policy";
     for (said, went_on, took_from, took_because) in [
         (
             unavailable(),

@@ -791,8 +791,10 @@ fn shows(name: &str, version: &str) -> bool {
     name.split(' ').any(|word| word == version)
 }
 
-fn capital(word: &str) -> String {
-    let mut letters = word.chars();
+/// `text` with a capital first.
+#[must_use]
+pub fn capital(text: &str) -> String {
+    let mut letters = text.chars();
     letters.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(letters).collect()
     })

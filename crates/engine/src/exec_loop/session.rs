@@ -24,6 +24,7 @@ use yunta_domain::id::{
     Digest, GateId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
+use yunta_domain::model::capital;
 use yunta_domain::session_model::{SessionModel, StandInView};
 use yunta_domain::workflow::{Independence, NodeCriterion, NodeKind, OutputType, PermissionsMode};
 use yunta_exec::prompt::HandoverDigest;
@@ -1161,9 +1162,10 @@ impl OpenTaskSession {
             |because| format!(", because {from} {because}"),
         );
         Some(format!(
-            "[{rule}] {} went on with {}{why}. {message}",
+            "[{rule}] {} went on with {}{why}. {}",
             provider_name(&runs.provider, runs.cli),
-            runs.name
+            runs.name,
+            capital(&message)
         ))
     }
 
