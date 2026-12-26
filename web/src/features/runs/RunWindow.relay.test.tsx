@@ -22,8 +22,9 @@ import {
 } from "./runWindowApp";
 import { named, SCRIPT } from "./runWindowScript";
 
-/** The session that caps the delay, and the entry of its step. */
+/** The session that caps the delay, the one that goes on with its work, and the entry of the step. */
 const CAP = "01J000000000000000000S0CAP";
+const SOL = "01J00000000000000000S0CAP2";
 const CAP_STEP = "step:build:cap";
 const FLAGGED: StandInView = { model_name: "Opus 4.8", from: "Opus 5.6", because: "flagged" };
 const RELAY = "Opus 5.6 then Opus 4.8, flagged request";
@@ -75,9 +76,13 @@ class CapDaemon extends RunDaemon {
     await this.sends({ seq, kind: "voice", text, ...(standIn ? { stand_in: standIn } : {}) });
   }
 
-  async runs(seq: number, command: string) {
-    const tool_call = { id: seq, name: "bash", command };
-    await this.sends({ seq, kind: "tool_started", text: "", tool_call });
+  async runs(seq: number, command: string, session_id = CAP) {
+    await this.sends({ ...callOf(seq, command), kind: "tool_started", session_id });
+  }
+
+  /** Its turn ends, and nobody said how `command` did. */
+  async leaves(seq: number, command: string) {
+    await this.sends({ ...callOf(seq, command), kind: "tool_incomplete" });
   }
 
   private async sends(said: Pick<VoiceMessage, "seq" | "kind" | "text"> & Partial<VoiceMessage>) {
@@ -90,6 +95,12 @@ class CapDaemon extends RunDaemon {
     await settle();
   }
 }
+
+const callOf = (seq: number, command: string) => ({
+  seq,
+  text: "",
+  tool_call: { id: seq, name: "bash", command },
+});
 
 const row = (entry = CAP_STEP) => {
   const step = document.getElementById(`entry-${entry}`)?.querySelector<HTMLElement>(".run-step");
@@ -215,10 +226,44 @@ it("moves a relay that comes in while the person looks, and none that was there"
   expect(moving()).toEqual([]);
 });
 
+// A relay that is put there again is read out again, and closes under who reads it.
+it("stays the same relay, open, while the run goes on", async () => {
+  const { daemon, user } = await opened("building");
+  await daemon.tells(1, "I read the policy first.");
+  // The other model came in, and said nothing yet.
+  await act(async () => daemon.moves("capping_on_opus_4_8"));
+  await settle();
+  const button = relay();
+  await user.click(button);
+  await settle();
+  expect(row().textContent).toContain(WHY);
+
+  await daemon.tells(2, "The limit lives in one place.", FLAGGED);
+  await daemon.tells(3, "I cap it there.");
+  await act(async () => daemon.moves("capping_back_on_opus_5_6"));
+  await settle();
+  expect(relay()).toBe(button);
+  expect(isOpen(button)).toBe(true);
+  expect(row().textContent).toContain(WHY.replace(/\.$/, " for this one."));
+});
+
+it("keeps apart the calls of two sessions of one step, and says which one never ended", async () => {
+  const { daemon } = await opened("capping_on_sol");
+  await daemon.leaves(1, "cargo test cap");
+  await daemon.runs(1, "cargo test api", SOL);
+  const calls = [...row().querySelectorAll<HTMLElement>(".run-call")];
+  expect(calls.map(({ dataset }) => dataset.status)).toEqual(["incomplete"]);
+  expect(calls[0]?.textContent).toContain("cargo test cap");
+  expect(calls[0]?.textContent).toContain("no final status");
+  expect(row().querySelector(".run-said:last-child > .run-tool-line")?.textContent).toContain(
+    "Running cargo test api",
+  );
+});
+
 it("moves the relay to a session that goes on with the work of another", async () => {
   const { daemon } = await opened("building");
   await daemon.tells(1, "I read the policy first.");
-  daemon.voices.set("01J00000000000000000S0CAP2", "sol_goes_on");
+  daemon.voices.set(SOL, "sol_goes_on");
   await act(async () => daemon.moves("capping_on_sol"));
   await settle();
   expect(moving()).toEqual(["Opus 5.6 then GPT 6.2 Sol, flagged request"]);
