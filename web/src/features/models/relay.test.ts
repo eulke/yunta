@@ -1,0 +1,146 @@
+import { describe, expect, it } from "vitest";
+import casesJson from "../../../../crates/testkit/data/relay.json";
+import type {
+  KnownCli,
+  RelayCause,
+  SeatView,
+  SessionView,
+  StandInView,
+} from "../../protocol/generated";
+import { modelWords } from "./model";
+import {
+  conversations,
+  type Figure,
+  figureOf,
+  headOf,
+  labelOf,
+  nameOf,
+  plainFigure,
+  spokenFigure,
+  stepAgents,
+  threadOf,
+  wordsOf,
+} from "./relay";
+
+/** What a case says of a session. The rest is the same for all. */
+interface SaidOfSession {
+  id: number;
+  goes_on_from?: number;
+  node?: string;
+  visit?: number;
+  runner?: string;
+  task?: string;
+  review_role?: string;
+  provider?: string;
+  cli?: KnownCli | null;
+  model?: string;
+  model_name?: string;
+  is_over?: boolean;
+}
+interface Entry {
+  session: number;
+  seq: number;
+  is_tool?: boolean;
+  stand_in?: StandInView;
+}
+interface Cases {
+  causes: Record<RelayCause, [label: string, words: string]>;
+  conversations: { case: string; sessions: SaidOfSession[]; entries: Entry[]; reads: unknown[] }[];
+  links: { case: string; sessions: SaidOfSession[]; conversations: number[][] }[];
+  steps: {
+    case: string;
+    visits: number;
+    seats: Pick<SeatView, "role" | "cli" | "model">[];
+    sessions: SaidOfSession[];
+    agents: { role?: string; figure: string }[];
+  }[];
+}
+const cases = casesJson as unknown as Cases;
+
+function sessionOf({ id, goes_on_from, is_over, task, review_role, ...said }: SaidOfSession) {
+  const provider = said.provider ?? "claude";
+  const model_name = said.model_name ?? "Opus 5.6";
+  return {
+    node: "build",
+    visit: 1,
+    runner: "builder",
+    provider,
+    cli: provider as KnownCli,
+    model_name,
+    model: model_name,
+    ...said,
+    id: String(id),
+    goes_on_from: goes_on_from?.toString(),
+    active: !is_over,
+    accounting: { task, review_role },
+  } as SessionView;
+}
+
+function partsOf({ parts }: Figure): string[] {
+  return parts.map((part) => {
+    const joint = part.joint ? `${part.joint} ` : "";
+    const mark = part.marked ? `[${part.cli ?? "unknown"}] ` : "";
+    return `${joint}${mark}${modelWords(part)}${part.muted ? " (muted)" : ""}`;
+  });
+}
+
+// Reached by: `crates/testkit/data/relay.json`, `crates/render/src/relay.rs`,
+// `crates/domain/src/relay.rs`
+describe("who answers in a run", () => {
+  it.each(cases.conversations)("a conversation: $case", ({ sessions, entries, reads }) => {
+    const frames = entries.map(({ session, is_tool, ...entry }, at) => ({
+      ...entry,
+      at,
+      session_id: String(session),
+      kind: is_tool ? "tool_finished" : "voice",
+    }));
+    const read = conversations(sessions.map(sessionOf)).map((conversation) => {
+      const figure = figureOf(conversation);
+      const { lines, goesOn } = threadOf(conversation, frames);
+      return {
+        name: nameOf(conversation),
+        sessions: conversation.map(({ session }) => Number(session.id)),
+        plain: plainFigure(figure),
+        spoken: spokenFigure(figure),
+        parts: partsOf(figure),
+        head: partsOf(headOf(conversation)),
+        thread: lines.map((line) => {
+          if (line.kind === "relay") {
+            return {
+              session: Number(line.session),
+              figure: plainFigure(line.figure),
+              sentence: line.sentence,
+              offers_choice: line.offersChoice,
+            };
+          }
+          const { frame, author, along } = line;
+          const wrote = author ? ` ${author.name}${author.isPick ? " (pick)" : ""}` : "";
+          return `${frame.at}${along ? " ┆" : ""}${wrote}`;
+        }),
+        goes_on: goesOn,
+      };
+    });
+    expect(read).toEqual(reads);
+  });
+
+  it.each(cases.links)("a link: $case", ({ sessions, conversations: joined }) => {
+    const read = conversations(sessions.map(sessionOf));
+    expect(read.map((turns) => turns.map(({ session }) => Number(session.id)))).toEqual(joined);
+  });
+
+  it("says each cause in one label and one sentence", () => {
+    const causes = Object.entries(cases.causes) as [RelayCause, [string, string]][];
+    for (const [because, said] of causes) {
+      expect([labelOf({ because }), wordsOf(because)]).toEqual(said);
+    }
+  });
+
+  it.each(cases.steps)("a step: $case", ({ visits, seats, sessions, agents }) => {
+    const node = { path: "build", visits, seats: seats as SeatView[] };
+    const read = stepAgents(sessions.map(sessionOf), node).map(({ role, figure }) => ({
+      ...(role === null ? {} : { role }),
+      figure: plainFigure(figure),
+    }));
+    expect(read).toEqual(agents);
+  });
+});

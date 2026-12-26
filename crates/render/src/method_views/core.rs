@@ -6,7 +6,8 @@ use surco_core::{Block, Document, IconKind, KeyValueRow, RichText, TableRow};
 use surco_tokens::Tone;
 use yunta_domain::config::{provider_name, Config, RunnerConfig};
 use yunta_domain::event::Event;
-use yunta_domain::model::{at_effort, effort_name, Model, ModelRule, ProviderModels};
+use yunta_domain::model::{effort_name, Model, ModelRule, ProviderModels};
+use yunta_domain::relay::conversations;
 use yunta_protocol::methods::{
     readiness_verdict, DecisionResolveResult, RunDeleteResult, RunGrantResult, RunPruneResult,
     RunResumeResult, RunStartResult, WorkflowSaveResult,
@@ -27,7 +28,7 @@ use crate::blocks::{
 use crate::plan::{applied_lines, goes_on_lines};
 use crate::views::{
     by_family, daemon_notice_blocks, daemon_status_rows, decision_kind_label, default_model_name,
-    model_notes, node_status_tone, render_run_status,
+    node_status_tone, render_run_status,
 };
 
 /// Renders registered projects (`yunta project list`).
@@ -370,32 +371,32 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
     }));
     doc = doc.with(kv_block(rows));
 
-    let sessions: Vec<_> = run
-        .sessions
-        .iter()
-        .filter(|s| s.node == node.path)
-        .collect();
-    if !sessions.is_empty() {
-        let srows = sessions
+    let mut conversations = conversations(&run.sessions);
+    conversations.retain(|conversation| conversation.first().node == node.path);
+    if !conversations.is_empty() {
+        let srows = conversations
             .iter()
-            .map(|s| {
-                let state = if s.parked {
+            .map(|conversation| {
+                let last = conversation.last();
+                let state = if last.parked {
                     "parked"
-                } else if s.active {
+                } else if last.active {
                     "active"
                 } else {
                     "ended"
                 };
+                let runners = conversation.each_once(|s| s.runner.as_str());
+                let providers = conversation.each_once(|s| s.provider.as_str());
                 TableRow::new(vec![
-                    cell_strong(s.id.as_str()),
-                    cell_plain(&s.runner),
-                    cell_plain(&s.provider),
-                    cell_plain(at_effort(&s.model_name, s.effort.as_deref())),
+                    cell_strong(last.id.as_str()),
+                    cell_plain(runners.join(", ")),
+                    cell_plain(providers.join(", ")),
+                    cell_plain(conversation.figure().to_string()),
                     cell_plain(state),
                 ])
             })
             .collect();
-        let mut blocks = vec![table_block(
+        let table = table_block(
             vec![
                 col_left("Session"),
                 col_left("Runner"),
@@ -404,9 +405,8 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
                 col_left("State"),
             ],
             srows,
-        )];
-        blocks.extend(model_notes(sessions, |session| session.runner.as_str()));
-        doc = doc.with(section("Sessions", blocks));
+        );
+        doc = doc.with(section("Sessions", vec![table]));
     }
 
     let decisions: Vec<_> = run

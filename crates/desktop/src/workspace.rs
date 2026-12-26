@@ -40,7 +40,7 @@ use yunta_render::model_picker::ModelLists;
 use yunta_render::next_model::NextModel;
 use yunta_render::plan::option_label;
 use yunta_render::project_runners::ProjectRunners;
-use yunta_render::session_model::{AnswerAuthor, AnswerAuthors};
+use yunta_render::relay::{Entry, Writer};
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::clock::Clock;
@@ -1046,12 +1046,16 @@ impl VoiceEntry {
         }
     }
 
-    /// Who wrote it, when it is an answer of another model than the one of its session. `authors`
-    /// took in every answer before it.
-    pub(crate) fn author<'a>(&'a self, authors: &mut AnswerAuthors<'a>) -> Option<AnswerAuthor> {
-        let answers = matches!(self.kind, VoiceEntryKind::AgentProse);
-        let session = self.source.as_ref().filter(|_| answers)?;
-        authors.of_next(session, self.stand_in.as_deref())
+    /// What a conversation reads of it, at its place `at` in the stream. Nothing for one that
+    /// came from no session.
+    pub(crate) fn of_conversation(&self, at: usize) -> Option<Entry<'_>> {
+        let is_answer = matches!(self.kind, VoiceEntryKind::AgentProse);
+        Some(Entry {
+            at,
+            session: self.source.as_ref()?,
+            seq: self.seq,
+            writer: is_answer.then(|| Writer::of_answer(self.stand_in.as_deref())),
+        })
     }
 
     /// Converts a protocol [`VoiceMessage`] into a structured [`VoiceEntry`].

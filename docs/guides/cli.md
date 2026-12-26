@@ -86,6 +86,16 @@ Use `yunta practice --failure` for an example that checks for a missing file. In
 
 The failure menu shows the correction preflight to operators who can start a run. For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --corrects <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
 
+## See which model answered
+
+`yunta status <run-id>`, `yunta receipt <run-id>` and the pull request name the model you picked. When another one answers, they name both, with the reason of the last change:
+
+- `Opus 5.6 → Opus 4.8 (flagged request)`: Opus 4.8 answers now, or answered last.
+- `Opus 5.6 + Opus 4.8 (flagged request)`: Opus 4.8 answered a part, and Opus 5.6 is back.
+- `(no reason given)`: the CLI moved to another model and did not say why.
+
+Sessions that go on with the same work have one row in the **Sessions** table, whoever takes over. The **Session** column has the ID of the last one. `--json` keeps every session and [the fields of each change](../reference/protocol.md#exact-models). [When a CLI changes the model](../reference/language.md#when-a-cli-changes-the-model).
+
 ## Use a script
 
 Pass `--json` for protocol data or `--tsv` for tab-separated records. Redirecting standard output keeps the detailed stream view. Use `--no-tui` for a short terminal summary without opening a full-screen view. Inspect the [exit codes](../reference/protocol.md#cli-output-modes-and-exit-codes) before treating a waiting run as a failure.

@@ -1031,6 +1031,65 @@ async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view()
     );
 }
 
+/// The line of a step says each of its conversations by the model a person picked and the one that
+/// answers now, wherever the conversation began, and nothing goes below it.
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/relay.rs`
+#[tokio::test]
+async fn terminal_status_says_who_answers_in_a_step() {
+    let mut run = json!(sample_run_view(RunStatus::Running));
+    run["route"]["nodes"][0]["visits"] = json!(2);
+    run["route"]["nodes"][0]["seats"] = json!([
+        {"role": "builder", "runner": "builder", "model": "Opus 5.6 · High", "picked": false},
+    ]);
+    let session = |id: u8, more: Value| {
+        let mut session = json!({
+            "id": format!("01JABCDEFGHJKMNPQRSTVWXY0{id}"),
+            "node": "plan",
+            "visit": id,
+            "runner": "builder",
+            "provider": "codex",
+            "cli": "codex",
+            "model": "the-id-1",
+            "active": false,
+            "parked": false,
+            "backend": "seatbelt",
+        });
+        let more = more.as_object().unwrap().clone();
+        session.as_object_mut().unwrap().extend(more);
+        session
+    };
+    run["sessions"] = json!([
+        session(1, json!({"model_name": "Opus 5.6", "effort": "high"})),
+        session(
+            2,
+            json!({
+                "model_name": "GPT 6.3 Astra",
+                "effort": "high",
+                "goes_on_from": "01JABCDEFGHJKMNPQRSTVWXY01",
+                "took_over": {"from": "Opus 5.6", "because": "flagged"},
+            }),
+        ),
+    ]);
+    let id = RunId::example();
+    let args = argv(&["status", id.as_str(), "--no-tui", "--color", "never"]);
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    let out = run_cli_with_context(&args, &RecordingTransport::new(run), tty).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let mut lines = out
+        .stdout
+        .lines()
+        .skip_while(|line| !line.contains(" plan "));
+    let plan = lines.next().unwrap_or_default();
+    assert!(
+        plan.ends_with("visit 2 · Opus 5.6 → GPT 6.3 Astra (flagged request)"),
+        "{}",
+        out.stdout
+    );
+    let below = lines.next().unwrap_or_default();
+    assert!(below.contains(" verify "), "{}", out.stdout);
+}
+
 #[tokio::test]
 async fn run_detach_returns_immediately_while_non_detach_follows_until_settled() {
     let preflight = json!({

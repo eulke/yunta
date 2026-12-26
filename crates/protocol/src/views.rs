@@ -17,6 +17,7 @@ use yunta_domain::id::{
     DecisionId, Digest, NodePath, OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp,
 };
 use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
+use yunta_domain::relay::{SessionFacts, SessionRecord};
 use yunta_domain::session_model::{StandInView, TookOverView};
 
 use crate::error::{ErrorCode, ProtocolError};
@@ -653,6 +654,27 @@ pub struct SessionView {
     pub parked: bool,
     /// The box the session ran in, as its launch recorded it: never the reader's machine.
     pub backend: yunta_domain::launch::SandboxBackend,
+}
+
+impl SessionRecord for SessionView {
+    fn facts(&self) -> SessionFacts<'_> {
+        let accounting = self.accounting.as_ref();
+        SessionFacts {
+            id: &self.id,
+            goes_on_from: self.goes_on_from.as_ref(),
+            node: &self.node,
+            task: accounting.and_then(|it| it.task.as_deref()),
+            role: accounting.and_then(|it| it.review_role.as_deref()),
+            provider: &self.provider,
+            cli: self.cli,
+            model: &self.model,
+            model_name: &self.model_name,
+            effort: self.effort.as_deref(),
+            took_over: self.took_over.as_ref(),
+            stand_in: self.stand_in.as_ref(),
+            earlier_stand_ins: &self.earlier_stand_ins,
+        }
+    }
 }
 
 /// Token and cost usage summary including cost-weighted normalized total and KV hit rate.

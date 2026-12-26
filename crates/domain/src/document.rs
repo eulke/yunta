@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use crate::id::{
     CommandName, Digest, EnvName, FindingId, GateId, IdError, NodePath, OptionId, OutputName,
-    PackRef, ProviderId, RunId, Seq, SessionId, TaskId, Timestamp,
+    PackRef, ProviderId, RunId, RunnerName, Seq, SessionId, TaskId, Timestamp,
 };
 use crate::session_model::{StandInView, TookOverView};
 
@@ -1030,6 +1030,13 @@ pub struct AcceptedDeviation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReceiptSession {
     pub id: SessionId,
+    /// The step it worked on, with its task and which reviewer it was: a session goes on only
+    /// from one of the same three.
+    pub node: NodePath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RunnerName>,
     pub provider: ProviderId,
     pub model: String,
     /// What people call the model it was asked to run: `Opus 5.6`.
@@ -1040,7 +1047,7 @@ pub struct ReceiptSession {
     /// The model it took over from, when the one before it could not go on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took_over: Option<TookOverView>,
-    /// The model its CLI put in the place of that one, when one ran last.
+    /// The model its CLI put in the place of `model`, when one ran last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stand_in: Option<StandInView>,
     /// The others that answered part of the session.

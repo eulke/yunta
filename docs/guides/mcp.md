@@ -75,6 +75,8 @@ Check that the workflow and repository match your intent. Then ask the assistant
 
 Ask the assistant for the status of that run, or open it in the [web app](web.md) with `yunta open <run-id>`. Use the same server and project. Check the destination in `run_get`. Inspect the diff, checks, and any quoted operation inputs before you choose a route. If `can_resolve` is false, ask an authorized approver to review the decision.
 
+`run_get` and `run_receipt` say which model answered. `Opus 5.6 → Opus 4.8 (flagged request)` names the one you picked, the one that took its place and why. With `+` between them, the one you picked is back. [What the command line prints](cli.md#see-which-model-answered) is the same.
+
 ## Review a failure with your assistant
 
 The assistant needs both `decision_get` and `run_get`. Ask it to match the step and show the base commit, recorded attempts and any missing diagnostics before offering a choice.

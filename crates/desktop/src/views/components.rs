@@ -1,10 +1,11 @@
 //! Shared window chrome, route indicators and run identity. Route chips use the
 //! daemon's walk, including the node holding a decision even if it is on standby.
 
-use gpui::{div, prelude::*, svg, Div, FontWeight, Hsla, SharedString, Stateful, Svg};
+use gpui::{div, prelude::*, svg, Div, ElementId, FontWeight, Hsla, SharedString, Stateful, Svg};
 use yunta_domain::config::KnownCli;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::NodePath;
+use yunta_domain::relay::Figure;
 use yunta_protocol::views::RunView;
 
 use crate::theme::DesktopTheme;
@@ -130,6 +131,55 @@ pub(crate) fn agent_mark(cli: Option<KnownCli>, t: &DesktopTheme, size: f32, col
         .size(t.scaled(size))
         .flex_shrink_0()
         .text_color(color)
+}
+
+/// Who answers, in lines of `line`. The model that gave its place reads muted.
+pub(crate) fn model_figure(
+    id: impl Into<ElementId>,
+    figure: &Figure,
+    line: f32,
+    t: &DesktopTheme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::Label)
+        .aria_label(SharedString::from(figure.spoken()))
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .gap_x(t.scaled(6.))
+        .children(figure_parts(figure, line, t))
+}
+
+/// The models of `figure`, for a line that says something else before them.
+pub(crate) fn figure_parts(figure: &Figure, line: f32, t: &DesktopTheme) -> Vec<Div> {
+    let is_alone = figure.parts().count() == 1;
+    let parts = figure.parts().map(|(joint, part)| {
+        let mark = part.marked.then(|| {
+            let mark = agent_mark(part.cli, t, 14., t.ink_muted());
+            div().h(t.scaled(line)).flex().items_center().child(mark)
+        });
+        let ink = if part.muted {
+            t.ink_muted()
+        } else {
+            t.ink_primary()
+        };
+        div()
+            .min_w_0()
+            .flex()
+            .items_start()
+            .gap(t.scaled(6.))
+            .line_height(t.scaled(line))
+            .children(joint.map(|joint| div().text_color(t.ink_muted()).child(joint.sign())))
+            .children(mark)
+            .child(
+                div()
+                    .min_w_0()
+                    .when(!is_alone, |name| name.text_color(ink))
+                    .child(SharedString::from(part.words())),
+            )
+    });
+    parts.collect()
 }
 
 /// The name of a model or of its rule beside the mark of the agent that runs it.

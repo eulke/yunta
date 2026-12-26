@@ -31,7 +31,7 @@ use yunta_render::model_picker::ModelLists;
 use yunta_render::plan::{
     applied_lines, format_plan_review_message, goes_on_lines, PlanReviewMessage,
 };
-use yunta_render::session_model::{AnswerAuthor, AnswerAuthors};
+use yunta_render::relay::{Beside, Entry, Relay};
 use yunta_render::views::ordered_runs;
 
 /// Maximum automatic follow-up `decision.get` retries when replies arrive with `revision: None`,
@@ -56,12 +56,10 @@ pub const MAX_VOICE_LINES: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VoiceLine {
     Said(String),
-    /// Who wrote the answer below, when that is not the model of its session. `name` reads in
-    /// full ink and `why` muted. A line that goes on from the one above has no `name`.
-    By {
-        name: String,
-        why: String,
-    },
+    /// Who wrote the answer below, when that is not the model a person picked.
+    By(String),
+    /// Another model comes in here, and why.
+    Relay(String),
 }
 
 fn say(text: &str, width: usize, rows: &mut Vec<VoiceLine>) {
@@ -71,17 +69,11 @@ fn say(text: &str, width: usize, rows: &mut Vec<VoiceLine>) {
     }
 }
 
-fn written_by(author: &AnswerAuthor, width: usize) -> Vec<VoiceLine> {
-    let wrapped = crate::geometry::hard_wrap_tokens(&author.to_string(), width).into_iter();
-    let lines = wrapped.enumerate().map(|(at, line)| {
-        let (name, why) = match line.strip_prefix(author.name.as_str()) {
-            Some(why) if at == 0 => (author.name.clone(), why.to_owned()),
-            _ if at == 0 => (line, String::new()),
-            _ => (String::new(), line),
-        };
-        VoiceLine::By { name, why }
-    });
-    lines.collect()
+fn say_relays(relays: &[Relay], width: usize, rows: &mut Vec<VoiceLine>) {
+    for relay in relays {
+        let wrapped = crate::geometry::hard_wrap_tokens(&relay.sentence, width).into_iter();
+        rows.extend(wrapped.map(VoiceLine::Relay));
+    }
 }
 
 /// The weighted tokens `g` / `Space g` add to a run's budget: a fixed step that lets a stopped run
@@ -2090,17 +2082,27 @@ impl TuiApp {
     /// Join text before wrapping so a provider fragment never forces a line break.
     pub(crate) fn voice_lines(&self, width: usize) -> Vec<VoiceLine> {
         let mut rows = Vec::new();
-        let mut authors = AnswerAuthors::default();
+        let entries = self.voice.iter().enumerate();
+        let entries: Vec<_> = entries
+            .map(|(at, msg)| Entry::of_message(at, msg))
+            .collect();
+        let run = self.active_run.as_ref();
+        let beside = run.map(|run| Beside::of(&run.sessions, &entries));
+        let beside = beside.unwrap_or_default();
         let mut previous = None;
         let mut row = String::new();
-        let mut messages = self.voice.iter().peekable();
-        while let Some(msg) = messages.next() {
+        let mut messages = self.voice.iter().enumerate().peekable();
+        while let Some((at, msg)) = messages.next() {
             let cursor = msg.cursor();
+            let relays = beside.relays_before(at);
             if msg.tool_call.is_some() {
                 say(&row, width, &mut rows);
                 row.clear();
+                say_relays(relays, width, &mut rows);
                 let mut calls = vec![msg];
-                while let Some(next) = messages.next_if(|m| cursor.groups_with(&m.cursor())) {
+                while let Some((_, next)) =
+                    messages.next_if(|(_, m)| cursor.groups_with(&m.cursor()))
+                {
                     calls.push(next);
                 }
                 self.tool_lines(&calls, width, &mut rows);
@@ -2112,9 +2114,10 @@ impl TuiApp {
                 .is_some_and(|prev| cursor.continues_prose(prev))
             {
                 say(&row, width, &mut rows);
-                if msg.kind == "voice" {
-                    let author = authors.of_next(&msg.session_id, msg.stand_in.as_deref());
-                    rows.extend(author.into_iter().flat_map(|it| written_by(&it, width)));
+                say_relays(relays, width, &mut rows);
+                if let Some(author) = beside.other_author(at) {
+                    let name = crate::geometry::hard_wrap_tokens(&author.name, width);
+                    rows.extend(name.into_iter().map(VoiceLine::By));
                 }
                 row = format!("[#{} {}] ", msg.seq, msg.kind);
                 if let Some(run) = self.active_run.as_ref().filter(|r| r.sessions.len() > 1) {
@@ -2127,6 +2130,7 @@ impl TuiApp {
             previous = Some(cursor);
         }
         say(&row, width, &mut rows);
+        say_relays(&beside.at_the_end, width, &mut rows);
         rows
     }
 
@@ -6878,20 +6882,21 @@ mod voice_tests {
     fn voice(app: &TuiApp) -> Vec<String> {
         let lines = app.voice_lines(78).into_iter();
         let lines = lines.map(|line| match line {
-            VoiceLine::Said(text) => text,
-            VoiceLine::By { name, why } => name + &why,
+            VoiceLine::Said(text) | VoiceLine::By(text) | VoiceLine::Relay(text) => text,
         });
         lines.collect()
     }
 
-    /// An answer that another model wrote says so above itself, whole at any width, and keeps
-    /// saying so when its session is back on its own model.
+    /// Where the CLI moves to another model, the conversation says what happened, whole at any
+    /// width. Each answer of that model has its name above, and keeps it when the session is back
+    /// on its own.
     ///
-    /// Reached by: `crates/render/src/session_model.rs`, `crates/protocol/src/views.rs`
+    /// Reached by: `crates/render/src/relay.rs`, `crates/protocol/src/views.rs`
     #[test]
     fn each_answer_of_another_model_names_it_above() {
         let mut app = seeded_app();
-        let run = app.runs[0].clone();
+        let mut run = app.runs[0].clone();
+        run.sessions = vec![session(0, "Fable 5.2")];
         app.active_run = Some(run.clone());
         let opus = yunta_domain::session_model::StandInView {
             model_name: "Opus 4.8".into(),
@@ -6909,7 +6914,7 @@ mod voice_tests {
         ] {
             app.apply_news(News::VoiceReceived(VoiceMessage {
                 run_id: run.id.clone(),
-                session_id: yunta_domain::id::SessionId::example(),
+                session_id: run.sessions[0].id.clone(),
                 seq,
                 tool_call: None,
                 turn: Some(1),
@@ -6922,64 +6927,108 @@ mod voice_tests {
             voice(&app),
             [
                 "[#1 voice] Fable wrote this",
-                "Opus 4.8, because Fable 5.2 does not take requests flagged as unsafe",
+                "Fable 5.2 does not take requests flagged as unsafe. Claude Code chose Opus 4.8",
+                " for this one.",
+                "Opus 4.8",
                 "[#3 voice] Opus wrote this",
                 "[#4 tool] Bash",
-                "Opus 4.8, in place of Fable 5.2",
+                "Opus 4.8",
                 "[#5 voice] And this",
                 "[#6 voice] Fable is back",
             ]
         );
-        let by = |name: &str, why: &str| VoiceLine::By {
-            name: name.into(),
-            why: why.into(),
-        };
-        let narrow = app.voice_lines(34);
-        let authors = narrow
-            .iter()
-            .filter(|it| matches!(it, VoiceLine::By { .. }));
+    }
+
+    /// Two sessions of one conversation repeat a `seq`, and each answer keeps its own author.
+    ///
+    /// Reached by: `crates/render/src/relay.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn a_conversation_of_two_sessions_says_where_the_next_model_goes_on() {
+        let mut app = seeded_app();
+        let mut run = app.runs[0].clone();
+        run.sessions = vec![
+            session(0, "Fable 5.2"),
+            goes_on(session(1, "GPT 6.2 Sol"), "Fable 5.2"),
+        ];
+        app.active_run = Some(run.clone());
+        for (id, text) in [(0, "Fable wrote this"), (1, "Sol wrote this")] {
+            app.apply_news(News::VoiceReceived(VoiceMessage {
+                run_id: run.id.clone(),
+                session_id: yunta_domain::id::SessionId::from_parts(17, id),
+                seq: 1,
+                tool_call: None,
+                turn: Some(1),
+                kind: "voice".into(),
+                text: text.into(),
+                stand_in: None,
+            }));
+        }
+        let step = &run.sessions[0].node;
         assert_eq!(
-            authors.take(3).cloned().collect::<Vec<_>>(),
+            voice(&app),
             [
-                by("Opus 4.8", ", because Fable 5.2 does "),
-                by("", "not take requests flagged as "),
-                by("", "unsafe"),
+                format!("[#1 voice] {step} / visit 1  Fable wrote this"),
+                "Fable 5.2 ran out of quota. builder goes on with GPT 6.2 Sol, which gets the "
+                    .to_owned(),
+                "files as they are and a summary.".to_owned(),
+                "GPT 6.2 Sol".to_owned(),
+                format!("[#1 voice] {step} / visit 1  Sol wrote this"),
             ]
         );
     }
 
-    /// A terminal of 80 columns has the model a person picked whole, and wraps who took over under
-    /// it, in the Inbox and on the map.
-    ///
-    /// Reached by: `crates/tui/src/views/runs.rs`, `crates/tui/src/views/run_map.rs`
-    #[test]
-    fn eighty_columns_hold_the_pick_and_who_took_over() {
-        let mut app = seeded_app();
-        let mut run = app.runs[1].clone();
-        run.sessions = vec![yunta_protocol::views::SessionView {
+    /// The session `id` of `builder`, which was asked to run `model_name`.
+    fn session(id: u128, model_name: &str) -> yunta_protocol::views::SessionView {
+        yunta_protocol::views::SessionView {
             goes_on_from: None,
-            id: yunta_domain::id::SessionId::example(),
-            node: run.route.nodes[0].path.clone(),
+            id: yunta_domain::id::SessionId::from_parts(17, id),
+            node: seeded_app().runs[1].route.nodes[0].path.clone(),
             visit: 1,
             active: true,
             parked: false,
             accounting: None,
             runner: "builder".into(),
             provider: "claude".into(),
-            cli: None,
-            model: "claude-fable-5-2".into(),
-            model_name: "Fable 5.2".into(),
+            cli: Some(yunta_domain::config::KnownCli::Claude),
+            model: "the-id-1".into(),
+            model_name: model_name.into(),
             effort: Some("high".into()),
             took_over: None,
-            stand_in: Some(yunta_domain::session_model::StandInView {
-                model_name: "Opus 4.8".into(),
-                effort: None,
-                from: "Fable 5.2".into(),
-                because: Some(yunta_domain::session_model::RelayCause::Flagged),
-            }),
+            stand_in: None,
             earlier_stand_ins: Vec::new(),
             backend: yunta_domain::launch::SandboxBackend::External,
-        }];
+        }
+    }
+
+    /// `next` as the session that goes on with the work of the first one, which ran `from`.
+    fn goes_on(
+        next: yunta_protocol::views::SessionView,
+        from: &str,
+    ) -> yunta_protocol::views::SessionView {
+        yunta_protocol::views::SessionView {
+            goes_on_from: Some(yunta_domain::id::SessionId::from_parts(17, 0)),
+            took_over: Some(yunta_domain::session_model::TookOverView {
+                from: from.into(),
+                because: yunta_domain::session_model::RelayCause::OutOfQuota,
+            }),
+            ..next
+        }
+    }
+
+    /// A terminal of 80 columns has the model a person picked and the one that answers, whole, in
+    /// the Inbox and on the map, and says nothing else of them there.
+    ///
+    /// Reached by: `crates/tui/src/views/runs.rs`, `crates/tui/src/views/run_map.rs`
+    #[test]
+    fn eighty_columns_hold_the_pick_and_who_answers() {
+        let mut app = seeded_app();
+        let mut run = app.runs[1].clone();
+        let first = yunta_protocol::views::SessionView {
+            active: false,
+            ..session(0, "Fable 5.2")
+        };
+        run.sessions = vec![first, goes_on(session(1, "GPT 6.2 Sol"), "Fable 5.2")];
+        run.route.nodes[0].visits = 1;
         run.route.nodes[0].seats = vec![yunta_protocol::views::SeatView {
             role: "builder".parse().unwrap(),
             runner: "builder".parse().unwrap(),
@@ -7000,9 +7049,12 @@ mod voice_tests {
                 line.rsplit('│').next().unwrap_or(line)
             });
             let words: Vec<_> = last.flat_map(str::split_whitespace).collect();
-            let said = "Fable 5.2 · High Opus 4.8 took over, because Fable 5.2 could not take a \
-                        request flagged as unsafe";
-            assert!(words.join(" ").contains(said), "{screen:?}\n{drawn}");
+            let words = words.join(" ");
+            assert!(
+                words.contains("Fable 5.2 → GPT 6.2 Sol"),
+                "{screen:?}\n{drawn}"
+            );
+            assert!(!words.contains("ran out of quota"), "{screen:?}\n{drawn}");
         }
     }
 

@@ -6,8 +6,8 @@ import { Button } from "../../components/ui";
 import { GrowingText, WritingBox } from "../../components/WritingBox";
 import type { RunView, VoiceMessage } from "../../protocol/generated";
 import { useRunMutations, useVoiceMessages } from "../../protocol/queries";
-import { ModelInUse, sessionInUse } from "../models/ModelInUse";
-import { answerAuthors } from "../models/sessionModel";
+import { ModelInUse } from "../models/ModelInUse";
+import { conversationOf, headOf, roleOf, type ThreadLine, threadOf } from "../models/relay";
 import { MESSAGE_FIELD } from "./runPage";
 import { nextAgent, onlyModel, onlyRunner } from "./runView";
 import { callKey, conversationBlocks, ToolGroup } from "./ToolActivity";
@@ -90,10 +90,16 @@ export function RunConversation({
   const selected = target ?? sessionIds[0] ?? FIRST_SESSION;
   const awaited = selected === FIRST_SESSION ? nextAgent(run) : undefined;
   const session = run.sessions.find((s) => s.id === selected);
-  const runner = session?.runner ?? (awaited && onlyRunner(awaited));
-  const model = session ? sessionInUse(session) : awaited && onlyModel(run, awaited);
+  const conversation = conversationOf(run.sessions, selected);
+  const role = conversation ? roleOf(conversation) : awaited && onlyRunner(awaited);
+  const model = conversation ? headOf(conversation) : awaited && onlyModel(run, awaited);
   const frames = messages.filter((m) => m.session_id === selected).sort((a, b) => a.seq - b.seq);
-  const authors = answerAuthors(frames);
+  // The view that has a session can come after the first frames of it.
+  const lines: readonly ThreadLine<VoiceMessage>[] = conversation
+    ? threadOf(conversation, frames).lines.filter(
+        (line) => line.kind === "said" || line.session === selected,
+      )
+    : frames.map((frame) => ({ kind: "said", frame, author: null, along: false }));
   const latest = frames.at(-1);
   const canSend =
     !!session &&
@@ -107,7 +113,7 @@ export function RunConversation({
   const pending = outgoing.some((m) => m.session === selected && m.state === "Sending");
   const thread = outgoing.filter((m) => m.session === selected);
   const last = thread.at(-1);
-  const blocks = conversationBlocks(frames, new Set(thread.map((m) => m.after)));
+  const blocks = conversationBlocks(lines, new Set(thread.map((m) => m.after)));
   const latestKey = latest && `${latest.seq}:${latest.text.length}`;
   const bottom = () => {
     const box = scroller.current;
@@ -236,9 +242,10 @@ export function RunConversation({
           >
             {sessionIds.map((id) => {
               const s = run.sessions.find((item) => item.id === id);
+              const of = conversationOf(run.sessions, id);
               return (
                 <option key={id} value={id}>
-                  {s ? `${s.runner} · ${s.node} · visit ${s.visit} · ${id.slice(-6)}` : id}
+                  {s && of ? `${roleOf(of)} · ${s.node} · visit ${s.visit} · ${id.slice(-6)}` : id}
                   {s?.active && !s.parked ? "" : " · history"}
                   {drafts[id] ? " · draft" : ""}
                 </option>
@@ -248,7 +255,7 @@ export function RunConversation({
         ) : (
           <p className="flex min-h-11 items-center gap-2 font-medium text-label text-ink-primary">
             <Bot aria-hidden className="size-4" />
-            {runner ? `${runner} · ` : null}
+            {role ? `${role} · ` : null}
             {awaited?.label}
           </p>
         )}
@@ -300,8 +307,15 @@ export function RunConversation({
                 />
               ) : null;
             }
-            const m = block.frame;
-            const author = authors.get(m);
+            if (block.kind === "relay") {
+              const { after, relay } = block;
+              return (
+                <p key={`relay:${after}:${relay.sentence}`} className="text-label text-ink-muted">
+                  {relay.sentence}
+                </p>
+              );
+            }
+            const { frame: m, author } = block;
             return (
               <div key={`${selected}:${m.seq}`} className="space-y-3">
                 {m.kind.startsWith("tool") ? (
@@ -311,18 +325,16 @@ export function RunConversation({
                     <div className="flex items-start gap-2 text-label leading-6">
                       <Bot className="size-6 shrink-0 rounded-md bg-surface-subtle p-1 text-tone-accent-fg" />
                       <div className="min-w-0 text-ink-muted">
-                        <strong className="mr-2 text-ink-primary">
-                          {session?.runner ?? "Agent"}
-                        </strong>
-                        {session?.node} ·{" "}
+                        <strong className="mr-2 text-ink-primary">{role ?? "Agent"}</strong>
+                        {session?.node}
                         {author ? (
                           <>
-                            <span className="text-ink-primary">{author.name}</span>
-                            {author.why}
+                            {" · "}
+                            <span className={author.isPick ? "" : "text-ink-primary"}>
+                              {author.name}
+                            </span>
                           </>
-                        ) : (
-                          session?.model_name
-                        )}
+                        ) : null}
                       </div>
                     </div>
                     <p className="mt-1 sm:ml-8 max-w-[70ch] leading-relaxed whitespace-pre-wrap">
@@ -357,7 +369,7 @@ export function RunConversation({
             <GrowingText
               id={MESSAGE_FIELD}
               aria-label="Message to agent"
-              placeholder={`Message ${runner ?? "agent"}…`}
+              placeholder={`Message ${role ?? "agent"}…`}
               value={text}
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing)
@@ -372,7 +384,7 @@ export function RunConversation({
             <div className="message-foot">
               <span>
                 To {session?.node ?? awaited?.label ?? selected}
-                {runner ? ` · ${runner}` : null}
+                {role ? ` · ${role}` : null}
               </span>
               <Button
                 variant="primary"
@@ -440,7 +452,7 @@ export function RunConversation({
         }}
       >
         <p>
-          {session?.runner} · {session?.node} · {interrupt}
+          {role} · {session?.node} · {interrupt}
         </p>
         {interruptSession.isError ? <ErrorBanner error={interruptSession.error} /> : null}
       </ConfirmModal>

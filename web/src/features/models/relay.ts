@@ -1,0 +1,610 @@
+// Who answers in a run. A change of model is a relay, inside one session or from one session to
+// the next, and people read both as one conversation.
+//
+// `conversations` joins the sessions of a run by the link each one has to the one whose work it
+// goes on with. `figureOf` says the model a person picked and the one that answers now, `threadOf`
+// puts what was said in order with a relay wherever another model comes in, and `stepAgents` says
+// who runs each seat of a step. No screen works any of that out from a session, and none looks
+// for the author of an answer by its `seq`, which two sessions of one conversation repeat.
+//
+// Every other program reads the same in `crates/domain/src/relay.rs` and
+// `crates/render/src/relay.rs`. The cases of `crates/testkit/data/relay.json` hold both.
+
+import type {
+  KnownCli,
+  NodeRouteView,
+  ReceiptSession,
+  RelayCause,
+  SessionView,
+  StandInView,
+  TookOverView,
+  VoiceMessage,
+} from "../../protocol/generated";
+import { knownCli, modelWords, providerName } from "./model";
+
+/** What a conversation reads of one of its sessions. */
+interface SessionFacts {
+  readonly id: string;
+  readonly goesOnFrom: string | null;
+  readonly node: string;
+  readonly task: string | null;
+  /** Which reviewer it is. `null` for a step with one session, and while nobody knows it. */
+  readonly role: string | null;
+  readonly provider: string;
+  readonly cli: KnownCli | null;
+  /** The ID of the model it was asked to run. */
+  readonly model: string;
+  readonly name: string;
+  readonly effort: string | null;
+  readonly tookOver: TookOverView | null;
+  readonly standIn: StandInView | null;
+  readonly earlier: readonly StandInView[];
+}
+
+/** A session as the log of a run or its receipt keeps it. */
+type SessionRecord = SessionView | ReceiptSession;
+
+function factsOf(session: SessionRecord): SessionFacts {
+  const said = {
+    id: session.id,
+    goesOnFrom: session.goes_on_from ?? null,
+    node: session.node,
+    provider: session.provider,
+    model: session.model,
+    name: session.model_name,
+    tookOver: session.took_over ?? null,
+    standIn: session.stand_in ?? null,
+    earlier: session.earlier_stand_ins ?? [],
+  };
+  return "runner" in session
+    ? {
+        ...said,
+        task: session.accounting?.task ?? null,
+        role: session.accounting?.review_role ?? null,
+        cli: session.cli ?? null,
+        effort: session.effort ?? null,
+      }
+    : {
+        ...said,
+        task: session.task ?? null,
+        role: session.role ?? null,
+        cli: knownCli(session.provider),
+        effort: null,
+      };
+}
+
+/** One session of a conversation. */
+export interface Turn<T> {
+  readonly session: T;
+  /**
+   * The place in the conversation of the session where the model it was asked to run came in: 0
+   * for the one a person picked. Two sessions in a row of one model share it.
+   */
+  readonly modelSince: number;
+}
+
+/** The sessions that go on with one piece of work, in order. */
+export type Conversation<T> = readonly [Turn<T>, ...Turn<T>[]];
+
+export function lastOf<T>(conversation: Conversation<T>): T {
+  return (conversation.at(-1) ?? conversation[0]).session;
+}
+
+/** The conversations of `sessions`, in the order their first ones come. */
+export function conversations<T extends SessionRecord>(sessions: readonly T[]): Conversation<T>[] {
+  const links = linksOf(sessions.map(factsOf));
+  const chains = new Map<number, { at: number; depth: number }[]>();
+  sessions.forEach((_, at) => {
+    const before = [...walk(links, at)];
+    const first = before.at(-1) ?? at;
+    chains.set(first, [...(chains.get(first) ?? []), { at, depth: before.length }]);
+  });
+  const joined = [...chains].sort(([one], [other]) => one - other);
+  return joined.flatMap(([first, chain]) => {
+    const session = sessions[first];
+    if (!session) return [];
+    const turns: [Turn<T>, ...Turn<T>[]] = [{ session, modelSince: 0 }];
+    const placed = new Map([[first, turns[0]]]);
+    const rest = chain.filter(({ at }) => at !== first);
+    for (const { at } of rest.sort((a, b) => a.depth - b.depth || a.at - b.at)) {
+      const next = sessions[at];
+      const before = placed.get(links[at] ?? -1);
+      if (!next || !before) continue;
+      const changes = changesModel(factsOf(before.session), factsOf(next));
+      const turn = { session: next, modelSince: changes ? turns.length : before.modelSince };
+      placed.set(at, turn);
+      turns.push(turn);
+    }
+    return [turns];
+  });
+}
+
+/** The conversation of `sessions` that the session `id` is of. */
+export function conversationOf<T extends SessionRecord>(
+  sessions: readonly T[],
+  id: string,
+): Conversation<T> | undefined {
+  return conversations(sessions).find((turns) => turns.some(({ session }) => session.id === id));
+}
+
+/** The conversation of `session` alone, for what says one session. */
+export function alone<T extends SessionRecord>(session: T): Conversation<T> {
+  return [{ session, modelSince: 0 }];
+}
+
+/** The places `at` goes on from, one after the other. */
+function* walk(links: readonly (number | null)[], at: number): Generator<number> {
+  const seen = new Set<number>();
+  let from = links[at] ?? null;
+  while (from !== null && !seen.has(from)) {
+    seen.add(from);
+    yield from;
+    from = links[from] ?? null;
+  }
+}
+
+/**
+ * The place of the session each of `sessions` goes on from.
+ *
+ * A worker sends its own events, so a link can name a session that is not there, one of another
+ * step, task or role, or go round in a circle. None of those is a link.
+ */
+function linksOf(sessions: readonly SessionFacts[]): (number | null)[] {
+  const place = new Map<string, number>();
+  sessions.forEach(({ id }, at) => {
+    if (!place.has(id)) place.set(id, at);
+  });
+  const links = sessions.map((session) => {
+    const from = place.get(session.goesOnFrom ?? "");
+    const before = from === undefined ? undefined : sessions[from];
+    return from !== undefined && before && areOfOneSeat(session, before) ? from : null;
+  });
+  return links.map((from, at) => ([...walk(links, at)].includes(at) ? null : from));
+}
+
+function areOfOneSeat(one: SessionFacts, other: SessionFacts): boolean {
+  const isAnotherRole = one.role !== null && other.role !== null && one.role !== other.role;
+  return one.node === other.node && one.task === other.task && !isAnotherRole;
+}
+
+/**
+ * Whether `next`, which goes on from `before`, was asked to run another model.
+ *
+ * Most say what they took over from. One that does not can still run another model, as after a
+ * change of the configuration, and two IDs that say no model are never two of them: a CLI that
+ * chooses by itself says which one later.
+ */
+function changesModel(before: SessionFacts, next: SessionFacts): boolean {
+  const isAnother =
+    before.name !== next.name && /[0-9]/.test(before.model) && /[0-9]/.test(next.model);
+  return next.tookOver !== null || before.provider !== next.provider || isAnother;
+}
+
+/** A model that wrote part of a conversation, or was asked to. */
+interface Speaker {
+  readonly name: string;
+  readonly effort?: string | null | undefined;
+  readonly cli: KnownCli | null;
+  readonly because?: RelayCause | null | undefined;
+}
+
+/**
+ * How a model of a figure follows the one before it: it answers now in the place of that one, or
+ * it answered part of it.
+ */
+export type Joint = "then" | "and";
+
+/** One model of a figure. */
+export interface Part {
+  readonly joint: Joint | null;
+  /**
+   * Whether the mark of `cli` goes before its name. The first has it, and another one only when
+   * its CLI is another.
+   */
+  readonly marked: boolean;
+  readonly cli: KnownCli | null;
+  readonly name: string;
+  /** The level it runs at, where the figure says it: `high`. */
+  readonly effort: string | null;
+  /** Whether it does not answer now. */
+  readonly muted: boolean;
+}
+
+/** Who answers, in the parts a screen draws: `Opus 5.6 → Opus 4.8`, or one model alone. */
+export interface Figure {
+  readonly parts: readonly [Part, ...Part[]];
+  /** Why the last of them came in. `null` for a model that never gave its place. */
+  readonly label: string | null;
+}
+
+/**
+ * The model a person picked and the one that answers, for a list, a map and plain text. Only a
+ * model alone has its level.
+ */
+export function figureOf<T extends SessionRecord>(conversation: Conversation<T>): Figure {
+  const pick = asked(factsOf(conversation[0].session));
+  const answers = takerOf(conversation);
+  if (answers) return { ...levelAlone(change(pick, answers), answers), label: labelOf(answers) };
+  const others = othersOf(conversation);
+  const last = others.at(-1);
+  const named = new Set([pick.name]);
+  const rest = others.filter(({ name }) => !named.has(name) && named.add(name));
+  const figure: Figure = {
+    parts: [part(pick), ...rest.map((other) => joined(pick, other, "and", true))],
+    label: last ? labelOf(last) : null,
+  };
+  return levelAlone(figure, pick);
+}
+
+/**
+ * The same for the head of the conversation, with the level of the one that answers. One that a
+ * person picked stands there alone: who else answered is said below, where it did.
+ */
+export function headOf<T extends SessionRecord>(conversation: Conversation<T>): Figure {
+  const pick = asked(factsOf(conversation[0].session));
+  const answers = takerOf(conversation);
+  return answers
+    ? withLevel(change(pick, answers), answers)
+    : withLevel({ parts: [part(pick)], label: null }, pick);
+}
+
+/** The model `words` of `cli` alone, as something says it already with its level. */
+export function modelFigure(words: string, cli: KnownCli | null): Figure {
+  return { parts: [part({ name: words, cli })], label: null };
+}
+
+/** `Opus 5.6 → Opus 4.8`. */
+export function figureNames(figure: Figure): string {
+  return inWords(figure, signOf);
+}
+
+/** `Opus 5.6 then Opus 4.8`, for a reader who does not see the figure. */
+export function spokenFigure(figure: Figure): string {
+  return inWords(figure, (joint) => joint);
+}
+
+/** The plain text: `Opus 5.6 → Opus 4.8 (flagged request)`. */
+export function plainFigure(figure: Figure): string {
+  return figure.label === null ? figureNames(figure) : `${figureNames(figure)} (${figure.label})`;
+}
+
+export function signOf(joint: Joint): string {
+  return joint === "then" ? "→" : "+";
+}
+
+function inWords({ parts }: Figure, say: (joint: Joint) => string): string {
+  return parts.map((it) => (it.joint ? `${say(it.joint)} ` : "") + modelWords(it)).join(" ");
+}
+
+function part({ name, cli }: Speaker, muted = false): Part {
+  return { joint: null, marked: true, cli, name, effort: null, muted };
+}
+
+function joined(first: Speaker, next: Speaker, joint: Joint, muted: boolean): Part {
+  return { ...part(next, muted), joint, marked: next.cli !== first.cli };
+}
+
+/** `from`, then `to`, or the name once when both have the same one. */
+function change(from: Speaker, to: Speaker): Figure {
+  const parts: Figure["parts"] =
+    from.name === to.name ? [part(to)] : [part(from, true), joined(from, to, "then", false)];
+  return { parts, label: null };
+}
+
+function withLevel({ parts, label }: Figure, { effort = null }: Speaker): Figure {
+  const [first, ...rest] = parts;
+  const last = rest.pop();
+  return {
+    label,
+    parts: last ? [first, ...rest, { ...last, effort }] : [{ ...first, effort }],
+  };
+}
+
+function levelAlone(figure: Figure, speaker: Speaker): Figure {
+  return figure.parts.length === 1 ? withLevel(figure, speaker) : figure;
+}
+
+function asked({ name, effort, cli }: SessionFacts, because?: RelayCause): Speaker {
+  return { name, effort, cli, because };
+}
+
+function putThere({ cli }: SessionFacts, standIn: StandInView): Speaker {
+  return { name: standIn.model_name, effort: standIn.effort, cli, because: standIn.because };
+}
+
+/** The model that answers now, or answered last, when it is not the one a person picked. */
+function takerOf<T extends SessionRecord>(conversation: Conversation<T>): Speaker | null {
+  const last = conversation.at(-1) ?? conversation[0];
+  const facts = factsOf(last.session);
+  return facts.standIn ? putThere(facts, facts.standIn) : ownTaker(conversation, last);
+}
+
+/** The model `turn` was asked to run, when it is not the one a person picked. */
+function ownTaker<T extends SessionRecord>(
+  conversation: Conversation<T>,
+  { session, modelSince }: Turn<T>,
+): Speaker | null {
+  const cameIn = conversation[modelSince];
+  if (modelSince === 0 || !cameIn) return null;
+  return asked(factsOf(session), factsOf(cameIn.session).tookOver?.because);
+}
+
+/** Everyone but the pick, in the order they came in, as many times as they did. */
+function othersOf<T extends SessionRecord>(conversation: Conversation<T>): Speaker[] {
+  return conversation.flatMap((turn, at) => {
+    const facts = factsOf(turn.session);
+    const own = turn.modelSince === at ? ownTaker(conversation, turn) : null;
+    const standIns = facts.standIn ? [...facts.earlier, facts.standIn] : facts.earlier;
+    return [...(own ? [own] : []), ...standIns.map((it) => putThere(facts, it))];
+  });
+}
+
+/** Why a model stopped: beside the two models, and after the name of the one that stopped. */
+const CAUSES: Readonly<Record<RelayCause, { label: string; words: string }>> = {
+  flagged: { label: "flagged request", words: "does not take requests flagged as unsafe" },
+  unavailable: { label: "not available", words: "is not available on this account" },
+  overloaded: { label: "overloaded", words: "is overloaded" },
+  down: { label: "no answer", words: "did not answer" },
+  out_of_quota: { label: "out of quota", words: "ran out of quota" },
+  not_allowed: { label: "not allowed", words: "is not allowed by the organization" },
+  could_not_start: { label: "could not start", words: "could not start" },
+};
+
+/** Why a model came in, beside it. */
+export function labelOf({ because }: { because?: RelayCause | null | undefined }): string {
+  return because ? CAUSES[because].label : "no reason given";
+}
+
+/** `did not answer`, after the name of the model that stopped. */
+export function wordsOf(because: RelayCause): string {
+  return CAUSES[because].words;
+}
+
+/** Another model comes in here. */
+export interface Relay {
+  /** The session where it answers. */
+  readonly session: string;
+  /** The model that stopped and the one that goes on, with why in its label. */
+  readonly figure: Figure;
+  /** What happened, in whole sentences. */
+  readonly sentence: string;
+  /**
+   * Whether a person can choose who takes over the next time. Only for a flagged request that the
+   * CLI gave to a model of its own: no list of Yunta comes before a chain that the person wrote in
+   * the CLI.
+   */
+  readonly offersChoice: boolean;
+}
+
+export interface Author {
+  /** `Opus 4.8`. */
+  readonly name: string;
+  readonly cli: KnownCli | null;
+  /** Whether it is the model a person picked. */
+  readonly isPick: boolean;
+}
+
+/** One frame of a conversation. */
+export interface Said<F> {
+  readonly frame: F;
+  /** Who wrote it, when it is an answer. */
+  readonly author: Author | null;
+  /** Whether it is of a stretch where another model than the pick answers. */
+  readonly along: boolean;
+}
+
+export type ThreadLine<F> =
+  ({ readonly kind: "relay" } & Relay) | ({ readonly kind: "said" } & Said<F>);
+
+/** A conversation as a screen shows it. */
+export interface Thread<F> {
+  readonly lines: readonly ThreadLine<F>[];
+  /**
+   * Whether another model than the one a person picked is at work, so the line along its answers
+   * has no end yet.
+   */
+  readonly goesOn: boolean;
+}
+
+/** What a thread reads of a frame. One that is no answer, as a tool call, has no author. */
+type Frame = Pick<VoiceMessage, "session_id" | "seq" | "kind" | "stand_in" | "tool_call">;
+
+/** Who wrote an answer: the model its session was asked to run, or one its CLI put there. */
+type Writer = "own" | StandInView;
+
+type Step<F> =
+  | { readonly takesOver: SessionView; readonly turn: Turn<SessionView> }
+  | {
+      readonly takesOver?: never;
+      readonly turn: Turn<SessionView>;
+      /** The frame, or nothing at the end of what the session has. */
+      readonly frame?: F;
+      /** Who answers there, when that says it. */
+      readonly answers: Writer | null;
+    };
+
+/**
+ * `conversation` with what `frames` has of it, session by session and then by `seq`. The frames of
+ * other sessions are left out.
+ */
+export function threadOf<F extends Frame>(
+  conversation: Conversation<SessionView>,
+  frames: readonly F[],
+): Thread<F> {
+  const role = roleOf(conversation);
+  const steps = stepsOf(conversation, frames);
+  const lines: ThreadLine<F>[] = [];
+  // Two answers in a row with one key are one stretch.
+  const pick = ownStretch(0);
+  let now = pick;
+  steps.forEach((step, place) => {
+    const { turn } = step;
+    if (step.takesOver) {
+      lines.push({ kind: "relay", ...takeover(role, step.takesOver, turn.session) });
+      now = ownStretch(turn.modelSince);
+      return;
+    }
+    const { answers, frame } = step;
+    const next = answers ? stretchOf(turn, answers) : now;
+    if (answers && answers !== "own" && next !== now) {
+      const isBack = givesBack(steps.slice(place + 1), next);
+      lines.push({ kind: "relay", ...swap(turn.session, answers, isBack) });
+    }
+    now = next;
+    if (frame) {
+      const author = answers ? authorOf(turn, answers) : null;
+      lines.push({ kind: "said", frame, author, along: now !== pick });
+    }
+  });
+  return { lines, goesOn: lastOf(conversation).active && now !== pick };
+}
+
+function stepsOf<F extends Frame>(
+  conversation: Conversation<SessionView>,
+  frames: readonly F[],
+): Step<F>[] {
+  return conversation.flatMap((turn, place): Step<F>[] => {
+    const { session, modelSince } = turn;
+    const before = conversation[place - 1]?.session;
+    const own = frames.filter(({ session_id }) => session_id === session.id);
+    const said = own
+      .sort((a, b) => a.seq - b.seq)
+      .map((frame) => ({ turn, frame, answers: writerOf(frame) }));
+    const last = said.findLast(({ answers }) => answers !== null)?.answers ?? null;
+    return [
+      ...(before && modelSince === place ? [{ takesOver: before, turn }] : []),
+      ...said,
+      // The model it runs now may have answered nothing yet.
+      { turn, answers: runsNow(session, last) },
+    ];
+  });
+}
+
+function writerOf({ kind, tool_call, stand_in }: Frame): Writer | null {
+  return kind === "voice" && !tool_call ? (stand_in ?? "own") : null;
+}
+
+/** The model that `session` runs, where `last` wrote its last answer. */
+function runsNow({ stand_in, earlier_stand_ins = [] }: SessionView, last: Writer | null): Writer {
+  if (stand_in) return stand_in;
+  // An answer reaches a screen before the session that says who came in.
+  const isNews =
+    last !== null &&
+    last !== "own" &&
+    !earlier_stand_ins.some(({ model_name }) => model_name === last.model_name);
+  return isNews ? last : "own";
+}
+
+function ownStretch(modelSince: number): string {
+  return `own ${modelSince}`;
+}
+
+function stretchOf({ modelSince }: Turn<SessionView>, writer: Writer): string {
+  if (writer === "own") return ownStretch(modelSince);
+  return JSON.stringify([writer.model_name, writer.from, writer.because ?? null]);
+}
+
+/** Whether `stretch`, which `after` goes on with, ends where the session's own model is back. */
+function givesBack<F>(after: readonly Step<F>[], stretch: string): boolean {
+  const end = after.find(
+    (step) => step.takesOver || (step.answers && stretchOf(step.turn, step.answers) !== stretch),
+  );
+  return end !== undefined && !end.takesOver && end.answers === "own";
+}
+
+function authorOf({ session, modelSince }: Turn<SessionView>, writer: Writer): Author {
+  const cli = session.cli ?? null;
+  return writer === "own"
+    ? { name: session.model_name, cli, isPick: modelSince === 0 }
+    : { name: writer.model_name, cli, isPick: false };
+}
+
+/** The CLI of `session` went on with `standIn`. */
+function swap(session: SessionView, standIn: StandInView, isBack: boolean): Relay {
+  const { model_name: to, from, because } = standIn;
+  const cli = session.cli ?? null;
+  const chose = cliName(session);
+  return {
+    session: session.id,
+    figure: { ...change({ name: from, cli }, { name: to, cli }), label: labelOf(standIn) },
+    sentence: because
+      ? `${from} ${wordsOf(because)}. ${chose} chose ${to}${isBack ? " for this one" : ""}.`
+      : `${chose} answered with ${to} in place of ${from} and gave no reason.`,
+    offersChoice: because === "flagged",
+  };
+}
+
+/** `next` goes on with the work of `before` on another model. */
+function takeover(role: string, before: SessionView, next: SessionView): Relay {
+  const { took_over, model_name: to } = next;
+  const from = took_over?.from ?? before.model_name;
+  const why = took_over ? `${from} ${wordsOf(took_over.because)}. ` : "";
+  const on = from === to ? ` on ${cliName(next)}` : "";
+  const between = change(
+    { name: from, cli: before.cli ?? null },
+    { name: to, cli: next.cli ?? null },
+  );
+  return {
+    session: next.id,
+    figure: { ...between, label: labelOf(took_over ?? {}) },
+    sentence: `${why}${role} goes on with ${to}${on}, which gets the files as they are and a summary.`,
+    offersChoice: false,
+  };
+}
+
+/** What people call the CLI of `session`. */
+export function cliName({ provider, cli }: Pick<SessionView, "provider" | "cli">): string {
+  return providerName(provider, cli ?? null);
+}
+
+/**
+ * The role that `conversation` is of: which reviewer it is, or the runner its step names. A session
+ * that took over can run another runner, and is still of that role.
+ */
+export function roleOf(conversation: Conversation<SessionView>): string {
+  const reviewers = conversation.map(({ session }) => session.accounting?.review_role);
+  return reviewers.find(Boolean) ?? conversation[0].session.runner;
+}
+
+/** `builder · implement · visit 1`, which a conversation keeps whoever takes over. */
+export function nameOf(conversation: Conversation<SessionView>): string {
+  const { node, visit } = conversation[0].session;
+  return `${roleOf(conversation)} · ${node} · visit ${visit}`;
+}
+
+/** Who has one seat of a step. */
+export interface StepAgent {
+  /** Which reviewer it is. `null` when the step has one session. */
+  readonly role: string | null;
+  readonly figure: Figure;
+}
+
+/**
+ * Who runs the step `node` of a run with `sessions`: for each seat its last conversation, when that
+ * one is of this visit, else what the seat starts with. A run whose steps say no seats has its
+ * conversations alone.
+ *
+ * A conversation can begin on an earlier visit: the answer to a question and a restart of the
+ * daemon each open a visit of their own.
+ */
+export function stepAgents(
+  sessions: readonly SessionView[],
+  { path, visits, seats = [] }: Pick<NodeRouteView, "path" | "visits" | "seats">,
+): StepAgent[] {
+  const all = conversations(sessions).filter(([first]) => first.session.node === path);
+  const lastPlace = (it: Conversation<SessionView>) =>
+    Math.max(...it.map(({ session }) => sessions.indexOf(session)));
+  const latest = all.sort((a, b) => lastPlace(b) - lastPlace(a));
+  const ran = (role: string | null): Figure | null => {
+    const last = latest.find((it) => role === null || roleOf(it) === role);
+    return last && lastOf(last).visit === visits ? figureOf(last) : null;
+  };
+  if (seats.length === 0) {
+    const figure = ran(null);
+    return figure ? [{ role: null, figure }] : [];
+  }
+  return seats.map((seat) => {
+    const role = seats.length === 1 ? null : seat.role;
+    return { role, figure: ran(role) ?? modelFigure(seat.model, seat.cli ?? null) };
+  });
+}

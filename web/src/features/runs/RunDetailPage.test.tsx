@@ -444,11 +444,14 @@ describe("the model of a step", () => {
           ],
         },
         sessions: [
+          { ...ran, model_name: "Haiku 5.5", effort: "medium" },
           {
             ...ran,
+            id: "next",
             cli: "codex",
             model_name: "GPT 6.2 Sol",
             effort: "medium",
+            goes_on_from: ran.id,
             took_over: { from: "Haiku 5.5", because: "out_of_quota" },
             stand_in: { model_name: "GPT 6.2 Mini", from: "GPT 6.2 Sol" },
           },
@@ -458,14 +461,13 @@ describe("the model of a step", () => {
     );
     const steps = within(await screen.findByRole("region", { name: "Steps" }));
     const [draft, review] = steps.getAllByRole("listitem").map((item) => item.textContent);
-    expect(draft).toContain(
-      "GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quotaGPT 6.2 Mini took over",
-    );
+    expect(draft).toContain("Haiku 5.5 → GPT 6.2 Mini");
+    expect(draft).not.toContain("GPT 6.2 Sol");
     expect(review).toContain("reviewer Opus 5.6 · High");
     expect(review).toContain("reviewer-2 Antigravity default");
   });
 
-  it("stays alone in its cell of the usage table, which says below who else answered", async () => {
+  it("is the figure of its own session in the usage table, with nothing below", async () => {
     const [one] = LOOPBACK_RUN.sessions;
     const stand_in: StandInView = {
       model_name: "Haiku 5.5",
@@ -476,12 +478,11 @@ describe("the model of a step", () => {
     const alike = { stand_in, model_name: "Opus 5.6", effort: "high" };
     renderRun({
       ...LOOPBACK_RUN,
-      sessions: [session("a", {}), session("b", alike), session("c", alike)] as SessionView[],
+      sessions: [session("a", { effort: "high" }), session("b", alike)] as SessionView[],
     });
     fireEvent.click(await screen.findByText("Token usage by session"));
-    expect(screen.getAllByRole("cell", { name: "Opus 5.6 · High" })).toHaveLength(3);
-    const note =
-      "abstract: Opus 5.6 · High. Haiku 5.5 took over, because Opus 5.6 is not available on this account";
-    expect(screen.getAllByText(/took over/).map((line) => line.textContent)).toEqual([note]);
+    expect(screen.getAllByRole("cell", { name: "Opus 5.6 · High" })).toHaveLength(1);
+    expect(screen.getAllByRole("cell", { name: "Opus 5.6 then Haiku 5.5" })).toHaveLength(1);
+    expect(screen.queryByText(/not available/)).toBeNull();
   });
 });

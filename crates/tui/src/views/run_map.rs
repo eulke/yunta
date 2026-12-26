@@ -11,8 +11,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
-use yunta_protocol::views::{NodeRouteView, RunView, SessionView};
-use yunta_render::session_model::SessionModelWords;
+use yunta_domain::relay::conversations;
+use yunta_protocol::views::RunView;
+use yunta_render::relay::step_agents;
 use yunta_render::views::{node_status_tone, run_status_label, run_status_tone, run_target_label};
 
 use super::next_model::{goes_on_line, paint_picker};
@@ -492,7 +493,9 @@ fn render_dag_tab(
             pad_to_width(&row, node_inner_w, theme.ellipsis()),
             style,
         )));
-        for words in models_of(run, n) {
+        for agent in step_agents(&run.sessions, n) {
+            let role = agent.role.map(|role| format!("{role}: "));
+            let words = role.unwrap_or_default() + &agent.figure.names();
             let words = theme.words(&words);
             let wrapped = hard_wrap_tokens(&words, node_inner_w.saturating_sub(4).max(1));
             let wrapped = wrapped.into_iter();
@@ -528,31 +531,6 @@ fn render_dag_tab(
         .border_style(theme.border(true))
         .style(theme.surface());
     frame.render_widget(Paragraph::new(node_lines).block(nodes_block), nodes_area);
-}
-
-/// The model of each session of a step, a line each: the one it was asked to run, once it is open,
-/// else the one it starts with, and below it who else answered. A step with several reviewers says
-/// whose each is.
-fn models_of(run: &RunView, node: &NodeRouteView) -> Vec<String> {
-    let last = run.sessions.iter().rev().filter(|session| {
-        session.node == node.path && session.visit == node.visits && !session.model_name.is_empty()
-    });
-    let opened: Vec<&SessionView> = last.collect();
-    let alone = node.seats.len() == 1;
-    let mut lines = Vec::new();
-    for seat in &node.seats {
-        let mut own = opened.iter();
-        let own = own.find(|session| alone || session.runner == seat.role.as_str());
-        let words = own.map(|session| SessionModelWords::of(session));
-        let model = words.as_ref().map_or(&seat.model, |words| &words.pick);
-        lines.push(if alone {
-            model.clone()
-        } else {
-            format!("{}: {model}", seat.role)
-        });
-        lines.extend(words.into_iter().flat_map(|words| words.others));
-    }
-    lines
 }
 
 fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {
@@ -592,10 +570,8 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme:
         for line in wrapped.into_iter().skip(start).take(inner_h) {
             lines.push(match line {
                 VoiceLine::Said(text) => Line::styled(text, theme.body()),
-                VoiceLine::By { name, why } => Line::from(vec![
-                    Span::styled(name, theme.body()),
-                    Span::styled(why, theme.muted()),
-                ]),
+                VoiceLine::By(name) => Line::styled(name, theme.primary()),
+                VoiceLine::Relay(sentence) => Line::styled(sentence, theme.muted()),
             });
         }
     }
@@ -676,8 +652,7 @@ fn render_message_box(
         let runner = to.runner.map(|runner| format!("· {runner} "));
         let model = to.model.map(|model| format!("· {model} "));
         let visit = (to.visit > 1).then(|| format!("· visit {} ", to.visit));
-        let others = to.others.iter().map(|sentence| format!("· {sentence} "));
-        let more = runner.into_iter().chain(model).chain(visit).chain(others);
+        let more = runner.into_iter().chain(model).chain(visit);
         let more = theme.words(&more.collect::<String>());
         let room = usize::from(area.width.saturating_sub(2));
         let room = room.saturating_sub(title.iter().map(Span::width).sum());
@@ -808,28 +783,24 @@ fn render_receipt_tab(
             )));
             if !receipt.sessions.is_empty() {
                 lines.push(Line::default());
-                for s in &receipt.sessions {
-                    let SessionModelWords { pick, others } = SessionModelWords::of_receipt(s);
-                    let row = format!("  {}  {pick}  sandbox: {}", s.provider, s.sandbox);
+                for conversation in conversations(&receipt.sessions) {
+                    let row = format!(
+                        "  {}  {}  sandbox: {}",
+                        conversation.each_once(|s| s.provider.as_str()).join(", "),
+                        theme.words(&conversation.figure().names()),
+                        conversation.each_once(|s| s.sandbox.as_str()).join(", ")
+                    );
                     lines.push(Line::from(Span::styled(
                         truncate_to_width(&row, inner_w, theme.ellipsis()),
                         theme.body(),
                     )));
-                    for sentence in others {
-                        let room = inner_w.saturating_sub(4).max(1);
-                        let wrapped = hard_wrap_tokens(&theme.words(&sentence), room).into_iter();
-                        lines.extend(
-                            wrapped.map(|row| Line::styled(format!("    {row}"), theme.muted())),
-                        );
+                    for launch in conversation.each_once(|s| s.launch.summary()) {
+                        let row = format!("    launch: {launch}");
+                        lines.push(Line::from(Span::styled(
+                            truncate_to_width(&row, inner_w, theme.ellipsis()),
+                            theme.muted(),
+                        )));
                     }
-                    lines.push(Line::from(Span::styled(
-                        truncate_to_width(
-                            &format!("    launch: {}", s.launch.summary()),
-                            inner_w,
-                            theme.ellipsis(),
-                        ),
-                        theme.muted(),
-                    )));
                 }
             }
         }

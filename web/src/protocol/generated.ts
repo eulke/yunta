@@ -2825,9 +2825,12 @@ export type ReceiptSession = {
   launch: SessionLaunch;
   model: string;
   model_name: string;
+  node: NodePath;
   provider: ProviderId;
+  role?: RunnerName | null | undefined;
   sandbox: string;
   stand_in?: StandInView | null | undefined;
+  task?: TaskId | null | undefined;
   took_over?: TookOverView | null | undefined;
 };
 

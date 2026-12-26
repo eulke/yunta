@@ -26,7 +26,7 @@ use yunta_domain::naming::{
     resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
     WorkspaceVarSpec, WorktreeNamingConfig,
 };
-use yunta_domain::session_model::who_else_answered;
+use yunta_domain::relay::conversations;
 use yunta_domain::workflow::{NetworkSpec, NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
@@ -2445,16 +2445,17 @@ fn render_receipt_markdown(
 
     if !receipt.sessions.is_empty() {
         out.push_str("\n### Sessions\n");
-        for s in &receipt.sessions {
-            out.push_str(&format!(
-                "- `{}` / `{}` (sandbox: `{}`)\n",
-                s.provider, s.model_name, s.sandbox
-            ));
+        for conversation in conversations(&receipt.sessions) {
+            let providers = conversation.each_once(|s| s.provider.as_str());
+            let boxes = conversation.each_once(|s| s.sandbox.as_str());
             // In code, because a gateway can name a model `@maker/model`, and outside of it a
             // forge reads that as a person.
-            for sentence in who_else_answered(s.stand_in.as_ref(), &s.earlier_stand_ins) {
-                out.push_str(&format!("  - `{sentence}`\n"));
-            }
+            out.push_str(&format!(
+                "- `{}` / `{}` (sandbox: `{}`)\n",
+                providers.join("`, `"),
+                conversation.figure(),
+                boxes.join("`, `")
+            ));
         }
     }
     let total_input = receipt
@@ -2537,6 +2538,9 @@ fn build_and_store_receipt(
             }
             EventBody::SessionOpened {
                 session,
+                node,
+                task,
+                review_role,
                 goes_on_from,
                 launch,
                 ..
@@ -2546,6 +2550,9 @@ fn build_and_store_receipt(
                     let own = ran.own();
                     sessions.push(ReceiptSession {
                         id: session.clone(),
+                        node: node.clone(),
+                        task: task.clone(),
+                        role: review_role.clone(),
                         provider: own.provider.clone(),
                         model: own.id.clone(),
                         model_name: own.name.clone(),
@@ -3718,6 +3725,65 @@ mod tests {
                 format!("{label} (read.mode=open)")
             );
         }
+    }
+
+    /// The body of a pull request says each conversation of the run once, by the model a person
+    /// picked and the one that answered last, with why. The names stay inside code: a gateway can
+    /// name a model `@maker/model`, and a forge reads that as a person anywhere else.
+    ///
+    /// Reached by: `crates/domain/src/relay.rs`, `crates/domain/src/document.rs`
+    #[test]
+    fn a_pull_request_says_each_conversation_once_and_its_models_inside_code() {
+        let session = |id: u8, provider: &str, model_name: &str, more: serde_json::Value| {
+            let mut session = serde_json::json!({
+                "id": format!("01JABCDEFGHJKMNPQRSTVWXY0{id}"),
+                "node": "build",
+                "provider": provider,
+                "model": "the-id-1",
+                "model_name": model_name,
+                "sandbox": "seatbelt",
+                "launch": yunta_domain::launch::SessionLaunch::example(),
+            });
+            if let (Some(session), Some(more)) = (session.as_object_mut(), more.as_object()) {
+                session.extend(more.clone());
+            }
+            serde_json::from_value::<ReceiptSession>(session).expect("a session of a receipt")
+        };
+        let mut receipt = Receipt::example();
+        receipt.sessions = vec![
+            session(1, "claude", "Opus 5.6", serde_json::json!({})),
+            session(
+                2,
+                "codex",
+                "@maker/astra-2",
+                serde_json::json!({
+                    "goes_on_from": "01JABCDEFGHJKMNPQRSTVWXY01",
+                    "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+                }),
+            ),
+            session(
+                3,
+                "codex",
+                "GPT 6.3 Astra",
+                serde_json::json!({
+                    "earlier_stand_ins": [
+                        { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" },
+                    ],
+                }),
+            ),
+        ];
+        let body = render_receipt_markdown(&receipt, &Digest::example(), "ship", &[]);
+        let sessions = body.split("### Sessions\n").nth(1).expect("the sessions");
+        let sessions = sessions.lines().take_while(|line| !line.is_empty());
+        assert_eq!(
+            sessions.collect::<Vec<_>>(),
+            [
+                "- `claude`, `codex` / `Opus 5.6 → @maker/astra-2 (out of quota)` (sandbox: \
+                 `seatbelt`)",
+                "- `codex` / `GPT 6.3 Astra + GPT 6.2 Sol (flagged request)` (sandbox: `seatbelt`)",
+            ],
+            "{body}"
+        );
     }
     use yunta_domain::config::Config;
     use yunta_domain::environment::{

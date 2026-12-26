@@ -392,6 +392,7 @@ impl TuiTheme {
             GlyphSet::Ascii => text
                 .replace('·', self.sep())
                 .replace('…', self.ellipsis())
+                .replace('→', "->")
                 .replace(['“', '”'], "\""),
         }
     }

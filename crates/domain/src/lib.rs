@@ -32,6 +32,7 @@
 //! - `outline`: What a run does as a person reads it: one sentence, the stops of its route and the decisions a person can settle before it starts.
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
+//! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
 //! - `routing`: Declarative workspace automation rules, pure routing matchers, workflow catalog views, and read-only diagnosis.
 //! - `shell`: POSIX/bash shell AST analyzer (`brush-parser`) and precompiled command policy matcher (`globset::GlobSet`).
 //! - `workspaces`: Project grants, channel bindings and work request resolution.
@@ -74,6 +75,7 @@ pub mod organizations;
 pub mod outline;
 pub mod policy;
 pub mod rag;
+pub mod relay;
 pub mod resolution;
 pub mod routing;
 pub mod scheduler;
