@@ -762,7 +762,6 @@ pub struct EditorTab {
 }
 
 impl EditorTab {
-    /// Creates the tab that holds the window of `run`.
     #[must_use]
     pub fn run(run: &RunView) -> Self {
         let short = run.id.short_id();

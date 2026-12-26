@@ -54,8 +54,6 @@ pub(in crate::views::run_window) struct Talks {
     held: BTreeMap<SessionId, (u64, Rc<Vec<Stretch>>)>,
 }
 
-/// Cuts `text` in parts of [`PART_LINES`] lines and [`PART_LETTERS`] letters at most. A part never
-/// starts elsewhere because the text grew.
 pub(in crate::views::run_window) fn cut(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut rest = text;
@@ -139,12 +137,10 @@ impl Talks {
         stretches
     }
 
-    /// Lets go of the talks nobody shows.
     pub(in crate::views::run_window) fn keep(&mut self, shown: impl Fn(&SessionId) -> bool) {
         self.held.retain(|session, _| shown(session));
     }
 
-    /// Writes what `session` said and did, oldest first, and what it is at while it `works`.
     pub(in crate::views::run_window) fn tell(
         &mut self,
         tell: &mut Telling,

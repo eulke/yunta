@@ -336,7 +336,19 @@ interface Followed {
   told: boolean;
   /** The repository it worked in, when its record says so. */
   readonly repository: string | null;
-  readonly idempotencyKey: string;
+  /** Names the screen to the daemon, before the number of each request in `sent`. */
+  readonly sendsAs: string;
+  /** The requests that went to the daemon, each once. */
+  readonly sent: RunRequest[];
+}
+
+/**
+ * The daemon answers a key it knows with the run it has, whatever the request says now, so each
+ * request has its own, and keeps it when it goes again.
+ */
+function keyFor({ sendsAs, sent }: Followed, request: RunRequest): string {
+  const at = sent.findIndex((held) => same(held, request));
+  return `${sendsAs}-${at < 0 ? sent.push(request) - 1 : at}`;
 }
 
 /** What a person set for one workflow, never a default. */
@@ -443,10 +455,10 @@ export class NewRun {
 
   /**
    * The screen that follows `earlier`: a correction of a run that stopped, which starts from its
-   * request, or the next request after one that finished. Every start it sends carries
-   * `idempotencyKey`, so a retry cannot start two runs.
+   * request, or the next request after one that finished. `sendsAs` names it to the daemon, so a
+   * start sent again cannot start two runs.
    */
-  static following(target: Target, earlier: RunView, idempotencyKey: string): NewRun {
+  static following(target: Target, earlier: RunView, sendsAs: string): NewRun {
     const finished = earlier.status === "finished";
     const delivered = finished && earlier.outcome !== "no_changes";
     const followed: Followed = {
@@ -458,7 +470,8 @@ export class NewRun {
       includes: delivered ? earlier.id : (earlier.follows?.includes ?? null),
       told: false,
       repository: earlier.target?.repository_id ?? null,
-      idempotencyKey,
+      sendsAs,
+      sent: [],
     };
     return new NewRun(target, followed, finished ? "" : (earlier.request ?? "").trim());
   }
@@ -980,9 +993,7 @@ export class NewRun {
     }
     this.start = { kind: "in_flight", run };
     const earlier = this.followed();
-    const follows = earlier
-      ? { follows: earlier.run, idempotency_key: earlier.idempotencyKey }
-      : {};
+    const follows = earlier ? { follows: earlier.run, idempotency_key: keyFor(earlier, run) } : {};
     // The branch can move before the daemon has the start, so a correction names the commit it
     // checked.
     const base = this.stoppedCommit() === null ? run.base : this.lastAnswer()?.report.base_sha;

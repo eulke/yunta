@@ -16,7 +16,6 @@ const LONG_REQUEST = 1_200;
 /** As above, for one with many short lines. */
 const LONG_REQUEST_LINES = 16;
 
-/** What the person asked for. */
 export function RequestBubble({
   entry,
   request,
@@ -60,7 +59,6 @@ export function RequestBubble({
   );
 }
 
-/** What the person told an agent. */
 export function MessageBubble({
   message,
 }: {

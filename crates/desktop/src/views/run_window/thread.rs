@@ -32,7 +32,6 @@ const FIRST: f32 = 18.;
 /// Under the last one, so the box does not touch it.
 const LAST: f32 = 20.;
 
-/// The whole thread of `screen`, as it is.
 pub(super) fn rows(
     screen: &RunScreen,
     quoting: Option<&Quoting>,
@@ -75,7 +74,6 @@ pub(super) fn rows(
     rows
 }
 
-/// A line that says something happened. `name` is the start of `text` that says to what.
 fn fact(tell: &mut Telling, mark: Mark, name: &str, text: &str) {
     let piece = Piece::Fact {
         mark,
@@ -85,7 +83,6 @@ fn fact(tell: &mut Telling, mark: Mark, name: &str, text: &str) {
     tell.put("", ENTRY, piece);
 }
 
-/// The top of a card, with nothing to open.
 fn title(title: impl Into<SharedString>, beside: impl Into<SharedString>) -> Title {
     Title {
         title: title.into(),
@@ -95,10 +92,9 @@ fn title(title: impl Into<SharedString>, beside: impl Into<SharedString>) -> Tit
     }
 }
 
-/// Puts the top of a card, with a control for each thing it opens.
 fn put_title(tell: &mut Telling, title: Title) {
     let controls = [title.opens.is_some(), title.link.is_some()];
-    let mut row = tell.row("title", 0., Piece::Title(title));
+    let mut row = tell.row("title", 0., Piece::Title(Box::new(title)));
     for (at, _) in controls.iter().enumerate().filter(|(_, there)| **there) {
         row = row.control(tell.key(&format!("title/{at}")));
     }

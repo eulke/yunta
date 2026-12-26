@@ -185,6 +185,22 @@
         "findings": []
       }
     },
+    "capping_again": {
+      "id": "step:build:cap",
+      "at": 1766569800000,
+      "body": {
+        "kind": "step",
+        "node": "build",
+        "visit": 1,
+        "does": "agent",
+        "label": "cap",
+        "by": "builder · Opus 5.6 · High",
+        "state": "working",
+        "summary": "Caps the delay",
+        "sessions": ["01J000000000000000000S0CAP", "01J00000000000000000S0CAP2"],
+        "findings": []
+      }
+    },
     "overflowing": {
       "id": "step:build:overflow",
       "at": 1766569800000,
@@ -210,6 +226,18 @@
         "to": "builder",
         "by": "you",
         "text": "Keep the constant private.",
+        "interrupts": false
+      }
+    },
+    "message_of_leo": {
+      "id": "message:21",
+      "at": 1766570401000,
+      "body": {
+        "kind": "message",
+        "session": "01J000000000000000000S0CAP",
+        "to": "builder",
+        "by": "leo",
+        "text": "Leave the tests alone.",
         "interrupts": false
       }
     },
@@ -251,6 +279,21 @@
         "question": "tests failed. How should the run go on?",
         "detail": "Exit 101 · attempt 1. Retry runs the same step again on the same commit.",
         "state": { "kind": "answered", "answer": "Retry step", "by": "you signed", "notes": [] }
+      }
+    },
+    "tests_again": {
+      "id": "step:tests:2",
+      "at": 1766570200000,
+      "body": {
+        "kind": "step",
+        "node": "tests",
+        "visit": 2,
+        "does": "command",
+        "label": "tests",
+        "state": "stopped",
+        "summary": "",
+        "sessions": [],
+        "findings": []
       }
     },
     "out_of_quota": {
@@ -357,6 +400,19 @@
         "state": { "kind": "open", "deadline": { "at": 1766570399999 } }
       }
     },
+    "questions_for_another": {
+      "id": "decision:questions",
+      "at": 1766570100000,
+      "body": {
+        "kind": "decision",
+        "decision": "01J0000000000000000000ASKS",
+        "decision_kind": "questions",
+        "node": "plan",
+        "question": "builder asks 3 questions",
+        "detail": "builder waits for the answer.\nWhat is the limit?\nKeep the jitter?\nWhich level does it log at?",
+        "state": { "kind": "open", "deadline": { "at": 1766570399999 } }
+      }
+    },
     "one_question": {
       "id": "decision:one-question",
       "at": 1766570100000,
@@ -393,6 +449,19 @@
         "decision_kind": "gate",
         "node": "refund-gate",
         "question": "Refund this order?",
+        "detail": "",
+        "state": { "kind": "open" }
+      }
+    },
+    "merged_gate": {
+      "id": "decision:merged",
+      "at": 1766570100000,
+      "body": {
+        "kind": "decision",
+        "decision": "01J000000000000000000MERGE",
+        "decision_kind": "gate",
+        "node": "merged",
+        "question": "Did it merge?",
         "detail": "",
         "state": { "kind": "open" }
       }
@@ -692,6 +761,11 @@
       "label": "To cap · builder",
       "prompt": "Message builder…"
     },
+    "cap_agent_again": {
+      "to": { "kind": "session", "session": "01J00000000000000000S0CAP2" },
+      "label": "To cap · builder",
+      "prompt": "Message builder…"
+    },
     "overflow_agent": {
       "to": { "kind": "session", "session": "01J000000000000000000S0VER" },
       "label": "To overflow · builder",
@@ -747,6 +821,12 @@
       "label": "Answer refund-gate",
       "prompt": "Add a note to your answer…"
     },
+    "merged_gate": {
+      "to": { "kind": "decision", "decision": "01J000000000000000000MERGE" },
+      "label": "Answer merged",
+      "prompt": "Comment on the pull request, not here",
+      "external": true
+    },
     "start_over": {
       "to": { "kind": "next_run" },
       "label": "Start over",
@@ -783,7 +863,7 @@
           "recommended": false,
           "label": "Adjust plan",
           "to_node": "plan",
-          "next_round": 2,
+          "next_round": 1,
           "max_rounds": 3
         }
       ],
@@ -838,7 +918,7 @@
           "recommended": false,
           "label": "Adjust plan",
           "to_node": "plan",
-          "next_round": 2,
+          "next_round": 1,
           "max_rounds": 3
         }
       ],
@@ -903,8 +983,7 @@
           "recommended": false,
           "label": "Adjust plan",
           "to_node": "plan",
-          "next_round": 2,
-          "max_rounds": 3
+          "next_round": 1
         }
       ],
       "recommendation": { "by": "review", "option": "approve", "reason": "It covers the request." },
@@ -1295,8 +1374,8 @@
           "recommended": false,
           "label": "Revise plan",
           "to_node": "plan",
-          "next_round": 3,
-          "max_rounds": 3
+          "next_round": 1,
+          "max_rounds": 1
         }
       ],
       "diff_files": { "src/retry.rs": [[8, "    .min(MAX_RETRY_DELAY_MS)"]] },
@@ -1314,6 +1393,18 @@
           "summary": "The name says less than it does",
           "settled": false
         }
+      ]
+    },
+    "merged": {
+      "id": "01J000000000000000000MERGE",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "gate",
+      "node": "merged",
+      "open": true,
+      "question": "Did it merge?",
+      "menu": [
+        { "option": "merged", "offered": true, "recommended": false, "label": "Merged" },
+        { "option": "closed", "offered": true, "recommended": false, "label": "Closed" }
       ]
     },
     "scope_of_the_plan": {
@@ -1435,6 +1526,27 @@
       "addressees": ["plan_gate"],
       "decisions": ["plan_noted_by_leo"]
     },
+    "plan_gate_noted": {
+      "run": {
+        "revision": 11,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing is written until you answer" },
+      "says": "The plan is ready for you",
+      "entries": ["request", "planned", "plan", "plan_gate"],
+      "addressees": ["plan_gate"],
+      "decisions": ["plan_noted"]
+    },
     "plan_gate_for_another": {
       "run": {
         "revision": 10,
@@ -1490,6 +1602,28 @@
       "says": "Planning again with your note",
       "entries": ["request", "planning"],
       "addressees": ["planner"]
+    },
+    "stopped_at_the_gate": {
+      "run": {
+        "revision": 15,
+        "status": "stopped",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ],
+        "stop_reason": { "kind": "person" }
+      },
+      "outlook": { "text": "It goes on when you resume it" },
+      "says": "Stopped",
+      "entries": ["request", "planned", "plan", "plan_gate", "stopped"],
+      "addressees": ["start_over", "plan_gate"],
+      "decisions": ["plan"]
     },
     "before_building": {
       "run": {
@@ -1631,6 +1765,127 @@
       "says": "Building the plan",
       "entries": ["request", "planned", "plan_approved", "capping", "overflowing", "message"],
       "addressees": ["cap_agent", "overflow_agent"]
+    },
+    "building_messaged_by_leo": {
+      "run": {
+        "revision": 21,
+        "status": "running",
+        "sessions": [
+          {
+            "id": "01J000000000000000000S0CAP",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt"
+          },
+          {
+            "id": "01J000000000000000000S0VER",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt"
+          }
+        ],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Building the plan",
+      "entries": [
+        "request",
+        "planned",
+        "plan_approved",
+        "capping",
+        "overflowing",
+        "message_of_leo"
+      ],
+      "addressees": ["cap_agent", "overflow_agent"]
+    },
+    "capping_again": {
+      "run": {
+        "revision": 26,
+        "status": "running",
+        "sessions": [
+          {
+            "id": "01J000000000000000000S0CAP",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": false,
+            "parked": false,
+            "backend": "seatbelt"
+          },
+          {
+            "id": "01J00000000000000000S0CAP2",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt"
+          },
+          {
+            "id": "01J000000000000000000S0VER",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt"
+          }
+        ],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Building the plan",
+      "entries": ["request", "planned", "plan_approved", "capping_again", "overflowing"],
+      "addressees": ["cap_agent_again", "overflow_agent"]
     },
     "building_on": {
       "run": {
@@ -1890,6 +2145,26 @@
       "addressees": ["questions"],
       "decisions": ["questions"]
     },
+    "questions_for_another": {
+      "run": {
+        "revision": 5,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000ASKS",
+            "kind": "questions",
+            "node": "plan",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": false
+          }
+        ]
+      },
+      "outlook": { "text": "Waiting for an approver" },
+      "says": "plan asks you",
+      "entries": ["request", "planning", "questions_for_another"],
+      "addressees": []
+    },
     "one_question": {
       "run": {
         "revision": 5,
@@ -1938,6 +2213,36 @@
       "says": "tests failed",
       "entries": ["request", "planned", "plan_approved", "checks_failed", "failure"],
       "addressees": ["failure"],
+      "decisions": ["failure"]
+    },
+    "stopped_at_the_failure": {
+      "run": {
+        "revision": 35,
+        "status": "stopped",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J0000000000000000000FA1R",
+            "kind": "failure",
+            "node": "tests",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ],
+        "stop_reason": { "kind": "person" }
+      },
+      "outlook": { "text": "It goes on when you resume it" },
+      "says": "Stopped",
+      "entries": ["request", "planned", "plan_approved", "checks_failed", "failure", "stopped"],
+      "addressees": ["start_over", "failure"],
       "decisions": ["failure"]
     },
     "failed_without_its_runner": {
@@ -2122,6 +2427,42 @@
       "addressees": ["ship_gate"],
       "decisions": ["ship"]
     },
+    "waiting_for_the_pull_request": {
+      "run": {
+        "revision": 52,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J000000000000000000MERGE",
+            "kind": "gate",
+            "node": "merged",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ],
+        "pull_request": {
+          "number": 212,
+          "url": "https://github.com/acme/payments-api/pull/212",
+          "head_branch": "yunta/RETRY1",
+          "base_branch": "main",
+          "state": "open"
+        }
+      },
+      "outlook": { "text": "The run waits for your answer" },
+      "says": "Waiting for the pull request",
+      "entries": ["request", "planned", "plan_approved", "merged_gate"],
+      "addressees": ["merged_gate"],
+      "decisions": ["merged"]
+    },
     "refund_gate": {
       "run": {
         "revision": 7,
@@ -2302,6 +2643,79 @@
       "entries": ["request", "planned", "plan_approved", "failure_retried", "stopped"],
       "addressees": ["start_over"]
     },
+    "stopped_after_it_ran_again": {
+      "run": {
+        "revision": 46,
+        "status": "stopped",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J0000000000000000000FA1R",
+            "kind": "failure",
+            "node": "tests",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "retry"
+          }
+        ],
+        "stop_reason": { "kind": "person" }
+      },
+      "outlook": { "text": "It goes on when you resume it" },
+      "says": "Stopped",
+      "entries": [
+        "request",
+        "planned",
+        "plan_approved",
+        "failure_retried",
+        "tests_again",
+        "stopped"
+      ],
+      "addressees": ["start_over"]
+    },
+    "stopped_after_the_checks_ran_again": {
+      "run": {
+        "revision": 47,
+        "status": "stopped",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J0000000000000000000FA1R",
+            "kind": "failure",
+            "node": "ship-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "retry",
+            "about_the_checks": true
+          }
+        ],
+        "stop_reason": { "kind": "person" }
+      },
+      "outlook": { "text": "It goes on when you resume it" },
+      "says": "Stopped",
+      "entries": [
+        "request",
+        "planned",
+        "plan_approved",
+        "failure_retried",
+        "checks_running",
+        "stopped"
+      ],
+      "addressees": ["start_over"]
+    },
     "stopped_without_quota": {
       "run": {
         "revision": 43,
@@ -2476,6 +2890,7 @@
           "run_id": "01J00000000000000000RETRY1",
           "session_id": "01J000000000000000000S0CAP",
           "seq": 4,
+          "first_seq": 3,
           "at": 1766570380000,
           "turn": 1,
           "kind": "voice",
@@ -2489,6 +2904,7 @@
           "run_id": "01J00000000000000000RETRY1",
           "session_id": "01J000000000000000000S0CAP",
           "seq": 4,
+          "first_seq": 3,
           "at": 1766570380000,
           "turn": 1,
           "kind": "voice",
@@ -2498,6 +2914,7 @@
           "run_id": "01J00000000000000000RETRY1",
           "session_id": "01J000000000000000000S0CAP",
           "seq": 6,
+          "first_seq": 5,
           "at": 1766570390000,
           "turn": 1,
           "kind": "tool_finished",
@@ -2513,12 +2930,70 @@
       ],
       "next_cursor": "the_beginning"
     },
+    "tests_and_tells": {
+      "items": [
+        {
+          "run_id": "01J00000000000000000RETRY1",
+          "session_id": "01J000000000000000000S0CAP",
+          "seq": 4,
+          "first_seq": 3,
+          "at": 1766570380000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I read the policy first."
+        },
+        {
+          "run_id": "01J00000000000000000RETRY1",
+          "session_id": "01J000000000000000000S0CAP",
+          "seq": 6,
+          "first_seq": 5,
+          "at": 1766570390000,
+          "turn": 1,
+          "kind": "tool_finished",
+          "text": "",
+          "tool_call": {
+            "id": 1,
+            "name": "bash",
+            "command": "cargo test cap",
+            "duration_ms": 1200,
+            "exit_code": 0
+          }
+        },
+        {
+          "run_id": "01J00000000000000000RETRY1",
+          "session_id": "01J000000000000000000S0CAP",
+          "seq": 7,
+          "first_seq": 7,
+          "at": 1766570390000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "The cap"
+        }
+      ],
+      "next_cursor": "the_beginning"
+    },
+    "tells_on": {
+      "items": [
+        {
+          "run_id": "01J00000000000000000RETRY1",
+          "session_id": "01J000000000000000000S0CAP",
+          "seq": 8,
+          "first_seq": 7,
+          "at": 1766570390000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "The cap holds."
+        }
+      ],
+      "next_cursor": "tests_and_tells"
+    },
     "much_later": {
       "items": [
         {
           "run_id": "01J00000000000000000RETRY1",
           "session_id": "01J000000000000000000S0CAP",
           "seq": 40,
+          "first_seq": 39,
           "at": 1766570399000,
           "turn": 1,
           "kind": "voice",
@@ -2533,6 +3008,7 @@
           "run_id": "01J00000000000000000RETRY1",
           "session_id": "01J000000000000000000S0CAP",
           "seq": 2,
+          "first_seq": 1,
           "at": 1766570340000,
           "turn": 1,
           "kind": "voice",
@@ -2878,7 +3354,8 @@
         {
           "step": "message_sent",
           "session": "01J000000000000000000S0CAP",
-          "text": "Keep the constant private."
+          "text": "Keep the constant private.",
+          "again": true
         },
         {
           "step": "outgoing_shows",
@@ -2921,6 +3398,42 @@
       ]
     },
     {
+      "name": "a_message_not_sent_stays_while_another_one_arrives",
+      "rule": "The thread tells a message by its key, so somebody else's to the same agent takes no words away.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "write", "text": "Keep the constant private." },
+        { "step": "press", "button": "Send" },
+        {
+          "step": "message_sent",
+          "session": "01J000000000000000000S0CAP",
+          "text": "Keep the constant private."
+        },
+        { "step": "link", "state": "offline" },
+        { "step": "link", "state": "online" },
+        { "step": "run_moves", "to": "building_messaged_by_leo" },
+        {
+          "step": "outgoing_shows",
+          "messages": [
+            {
+              "text": "Keep the constant private.",
+              "says": "To builder · Not sent. The connection dropped before Yunta answered.",
+              "sends_again": true
+            }
+          ]
+        },
+        { "step": "send_again", "text": "Keep the constant private." },
+        {
+          "step": "message_sent",
+          "session": "01J000000000000000000S0CAP",
+          "text": "Keep the constant private.",
+          "again": true
+        },
+        { "step": "accept_message" }
+      ]
+    },
+    {
       "name": "words_for_an_agent_that_finished_go_to_nobody_else",
       "rule": "They become a message that was not sent, and the person puts them where they want.",
       "at": "building",
@@ -2934,13 +3447,31 @@
           "messages": [
             {
               "text": "Keep the constant private.",
-              "says": "To builder · Not sent. It finished before you sent this."
+              "says": "To builder · Not sent. Its turn ended before you sent this."
             }
           ]
         },
         { "step": "take_back", "text": "Keep the constant private." },
         { "step": "box_shows", "text": "Keep the constant private." },
         { "step": "outgoing_shows", "messages": [] }
+      ]
+    },
+    {
+      "name": "words_go_to_whoever_goes_on_with_the_step",
+      "rule": "The agent that takes over a task is no other one, and finds them in the box unsent.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "write", "text": "Keep the constant private." },
+        { "step": "run_moves", "to": "capping_again" },
+        { "step": "box_shows", "to": "To cap · builder", "text": "Keep the constant private." },
+        { "step": "outgoing_shows", "messages": [] },
+        { "step": "press", "button": "Send" },
+        {
+          "step": "message_sent",
+          "session": "01J00000000000000000S0CAP2",
+          "text": "Keep the constant private."
+        }
       ]
     },
     {
@@ -3119,6 +3650,40 @@
       ]
     },
     {
+      "name": "who_cannot_answer_reads_what_is_asked",
+      "rule": "A decision says what it asks to every reader: its question, what to know before an answer, and the questions of an agent one by one. Only who can answer it has the way to its box.",
+      "at": "questions_for_another",
+      "role": "viewer",
+      "steps": [
+        { "step": "open" },
+        { "step": "no_box", "words": "You can read this run. An approver answers it." },
+        {
+          "step": "waiting_shows",
+          "decisions": [
+            {
+              "question": "builder asks 3 questions",
+              "detail": "builder waits for the answer.\nWhat is the limit?\nKeep the jitter?\nWhich level does it log at?",
+              "answerable": false
+            }
+          ]
+        },
+        { "step": "run_moves", "to": "plan_gate_for_another" },
+        {
+          "step": "waiting_shows",
+          "decisions": [
+            {
+              "question": "Approve the plan?",
+              "detail": "2 tasks. review recommends Approve plan: It covers the request.",
+              "caution": "1 task has no proof.",
+              "answerable": false
+            }
+          ]
+        },
+        { "step": "run_moves", "to": "closed" },
+        { "step": "waiting_shows", "decisions": [] }
+      ]
+    },
+    {
       "name": "a_box_with_no_agent_to_listen_says_so",
       "rule": "A command runs and no agent takes words. Whoever may write is told that, and not that they only read.",
       "at": "building",
@@ -3179,26 +3744,28 @@
         { "step": "open" },
         { "step": "run_moves", "to": "scope_asked" },
         { "step": "box_shows", "to": "Answer overflow" },
-        { "step": "waiting_shows", "questions": [] }
+        { "step": "waiting_shows", "decisions": [] }
       ]
     },
     {
       "name": "a_message_is_not_taken_for_an_earlier_one",
-      "rule": "Only a message the thread did not have before is the one that was sent.",
+      "rule": "One with the same words that the thread had before is not the one that was sent.",
       "at": "building_messaged",
       "steps": [
         { "step": "open" },
-        { "step": "write", "text": "Test attempt 64." },
+        { "step": "write", "text": "Keep the constant private." },
         { "step": "press", "button": "Send" },
         {
           "step": "message_sent",
           "session": "01J000000000000000000S0CAP",
-          "text": "Test attempt 64."
+          "text": "Keep the constant private."
         },
         { "step": "accept_message" },
         {
           "step": "outgoing_shows",
-          "messages": [{ "text": "Test attempt 64.", "says": "To builder · Accepted by Yunta" }]
+          "messages": [
+            { "text": "Keep the constant private.", "says": "To builder · Accepted by Yunta" }
+          ]
         }
       ]
     },
@@ -3244,7 +3811,15 @@
         { "step": "write", "text": "Keep the constant private." },
         { "step": "run_moves", "to": "scope_asked" },
         { "step": "box_shows", "to": "To cap · builder", "text": "Keep the constant private." },
-        { "step": "waiting_shows", "questions": ["Let overflow write src/clock.rs?"] }
+        {
+          "step": "waiting_shows",
+          "decisions": [
+            {
+              "question": "Let overflow write src/clock.rs?",
+              "detail": "It needs the clock of the tests."
+            }
+          ]
+        }
       ]
     },
     {
@@ -3256,7 +3831,15 @@
         { "step": "write", "text": "Keep the constant private." },
         { "step": "run_moves", "to": "scope_asked" },
         { "step": "box_shows", "to": "To cap · builder", "text": "Keep the constant private." },
-        { "step": "waiting_shows", "questions": ["Let overflow write src/clock.rs?"] }
+        {
+          "step": "waiting_shows",
+          "decisions": [
+            {
+              "question": "Let overflow write src/clock.rs?",
+              "detail": "It needs the clock of the tests."
+            }
+          ]
+        }
       ]
     },
     {
@@ -3383,7 +3966,7 @@
         },
         {
           "step": "confirmation_shows",
-          "lines": ["Goes back to plan (round 2 of 3)."],
+          "lines": ["Goes back to plan. You can send it back 2 more times after this."],
           "notes": [
             { "place": "the whole decision", "words": "Prove attempt 64.", "goes": "Goes to plan." }
           ],
@@ -3423,7 +4006,7 @@
         {
           "step": "confirmation_shows",
           "lines": [
-            "Goes back to plan (round 2 of 3).",
+            "Goes back to plan. You can send it back 2 more times after this.",
             "Nothing goes with it. The agent only learns that you sent it back."
           ]
         },
@@ -3431,6 +4014,22 @@
         { "step": "box_shows", "heading": "Approve the plan?" },
         { "step": "focus_on", "at": "text" },
         { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "work_with_no_limit_goes_back_uncounted",
+      "rule": "What is left is said only when the workflow limits how often work goes back.",
+      "at": "plan_gate_noted_by_leo",
+      "steps": [
+        { "step": "open" },
+        { "step": "press", "button": "Adjust plan" },
+        {
+          "step": "confirmation_shows",
+          "lines": [
+            "Goes back to plan.",
+            "Nothing goes with it. The agent only learns that you sent it back."
+          ]
+        }
       ]
     },
     {
@@ -3824,6 +4423,114 @@
       ]
     },
     {
+      "name": "an_answer_the_connection_dropped_with_is_asked_about",
+      "rule": "Once its decision is closed the same answer goes again, which signs nothing, and the daemon says that it was that one.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "write", "text": "Prove attempt 64." },
+        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "words_read", "text": "Prove attempt 64." },
+        {
+          "step": "words_would_go",
+          "by_option": {
+            "adjust": [
+              {
+                "part": { "kind": "decision" },
+                "target_kind": "node",
+                "target_name": "plan",
+                "builder_cannot_edit_proof": false
+              }
+            ]
+          }
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "adjust",
+          "text": "Prove attempt 64.",
+          "revision": 10
+        },
+        { "step": "link", "state": "offline" },
+        { "step": "link", "state": "online" },
+        { "step": "run_moves", "to": "planning_again" },
+        { "step": "outgoing_shows", "messages": [] },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "adjust",
+          "text": "Prove attempt 64.",
+          "revision": 10
+        },
+        { "step": "answered", "to": "planning_again" },
+        { "step": "outgoing_shows", "messages": [] },
+        { "step": "box_shows", "to": "To plan · builder", "text": "", "done": [] }
+      ]
+    },
+    {
+      "name": "an_answer_that_came_second_leaves_its_words",
+      "rule": "The daemon says that another one closed the decision, and only then are the words said to be not sent.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "write", "text": "Prove attempt 64." },
+        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "words_read", "text": "Prove attempt 64." },
+        {
+          "step": "words_would_go",
+          "by_option": {
+            "adjust": [
+              {
+                "part": { "kind": "decision" },
+                "target_kind": "node",
+                "target_name": "plan",
+                "builder_cannot_edit_proof": false
+              }
+            ]
+          }
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "adjust",
+          "text": "Prove attempt 64.",
+          "revision": 10
+        },
+        { "step": "link", "state": "offline" },
+        { "step": "link", "state": "online" },
+        { "step": "run_moves", "to": "planning_again" },
+        { "step": "outgoing_shows", "messages": [] },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "adjust",
+          "text": "Prove attempt 64.",
+          "revision": 10
+        },
+        { "step": "refuse", "code": "conflict", "fix": "This decision is already answered." },
+        { "step": "box_shows", "done": ["What you were about to sign is already answered."] },
+        {
+          "step": "outgoing_shows",
+          "messages": [
+            {
+              "text": "Prove attempt 64.",
+              "says": "Answer plan-gate · Not sent. It was answered before you sent this."
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "an_answer_given_elsewhere_loses_no_words",
       "rule": "The confirmation closes, and the words become a message that was not sent.",
       "at": "plan_gate",
@@ -3973,6 +4680,17 @@
       ]
     },
     {
+      "name": "a_retry_that_started_waits_for_nothing",
+      "rule": "A run stopped after what failed went again says nothing of a retry that waits.",
+      "at": "stopped_after_it_ran_again",
+      "steps": [
+        { "step": "open" },
+        { "step": "box_shows", "heading": "This run is stopped.", "details": [] },
+        { "step": "run_moves", "to": "stopped_after_the_checks_ran_again" },
+        { "step": "box_shows", "heading": "This run is stopped.", "details": [] }
+      ]
+    },
+    {
       "name": "two_decisions_share_the_box",
       "rule": "The first has it, the other is a row that brings it, and each keeps its words.",
       "at": "failed_and_scope_asked",
@@ -3983,7 +4701,15 @@
           "heading": "tests failed. How should the run go on?",
           "which": "1 of 2 decisions"
         },
-        { "step": "waiting_shows", "questions": ["Let overflow write src/clock.rs?"] },
+        {
+          "step": "waiting_shows",
+          "decisions": [
+            {
+              "question": "Let overflow write src/clock.rs?",
+              "detail": "It needs the clock of the tests."
+            }
+          ]
+        },
         { "step": "write", "text": "It is my test." },
         { "step": "go_to", "decision": "01J000000000000000000SC0PE" },
         {
@@ -3992,7 +4718,15 @@
           "which": "2 of 2 decisions",
           "text": ""
         },
-        { "step": "waiting_shows", "questions": ["tests failed. How should the run go on?"] },
+        {
+          "step": "waiting_shows",
+          "decisions": [
+            {
+              "question": "tests failed. How should the run go on?",
+              "detail": "Exit 101 · attempt 1. Retry runs the same step again on the same commit."
+            }
+          ]
+        },
         { "step": "press", "button": "Allow it" },
         {
           "step": "confirmation_shows",
@@ -4105,7 +4839,7 @@
         {
           "step": "confirmation_shows",
           "lines": [
-            "Goes back to plan (round 3 of 3, the last one).",
+            "Goes back to plan. You cannot send it back again after this.",
             "Nothing goes with it. The agent only learns that you sent it back."
           ]
         }
@@ -4154,17 +4888,17 @@
               "place": "task cap",
               "words": "Name the constant.",
               "says": "Keeping it…",
-              "removable": false
+              "editable": false
             }
           ]
         },
         { "step": "note_kept", "decision": "plan_noted" },
         { "step": "box_shows", "notes": [{ "place": "task cap", "words": "Name the constant." }] },
-        { "step": "open_note", "place": "task cap" },
+        { "step": "open_note", "place": "task cap", "words": "Name the constant." },
         { "step": "box_shows", "quote": "task cap", "text": "Name the constant." },
         { "step": "drop_quote" },
         { "step": "box_shows", "quote": "", "text": "Name the constant." },
-        { "step": "remove_note", "place": "task cap" },
+        { "step": "remove_note", "place": "task cap", "words": "Name the constant." },
         { "step": "note_sent", "part": { "kind": "task", "task": "cap" }, "text": "" },
         { "step": "note_kept", "decision": "plan" },
         { "step": "box_shows", "notes": [] }
@@ -4196,8 +4930,43 @@
             { "place": "task cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }
           ]
         },
-        { "step": "open_note", "place": "task cap" },
+        { "step": "open_note", "place": "task cap", "words": "Name the constant." },
         { "step": "box_shows", "quote": "task cap", "text": "Name the constant.", "notes": [] }
+      ]
+    },
+    {
+      "name": "a_note_the_connection_dropped_with_can_be_kept",
+      "rule": "It says that nobody knows, until the decision comes with it.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "quote",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute"
+        },
+        { "step": "write", "text": "Name the constant." },
+        { "step": "keep_note" },
+        {
+          "step": "note_sent",
+          "part": { "kind": "task", "task": "cap" },
+          "text": "Name the constant."
+        },
+        { "step": "link", "state": "offline" },
+        {
+          "step": "box_shows",
+          "notes": [
+            {
+              "place": "task cap",
+              "words": "Name the constant.",
+              "says": "Not kept. The connection dropped before Yunta answered."
+            }
+          ]
+        },
+        { "step": "link", "state": "online" },
+        { "step": "run_moves", "to": "plan_gate_noted" },
+        { "step": "box_shows", "notes": [{ "place": "task cap", "words": "Name the constant." }] }
       ]
     },
     {
@@ -4254,15 +5023,137 @@
               "place": "task cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "says": "leo wrote it",
-              "removable": false
+              "editable": false
             }
           ]
         }
       ]
     },
     {
+      "name": "each_note_on_a_place_opens_and_goes_by_itself",
+      "rule": "Several notes on one place are rows of their own: opening or removing one leaves the others where they are.",
+      "at": "plan_gate_noted_by_leo",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "quote",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute"
+        },
+        { "step": "write", "text": "Name the constant." },
+        { "step": "keep_note" },
+        {
+          "step": "note_sent",
+          "part": { "kind": "task", "task": "cap" },
+          "text": "Name the constant."
+        },
+        { "step": "refuse", "code": "refused", "fix": "Shorten it." },
+        {
+          "step": "quote",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute"
+        },
+        { "step": "write", "text": "Prove attempt 64." },
+        { "step": "keep_note" },
+        {
+          "step": "note_sent",
+          "part": { "kind": "task", "task": "cap" },
+          "text": "Prove attempt 64."
+        },
+        { "step": "refuse", "code": "refused", "fix": "Shorten it." },
+        {
+          "step": "box_shows",
+          "notes": [
+            {
+              "place": "task cap",
+              "words": "Keep attempts 0 to 4 as they are.",
+              "says": "leo wrote it",
+              "editable": false
+            },
+            { "place": "task cap", "words": "Name the constant.", "says": "Not kept. Shorten it." },
+            { "place": "task cap", "words": "Prove attempt 64.", "says": "Not kept. Shorten it." }
+          ]
+        },
+        { "step": "open_note", "place": "task cap", "words": "Prove attempt 64." },
+        {
+          "step": "box_shows",
+          "quote": "task cap",
+          "text": "Prove attempt 64.",
+          "notes": [
+            {
+              "place": "task cap",
+              "words": "Keep attempts 0 to 4 as they are.",
+              "says": "leo wrote it",
+              "editable": false
+            },
+            { "place": "task cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }
+          ]
+        },
+        { "step": "remove_note", "place": "task cap", "words": "Name the constant." },
+        {
+          "step": "box_shows",
+          "text": "Prove attempt 64.",
+          "notes": [
+            {
+              "place": "task cap",
+              "words": "Keep attempts 0 to 4 as they are.",
+              "says": "leo wrote it",
+              "editable": false
+            }
+          ]
+        },
+        { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "a_gate_the_pull_request_answers_takes_no_note",
+      "rule": "What is said about a place goes on the pull request, so nothing offers to quote one.",
+      "at": "waiting_for_the_pull_request",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "to": "Answer merged",
+          "placeholder": "Comment on the pull request, not here",
+          "buttons": [{ "label": "Closed" }, { "label": "Merged", "main": true }]
+        },
+        {
+          "step": "quote_offers",
+          "part": { "kind": "changed_file", "path": "src/retry.rs" },
+          "passage": { "start": 8, "end": 8 },
+          "words": "    .min(MAX_RETRY_DELAY_MS)",
+          "says": ""
+        },
+        {
+          "step": "quote",
+          "part": { "kind": "changed_file", "path": "src/retry.rs" },
+          "passage": { "start": 8, "end": 8 },
+          "words": "    .min(MAX_RETRY_DELAY_MS)"
+        },
+        { "step": "box_shows", "quote": "", "text": "", "notes": [] },
+        { "step": "press", "button": "Merged" },
+        { "step": "confirmation_shows", "title": "Confirm: Merged" },
+        {
+          "step": "quote_offers",
+          "part": { "kind": "changed_file", "path": "src/retry.rs" },
+          "passage": { "start": 8, "end": 8 },
+          "words": "    .min(MAX_RETRY_DELAY_MS)",
+          "says": ""
+        },
+        {
+          "step": "quote",
+          "part": { "kind": "changed_file", "path": "src/retry.rs" },
+          "passage": { "start": 8, "end": 8 },
+          "words": "    .min(MAX_RETRY_DELAY_MS)"
+        },
+        { "step": "confirmation_shows", "title": "Confirm: Merged" }
+      ]
+    },
+    {
       "name": "another_quote_puts_the_first_note_aside",
-      "rule": "It stays in this window, says so, and the confirmation counts it.",
+      "rule": "It stays in this window, says so, the confirmation counts it, and the answer goes without it.",
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
@@ -4303,7 +5194,7 @@
         {
           "step": "confirmation_shows",
           "lines": [
-            "Goes back to plan (round 2 of 3).",
+            "Goes back to plan. You can send it back 2 more times after this.",
             "One private note stays here. Go back to send it with your answer."
           ],
           "notes": [],
@@ -4325,7 +5216,7 @@
         {
           "step": "confirmation_shows",
           "lines": [
-            "Goes back to plan (round 2 of 3).",
+            "Goes back to plan. You can send it back 2 more times after this.",
             "One private note stays here. Go back to send it with your answer."
           ],
           "notes": [
@@ -4346,7 +5237,41 @@
           "notes": [{ "part": { "kind": "choice", "id": "where" }, "text": "Make it a setting." }],
           "revision": 10
         },
-        { "step": "answered", "to": "planning_again" }
+        { "step": "answered", "to": "planning_again" },
+        {
+          "step": "outgoing_shows",
+          "messages": [
+            {
+              "text": "> task cap  Cap the delay at one minute\nName the constant.",
+              "says": "Answer plan-gate · Not sent. You signed without it."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_place_can_be_quoted_while_the_box_confirms",
+      "rule": "What a person is about to sign can be read and quoted. The quote takes them back to the box, since what they sign changes.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "press", "button": "Approve plan" },
+        { "step": "confirmation_shows", "confirm": "Approve plan" },
+        {
+          "step": "quote_offers",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute",
+          "says": "Quote in note"
+        },
+        {
+          "step": "quote",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute"
+        },
+        { "step": "box_shows", "quote": "task cap", "text": "" },
+        { "step": "nothing_sent" }
       ]
     },
     {
@@ -4698,6 +5623,27 @@
       ]
     },
     {
+      "name": "a_run_that_moves_can_be_stopped",
+      "rule": "To stop it means the same wherever it is, so what it does meanwhile asks for no second look.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "pick", "item": "Stop run…" },
+        { "step": "confirmation_shows", "signs": "fragua · RETRY1" },
+        { "step": "run_moves", "to": "building_messaged" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "signs": "fragua · RETRY1",
+          "blocked": "",
+          "reads_again": false
+        },
+        { "step": "confirm" },
+        { "step": "act_sent", "method": "run.stop" },
+        { "step": "acted", "to": "stopped" }
+      ]
+    },
+    {
       "name": "interrupting_takes_the_words_along",
       "rule": "The turn ends, and what is in the box goes to the agent with it.",
       "at": "building",
@@ -4724,6 +5670,39 @@
         },
         { "step": "interrupted" },
         { "step": "box_shows", "to": "To cap · builder", "text": "" }
+      ]
+    },
+    {
+      "name": "words_of_an_interrupt_the_connection_dropped_with_stay",
+      "rule": "They leave the box as a message, which goes once the thread shows that it arrived.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "write", "text": "Keep the constant private." },
+        { "step": "press", "button": "Interrupt turn…" },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "interrupt_sent",
+          "session": "01J000000000000000000S0CAP",
+          "text": "Keep the constant private."
+        },
+        { "step": "link", "state": "offline" },
+        { "step": "link", "state": "online" },
+        {
+          "step": "outgoing_shows",
+          "messages": [
+            {
+              "text": "Keep the constant private.",
+              "says": "To builder · Not sent. The connection dropped before Yunta answered.",
+              "sends_again": true
+            }
+          ]
+        },
+        { "step": "back" },
+        { "step": "box_shows", "to": "To cap · builder", "text": "" },
+        { "step": "run_moves", "to": "building_messaged" },
+        { "step": "outgoing_shows", "messages": [] }
       ]
     },
     {
@@ -5104,6 +6083,37 @@
       ]
     },
     {
+      "name": "the_next_request_says_what_became_of_the_run",
+      "rule": "A run that goes on and one that somebody closed leave the words unsent, each with its own reason.",
+      "at": "stopped",
+      "steps": [
+        { "step": "open" },
+        { "step": "write", "text": "Count them too." },
+        { "step": "run_moves", "to": "building_on" },
+        {
+          "step": "outgoing_shows",
+          "messages": [
+            {
+              "text": "Count them too.",
+              "says": "Start over · Not sent. The run went on before you sent this."
+            }
+          ]
+        },
+        { "step": "run_moves", "to": "stopped_without_quota" },
+        { "step": "take_back", "text": "Count them too." },
+        { "step": "run_moves", "to": "closed" },
+        {
+          "step": "outgoing_shows",
+          "messages": [
+            {
+              "text": "Count them too.",
+              "says": "Start over · Not sent. The run was closed before you sent this."
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "deleting_a_stopped_run_says_what_is_lost",
       "rule": "A run that can still be resumed is deleted by force, and the window goes with it.",
       "at": "stopped",
@@ -5308,6 +6318,26 @@
       ]
     },
     {
+      "name": "another_request_is_another_run",
+      "rule": "The daemon answers a start it knows with the run it has, so a request that changed goes under a name of its own.",
+      "at": "delivered",
+      "steps": [
+        { "step": "open" },
+        { "step": "write", "text": "Log every capped delay." },
+        { "step": "press", "button": "Start follow-up" },
+        { "step": "start_sent", "request": "Log every capped delay." },
+        { "step": "link", "state": "offline" },
+        { "step": "link", "state": "online" },
+        { "step": "press", "button": "Start follow-up" },
+        { "step": "start_sent", "request": "Log every capped delay.", "again": true },
+        { "step": "link", "state": "offline" },
+        { "step": "link", "state": "online" },
+        { "step": "write", "text": "Count them too." },
+        { "step": "press", "button": "Start follow-up" },
+        { "step": "start_sent", "request": "Count them too." }
+      ]
+    },
+    {
       "name": "a_refused_follow_up_goes_on_in_new_run",
       "rule": "The words stay with the reason, a retry cannot start two runs, and New run asks for what is missing.",
       "at": "delivered",
@@ -5439,6 +6469,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 4,
+              "first_seq": 4,
               "at": 1766570400000,
               "turn": 1,
               "kind": "voice",
@@ -5448,6 +6479,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 5,
+              "first_seq": 5,
               "at": 1766570400000,
               "turn": 1,
               "kind": "voice",
@@ -5457,6 +6489,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 6,
+              "first_seq": 6,
               "at": 1766570400000,
               "turn": 1,
               "kind": "voice",
@@ -5477,6 +6510,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 6,
+              "first_seq": 6,
               "at": 1766570400000,
               "turn": 1,
               "kind": "voice",
@@ -5505,6 +6539,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 1,
+              "first_seq": 1,
               "at": 1766570400000,
               "turn": 1,
               "kind": "tool_started",
@@ -5538,6 +6573,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 2,
+              "first_seq": 2,
               "at": 1766570400000,
               "turn": 1,
               "kind": "tool_finished",
@@ -5553,6 +6589,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 3,
+              "first_seq": 3,
               "at": 1766570400000,
               "turn": 1,
               "kind": "tool_finished",
@@ -5563,6 +6600,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 4,
+              "first_seq": 4,
               "at": 1766570400000,
               "turn": 1,
               "kind": "tool_finished",
@@ -5594,6 +6632,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 5,
+              "first_seq": 5,
               "at": 1766570400000,
               "turn": 1,
               "kind": "voice",
@@ -5603,6 +6642,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 6,
+              "first_seq": 6,
               "at": 1766570400000,
               "turn": 1,
               "kind": "tool_error",
@@ -5680,6 +6720,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 7,
+              "first_seq": 7,
               "at": 1766570400000,
               "turn": 1,
               "kind": "voice",
@@ -5712,6 +6753,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 1,
+              "first_seq": 1,
               "at": 1766570400000,
               "turn": 1,
               "kind": "voice",
@@ -5748,6 +6790,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 1,
+              "first_seq": 1,
               "at": 1766570390000,
               "turn": 1,
               "kind": "tool_started",
@@ -5778,6 +6821,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 1,
+              "first_seq": 1,
               "at": 1766570400000,
               "turn": 1,
               "kind": "tool_started",
@@ -5799,6 +6843,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 2,
+              "first_seq": 2,
               "at": 1766570400000,
               "turn": 1,
               "kind": "tool_finished",
@@ -5820,6 +6865,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 3,
+              "first_seq": 3,
               "at": 1766570400000,
               "turn": 1,
               "kind": "tool_finished",
@@ -5845,6 +6891,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 4,
+              "first_seq": 4,
               "at": 1766570400000,
               "turn": 1,
               "kind": "tool_error",
@@ -5870,6 +6917,7 @@
               "run_id": "01J00000000000000000RETRY1",
               "session_id": "01J000000000000000000S0CAP",
               "seq": 5,
+              "first_seq": 5,
               "at": 1766570400000,
               "turn": 1,
               "kind": "tool_started",
@@ -5947,6 +6995,48 @@
       ]
     },
     {
+      "name": "words_of_one_millisecond_are_told_apart",
+      "rule": "A row is told by the first thing it holds and not by its time, so none is lost when two start together.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "keeps", "session": "01J000000000000000000S0CAP", "voice": "tests_and_tells" },
+        { "step": "open_row", "session": "01J000000000000000000S0CAP" },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "further_back": true,
+          "said": [
+            { "kind": "prose", "text": "I read the policy first." },
+            {
+              "kind": "tools",
+              "summary": "",
+              "folded": false,
+              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "1.2 s" }]
+            },
+            { "kind": "prose", "text": "The cap" }
+          ]
+        },
+        { "step": "keeps", "session": "01J000000000000000000S0CAP", "voice": "tells_on" },
+        { "step": "lags" },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "further_back": true,
+          "said": [
+            { "kind": "prose", "text": "I read the policy first." },
+            {
+              "kind": "tools",
+              "summary": "",
+              "folded": false,
+              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "1.2 s" }]
+            },
+            { "kind": "prose", "text": "The cap holds." }
+          ]
+        }
+      ]
+    },
+    {
       "name": "a_part_nobody_read_is_not_skipped_over",
       "rule": "When the end of a session is far past what was read, the older part goes and is read back in its place.",
       "at": "building",
@@ -6017,6 +7107,72 @@
         },
         { "step": "run_moves", "to": "stopped_by_a_fault" },
         { "step": "box_shows", "details": ["Something failed inside Yunta (F-7KD2)."] }
+      ]
+    },
+    {
+      "name": "a_stopped_run_still_takes_an_answer",
+      "rule": "Its box starts another run, its open decision is a row, and an answer to it says that nothing starts by itself.",
+      "at": "stopped_at_the_gate",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "to": "Start over",
+          "heading": "This run is stopped.",
+          "recipients": ["Start over", "Answer plan-gate"]
+        },
+        {
+          "step": "waiting_shows",
+          "decisions": [
+            {
+              "question": "Approve the plan?",
+              "detail": "2 tasks. review recommends Approve plan: It covers the request.",
+              "caution": "1 task has no proof."
+            }
+          ]
+        },
+        { "step": "go_to", "decision": "01J0000000000000000000P1AN" },
+        { "step": "box_shows", "to": "Answer plan-gate", "heading": "Approve the plan?" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "press", "button": "Approve plan" },
+        {
+          "step": "confirmation_shows",
+          "lines": [
+            "Goes on to build (2 tasks).",
+            "The run stays stopped until somebody resumes it."
+          ]
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "approve",
+          "revision": 15
+        },
+        { "step": "answered", "to": "stopped" },
+        { "step": "box_shows", "to": "Start over", "heading": "This run is stopped." }
+      ]
+    },
+    {
+      "name": "a_failure_of_a_stopped_run_is_answered_without_starting",
+      "rule": "Neither of its options moves a run that nobody resumed.",
+      "at": "stopped_at_the_failure",
+      "steps": [
+        { "step": "open" },
+        { "step": "go_to", "decision": "01J0000000000000000000FA1R" },
+        { "step": "press", "button": "Retry step" },
+        {
+          "step": "confirmation_shows",
+          "lines": [
+            "Retry records your choice. The run stays stopped until you resume on this commit."
+          ]
+        },
+        { "step": "back" },
+        { "step": "press", "button": "Stop run" },
+        { "step": "confirmation_shows", "lines": ["The run stays stopped."] }
       ]
     },
     {
@@ -6323,11 +7479,43 @@
         { "step": "ask" },
         { "step": "question_sent", "question": "Is it on track?" },
         { "step": "chat_refuses", "code": "unavailable", "fix": "Start the daemon." },
-        { "step": "chat_box_shows", "text": "Is it on track?", "off": "Start the daemon." },
+        {
+          "step": "chat_box_shows",
+          "text": "Is it on track?",
+          "off": "Start the daemon.",
+          "can_ask": true
+        },
         { "step": "chat_shows", "rows": [] },
         { "step": "ask" },
         { "step": "question_sent", "question": "Is it on track?" },
-        { "step": "chat_is", "chat": "answered" }
+        { "step": "chat_box_shows", "text": "", "off": "It is still answering.", "can_ask": false },
+        { "step": "chat_is", "chat": "answered" },
+        { "step": "chat_box_shows", "text": "", "off": "", "can_ask": false }
+      ]
+    },
+    {
+      "name": "a_question_that_comes_back_goes_over_what_was_begun",
+      "rule": "Neither is lost, and the place it was about comes back with it.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "ask_about",
+          "part": { "kind": "choice", "id": "where" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "In a constant"
+        },
+        { "step": "write_in_chat", "text": "Is it on track?" },
+        { "step": "ask" },
+        { "step": "question_sent", "question": "Is it on track?", "about": "choice where" },
+        { "step": "write_in_chat", "text": "And the cost?" },
+        { "step": "chat_refuses", "code": "unavailable", "fix": "Start the daemon." },
+        {
+          "step": "chat_box_shows",
+          "about": "choice where",
+          "text": "Is it on track?\nAnd the cost?",
+          "off": "Start the daemon."
+        }
       ]
     },
     {

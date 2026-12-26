@@ -53,7 +53,6 @@ fn item<'a>(plan: &'a RunPlan, task: &TaskId) -> Option<&'a TaskItem> {
     plan.plan.tasks.iter().find(|held| held.id == *task)
 }
 
-/// Everything the plan says of the task.
 fn whole(tell: &mut Telling, desk: &mut Desk, document: &Digest, plan: &RunPlan, task: &TaskItem) {
     what_proves_it(tell, desk, document, plan, task);
     for (at, change) in task.changes.iter().enumerate() {

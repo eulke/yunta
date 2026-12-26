@@ -47,7 +47,6 @@ impl RunPane {
         }
     }
 
-    /// The window of `run`.
     pub fn window_of(
         &mut self,
         run: &RunId,

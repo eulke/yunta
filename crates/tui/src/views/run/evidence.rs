@@ -49,7 +49,6 @@ pub(super) struct Around<'a> {
     pub(super) prices: Option<bool>,
 }
 
-/// What the pane is called.
 pub(super) fn title(screen: &RunScreen) -> String {
     let Some(open) = &screen.evidence else {
         return String::new();
@@ -178,7 +177,6 @@ impl<'a> Tells<'a> {
         }
     }
 
-    /// The name of what follows.
     pub(super) fn heading(&mut self, words: &str) {
         self.space();
         self.item(Item {
@@ -223,7 +221,6 @@ impl<'a> Tells<'a> {
         });
     }
 
-    /// `rows` as one thing to press.
     pub(super) fn press(&mut self, rows: Vec<Line<'static>>, does: ItemAct) {
         self.item(Item {
             rows,
@@ -232,7 +229,6 @@ impl<'a> Tells<'a> {
         });
     }
 
-    /// A row the keys go over.
     pub(super) fn still(&mut self, row: Line<'static>) {
         self.item(Item {
             rows: vec![row],
@@ -255,7 +251,6 @@ impl<'a> Tells<'a> {
         }
     }
 
-    /// The notes of the person on a place, under it.
     fn notes(&mut self, part: &Part, line: Option<u32>) {
         self.rows(notes_on(self.screen, self.pen, part, line));
     }
@@ -353,7 +348,6 @@ impl<'a> Tells<'a> {
         self.notes(part, number.filter(|_| line.kind != LineKind::Removed));
     }
 
-    /// A stretch that rests folded, until somebody opens it.
     fn folded(&mut self, name: String, says: &str) {
         let says = self.pen.clean(&format!("… {says}"));
         self.item(Item {
@@ -416,7 +410,6 @@ impl<'a> Tells<'a> {
         self.notes(part, None);
     }
 
-    /// The code a plan proposes.
     fn planned_code(&mut self, code: &str, part: &Part, document: &Digest) {
         let planned = code_folds::planned_lines(code);
         let lines: Vec<Code<'_>> = (1..)

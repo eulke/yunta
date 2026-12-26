@@ -377,6 +377,7 @@ pub async fn execute_claimed_run_with_steering(
                     run_id: run_id.clone(),
                     session_id,
                     seq: lease_epoch,
+                    first_seq: lease_epoch,
                     at,
                     tool_call: None,
                     turn: None,

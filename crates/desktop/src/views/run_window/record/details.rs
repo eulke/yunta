@@ -26,14 +26,12 @@ pub(super) fn details(tell: &mut Telling, run: &RunView) {
     audited(tell, run);
 }
 
-/// Whether the box of the window takes nothing from the reader.
 fn only_reads(tell: &Telling) -> bool {
     // The clock moves what the box says, never whether there is one.
     let now = Timestamp::from_millis(0);
     matches!(tell.screen.window.writing_box(now), WritingBox::ReadOnly(_))
 }
 
-/// What the run changed and what it was refused, as the audit saw it.
 pub(super) fn audited(tell: &mut Telling, run: &RunView) {
     let Some(target) = &run.target else {
         return;

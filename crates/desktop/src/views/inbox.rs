@@ -57,7 +57,6 @@ struct Detail {
     place: Option<String>,
 }
 
-/// Where the changes of `decision` start.
 fn first_changed_file(decision: &DecisionView) -> Option<String> {
     let path = decision.diff_files.keys().next()?;
     Some(format!("file:{path}"))
@@ -141,7 +140,6 @@ impl Desk<'_> {
         }
     }
 
-    /// Opens the window of the run at `target`, with the evidence `place` names beside it.
     fn open(
         &self,
         target: &InboxTarget,

@@ -935,13 +935,13 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
     let id_of = |index: usize| run["sessions"][index]["id"].clone();
     let said = |index: usize, seq: u64, text: &str| {
         json!({
-            "run_id": run["id"], "session_id": id_of(index), "seq": seq,
+            "run_id": run["id"], "session_id": id_of(index), "seq": seq, "first_seq": seq,
             "at": 1_700_000_000_000_u64 + index as u64 * 1_000 + seq, "kind": "agent", "text": text,
         })
     };
     let tool = json!({
-        "run_id": run["id"], "session_id": id_of(2), "seq": 9, "at": 1_700_000_003_000_u64,
-        "kind": "tool_error", "text": "Bash",
+        "run_id": run["id"], "session_id": id_of(2), "seq": 9, "first_seq": 9,
+        "at": 1_700_000_003_000_u64, "kind": "tool_error", "text": "Bash",
         "tool_call": { "id": 9, "name": "Bash", "command": "cargo test", "exit_code": 101 },
     });
     let pages = || {

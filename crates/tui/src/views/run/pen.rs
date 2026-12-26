@@ -41,7 +41,6 @@ impl Pen<'_> {
         }
     }
 
-    /// The same pen in rows `by` cells shorter.
     pub(super) fn narrower(self, by: usize) -> Self {
         Self {
             cells: self.cells.saturating_sub(by).max(1),
@@ -260,7 +259,6 @@ pub(super) fn after(mark: Span<'static>, lines: Vec<Line<'static>>) -> Vec<Row> 
     lines.collect()
 }
 
-/// `lines` with `by` cells before each.
 pub(super) fn indented(by: usize, lines: Vec<Line<'static>>) -> Vec<Row> {
     after(Span::raw(" ".repeat(by)), lines)
 }
@@ -306,7 +304,6 @@ impl RowInk {
         self
     }
 
-    /// `other` right after it.
     pub(super) fn then(mut self, other: Self) -> Self {
         let column = self.used;
         self.spots.extend(other.spots.into_iter().map(|spot| Spot {
@@ -332,7 +329,6 @@ impl RowInk {
         row
     }
 
-    /// The part of it that fits in `cells`.
     fn cut(self, cells: usize, ellipsis: &str) -> Self {
         if self.used <= cells {
             return self;

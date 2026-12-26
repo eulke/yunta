@@ -10,7 +10,6 @@ import { caseTitle, type InboxCase } from "./inbox";
 const bell =
   "flex shrink-0 min-h-10 items-center gap-1 rounded-sm px-1.5 text-label font-medium text-tone-danger-fg hover:bg-ctrl-highlight";
 
-/** The window of a run, at the decision that waits there if one does. */
 function windowOf({ run, decision }: InboxCase) {
   return decision
     ? ({

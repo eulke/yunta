@@ -64,10 +64,15 @@ impl Engine {
     ) -> Result<RunRecord, ProtocolError> {
         let Whereabouts {
             view,
-            events,
+            mut events,
             thread,
             ..
         } = self.whereabouts(run, reader)?;
+        if reader.remote {
+            for event in &mut events {
+                event.body.redact_launch_for_remote();
+            }
+        }
         let state = events.iter().fold(RunState::default(), fold);
         let change = match self.run_diff(run, &state, &events) {
             Ok(files) => Ok(files),

@@ -7,6 +7,7 @@ use super::recorded::Watched;
 use super::*;
 use yunta_testkit::run_thread::RecordedRun;
 
+use crate::intent::News;
 use crate::run_calls::RunCall;
 
 fn plain() -> TuiTheme {
@@ -14,7 +15,7 @@ fn plain() -> TuiTheme {
 }
 
 fn is_answer(call: &RunCall) -> bool {
-    matches!(call, RunCall::Window(call) if matches!(**call, Call::Resolve(_)))
+    matches!(call, RunCall::Window(call) if matches!(**call, Call::Resolve(..)))
 }
 
 fn answers_sent(watched: &Watched) -> usize {
@@ -103,6 +104,40 @@ fn enter_reads_to_the_end_before_it_signs() {
     );
     tall.press(KeyCode::Enter);
     assert_eq!(answers_sent(&tall), 1);
+}
+
+/// The daemon answers a place opened here with every place this person opened, on any screen. It
+/// hears of this one once it is back, when it was away.
+///
+/// Reached by: `crates/protocol/src/methods.rs`, `crates/render/src/run_window/deciding.rs`
+#[test]
+fn a_place_opened_on_another_screen_is_open_here() {
+    let mut watched = Watched::open("plan_gate", WIDE, &plain());
+    let left_to_open = |watched: &mut Watched| {
+        watched.letter('1');
+        let open = watched.screen().confirmation().expect("it asks to confirm");
+        let places = open.acknowledge.iter().flat_map(|asks| &asks.places);
+        let left: Vec<String> = places.map(|place| place.id.clone()).collect();
+        watched.press(KeyCode::Esc);
+        left
+    };
+    let left = left_to_open(&mut watched);
+    assert!(!left.is_empty(), "{}", watched.at.look().grid());
+
+    let marks = |call: &Call| matches!(call, Call::MarkOpened(_));
+    let told = watched.takes("to mark a place", marks);
+    watched.tell_answer(told, Err(refusal(ErrorCode::Unavailable, "It is away.")));
+    for connected in [false, true] {
+        watched.tell(News::ConnectionChanged {
+            connected,
+            resyncing: false,
+            detail: None,
+        });
+    }
+    let told = watched.takes("to mark the place again", marks);
+    let opened = json!({ "ok": true, "detail": left.join(",") });
+    watched.tell_answer(told, Ok(opened));
+    assert_eq!(left_to_open(&mut watched), Vec::<String>::new());
 }
 
 /// A terminal made narrower breaks the lines in more rows, and the ones nobody saw are read.
@@ -277,7 +312,6 @@ fn coming_back_reads_again_what_a_decision_offers() {
     );
 }
 
-/// What a person was reading and writing is as it was when they decide not to sign.
 #[test]
 fn not_signing_leaves_everything_as_it_was() {
     let mut watched = Watched::open("plan_gate", SMALL, &plain());

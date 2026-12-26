@@ -490,8 +490,11 @@ pub struct DecisionMenuEntry {
     pub not_offered_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_node: Option<NodePath>,
+    /// Which return to `to_node` taking it would be, from 1. Not the round of the plan that comes
+    /// back: the first return brings the second plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_round: Option<u32>,
+    /// The most returns its workflow allows. Absent when it sets no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rounds: Option<u32>,
     /// The steps the run goes on with, when it does not send work back: the ones the answer lets
@@ -512,6 +515,15 @@ pub struct DecisionMenuEntry {
     /// What a `grant` option proposes. Absent on every other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<GrantProposalView>,
+}
+
+impl DecisionMenuEntry {
+    /// How many more times it can send work back once it is taken. `None` when its workflow sets
+    /// no limit, and when it sends nothing back.
+    #[must_use]
+    pub fn returns_left(&self) -> Option<u32> {
+        Some(self.max_rounds?.saturating_sub(self.next_round?))
+    }
 }
 
 /// Where one person note goes if a given menu option is picked.
@@ -773,6 +785,9 @@ pub struct VoiceMessage {
     pub session_id: SessionId,
     /// Orders the frames of one session. On a kept message, the last frame it covers.
     pub seq: u64,
+    /// The first frame it covers, which names a kept message while it grows. A live frame covers
+    /// itself alone.
+    pub first_seq: u64,
     /// When the engine heard it, by the engine's clock. On a kept stretch of prose, when its
     /// first word was heard.
     pub at: Timestamp,
@@ -845,17 +860,6 @@ impl VoiceCursor {
     #[must_use]
     pub fn sequence(&self) -> u64 {
         self.seq
-    }
-
-    /// A subscription snapshot can repeat a frame inside a displayed row.
-    #[must_use]
-    pub fn covers(&self, first_seq: u64, frame: &Self) -> bool {
-        self.same_stream(frame)
-            && if self.tool.is_some() {
-                self.seq == frame.seq
-            } else {
-                (first_seq..=self.seq).contains(&frame.seq)
-            }
     }
 
     /// Tools, missing frames and turn boundaries interrupt consecutive prose.
@@ -2015,6 +2019,7 @@ mod tests {
                 run_id: RunId::example(),
                 session_id: SessionId::example(),
                 seq: 1,
+                first_seq: 1,
                 at: Timestamp::example(),
                 tool_call: None,
                 turn: None,

@@ -6,13 +6,10 @@
 
 use surco_core::{Block, Document, RichText, WrapMode};
 use surco_tokens::{Tone, TypeRole};
-use yunta_protocol::side_chat::{ExchangeState, SideChat, SideChatExchange, SideChatSpent};
+use yunta_protocol::side_chat::{ExchangeState, SideChat, SideChatExchange};
 
 use crate::blocks::{list_block, note, problem_callout, prose, section, titled_doc};
-
-/// Says what a chat is for before anybody asked.
-const WHAT_IT_IS: &str = "Ask what it's doing, why, or what comes next. This chat reads the run \
-                          and can't change it. Only you see it.";
+use crate::run_window::{side_chat_cost, SIDE_CHAT_INTRO};
 
 /// Renders everything the reader asked about a run, under the moment of the run it was asked at,
 /// with what they could ask next.
@@ -20,7 +17,7 @@ const WHAT_IT_IS: &str = "Ask what it's doing, why, or what comes next. This cha
 pub fn render_side_chat(chat: &SideChat) -> Document {
     let mut doc = titled_doc("Your questions about this run");
     if chat.exchanges.is_empty() {
-        doc = doc.with(prose(WHAT_IT_IS));
+        doc = doc.with(prose(SIDE_CHAT_INTRO));
     }
     for asked_together in chat.exchanges.chunk_by(|a, b| a.moment == b.moment) {
         let moment = asked_together
@@ -59,22 +56,9 @@ pub fn render_side_answer(chat: &SideChat, exchange: &SideChatExchange) -> Docum
 
 fn with_what_it_cost(doc: Document, chat: &SideChat) -> Document {
     match &chat.answered_by {
-        Some(answers) => doc.with(note(what_it_cost(answers, &chat.spent))),
+        Some(_) => doc.with(note(side_chat_cost(chat))),
         None => doc,
     }
-}
-
-/// `haiku · about $0.01, outside the run's budget`.
-fn what_it_cost(answers: &str, spent: &SideChatSpent) -> String {
-    /// One cent: a chat that cost less still cost something.
-    const LEAST_SHOWN: f64 = 0.01;
-    let cost = match spent.cost_usd {
-        _ if spent.weighted_tokens == 0 => String::new(),
-        Some(usd) => format!("about ${:.2}, ", usd.max(LEAST_SHOWN)),
-        None if spent.weighted_tokens < 1_000 => format!("{} tokens, ", spent.weighted_tokens),
-        None => format!("{}k tokens, ", spent.weighted_tokens / 1_000),
-    };
-    format!("{answers} · {cost}outside the run's budget")
 }
 
 fn answer_blocks(exchange: &SideChatExchange) -> Vec<Block> {
@@ -165,8 +149,7 @@ mod tests {
     }
 
     /// A chat reads as it was asked: each question under the run's moment, with the place it is
-    /// about, its sources, what the person could send and what it cost. The words of an answer
-    /// are text and inline code, so a link in one stays the characters it is.
+    /// about, its sources, what the person could send and what it cost.
     ///
     /// Reached by: `crates/protocol/src/side_chat.rs`
     #[test]

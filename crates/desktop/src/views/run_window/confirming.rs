@@ -285,7 +285,6 @@ impl RunWindowView {
         self.signing.as_ref().is_some_and(|text| text.read.get())
     }
 
-    /// Signs, or goes on reading what was not read yet.
     pub(super) fn sign(&self, cx: &mut Context<Self>) {
         match &self.signing {
             Some(signing) if !signing.read.get() => {
@@ -412,7 +411,6 @@ impl RunWindowView {
             .into_any_element()
     }
 
-    /// What `Raise a limit…` asks for.
     fn limit(&mut self, form: &LimitForm, t: &DesktopTheme, cx: &Context<Self>) -> AnyElement {
         let caps = form.caps.iter().map(|(cap, label)| Value {
             label: (*label).into(),

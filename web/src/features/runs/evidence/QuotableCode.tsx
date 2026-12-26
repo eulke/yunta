@@ -14,7 +14,6 @@ interface Quotable {
   document: string | null;
   /** Its name in the address, among the blocks of the evidence. */
   block: string;
-  /** What is chosen in it. */
   chosen: Chosen | null;
 }
 

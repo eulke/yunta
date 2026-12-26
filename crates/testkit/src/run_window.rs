@@ -8,13 +8,13 @@
 //! the case's first moment, for the case's reader. A step a driver cannot run is that driver's
 //! failure, never a skip.
 //!
-//! The driver keeps the moment the run is at, what the daemon keeps of each session, and the side
-//! chat it has. From them it answers every read by itself, at once, the way the daemon would:
-//! `run.get`, `run.thread`, `run.voice`, a `side_chat.get` that waits for nothing, a
-//! `decision.get` that carries no words, `provider.models` and `provider.status`, for which every
-//! provider starts. No step mentions those, except in a case that starts with
-//! [`Step::HoldReads`]. `decision.mark_opened` is answered and stated by nobody but
-//! [`Step::MarkedOpened`].
+//! The driver keeps the moment the run is at, what the daemon keeps of each session, the side chat
+//! it has, and what the screen sent to an agent, in [`SentWords`]. From them it answers every read
+//! by itself, at once, the way the daemon would: `run.get`, `run.thread`, `run.voice`, a
+//! `side_chat.get` that waits for nothing, a `decision.get` that carries no words,
+//! `provider.models` and `provider.status`, for which every provider starts. No step mentions
+//! those, except in a case that starts with [`Step::HoldReads`]. `decision.mark_opened` is
+//! answered and stated by nobody but [`Step::MarkedOpened`].
 //!
 //! Every other request waits for a step. A `*_sent` step takes the oldest one not yet taken, and
 //! a case ends with none left, so every request a case causes is one it states. A daemon step
@@ -43,7 +43,7 @@ use yunta_domain::model::{ExactModel, ModelPick};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{PartNote, Role};
 use yunta_protocol::side_chat::SideChat;
-use yunta_protocol::thread::{Addressee, Outlook, RunThread, ThreadEntry};
+use yunta_protocol::thread::{Addressee, Outlook, RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{
     DecisionView, NoteDestination, Page, ProviderModelsView, RunView, VoiceMessage, WrittenAmount,
 };
@@ -138,13 +138,15 @@ pub enum Step {
     DropQuote {},
     /// `Keep note`.
     KeepNote {},
-    /// `Open` on the kept note of `place`.
+    /// `Open` on the note over the text that is about `place` and reads `words`.
     OpenNote {
         place: String,
+        words: String,
     },
     /// `Remove` on it.
     RemoveNote {
         place: String,
+        words: String,
     },
     /// Answers the question with id `question`, or takes the answer back when it names none.
     AnswerQuestion {
@@ -319,9 +321,12 @@ pub enum Step {
         #[serde(default)]
         notes: Vec<PartNote>,
     },
+    /// `again` says that it is the message before it, by its key.
     MessageSent {
         session: SessionId,
         text: String,
+        #[serde(default)]
+        again: bool,
     },
     NoteSent {
         part: Part,
@@ -385,9 +390,9 @@ pub enum Step {
         words: String,
     },
     ConfirmationShows(ShownConfirmation),
-    /// The open decisions that are rows of the thread, by their question.
+    /// The open decisions that are rows of the thread.
     WaitingShows {
-        questions: Vec<String>,
+        decisions: Vec<ShownWaiting>,
     },
     QuestionsShow {
         decision: DecisionId,
@@ -515,6 +520,51 @@ impl Moment {
     }
 }
 
+/// The words a screen sent to an agent, as the daemon keeps them for whoever sent them.
+#[derive(Debug, Clone, Default)]
+pub struct SentWords(Vec<Sent>);
+
+#[derive(Debug, Clone)]
+struct Sent {
+    words: String,
+    key: String,
+    /// The revision of the run they were sent at. The daemon records them later than that.
+    at: u64,
+}
+
+impl SentWords {
+    /// `words` went with `key` while the run was at `moment`. Whether they went with it before.
+    pub fn went(&mut self, words: &str, key: &str, moment: &Moment) -> bool {
+        let again = self.0.iter().any(|sent| sent.key == key);
+        self.0.push(Sent {
+            words: words.to_string(),
+            key: key.to_string(),
+            at: moment.run.revision,
+        });
+        again
+    }
+
+    /// The thread of `moment` with the keys of the messages that came from here.
+    #[must_use]
+    pub fn thread(&self, moment: &Moment) -> RunThread {
+        let mut thread = moment.thread.clone();
+        for entry in &mut thread.entries {
+            let recorded = entry.id.strip_prefix("message:");
+            let recorded = recorded.and_then(|revision| revision.parse::<u64>().ok());
+            if let ThreadEntryBody::Message {
+                text,
+                idempotency_key,
+                ..
+            } = &mut entry.body
+            {
+                let is_it = |sent: &&Sent| sent.words == *text && Some(sent.at) < recorded;
+                *idempotency_key = self.0.iter().find(is_it).map(|sent| sent.key.clone());
+            }
+        }
+        thread
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptLink {
@@ -620,7 +670,7 @@ pub struct ShownNote {
     #[serde(default)]
     pub says: String,
     #[serde(default = "yes")]
-    pub removable: bool,
+    pub editable: bool,
 }
 
 const fn yes() -> bool {
@@ -672,6 +722,20 @@ pub struct ShownQuestion {
     pub text: String,
     pub answer: String,
     pub says: String,
+}
+
+/// A row of the thread for an open decision that is not in the box.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownWaiting {
+    pub question: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub caution: String,
+    /// It has the button that brings it to the box. It does when a step leaves it out.
+    #[serde(default = "yes")]
+    pub answerable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -744,6 +808,8 @@ pub struct ShownChatBox {
     pub suggestions: Option<Vec<String>>,
     /// Why nothing can be asked, or what became of the last question.
     pub off: Option<String>,
+    /// `Ask` can be pressed.
+    pub can_ask: Option<bool>,
     pub cost: Option<String>,
 }
 

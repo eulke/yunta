@@ -132,6 +132,7 @@ impl Update {
             run_id: run.clone(),
             session_id: session.clone(),
             seq,
+            first_seq: seq,
             at,
             turn: Some(turn),
             kind: format!("tool_{}", self.phase),

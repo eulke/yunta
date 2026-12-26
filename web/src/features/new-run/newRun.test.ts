@@ -592,7 +592,7 @@ describe("a correction", () => {
     expect(model.recentRuns()).toEqual([]);
   });
 
-  it("asks before it repeats the stopped run's own commit, and every start carries one key", () => {
+  it("asks before it repeats the stopped run's own commit, and a start sent again keeps its key", () => {
     const model = correction();
     const withheld = answerTo(model, model.act({ kind: "start" }));
     expect(model.notice()?.says[0]?.lead).toBe("The commit has not changed.");
@@ -606,7 +606,7 @@ describe("a correction", () => {
     const start = model.act({ kind: "take", remedy: { kind: "repeat_commit" } });
     expect(model.notice()).toBeNull();
     expect(sentBy(start)?.kind).toBe("start");
-    expect(sentBy(start)?.params).toMatchObject({ follows: STOPPED.id, idempotency_key: "key" });
+    expect(sentBy(start)?.params).toMatchObject({ follows: STOPPED.id, idempotency_key: "key-0" });
     model.startFailed({ fix: "try again later" });
     const again = model.act({ kind: "take", remedy: { kind: "try_again" } });
     expect(sentBy(again)?.params).toEqual(sentBy(start)?.params);
@@ -764,10 +764,25 @@ describe("a run that follows another one", () => {
     expect(start?.kind).toBe("start");
     expect(start?.params).toMatchObject({
       follows: FINISHED.id,
-      idempotency_key: "key",
+      idempotency_key: "key-0",
       request: "Round credits too",
     });
     expect(start?.params.base ?? null).toBeNull();
+  });
+
+  // The daemon answers a key it knows with the run it has, whatever the request says by then.
+  it("sends each request under a key of its own", () => {
+    const model = followUp(FINISHED.id);
+    const keyOf = (text: string) => {
+      model.act({ kind: "type", field: { kind: "text" }, text });
+      const start = sentBy(model.act({ kind: "start" }));
+      model.startFailed({ fix: "The connection dropped." });
+      return start?.params.idempotency_key;
+    };
+    const first = keyOf("Round credits too");
+    expect(first).toBeTruthy();
+    expect(keyOf("Round debits too")).not.toBe(first);
+    expect(keyOf("Round credits too")).toBe(first);
   });
 
   it("starts from the project's branch once that has the change", () => {

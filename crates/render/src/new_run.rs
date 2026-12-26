@@ -354,7 +354,23 @@ struct Followed {
     told: bool,
     /// The repository it worked in, when its record says so.
     repository: Option<ProjectId>,
-    idempotency_key: String,
+    /// Names the screen to the daemon, before the number of each request in `sent`.
+    sends_as: String,
+    /// The requests that went to the daemon, each once.
+    sent: Vec<RunRequest>,
+}
+
+impl Followed {
+    /// The daemon answers a key it knows with the run it has, whatever the request says now, so
+    /// each request has its own, and keeps it when it goes again.
+    fn key_for(&mut self, request: &RunRequest) -> String {
+        let at = self.sent.iter().position(|sent| sent == request);
+        let at = at.unwrap_or_else(|| {
+            self.sent.push(request.clone());
+            self.sent.len() - 1
+        });
+        format!("{}-{at}", self.sends_as)
+    }
 }
 
 /// What a person set for one workflow, never a default.
@@ -438,10 +454,10 @@ impl NewRun {
     }
 
     /// The screen that follows `earlier`: a correction of a run that stopped, which starts from
-    /// its request, or the next request after one that finished. Every start it sends carries
-    /// `idempotency_key`, so a retry cannot start two runs.
+    /// its request, or the next request after one that finished. `sends_as` names it to the
+    /// daemon, so a start sent again cannot start two runs.
     #[must_use]
-    pub fn following(target: Target, earlier: &RunView, idempotency_key: String) -> Self {
+    pub fn following(target: Target, earlier: &RunView, sends_as: String) -> Self {
         let finished = earlier.status == RunStatus::Finished;
         let delivered = finished && earlier.outcome != Some(RunOutcome::NoChanges);
         let followed = Followed {
@@ -456,7 +472,8 @@ impl NewRun {
             },
             told: false,
             repository: (earlier.target.as_ref()).map(|target| target.repository_id.clone()),
-            idempotency_key,
+            sends_as,
+            sent: Vec::new(),
         };
         let request = earlier.request.as_deref().filter(|_| !finished);
         let text = request.unwrap_or_default().trim().to_string();
@@ -1085,7 +1102,10 @@ impl NewRun {
                 focus: stop,
             };
         }
-        let idempotency_key = self.followed().map(|run| run.idempotency_key.clone());
+        let idempotency_key = match &mut self.subject {
+            Subject::Next(earlier) => Some(earlier.key_for(&run)),
+            Subject::Draft { .. } => None,
+        };
         // The branch can move before the daemon has the start, so a correction names the commit it
         // checked.
         let base = match (self.stopped_commit(), self.last_answer()) {

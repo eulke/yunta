@@ -28,13 +28,11 @@ use crate::words::counted;
 
 /// Where the round before would be, on the first round of a plan.
 pub const NOTHING_BEFORE_THIS_ROUND: &str = "Nothing came before this round.";
-/// Where the findings would be.
 pub const NO_FINDINGS: &str = "No reviewer found anything.";
 /// Where a task would be, in a plan another one took the place of.
 pub const NO_TASK: &str = "This plan does not have the task.";
 /// Where a task would be that no plan of the thread names.
 pub const NO_PLAN: &str = "No plan of this run has it.";
-/// Where the change to a file would be.
 pub const NO_CHANGE: &str = "This run does not change the file.";
 /// Where the lines of a changed file would be, when it has none to show.
 pub const NO_LINES: &str = "It has no lines to show: only its name, its mode or its bytes changed.";
@@ -46,7 +44,6 @@ pub const PRINTED_NOTHING: &str = "It printed nothing.";
 /// The letters of a commit a person tells it by.
 const SHORT_COMMIT: usize = 7;
 
-/// The first letters of a commit.
 #[must_use]
 pub fn short_commit(commit: &str) -> String {
     commit.chars().take(SHORT_COMMIT).collect()
@@ -71,7 +68,7 @@ pub fn prepared_by<'a>(entries: &'a [ThreadEntry], document: &Digest) -> Option<
     entries.iter().take(at).rev().find_map(wrote)?
 }
 
-/// The last line of a plan: `Prepared by Opus 5.6 · High`.
+/// The last line of a plan.
 #[must_use]
 pub fn prepared_says(by: &str) -> String {
     format!("Prepared by {by}")
@@ -136,7 +133,6 @@ pub fn proofs_say(read: &RunPlan) -> String {
 
 // A task.
 
-/// How the proof of a task stands.
 #[must_use]
 pub fn proof_says(task: &ThreadTask) -> String {
     let commit = task.commit.as_deref().map(short_commit);
@@ -159,7 +155,6 @@ pub fn proof_says(task: &ThreadTask) -> String {
     }
 }
 
-/// One thing a task has to prove.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proves {
     pub proves: String,
@@ -169,7 +164,6 @@ pub struct Proves {
     pub before: Option<String>,
 }
 
-/// What has to be proved of `task`, in the order its plan has it.
 #[must_use]
 pub fn proves_of(task: &TaskItem, read: &RunPlan) -> Vec<Proves> {
     let criteria = task.criteria.iter().enumerate();

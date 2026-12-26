@@ -35,7 +35,6 @@ pub(super) const FRAME_CELLS: usize = 4;
 /// The cells between two buttons.
 const BUTTON_GAP: usize = 2;
 
-/// The box before it has a height.
 #[derive(Default)]
 pub(super) struct Desk {
     /// On the frame, at its left and at its right.
@@ -265,32 +264,26 @@ impl Paints<'_> {
     /// A note that goes with the answer: its place, its words and what became of it.
     fn kept_note(&self, at: usize, note: &KeptNote) -> Vec<Row> {
         let theme = self.pen.theme;
-        let (mine, bad) = match &note.standing {
-            NoteStanding::Kept { by } => (by.is_none(), false),
-            NoteStanding::Keeping => (false, false),
-            NoteStanding::NotKept { .. } => (true, true),
-            NoteStanding::Private => (true, false),
-        };
         let bar = (self.pen.row())
             .say(theme.passage_bar(), theme.tone(Tone::Accent))
             .gap(1);
         let place = self.pen.clean(&note.place);
-        let left = if mine {
-            bar.stop(Stop::OpenNote(at), place, theme.tone(Tone::Accent))
+        let row = self.pen.row();
+        let (left, right) = if note.editable() {
+            (
+                bar.stop(Stop::OpenNote(at), place, theme.tone(Tone::Accent)),
+                row.stop(Stop::RemoveNote(at), "Remove", theme.muted()),
+            )
         } else {
-            bar.say(place, theme.muted())
-        };
-        let right = if note.removable() {
-            self.pen
-                .row()
-                .stop(Stop::RemoveNote(at), "Remove", theme.muted())
-        } else {
-            self.pen.row()
+            (bar.say(place, theme.muted()), row)
         };
         let mut painted = vec![self.pen.between(left, right)];
         let pen = self.pen.narrower(2);
         painted.extend(indented(2, pen.body(&note.words)));
-        let tone = if bad { Tone::Danger } else { Tone::Muted };
+        let tone = match note.standing {
+            NoteStanding::NotKept { .. } => Tone::Danger,
+            _ => Tone::Muted,
+        };
         painted.extend(indented(2, pen.prose(&note.says(), theme.tone(tone))));
         painted
     }
@@ -508,7 +501,6 @@ impl Paints<'_> {
         painted
     }
 
-    /// What `Raise a limit…` asks for.
     fn limit(&self, limit: &LimitForm) -> Piece {
         let theme = self.pen.theme;
         let picks = |label: &str, stop: Stop, words: &str| {

@@ -35,7 +35,6 @@ const SINCE_THE_LAST_ACT_MS: i64 = 12_000;
 /// The letters of a recorded id that every state shares. The two after them tell its state.
 const SHARED_ID: usize = 24;
 
-/// What a client reads of a run in one state.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RecordedRun {
     pub(crate) state: String,
@@ -66,7 +65,6 @@ static RUNS: LazyLock<Vec<RecordedRun>> = LazyLock::new(|| {
     read(RECORDED, now.as_millis()).unwrap_or_default()
 });
 
-/// The run in each state.
 pub(crate) fn runs() -> &'static [RecordedRun] {
     &RUNS
 }
@@ -97,7 +95,6 @@ fn one_run(mut state: Value, at: usize, now: i64) -> serde_json::Result<Recorded
     serde_json::from_str(&text)
 }
 
-/// Shows every moment of `value` to `moves`.
 fn each_moment(value: &mut Value, moves: &mut impl FnMut(&mut i64)) {
     match value {
         Value::Array(values) => values
@@ -117,7 +114,6 @@ fn each_moment(value: &mut Value, moves: &mut impl FnMut(&mut i64)) {
     }
 }
 
-/// What the preview answers to a window that asks `method`.
 pub(crate) fn answer(
     store: &DesktopStore,
     method: Method,
@@ -246,12 +242,14 @@ fn an_example(
                 label: format!("Answer {}", held.node),
                 prompt: "Add a note to your answer…".to_string(),
                 note: None,
+                external: false,
             });
             let next_run = run.stopped_on.as_ref().map(|_| Addressee {
                 to: AddresseeKind::NextRun { includes: None },
                 label: "Start over".to_string(),
                 prompt: "What should change?".to_string(),
                 note: Some("From a fresh base".to_string()),
+                external: false,
             });
             let moment = match run.status {
                 RunStatus::Waiting => "Waiting",
@@ -283,7 +281,6 @@ fn missing(what: &str) -> ProtocolError {
     ProtocolError::new(ErrorCode::NotFound, None, message)
 }
 
-/// What a person does to a run of the preview changes nothing.
 fn only_an_example() -> ProtocolError {
     let fix = "This is a preview. Connect to a daemon to work on a run.";
     ProtocolError::new(ErrorCode::Refused, None, fix)

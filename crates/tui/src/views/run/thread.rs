@@ -57,7 +57,6 @@ const OUTCOME_NAMES: usize = 14;
 /// The rows a written answer takes at most: more than that is a note for the box.
 const ANSWER_ROWS: usize = 3;
 
-/// The whole thread of `screen`, from its first entry to what is on its way.
 pub(super) fn tell(screen: &RunScreen, memo: &mut Memo, pen: Pen<'_>) -> Roll {
     let telling = Telling { screen, pen };
     let mut roll = Roll::default();
@@ -300,7 +299,6 @@ impl Telling<'_> {
         vec![Piece::new(PieceId::Entry(entry.to_string()), rows).counted()]
     }
 
-    /// What the person sent and the thread does not have yet.
     fn outgoing(&self) -> Vec<(Ticket, Piece)> {
         let theme = self.pen.theme;
         let messages = self.screen.window.outgoing().into_iter();
@@ -786,10 +784,9 @@ impl Telling<'_> {
         Some(rest_says(&read.plan).unwrap_or_else(|| "The whole plan".to_string()))
     }
 
-    /// What the button that quotes `choice` reads, while the box takes a quote.
     fn quotes(&self, entry: &str, choice: &PlanChoice) -> Option<String> {
         let quoted = self.screen.quoted_choice(entry, &choice.id)?;
-        Some(self.screen.writing()?.quoting().words(&quoted))
+        Some(self.screen.window.quoting()?.words(&quoted))
     }
 
     fn checks(&self, entry: &ThreadEntry) -> Vec<Piece> {
@@ -911,36 +908,28 @@ impl Telling<'_> {
     }
 
     fn open_decision(&self, entry: &ThreadEntry) -> Vec<Piece> {
-        let ThreadEntryBody::Decision {
-            decision,
-            question,
-            detail,
-            caution,
-            ..
-        } = &entry.body
-        else {
+        let ThreadEntryBody::Decision { decision, .. } = &entry.body else {
             return Vec::new();
         };
         let theme = self.pen.theme;
         let id = PieceId::Entry(entry.id.clone());
         let mut pieces = Vec::new();
         let window = &self.screen.window;
-        // The box asks the one that is in it.
-        if window.decision_in_the_box() != Some(decision) {
+        let mut waiting = window.waiting().into_iter();
+        if let Some(waits) = waiting.find(|waits| waits.decision == *decision) {
             let sign = format!("{} ", theme.node_glyph("waiting"));
             let sign = ratatui::text::Span::styled(sign, theme.tone(Tone::Warning));
             let pen = self.pen.narrower(INSIDE);
-            let mut painted = after(sign, pen.bold(question));
-            painted.extend(indented(INSIDE, pen.muted(detail)));
-            if let Some(caution) = caution {
+            let mut painted = after(sign, pen.bold(&waits.question));
+            painted.extend(indented(INSIDE, pen.muted(&waits.detail)));
+            if let Some(caution) = &waits.caution {
                 painted.extend(indented(
                     INSIDE,
                     pen.prose(caution, theme.tone(Tone::Warning)),
                 ));
             }
-            let mut waits = window.waiting().into_iter();
-            if waits.any(|waits| waits.decision == *decision) {
-                let stop = Stop::Answer(decision.clone());
+            if waits.answerable {
+                let stop = Stop::Answer(waits.decision);
                 let [starts, ends] = theme.button_frame();
                 let answer = format!("{starts}{ANSWER}{ends}");
                 let row = self.pen.row().gap(INSIDE);
@@ -948,7 +937,7 @@ impl Telling<'_> {
             }
             pieces.push(Piece::new(id.clone(), painted).counted());
         }
-        if let Some(card) = self.screen.window.questions(decision) {
+        if let Some(card) = window.questions(decision) {
             let title = (self.pen.row())
                 .say("Questions", theme.primary())
                 .gap(1)
@@ -1289,7 +1278,6 @@ pub(super) fn notes_on(
     painted
 }
 
-/// `rows` as far in as what is inside a step.
 fn shifted(rows: Vec<Row>) -> Vec<Row> {
     shifted_by(INSIDE, rows)
 }

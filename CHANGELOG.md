@@ -9,6 +9,7 @@ All notable product releases of Yunta are documented here.
 - One box stands under the thread. It writes to the agent at work, answers the open decision, or says what the next run should change. Text on a line of the diff, a task or a choice goes with the answer, and the box shows where each word goes before you sign.
 - A task, a file, a finding and the record of the run open beside the thread. The window replaces the run's tabs, the list of its sessions and the decision's own screen, and every link to a decision opens the run at it.
 - `run.thread` returns the thread in the words every screen shows, `run.plan` the plan with what is known of each proof, and `run.changes` the files and their lines. `yunta read <run-id>` prints the thread, a step with `--step <node>` and the plan with `--plan`. `yunta changes <run-id> [path]` prints the files, or the lines of one. MCP has `run_thread`, `run_plan` and `run_changes`.
+- `session.steer` takes an `idempotency_key`, as `run.start` does. A message sent again under its key is recorded once.
 - The steps New run shows stay under the run's title and say how far it is: which one works, which one waits for you, which one failed, and where a stopped run was.
 - A finding opens with what its reviewer wrote about it. The screens showed its title alone.
 - An agent of a step starts and works while another agent of the same step waits for an answer. Before, its start failed the step.

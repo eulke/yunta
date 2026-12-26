@@ -1084,6 +1084,9 @@ pub enum EventBody {
         session: SessionId,
         text: Digest,
         interrupt: bool,
+        /// What its sender calls it, so that sending it again records nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
     TurnFinished {
         session: SessionId,

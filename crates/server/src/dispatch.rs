@@ -10411,6 +10411,7 @@ mod voice_preview_tests {
             run_id: RunId::example(),
             session_id: yunta_domain::id::SessionId::example(),
             seq: 2,
+            first_seq: 2,
             at: yunta_domain::id::Timestamp::example(),
             turn: Some(1),
             kind: "tool_error".into(),

@@ -19,6 +19,7 @@ use crate::blocks::{
     section_toned,
 };
 use crate::plan::finding_severity_label;
+use crate::run_window::evidence::short_commit;
 use crate::views::whose_change;
 
 /// Renders the thread of a run: where it is, every row in order, and who takes the reader's
@@ -54,7 +55,6 @@ fn time(at: Timestamp) -> String {
     format_utc_timestamp_ms(at.as_millis())
 }
 
-/// The parts of a line that say something.
 fn line<const N: usize>(parts: [&str; N]) -> String {
     let said: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
     said.join(" · ")
@@ -170,7 +170,7 @@ fn row(entry: &ThreadEntry) -> Block {
             let mut says: Vec<Block> = failures.iter().map(failure).collect();
             let tried = format!("attempt {attempt}");
             says.push(note(line([
-                &format!("commit {}", short(commit)),
+                &format!("commit {}", short_commit(commit)),
                 &tried,
                 &at,
             ])));
@@ -259,11 +259,12 @@ fn tasks_list(tasks: &[ThreadTask]) -> Block {
             .push_run(TextRun::plain(task.id.as_str()).strong())
             .push_plain(format!(" · {} · ", task.title))
             .push_tone(tone, word);
+        let commit = task.commit.as_deref().map(short_commit);
         ListItem::new(says).child(note(line([
             task.proof.words(),
             task.change.as_deref().unwrap_or_default(),
             task.by.as_deref().unwrap_or_default(),
-            task.commit.as_deref().map(short).unwrap_or_default(),
+            &commit.unwrap_or_default(),
             &task.paths.join(", "),
         ])))
     });
@@ -271,13 +272,6 @@ fn tasks_list(tasks: &[ThreadTask]) -> Block {
         ordered: false,
         items: items.collect(),
     }
-}
-
-/// What git shows of a commit when it is asked for a short one.
-const SHORT_COMMIT: usize = 7;
-
-fn short(commit: &str) -> &str {
-    commit.get(..SHORT_COMMIT).unwrap_or(commit)
 }
 
 fn choice(choice: &PlanChoice) -> String {

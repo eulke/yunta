@@ -18,7 +18,6 @@ export const CONFIRMATION = "run-confirmation";
 /** Its text counts as read this close to its end, in pixels: zoom leaves fractions of one. */
 const READ_TO_THE_END = 4;
 
-/** What the box says before anything is signed. */
 export function Confirming({ confirmation, now }: { confirmation: Confirmation; now: number }) {
   const { live } = useRunScreen();
   const { title, blocked, refused, sending, armedAt, endsSomething } = confirmation;
@@ -186,7 +185,6 @@ function Unopened({ unopened: { heading, places, words, accepted } }: { unopened
   );
 }
 
-/** What `Raise a limit…` asks for. */
 function Limit({ limit: { caps, cap, nodes, node, amount, placeholder } }: { limit: LimitForm }) {
   const { live } = useRunScreen();
   const id = useId();

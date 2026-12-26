@@ -15,7 +15,6 @@ use yunta_protocol::side_chat::{
 use super::writing::Quoted;
 use super::*;
 
-/// The first line of the pane.
 pub const SIDE_CHAT_INTRO: &str = "Ask what it's doing, why, or what comes next. \
      This chat reads the run and can't change it. Only you see it.";
 
@@ -25,7 +24,6 @@ const SUGGESTIONS_SHOWN: usize = 3;
 /// The least a cost says: a cent reads as cheap, and `$0.00` as a mistake.
 const LEAST_COST_USD: f64 = 0.01;
 
-/// What a person does in the side chat.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatAct {
     Open,
@@ -36,7 +34,6 @@ pub enum ChatAct {
     DropAbout,
     /// Asks what is written, or the question a quoted place asks by itself.
     Ask,
-    /// Asks one of the suggestions.
     Suggest(String),
     Stop,
     /// Asks a question that failed, or that somebody stopped, once more.
@@ -65,6 +62,8 @@ pub(super) struct SideChatPane {
 #[derive(Debug, Clone)]
 struct Asked {
     question: String,
+    /// The place it is about, when the person quoted one.
+    place: Option<Quoted>,
     about: Option<RunReference>,
     /// The last exchange there was when it went.
     after: Option<u64>,
@@ -101,12 +100,18 @@ impl SideChatPane {
         }
     }
 
-    /// Puts a question that did not arrive back in the box, unless something is written there.
+    /// A question that did not arrive goes back over what was begun since.
     fn give_the_question_back(&mut self) {
-        let asked = self.asked.take();
-        if let Some(asked) = asked.filter(|_| self.text.trim().is_empty()) {
-            self.text = asked.question;
-        }
+        let Some(asked) = self.asked.take() else {
+            return;
+        };
+        let begun = std::mem::take(&mut self.text);
+        self.text = if begun.trim().is_empty() {
+            asked.question
+        } else {
+            format!("{}\n{begun}", asked.question)
+        };
+        self.about = self.about.take().or(asked.place);
     }
 
     fn lost_a_question(&self) -> bool {
@@ -124,7 +129,6 @@ impl SideChatPane {
     }
 }
 
-/// A row of the side chat, from top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatRow {
     /// Where the run was from here on.
@@ -150,21 +154,21 @@ pub struct ExchangeView {
     pub used: Option<&'static str>,
     /// Why it has no answer, or that somebody stopped it.
     pub problem: Option<String>,
-    /// It offers `Stop`, `Ask again` and `Copy`.
     pub stops: bool,
     pub asks_again: bool,
     pub copies: bool,
 }
 
-/// The bottom of the side chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatBox {
     pub about: Option<String>,
     pub text: String,
     pub placeholder: &'static str,
     pub suggestions: Vec<String>,
-    /// Why nothing can be asked at this time.
+    /// Why nothing can be asked at this time, or why the daemon refused the last question.
     pub off: Option<String>,
+    /// There is something to ask and it can go. What the daemon refused can go again.
+    pub can_ask: bool,
     /// What answers and what it cost. Empty when nothing can answer.
     pub cost: String,
 }
@@ -224,7 +228,7 @@ impl RunWindow {
             ChatAct::AskAgain(id) => {
                 let failed = self.exchange(id).filter(|exchange| can_ask_again(exchange));
                 match failed.map(|it| (it.question.clone(), it.about.clone())) {
-                    Some((question, about)) => self.ask_about(question, about),
+                    Some((question, about)) => self.ask_about(question, None, about),
                     None => Reaction::default(),
                 }
             }
@@ -257,16 +261,21 @@ impl RunWindow {
         if question.is_empty() || self.chat_off().is_some() {
             return Reaction::default();
         }
-        let about = if about_the_place {
+        let place = if about_the_place {
             self.chat.about.take()
         } else {
             None
         };
-        let about = about.map(|place| place.reference(self.entries()));
-        self.ask_about(question, about)
+        let about = (place.as_ref()).map(|place| place.reference(self.entries()));
+        self.ask_about(question, place, about)
     }
 
-    fn ask_about(&mut self, question: String, about: Option<RunReference>) -> Reaction {
+    fn ask_about(
+        &mut self,
+        question: String,
+        place: Option<Quoted>,
+        about: Option<RunReference>,
+    ) -> Reaction {
         if self.chat_off().is_some() {
             return Reaction::default();
         }
@@ -274,6 +283,7 @@ impl RunWindow {
         let last = (self.chat.chat.iter()).flat_map(|chat| &chat.exchanges);
         self.chat.asked = Some(Asked {
             question: question.clone(),
+            place,
             about: about.clone(),
             after: last.map(|exchange| exchange.id).next_back(),
             lost: false,
@@ -295,7 +305,6 @@ impl RunWindow {
         })
     }
 
-    /// The daemon has the question: what `side_chat.ask` answers.
     pub fn question_taken(&mut self, chat: SideChat) -> Reaction {
         self.chat.asked = None;
         self.chat_read(chat)
@@ -413,14 +422,6 @@ impl RunWindow {
         self.chat.open
     }
 
-    /// Whether a question can be asked now. One the daemon refused can be asked again, while the
-    /// box still says why it was refused.
-    #[must_use]
-    pub fn takes_a_question(&self) -> bool {
-        self.chat_off().is_none()
-    }
-
-    /// Why no question can be asked at this time.
     fn chat_off(&self) -> Option<String> {
         let chat = self.chat.chat.as_ref();
         if !self.may_ask() && chat.is_none() {
@@ -515,7 +516,9 @@ impl RunWindow {
                 held.take(SUGGESTIONS_SHOWN).cloned().collect()
             }
         };
+        let asks = !self.chat.text.trim().is_empty() || self.chat.about.is_some();
         ChatBox {
+            can_ask: off.is_none() && asks,
             about: self.chat.about.as_ref().map(Quoted::place),
             text: self.chat.text.clone(),
             placeholder: "Ask about this run…",
@@ -525,7 +528,7 @@ impl RunWindow {
                 Vec::new()
             },
             off: off.or_else(|| problem.map(|error| error.fix.clone())),
-            cost: chat.map(cost_says).unwrap_or_default(),
+            cost: chat.map(side_chat_cost).unwrap_or_default(),
         }
     }
 }
@@ -537,8 +540,9 @@ const fn can_ask_again(exchange: &SideChatExchange) -> bool {
     )
 }
 
-/// `haiku · about $0.01, outside the run's budget`.
-fn cost_says(chat: &SideChat) -> String {
+/// `haiku · about $0.01, outside the run's budget`. Empty when nothing can answer.
+#[must_use]
+pub fn side_chat_cost(chat: &SideChat) -> String {
     let Some(model) = &chat.answered_by else {
         return String::new();
     };

@@ -72,7 +72,6 @@ export function focusStep(run: RunView, d?: DecisionSummaryView) {
     run.route.nodes.findLast((n) => n.visits > 0)?.path
   );
 }
-/** How a step stands. */
 export function stepState(run: RunView, path: string): string {
   const step = run.route.nodes.find((n) => n.path === path);
   const decision = run.decisions?.find(

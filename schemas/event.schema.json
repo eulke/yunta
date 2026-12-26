@@ -1314,6 +1314,13 @@
         },
         {
           "properties": {
+            "idempotency_key": {
+              "description": "What its sender calls it, so that sending it again records nothing.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "interrupt": {
               "type": "boolean"
             },

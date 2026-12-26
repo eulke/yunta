@@ -71,7 +71,6 @@ pub struct RunScreen {
     voices: BTreeMap<SessionId, u64>,
     /// The rows a person opened or closed, by id. A row in neither follows its own rule.
     rows: BTreeMap<String, bool>,
-    /// The sessions the window was told to listen to.
     listens: BTreeSet<SessionId>,
     evidence: Option<Evidence>,
     pointed: Option<Pointed>,
@@ -83,7 +82,7 @@ pub struct RunScreen {
     to_the_end: Option<u64>,
     /// The person is away from the thread's tail, or has the keyboard in it.
     reads_the_thread: bool,
-    /// How many times the link dropped: a refusal from before the last one says nothing.
+    /// How many times the link dropped.
     drops: u64,
     /// What a list asked of the run before its window had read it.
     asks: Option<Action>,
@@ -94,11 +93,10 @@ pub(crate) struct Attended {
     pub(crate) place: RunPlace,
     pub(crate) reactions: Vec<Reaction>,
     pub(crate) reads: Vec<EvidenceRead>,
-    /// The daemon answers again. The run is read before anything can be signed.
+    /// The daemon answers again.
     pub(crate) catches_up: bool,
 }
 
-/// Every window of a run.
 #[derive(Default)]
 pub(crate) struct RunWindows {
     screens: BTreeMap<RunPlace, RunScreen>,
@@ -111,10 +109,10 @@ pub(crate) struct RunWindows {
 
 impl RunScreen {
     fn new(run: RunId, role: Role) -> Self {
-        // The seed differs at each call, so no two windows name their starts alike.
-        let starts_as = format!("window-{run}-{:016x}", RandomState::new().hash_one(&run));
+        // The seed differs at each call, so no two windows name what they send alike.
+        let sends_as = format!("window-{run}-{:016x}", RandomState::new().hash_one(&run));
         Self {
-            window: RunWindow::new(run, role, starts_as),
+            window: RunWindow::new(run, role, sends_as),
             open: false,
             link: Link::Online,
             revision: 0,
@@ -133,7 +131,6 @@ impl RunScreen {
         }
     }
 
-    /// The sessions whose talk is on show.
     pub(crate) const fn listens_to(&self) -> &BTreeSet<SessionId> {
         &self.listens
     }
@@ -190,8 +187,6 @@ impl RunScreen {
         self.rows.get(row).copied().unwrap_or(rests)
     }
 
-    /// Whether the row of `entry` is open: the person's choice, else a step is while it works, and
-    /// after it failed.
     #[must_use]
     pub fn is_entry_open(&self, entry: &ThreadEntry) -> bool {
         self.is_row_open(&entry.id, opens_by_itself(entry))
@@ -227,7 +222,6 @@ impl RunScreen {
         self.answer(now, |window| window.linked(link))
     }
 
-    /// Nobody is on it.
     fn leave(&mut self, now: Timestamp) {
         self.open = false;
         self.asks = None;
@@ -242,7 +236,6 @@ impl RunScreen {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// The sessions of the open rows, and of the task that lies beside the thread.
     fn sessions_on_show(&self) -> BTreeSet<SessionId> {
         let rows = self
             .entries()
@@ -258,7 +251,6 @@ impl RunScreen {
         of_rows.chain(of_task).flatten().cloned().collect()
     }
 
-    /// Tells the window which sessions it listens to, when the rows on show changed.
     fn listen(&mut self, now: Timestamp) -> Vec<Reaction> {
         let on_show = if self.open {
             self.sessions_on_show()
@@ -279,8 +271,6 @@ impl RunScreen {
             .collect()
     }
 
-    /// Keeps open what a person reads: a step that ends closes its row by itself only for
-    /// somebody who follows the tail.
     fn keep_what_is_read(&mut self, before: &BTreeSet<String>) {
         if !self.reads_the_thread {
             return;
@@ -298,7 +288,6 @@ impl RunScreen {
         open.map(|entry| entry.id.clone()).collect()
     }
 
-    /// Gives the window an answer, and everything that follows from it on this screen.
     pub(crate) fn answer(
         &mut self,
         now: Timestamp,
@@ -335,7 +324,6 @@ impl RunScreen {
         self.show(evidence, None, now)
     }
 
-    /// Opens `evidence`, with the line it is opened for.
     fn show(
         &mut self,
         evidence: Evidence,
@@ -440,13 +428,11 @@ impl DesktopStore {
         shown
     }
 
-    /// The runs that have a window of their own.
     pub(crate) fn runs_torn_off(&self) -> BTreeSet<RunId> {
         let torn = self.torn_off_tabs.values().map(|torn| &torn.tab);
         torn.filter_map(run_of).cloned().collect()
     }
 
-    /// How the app reaches the daemon, as the window says it.
     fn run_link(&self) -> Link {
         if let Some(reason) = &self.maintenance_reason {
             return Link::Maintenance {
@@ -568,7 +554,6 @@ impl DesktopStore {
         screen.goes(Link::Online, now)
     }
 
-    /// Takes one step of a person on the window of `run`.
     pub(crate) fn act_on_run(&mut self, run: &RunId, action: Action) -> Vec<Reaction> {
         let now = self.clock.now();
         let place = self.run_place(run);
@@ -588,7 +573,6 @@ impl DesktopStore {
         reactions
     }
 
-    /// Time goes by in every window on show.
     pub(crate) fn tick_run_windows(&mut self) -> Vec<(RunPlace, Vec<Reaction>)> {
         let now = self.clock.now();
         let on_show = self.run_windows.screens.iter_mut();
@@ -598,12 +582,11 @@ impl DesktopStore {
             .collect()
     }
 
-    /// Whether a window of a run is on show, so the time it says goes by.
     pub(crate) fn shows_a_run(&self) -> bool {
         self.run_windows.screens.values().any(|screen| screen.open)
     }
 
-    /// Something an agent of `run` said. Only the row that shows its session is painted again.
+    /// Only the row that shows its session is painted again.
     pub(crate) fn heard_in_run(&mut self, run: &RunId, frame: VoiceMessage) -> Vec<Reaction> {
         let now = self.clock.now();
         let place = self.run_place(run);
@@ -626,7 +609,6 @@ impl DesktopStore {
             .collect()
     }
 
-    /// Sends the person somewhere in the window of `place`, when it is on show.
     pub(crate) fn send_to(&mut self, place: &RunPlace, goal: Goal) {
         let count = self.run_windows.goals.wrapping_add(1);
         if let Some(screen) = self.run_screen_at(place).filter(|screen| screen.open) {
@@ -636,7 +618,6 @@ impl DesktopStore {
         }
     }
 
-    /// Sends the thread of `place` to its end, when its window is on show.
     pub(crate) fn send_to_the_end(&mut self, place: &RunPlace) {
         let count = self.run_windows.goals.wrapping_add(1);
         if let Some(screen) = self.run_screen_at(place).filter(|screen| screen.open) {
@@ -646,7 +627,6 @@ impl DesktopStore {
         }
     }
 
-    /// Opens or closes a row of the thread.
     pub(crate) fn turn_run_row(&mut self, run: &RunId, row: &str, open: bool) -> Vec<Reaction> {
         let now = self.clock.now();
         let place = self.run_place(run);
@@ -658,7 +638,6 @@ impl DesktopStore {
         screen.listen(now)
     }
 
-    /// The person went away from the tail of the thread, or came back to it.
     pub(crate) fn reading_run_thread(&mut self, run: &RunId, reads: bool) {
         let place = self.run_place(run);
         if let Some(screen) = self.run_screen_at(&place) {
@@ -666,7 +645,6 @@ impl DesktopStore {
         }
     }
 
-    /// Opens something beside the thread, or closes what is there.
     pub(crate) fn show_run_evidence(
         &mut self,
         run: &RunId,
@@ -691,7 +669,6 @@ impl DesktopStore {
         reactions
     }
 
-    /// Points at something of the open evidence, or at nothing.
     pub(crate) fn point_in_run(&mut self, run: &RunId, at: Option<Pointed>) {
         let place = self.run_place(run);
         if let Some(screen) = self.run_screen_at(&place) {
@@ -828,7 +805,6 @@ impl RunScreen {
         *held = held.wrapping_add(1);
     }
 
-    /// A page of what `session` said, or why it could not be read.
     pub(crate) fn hear_page(
         &mut self,
         session: &SessionId,
@@ -847,7 +823,6 @@ fn moved(told: Option<&RunView>, held: &RunView) -> bool {
     told.is_none_or(|told| told.revision <= held.revision && told != held)
 }
 
-/// `role`, or `most` when it can do more than that.
 fn lower(role: Role, most: Role) -> Role {
     match role {
         Role::Admin | Role::Approver => most,

@@ -44,12 +44,10 @@ export function runWindow(page: Page) {
       await (await asks(button)).click();
       await expect(confirmation).toBeHidden();
     },
-    /** Does something of the menu of the run. */
     async picks(item: string | RegExp) {
       await page.getByRole("button", { name: "More actions" }).click();
       await page.getByRole("menuitem", { name: item }).click();
     },
-    /** Opens one section of the record. */
     async reads(section: string) {
       await page.getByRole("button", { name: "Record", exact: true }).click();
       await evidence.getByRole("button", { name: section, exact: true }).click();

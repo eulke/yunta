@@ -30,13 +30,11 @@ pub const UNCERTAIN: &str =
     "A provider did not say what one of its turns spent, so the count can be higher.";
 /// Under `By session`.
 pub const OUTPUT_COUNTS_REASONING: &str = "The output of a finished turn counts its reasoning too.";
-/// What verifying a receipt does.
 pub const VERIFYING: &str =
     "Verifying compares what it recorded with the history of the run up to that event.";
 /// The title of the receipt of a run that has none, and what stands under it.
 pub const NO_RECEIPT: &str = "No receipt yet";
 pub const RECEIPT_COMES: &str = "The run issues one when it delivers.";
-/// Where the events would be.
 pub const NO_EVENTS: &str = "No events match these filters.";
 
 /// What a million weighted tokens is said to cost, in cents: the price the workspace's metrics
@@ -49,7 +47,6 @@ const A_MILLION: u64 = 1_000_000;
 /// The cents of a dollar.
 const A_DOLLAR: u64 = 100;
 
-/// A name and what stands beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fact {
     pub name: &'static str,
@@ -58,7 +55,6 @@ pub struct Fact {
     pub code: bool,
 }
 
-/// `value` under `name`, or nothing when there is none.
 fn fact(name: &'static str, value: Option<String>) -> Option<Fact> {
     let value = value.filter(|value| !value.is_empty())?;
     Some(Fact {
@@ -122,7 +118,6 @@ pub fn cost_says(prices: Option<bool>, tokens: u64) -> String {
     }
 }
 
-/// One count of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Count {
     Visit,
@@ -191,7 +186,6 @@ impl Count {
     }
 }
 
-/// What one session of the run spent.
 #[derive(Debug, Clone, Copy)]
 pub struct Spent<'a> {
     pub session: &'a SessionView,
@@ -224,7 +218,6 @@ impl Spent<'_> {
         named.unwrap_or_else(|| self.session.node.to_string())
     }
 
-    /// The provider did not say what one of its turns spent.
     #[must_use]
     pub const fn is_uncertain(&self) -> bool {
         self.counts.uncertain
@@ -439,7 +432,6 @@ pub fn visits_say(began: &[(u64, u64)]) -> Option<String> {
     (began.len() > 1).then(|| says.collect::<Vec<_>>().join(" · "))
 }
 
-/// Where in the record something is: `at event 31`.
 #[must_use]
 pub fn at_event(seq: u64) -> String {
     format!("at event {seq}")
@@ -489,7 +481,7 @@ pub fn task_says(task: &TaskView) -> String {
     says.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
-/// The title of an attempt that failed: `report · attempt 1`.
+/// The title of an attempt that failed.
 #[must_use]
 pub fn failed_attempt(failure: &NodeFailureView) -> String {
     format!("{} · attempt {}", failure.node, failure.visit)
@@ -635,7 +627,6 @@ pub fn details_facts(run: &RunView, only_reads: bool) -> Vec<Fact> {
     facts.into_iter().flatten().collect()
 }
 
-/// What a run may read.
 #[must_use]
 pub fn reads_say(target: &RunTargetView) -> String {
     let mut parts = target.read_paths.clone();
@@ -657,7 +648,6 @@ pub fn reads_say(target: &RunTargetView) -> String {
     }
 }
 
-/// What a run may write.
 #[must_use]
 pub fn writes_say(target: &RunTargetView) -> String {
     let paths = target.writable_paths.join(", ");

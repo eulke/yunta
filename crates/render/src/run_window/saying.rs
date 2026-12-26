@@ -69,7 +69,7 @@ pub(super) fn beat(heard: Timestamp, now: Timestamp) -> String {
     format!("active {} ago", about(silent))
 }
 
-/// In place of something the daemon was asked for, until it comes: `Reading the plan…`.
+/// In place of something the daemon was asked for, until it comes.
 #[must_use]
 pub fn reading_says(what: &str) -> String {
     format!("Reading {what}…")
@@ -91,19 +91,19 @@ pub fn follows_say(follows: &RunFollows) -> Vec<String> {
     lines
 }
 
-/// The way to the run that went on from this one: `Followed by 7Q2K`.
+/// The way to the run that went on from this one.
 #[must_use]
 pub fn followed_says(run: &RunId) -> String {
     format!("Followed by {}", run.short_id())
 }
 
-/// Beside a file that had another path at the base: `moved from src/old.rs`.
+/// Beside a file that had another path at the base.
 #[must_use]
 pub fn moved_says(before: &str) -> String {
     format!("moved from {before}")
 }
 
-/// Beside how the run ended, when it opened one: `pull request #42`.
+/// Beside how the run ended, when it opened one.
 #[must_use]
 pub fn opened_says(opened: &PullRequestView) -> String {
     format!("pull request #{}", opened.number)
@@ -116,7 +116,6 @@ pub fn changes_say(files: &[ChangedFile]) -> String {
     format!("{} · +{added} −{removed}", files_say(files))
 }
 
-/// How many files were changed: `4 files`.
 #[must_use]
 pub fn files_say(files: &[ChangedFile]) -> String {
     counted(files.len(), "file", "files")

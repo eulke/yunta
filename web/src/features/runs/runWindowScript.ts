@@ -32,7 +32,6 @@ import type {
 } from "../../protocol/generated";
 import type { Asks, Focus, Link } from "./runWindow";
 
-/** A place of the evidence. */
 export interface ScriptPlace {
   part: Part;
   passage?: Passage;
@@ -82,7 +81,7 @@ export interface ShownNote {
   place: string;
   words: string;
   says?: string;
-  removable?: boolean;
+  editable?: boolean;
 }
 
 export interface ShownBox {
@@ -143,6 +142,15 @@ export interface ShownQuestion {
   says: string;
 }
 
+/** A row of the thread for an open decision that is not in the box. */
+export interface ShownWaiting {
+  question: string;
+  detail?: string;
+  caution?: string;
+  /** It has the button that brings it to the box. It does when a step leaves it out. */
+  answerable?: boolean;
+}
+
 export interface ShownMessage {
   text: string;
   says: string;
@@ -179,6 +187,8 @@ export interface ShownChatBox {
   text?: string;
   suggestions?: string[];
   off?: string;
+  /** `Ask` can be pressed. */
+  can_ask?: boolean;
   cost?: string;
 }
 
@@ -192,12 +202,12 @@ export type Step =
   | { step: "write_to"; to: string }
   | { step: "write"; text: string }
   | ({ step: "quote" } & ScriptPlace)
-  /** What the button that takes the place to the box reads. */
+  /** What the button that takes the place to the box reads. Empty where there is none. */
   | ({ step: "quote_offers"; says: string } & ScriptPlace)
   | { step: "drop_quote" }
   | { step: "keep_note" }
-  | { step: "open_note"; place: string }
-  | { step: "remove_note"; place: string }
+  | { step: "open_note"; place: string; words: string }
+  | { step: "remove_note"; place: string; words: string }
   | { step: "answer_question"; decision: string; question: string; answer?: string | null }
   | { step: "set_amount"; amount: string }
   | { step: "press"; button: string }
@@ -252,7 +262,8 @@ export type Step =
   // What the screen sent and shows.
   | { step: "reads_sent"; methods: string[] }
   | { step: "words_read"; text?: string; notes?: PartNote[] }
-  | { step: "message_sent"; session: string; text: string }
+  /** `again` when it goes with the key it went with before. */
+  | { step: "message_sent"; session: string; text: string; again?: boolean }
   | { step: "note_sent"; part: Part; passage?: Passage; text: string }
   | ({ step: "answer_sent" } & SentAnswer)
   | { step: "interrupt_sent"; session: string; text?: string | null }
@@ -269,7 +280,7 @@ export type Step =
   | { step: "models_open"; open: boolean }
   | { step: "no_box"; words: string }
   | ({ step: "confirmation_shows" } & ShownConfirmation)
-  | { step: "waiting_shows"; questions: string[] }
+  | { step: "waiting_shows"; decisions: ShownWaiting[] }
   | { step: "questions_show"; decision: string; answered: string; rows: ShownQuestion[] }
   | { step: "outgoing_shows"; messages: ShownMessage[] }
   | { step: "thread_starts_at"; entry: string }
@@ -343,8 +354,35 @@ export interface Moment {
   run: RunView;
   thread: RunThread;
   decisions: DecisionView[];
-  /** What `provider.models` answers. */
   models: ProviderModelsView[];
+}
+
+/**
+ * What a screen sent to an agent, as the daemon keeps it: a thread gives each message its key back,
+ * to nobody but who sent it.
+ */
+export class SentWords {
+  /** A message is recorded later than the revision of the run it was sent at. */
+  private readonly sent: { words: string; key: string; at: number }[] = [];
+
+  /** `words` went with `key` while the run was at `moment`. Whether it went before. */
+  went(words: string, key: string, moment: Moment): boolean {
+    const again = this.sent.some((one) => one.key === key);
+    this.sent.push({ words, key, at: moment.run.revision });
+    return again;
+  }
+
+  /** The thread of `moment` with the keys of the messages that came from here. */
+  thread({ thread }: Moment): RunThread {
+    const told = structuredClone(thread);
+    for (const { id, body } of told.entries) {
+      if (body.kind !== "message") continue;
+      const recorded = Number(id.replace("message:", ""));
+      const key = this.sent.find((one) => one.words === body.text && one.at < recorded)?.key;
+      if (key !== undefined) body.idempotency_key = key;
+    }
+    return told;
+  }
 }
 
 /**

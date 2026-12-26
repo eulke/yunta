@@ -77,7 +77,6 @@ function splitLines(text: string): string[] {
   return lines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
 }
 
-/** The lines of a whole file, or of a piece of code. */
 export function rowsOfText(text: string): CodeRow[] {
   return splitLines(text).map((line, at) => row("context", at + 1, line));
 }
@@ -96,7 +95,6 @@ export function rowsOfPlannedCode(code: string, reader: CodeReader): CodeRow[] {
   );
 }
 
-/** The lines of a file a run changed. */
 export function rowsOfChange(lines: readonly ChangedLine[]): CodeRow[] {
   return withEmphasis(
     lines.map(({ kind, old, new: now, text }) => ({
@@ -120,7 +118,6 @@ function runsOf(rows: readonly CodeRow[]): CodeRow[][] {
   return runs;
 }
 
-/** Marks what changed inside the lines that took the place of others. */
 function withEmphasis(rows: readonly CodeRow[]): CodeRow[] {
   const runs = runsOf(rows);
   return runs.flatMap((run, at) => {

@@ -32,7 +32,6 @@ const CHAT_MOST_HEIGHT: f32 = 120.;
 /// One row of an answer, until it needs more.
 const ANSWER_LEAST_HEIGHT: f32 = 21.;
 
-/// Which text it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Field {
     /// What goes to the run.
@@ -40,7 +39,6 @@ pub(super) enum Field {
     /// How much a limit is raised.
     Amount,
     ChatText,
-    /// The answer to a question of a decision.
     Question {
         decision: DecisionId,
         question: String,
@@ -53,7 +51,6 @@ pub(super) struct TextField {
     _events: Subscription,
 }
 
-/// A text the window shows.
 struct Shown {
     field: Field,
     label: String,
@@ -96,7 +93,6 @@ impl Field {
         }
     }
 
-    /// What the run is told when the text is another.
     fn says(&self, text: String) -> Action {
         match self {
             Self::Text => Action::Write(text),
@@ -125,13 +121,11 @@ impl RunWindowView {
         }
     }
 
-    /// Whether what a person types goes to a text.
     pub(super) fn is_typing(&self, window: &Window, cx: &App) -> bool {
         let mut texts = self.texts.iter();
         texts.any(|text| text.input.focus_handle(cx).is_focused(window))
     }
 
-    /// Gives each field what the window holds.
     pub(super) fn hold_texts(
         &mut self,
         writing: &WritingBox,

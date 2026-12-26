@@ -446,7 +446,6 @@ mod tests {
             let new_run = assert_exact_grid_geometry(&mut app, cols, rows, &theme);
             assert!(new_run.contains("New run") && new_run.contains("fragua"));
 
-            // Back to Runs, then the window of the first run
             app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
             app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
             app.handle_key(KeyEvent::plain(KeyCode::Enter), false);

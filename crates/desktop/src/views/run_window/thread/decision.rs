@@ -1,5 +1,5 @@
-//! A decision of the run. What an open one asks stands in the box, so the thread shows only its
-//! questions, which are answered here, or the way to one that has none while another is in the box.
+//! A decision of the run. What an open one asks stands in the box. The thread shows it where the
+//! box holds another one or the reader cannot answer, and shows its questions, answered here.
 
 use yunta_domain::id::DecisionId;
 use yunta_protocol::thread::{DecisionState, ThreadEntryBody};
@@ -11,12 +11,7 @@ use crate::views::run_window::piece::{Mark, Piece, Telling, Voice};
 
 pub(super) fn decision(tell: &mut Telling, body: &ThreadEntryBody) {
     let ThreadEntryBody::Decision {
-        decision,
-        question,
-        detail,
-        caution,
-        state,
-        ..
+        decision, state, ..
     } = body
     else {
         return;
@@ -35,18 +30,19 @@ pub(super) fn decision(tell: &mut Telling, body: &ThreadEntryBody) {
         }
         DecisionState::Open { .. } => {
             let mut waiting = tell.screen.window.waiting().into_iter();
+            if let Some(waits) = waiting.find(|waits| waits.decision == *decision) {
+                let answerable = waits.answerable;
+                let waits = Piece::Waits(Box::new(waits));
+                tell.card(ENTRY, |tell| {
+                    if answerable {
+                        tell.press("waits", 0., waits);
+                    } else {
+                        tell.put("waits", 0., waits);
+                    }
+                });
+            }
             if let Some(card) = tell.screen.window.questions(decision) {
                 questions(tell, decision, card);
-            } else if waiting.any(|one| one.decision == *decision) {
-                tell.card(ENTRY, |tell| {
-                    let piece = Piece::Asks {
-                        decision: decision.clone(),
-                        question: question.clone().into(),
-                        detail: detail.clone().into(),
-                        caution: caution.clone().map(Into::into),
-                    };
-                    tell.press("answer", 0., piece);
-                });
             }
             how_to_recover(tell, recovery_says(body));
         }
@@ -70,7 +66,6 @@ fn how_to_recover(tell: &mut Telling, ways: &[&'static str]) {
     }
 }
 
-/// What the run asks before it goes on, answered here and sent from the box.
 fn questions(tell: &mut Telling, decision: &DecisionId, card: QuestionsCard) {
     tell.card(ENTRY, |tell| {
         put_title(tell, title("Questions", card.answered));

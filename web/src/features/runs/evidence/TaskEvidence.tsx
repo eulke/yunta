@@ -29,7 +29,6 @@ export const TaskEvidence = memo(function TaskEvidence({
   proofs: string;
   task: ThreadTask;
   chosen: Chosen | null;
-  /** What the reviewers of the run found. */
   findings: readonly FindingView[];
 }) {
   const { live } = useRunScreen();

@@ -167,10 +167,14 @@ pub(crate) struct Told {
     at_work: BTreeMap<SessionId, AtWork>,
 }
 
-/// What the box says while its words answer a decision.
+/// An open decision, for whoever answers it and whoever only reads it.
 struct AnswerBox {
     label: String,
+    /// What the box says while its words answer it.
     prompt: &'static str,
+    external: bool,
+    /// Its questions, when it asks several. Who answers it has them to fill in.
+    questions: Vec<String>,
 }
 
 struct AtWork {
@@ -282,6 +286,15 @@ impl Told {
                     *decisions_by_reader = reader.names.iter().map(answered).sum();
                     pull_request.clone_from(&around.pull_request);
                 }
+                ThreadEntryBody::Decision {
+                    decision, detail, ..
+                } if !reader.answers.contains(decision) => {
+                    let asks = self.open.get(decision).into_iter();
+                    for question in asks.flat_map(|open| &open.questions) {
+                        detail.push('\n');
+                        detail.push_str(question);
+                    }
+                }
                 _ => {}
             }
             ThreadEntry {
@@ -298,32 +311,15 @@ impl Told {
     }
 
     /// Who takes the reader's words now: the open decisions they can answer, then the agents at
-    /// work, then the one that comes next. A run that stopped or ended takes them as another run.
+    /// work, then the one that comes next. A run that stopped or ended takes them as another run
+    /// first. A stop leaves its decisions open, so they can be answered before it goes on.
     fn addressees(&self, reader: &ReaderNow<'_>, around: &Around) -> Vec<Addressee> {
+        let next = reader.may_start.then(|| next_run(&self.state, around));
         match self.state.status {
             RunStatus::Closed => Vec::new(),
-            RunStatus::Stopped | RunStatus::Finished => reader
-                .may_start
-                .then(|| next_run(&self.state, around))
-                .into_iter()
-                .collect(),
+            RunStatus::Finished => next.into_iter().collect(),
+            RunStatus::Stopped => next.into_iter().chain(self.asks(reader)).collect(),
             RunStatus::Running | RunStatus::Waiting => {
-                let mut open: Vec<_> = self.state.open_decisions.values().collect();
-                open.sort_by_key(|open| open.opened_at_seq);
-                let decisions = open
-                    .into_iter()
-                    .filter(|open| reader.answers.contains(&open.decision))
-                    .filter_map(|open| {
-                        let answers = self.open.get(&open.decision)?;
-                        Some(Addressee {
-                            to: AddresseeKind::Decision {
-                                decision: open.decision.clone(),
-                            },
-                            label: answers.label.clone(),
-                            prompt: answers.prompt.to_owned(),
-                            note: None,
-                        })
-                    });
                 let sessions = self
                     .at_work
                     .iter()
@@ -335,14 +331,35 @@ impl Told {
                         label: format!("To {}", agent.addressee),
                         prompt: format!("Message {}…", agent.runner),
                         note: None,
+                        external: false,
                     });
-                let mut takes: Vec<Addressee> = decisions.chain(sessions).collect();
+                let mut takes: Vec<Addressee> = self.asks(reader).chain(sessions).collect();
                 if takes.is_empty() && reader.may_message && self.state.open_decisions.is_empty() {
                     takes.extend(self.next_agent());
                 }
                 takes
             }
         }
+    }
+
+    /// The open decisions the reader can answer, oldest first.
+    fn asks<'a>(&'a self, reader: &'a ReaderNow<'_>) -> impl Iterator<Item = Addressee> + 'a {
+        let mut open: Vec<_> = self.state.open_decisions.values().collect();
+        open.sort_by_key(|open| open.opened_at_seq);
+        open.into_iter()
+            .filter(|open| reader.answers.contains(&open.decision))
+            .filter_map(|open| {
+                let answers = self.open.get(&open.decision)?;
+                Some(Addressee {
+                    to: AddresseeKind::Decision {
+                        decision: open.decision.clone(),
+                    },
+                    label: answers.label.clone(),
+                    prompt: answers.prompt.to_owned(),
+                    note: None,
+                    external: answers.external,
+                })
+            })
     }
 
     /// The agent that is about to start: of a step that already did, or of the next one. Not one
@@ -372,6 +389,7 @@ impl Told {
                 "{} has not started yet",
                 runner.map_or(step.as_str(), |r| r.as_str())
             )),
+            external: false,
             to: AddresseeKind::NextAgent { node },
         })
     }
@@ -396,6 +414,7 @@ fn next_run(state: &RunState, around: &Around) -> Addressee {
         label: label.to_owned(),
         prompt: prompt.to_owned(),
         note: Some(note),
+        external: false,
     }
 }
 
@@ -770,7 +789,11 @@ impl<'a> Teller<'a> {
                 session,
                 text,
                 interrupt,
-            } => self.message(session, text, *interrupt, &event.actor, seq, at),
+                idempotency_key,
+            } => {
+                let sent = (text, *interrupt, idempotency_key.as_ref());
+                self.message(session, sent, &event.actor, seq, at);
+            }
             _ => self.fact(event),
         }
     }
@@ -1565,8 +1588,7 @@ impl<'a> Teller<'a> {
     fn message(
         &mut self,
         session: &SessionId,
-        text: &Digest,
-        interrupts: bool,
+        (text, interrupts, key): (&Digest, bool, Option<&String>),
         actor: &Actor,
         seq: u64,
         at: Timestamp,
@@ -1591,6 +1613,7 @@ impl<'a> Teller<'a> {
                 by: reads.name(actor),
                 text: text.clone(),
                 interrupts,
+                idempotency_key: key.filter(|_| reads.is(&actor.id)).cloned(),
             })
         });
     }
@@ -2005,6 +2028,11 @@ impl<'a> Teller<'a> {
                 let answers = AnswerBox {
                     label: format!("Answer {}", asked.whom()),
                     prompt: asked.prompt(),
+                    external: matches!(asked.about, About::Gate { external: true, .. }),
+                    questions: asked
+                        .questions()
+                        .map(|text| self.from.clean(text))
+                        .collect(),
                 };
                 (asked.decision.clone(), answers)
             })

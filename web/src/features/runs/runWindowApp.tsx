@@ -30,7 +30,14 @@ import { queryKeys, RealtimeProvider } from "../../protocol/queries";
 import { draftsOf } from "../new-run/drafts";
 import type { EvidenceSearch } from "./evidence/evidence";
 import { RunWindowPage } from "./RunWindowPage";
-import { type Moment, momentCalled, named, SCRIPT, type VoicePage } from "./runWindowScript";
+import {
+  type Moment,
+  momentCalled,
+  named,
+  SCRIPT,
+  SentWords,
+  type VoicePage,
+} from "./runWindowScript";
 
 holdCodeReader(codeReaderFromDisk());
 
@@ -63,7 +70,6 @@ const CHOICES = [
   },
 ];
 
-/** A request of the page. */
 export interface Asked {
   readonly method: string;
   // biome-ignore lint/suspicious/noExplicitAny: each step knows the method it reads the params of
@@ -100,6 +106,8 @@ export class RunDaemon {
   chat = named(SCRIPT.chats, "empty");
   /** The page of the script each session answers with. */
   readonly voices = new Map<string, string>();
+  /** What the page sent to an agent. */
+  readonly words = new SentWords();
   /** Keeps every read until `answerReads`. */
   holds = false;
   held: Asked[] = [];
@@ -240,7 +248,7 @@ export class RunDaemon {
   }
 
   protected thread(): RunThread {
-    return withParts(this.at).thread;
+    return this.words.thread(withParts(this.at));
   }
 
   protected voice({ session_id, before }: { session_id: string; before?: string }): VoicePage {
@@ -347,7 +355,6 @@ export class RunDaemon {
   }
 }
 
-/** The thread of `moment` with the parts of its plans in it. */
 function withParts(moment: Moment): Moment {
   const entries = moment.thread.entries.map((entry) => {
     const { body } = entry;

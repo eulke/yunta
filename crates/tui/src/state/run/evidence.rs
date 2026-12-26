@@ -31,7 +31,6 @@ use crate::run_calls::RunCall;
 /// far under what a socket line carries.
 const EVENTS_READ: u64 = 200;
 
-/// A section of the record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
     Events,
@@ -61,7 +60,6 @@ impl Section {
     }
 }
 
-/// What the evidence is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum About {
     Task {
@@ -76,7 +74,6 @@ pub(crate) enum About {
     File {
         path: String,
     },
-    /// What the reviewers of the run found.
     Findings,
     /// What the last answer to this decision asked for, and what came of it.
     RoundBefore {
@@ -93,7 +90,6 @@ pub(crate) struct Aim {
     pub(crate) removed: bool,
 }
 
-/// What is open beside the thread.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Evidence {
     pub(crate) about: About,
@@ -155,7 +151,6 @@ impl Evidence {
     }
 }
 
-/// What a quote of an item takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mark {
     pub(crate) part: Part,
@@ -185,14 +180,12 @@ pub(crate) enum ItemAct {
         words: String,
     },
     SaveReceipt,
-    /// Opens another evidence.
     Open(Box<Evidence>),
     /// Goes to an entry of the thread.
     Entry(String),
     CompareInHealth,
 }
 
-/// One thing of the evidence the keys can be on.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Item {
     pub(crate) rows: Vec<Line<'static>>,
@@ -291,7 +284,6 @@ impl Sheet {
         })
     }
 
-    /// The first item at `aim`.
     pub(crate) fn find(&self, aim: &Aim) -> Option<usize> {
         self.items.iter().position(|item| {
             item.mark.as_ref().is_some_and(|mark| {
@@ -448,7 +440,6 @@ impl Events {
     }
 }
 
-/// Everything read for the evidence of a run.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Reads {
     /// Each plan by its digest, read at how its proofs stand.
@@ -457,7 +448,6 @@ pub(crate) struct Reads {
     pub(crate) files: BTreeMap<String, Held<RunChanges>>,
     pub(crate) rounds: BTreeMap<DecisionId, Held<DecisionView>>,
     pub(crate) receipt: Held<Receipt>,
-    /// Whether the receipt says what the history of the run says.
     pub(crate) check: Held<VerifyReport>,
     pub(crate) events: Events,
 }
@@ -483,7 +473,6 @@ impl Reads {
         })
     }
 
-    /// Asks for what `path` changed, for the run at `head`.
     pub(crate) fn ask_file(&mut self, run: &RunId, path: &str, head: &str) -> Option<RunCall> {
         let held = self.files.entry(path.to_string()).or_default();
         held.ask(head).then(|| {
@@ -507,7 +496,6 @@ impl Reads {
         })
     }
 
-    /// Asks for the receipt of the run once it has one.
     pub(crate) fn ask_receipt(&mut self, run: &RunId, receipt: &Digest) -> Option<RunCall> {
         self.receipt.ask(receipt.as_str()).then(|| {
             RunCall::Receipt(RunIdParams {

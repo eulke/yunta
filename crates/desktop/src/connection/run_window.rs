@@ -50,11 +50,9 @@ const MARK_AGAIN: [Duration; 3] = [
 /// What the daemon did not hear yet, or the window did not take yet.
 #[derive(Default)]
 pub(super) struct RunCalls {
-    /// What came while a control was held down, in order.
     kept_back: Vec<KeptBack>,
     /// The places the daemon still has to be told were opened, after every try failed.
     unmarked: Vec<(RunPlace, DecisionMarkOpenedParams)>,
-    /// The question that waits for a side chat to say more.
     chat_waits: std::collections::BTreeMap<RunPlace, gpui::Task<()>>,
     /// Moves the clock while a window is on show.
     clock: Option<gpui::Task<()>>,
@@ -74,7 +72,6 @@ impl Drop for EndsWithItsReader {
 type KeptBack = Box<dyn FnOnce(&mut DaemonConnection, &mut Context<DaemonConnection>)>;
 
 impl DaemonConnection {
-    /// Tells every window of a run what changed, and sends what it asks for.
     pub(super) fn attend_run_windows(&mut self, cx: &mut Context<Self>) {
         if self.run_pressed && self.store.read(cx).shows_a_run() {
             return;
@@ -133,7 +130,6 @@ impl DaemonConnection {
         }
     }
 
-    /// Follows what a person did.
     fn follow_the_person(
         &mut self,
         place: &RunPlace,
@@ -147,7 +143,6 @@ impl DaemonConnection {
 
     // What a person does.
 
-    /// Takes one step of a person on the window of `run`.
     pub fn act_on_run(&mut self, run: &RunId, action: Action, cx: &mut Context<Self>) {
         if self.is_switching() {
             return;
@@ -160,7 +155,6 @@ impl DaemonConnection {
         self.follow_the_person(&place, reactions, cx);
     }
 
-    /// Opens or closes a row of the thread of `run`.
     pub fn turn_run_row(&mut self, run: &RunId, row: &str, open: bool, cx: &mut Context<Self>) {
         let place = self.store.read(cx).run_place(run);
         let reactions = self.store.update(cx, |s, cx| {
@@ -170,7 +164,6 @@ impl DaemonConnection {
         self.follow_the_person(&place, reactions, cx);
     }
 
-    /// Opens something beside the thread of `run`, at a place of it, or closes what is there.
     pub fn show_run_evidence(
         &mut self,
         run: &RunId,
@@ -191,7 +184,6 @@ impl DaemonConnection {
         self.follow_the_person(&place, reactions, cx);
     }
 
-    /// Points at a place of the evidence of `run`, or lets it go.
     pub fn point_in_run(&mut self, run: &RunId, at: Option<Pointed>, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
             s.point_in_run(run, at);
@@ -199,7 +191,6 @@ impl DaemonConnection {
         });
     }
 
-    /// Reads again what the evidence of `run` could not read.
     pub fn read_run_evidence_again(&mut self, run: &RunId, cx: &mut Context<Self>) {
         let place = self.store.read(cx).run_place(run);
         self.store.update(cx, |s, cx| {
@@ -210,7 +201,6 @@ impl DaemonConnection {
         });
     }
 
-    /// Reads the events of `run` that came before the first one on show.
     pub fn read_earlier_events(&mut self, run: &RunId, cx: &mut Context<Self>) {
         let place = self.store.read(cx).run_place(run);
         let read = self.store.update(cx, |s, _| {
@@ -222,7 +212,6 @@ impl DaemonConnection {
         }
     }
 
-    /// Opens the window of `run`, at one of its decisions and at a place of what it shows.
     pub fn open_run(
         &mut self,
         run: &RunId,
@@ -246,9 +235,6 @@ impl DaemonConnection {
         }
     }
 
-    /// A person presses a control of a run's window, or lets it go. What would change the window
-    /// waits in between, so the control that takes the click is the one under the pointer when the
-    /// press began.
     pub fn press_run_window(&mut self, pressed: bool, cx: &mut Context<Self>) {
         let was = std::mem::replace(&mut self.run_pressed, pressed);
         if !was || pressed {
@@ -275,7 +261,6 @@ impl DaemonConnection {
 
     // What the daemon says by itself.
 
-    /// A live frame of what an agent of `run` says.
     pub(super) fn heard_in_run(&mut self, run: RunId, frame: VoiceMessage, cx: &mut Context<Self>) {
         self.when_let_go(cx, move |conn, cx| {
             let place = conn.store.read(cx).run_place(&run);
@@ -287,7 +272,6 @@ impl DaemonConnection {
         });
     }
 
-    /// Something the daemon pushed was lost on its way.
     pub(super) fn run_windows_lagged(&mut self, cx: &mut Context<Self>) {
         let lagged = self.store.update(cx, |s, _| s.run_windows_lagged());
         self.follow_all(lagged, cx);
@@ -387,7 +371,6 @@ impl DaemonConnection {
         }
     }
 
-    /// Hands an answer to the window of `place`, with everything that follows from it.
     fn tell_run(
         &mut self,
         place: &RunPlace,
@@ -524,17 +507,21 @@ impl DaemonConnection {
                     });
                 },
             ),
-            Call::Resolve(params) => self.ask_for_run(
+            Call::Resolve(ticket, params) => self.ask_for_run(
                 place,
                 Method::DecisionResolve,
                 params,
                 cx,
-                |conn, place, answer: Result<DecisionResolveResult, _>, cx| match answer {
+                move |conn, place, answer: Result<DecisionResolveResult, _>, cx| match answer {
                     Ok(result) => {
                         conn.run_moved(place, &result.run, cx);
-                        conn.tell_run(place, cx, |window, now| window.answered(result, now));
+                        conn.tell_run(place, cx, |window, now| {
+                            window.answered(ticket, result, now)
+                        });
                     }
-                    Err(error) => conn.tell_run(place, cx, |window, _| window.refused(error)),
+                    Err(error) => {
+                        conn.tell_run(place, cx, |window, _| window.answer_refused(ticket, error));
+                    }
                 },
             ),
             Call::Grant(params) => self.ask_for_run(
@@ -686,14 +673,8 @@ impl DaemonConnection {
             cx,
             move |conn, place, answer: Result<AckResult, ProtocolError>, cx| match answer {
                 Ok(ack) => {
-                    let opened = ack.detail.unwrap_or_default();
-                    let opened: Vec<String> = (opened.split(','))
-                        .map(str::trim)
-                        .filter(|place| !place.is_empty())
-                        .map(str::to_string)
-                        .collect();
                     conn.tell_run(place, cx, |window, _| {
-                        window.opened_places(&told.decision_id, opened);
+                        window.opened_places(&told.decision_id, ack.opened_places());
                         Reaction::default()
                     });
                 }
@@ -729,8 +710,7 @@ impl DaemonConnection {
         }
     }
 
-    /// Reads the side chat. A read that waits for more has a connection of its own, and ends when
-    /// the pane closes.
+    /// A read that waits for more has a connection of its own, and ends when the pane closes.
     fn read_side_chat(
         &mut self,
         place: &RunPlace,
@@ -836,8 +816,6 @@ impl DaemonConnection {
         });
     }
 
-    /// Sends `method` to the daemon of `place` and hands what comes back to `answered`. A refusal
-    /// from before the link dropped goes nowhere: the window reads everything again by itself.
     fn ask_for_run<T: DeserializeOwned + Send + 'static, P: Serialize>(
         &mut self,
         place: &RunPlace,
@@ -930,7 +908,6 @@ impl DaemonConnection {
 
     // What a list or the menu bar asks of a run.
 
-    /// Opens the window of `run` with the person in its box.
     pub fn open_run_to_write(&mut self, run: &RunId, cx: &mut Context<Self>) {
         self.open_run(run, None, None, cx);
         self.attend_run_windows(cx);

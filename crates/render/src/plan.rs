@@ -29,6 +29,7 @@ use crate::blocks::{
 use crate::model_picker::ModelChoice;
 use crate::run_window::evidence::finding_is_about;
 use crate::views::decision_kind_label;
+use crate::words::counted;
 
 /// The lines of a change its task shows, less the ones a note needs past them.
 const LINES_OF_A_CHANGE: usize = 20;
@@ -51,7 +52,6 @@ fn fence_tag(path: &str) -> Option<String> {
     Some(tag.to_string())
 }
 
-/// The notes on lines of one part of a plan.
 struct NotedLines<'a>(Vec<(Passage, &'a NoteView)>);
 
 impl<'a> NotedLines<'a> {
@@ -64,7 +64,6 @@ impl<'a> NotedLines<'a> {
         )
     }
 
-    /// Every line a note quotes.
     fn lines(&self) -> Vec<usize> {
         let passages = self.0.iter();
         passages
@@ -123,7 +122,6 @@ fn code_block(
     }
 }
 
-/// The lines of a proof, its helpers folded unless a note is on them.
 fn proof_block(path: &str, source: &str, part: &Part, notes: &[NoteView]) -> Block {
     let notes = NotedLines::of(part, notes);
     let folds = code_folds::of_proof(path, source, &notes.lines());
@@ -131,7 +129,6 @@ fn proof_block(path: &str, source: &str, part: &Part, notes: &[NoteView]) -> Blo
     code_block(path, caption, source, usize::MAX, &folds, &notes)
 }
 
-/// The code a task proposes for `path`, cut after its first lines or the last one with a note.
 fn change_block(path: &str, what: &str, source: &str, part: &Part, notes: &[NoteView]) -> Block {
     let notes = NotedLines::of(part, notes);
     let total = split_lines(source).len();
@@ -1005,12 +1002,15 @@ pub fn format_menu_entry(ordinal: usize, entry: &DecisionMenuEntry, view: &Decis
     }
 
     if let Some(target) = &entry.to_node {
-        let round_text = match (entry.next_round, entry.max_rounds) {
-            (Some(r), Some(m)) => format!("round {r} of {m}"),
-            (Some(r), None) => format!("round {r}"),
-            _ => "next round".to_string(),
+        let left = match entry.returns_left() {
+            None => String::new(),
+            Some(0) => " (the last time)".to_string(),
+            Some(left) => {
+                let times = counted(left as usize, "more time", "more times");
+                format!(" ({times} after this)")
+            }
         };
-        parts.push(format!("sends to `{}` ({round_text})", target.as_str()));
+        parts.push(format!("sends to `{target}`{left}"));
     } else if !entry.next_nodes.is_empty() {
         let nexts: Vec<&str> = entry.next_nodes.iter().map(|n| n.as_str()).collect();
         let mut detail = format!("runs next: {}", nexts.join(", "));

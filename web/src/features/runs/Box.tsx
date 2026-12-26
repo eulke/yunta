@@ -204,8 +204,7 @@ const SIGNS: Readonly<Record<Asks, readonly [LucideIcon, "caution" | "bad" | "pl
 
 function NoteRow({ note }: { note: KeptNote }) {
   const { live } = useRunScreen();
-  const { part, passage, place, words, says, standing, removable } = note;
-  const mine = standing.kind !== "kept" || standing.by === null;
+  const { place, words, says, standing, editable } = note;
   return (
     <div className="run-note">
       <div>
@@ -217,27 +216,27 @@ function NoteRow({ note }: { note: KeptNote }) {
           </p>
         ) : null}
       </div>
-      {mine && standing.kind !== "keeping" ? (
-        <button
-          type="button"
-          className="run-link"
-          aria-label={`Open the note on ${place}`}
-          onMouseDown={keepFocus}
-          onClick={() => live.act({ kind: "open_note", part, passage })}
-        >
-          Open
-        </button>
-      ) : null}
-      {removable ? (
-        <button
-          type="button"
-          className="run-link"
-          aria-label={`Remove the note on ${place}`}
-          onMouseDown={keepFocus}
-          onClick={() => live.act({ kind: "remove_note", part, passage })}
-        >
-          Remove
-        </button>
+      {editable ? (
+        <>
+          <button
+            type="button"
+            className="run-link"
+            aria-label={`Open the note on ${place}`}
+            onMouseDown={keepFocus}
+            onClick={() => live.act({ kind: "open_note", note })}
+          >
+            Open
+          </button>
+          <button
+            type="button"
+            className="run-link"
+            aria-label={`Remove the note on ${place}`}
+            onMouseDown={keepFocus}
+            onClick={() => live.act({ kind: "remove_note", note })}
+          >
+            Remove
+          </button>
+        </>
       ) : null}
     </div>
   );

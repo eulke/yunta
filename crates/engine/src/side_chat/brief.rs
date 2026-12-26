@@ -1373,9 +1373,11 @@ fn option_words(decision: &DecisionView, option: &DecisionMenuEntry, quotes: Quo
     let mut words = Vec::new();
     if let Some(to) = &option.to_node {
         words.push(format!("it sends the work back to `{}`", step_name(to)));
-        if let (Some(round), Some(max)) = (option.next_round, option.max_rounds) {
-            words.push(format!("that would be round {round} of {max}"));
-        }
+        words.extend(option.returns_left().map(|left| match left {
+            0 => "it cannot go back again after that".to_string(),
+            1 => "it can go back 1 more time after that".to_string(),
+            left => format!("it can go back {left} more times after that"),
+        }));
     }
     if let Some(grant) = &option.grant {
         words.push(format!("it raises the ceiling by {}", grant.amount));

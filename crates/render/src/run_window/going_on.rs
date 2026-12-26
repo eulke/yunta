@@ -18,12 +18,9 @@ use super::*;
 use crate::model_picker::{ModelsView, PickerAction};
 use crate::next_model::NextModel;
 
-/// What a person does with the model on the pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelAct {
-    /// Opens the picker.
     Open,
-    /// Takes a step inside it.
     Step(PickerAction),
     /// Closes it, which settles on the model it shows.
     Close,
@@ -218,7 +215,6 @@ impl RunWindow {
         vec![Button { main, ..same }, another]
     }
 
-    /// Opens the confirmation of going on with the model on the pill.
     pub(super) fn ask_to_continue(&mut self, now: Timestamp) -> Reaction {
         let with = self.next_model().and_then(|next| {
             Some(NextPick {
@@ -241,7 +237,6 @@ impl RunWindow {
 
     // What the daemon answers.
 
-    /// The lists of models, as `provider.models` gave them for `refresh`.
     pub fn models_read(&mut self, refresh: ModelRefresh, lists: &[ProviderModelsView]) -> Reaction {
         let next = self.every_next_model();
         let asks = next.filter_map(|next| next.models_listed(refresh, lists.to_vec()));
@@ -258,7 +253,6 @@ impl RunWindow {
         Reaction::default()
     }
 
-    /// Which providers start and why the others do not, as `provider.status` says it.
     pub fn providers_read(&mut self, providers: &[ProviderStatusView]) -> Reaction {
         self.every_next_model()
             .for_each(|next| next.providers_read(providers));

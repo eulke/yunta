@@ -4,6 +4,7 @@
 //! is open: once somebody stopped it, closed its run or took too long, nothing more is said in
 //! it, and what it cost is still charged.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,6 +38,13 @@ pub(super) struct Asked {
     pub(super) reader: Reader,
     pub(super) reserved: u64,
     pub(super) until: Instant,
+}
+
+/// What one question sends, and the directories of this machine it was written without.
+struct Written {
+    brief: Brief,
+    message: String,
+    places: Places,
 }
 
 struct Keeper {
@@ -93,13 +101,18 @@ impl Engine {
         let written =
             tokio::task::spawn_blocking(move || engine.write_question(&of, before, &asks, &by));
         let told = match tokio::time::timeout_at(until, written).await {
-            Ok(Ok(Ok((brief, message)))) => {
+            Ok(Ok(Ok(Written {
+                brief,
+                message,
+                places,
+            }))) => {
                 if keeper.hears(&Answer::default(), Some("the run")) {
                     let ask = Ask {
                         run: chat.run.clone(),
                         answerer,
                         brief,
                         message,
+                        places,
                         ledger,
                         reserved,
                         person: reader.person,
@@ -135,14 +148,10 @@ impl Engine {
         id: u64,
         exchange: &Exchange,
         reader: &RunReader,
-    ) -> Result<(Brief, String), ProtocolError> {
+    ) -> Result<Written, ProtocolError> {
         let redactor = self.active_redactor();
         let tree = self.run_worktree_path(&chat.run);
-        let places = Places::of(
-            tree.as_deref()
-                .into_iter()
-                .chain([self.project_root(), self.data_dir()]),
-        );
+        let places = self.places_around(tree.as_deref());
         let clean = |text: &str| redactor.redact(&places.left_out(text));
         let record = self.run_record(&chat.run, reader)?;
         let brief = Brief::of(&record, tree.as_deref(), MarkerKey::drawn()?, &clean);
@@ -153,6 +162,25 @@ impl Engine {
             .map(|kept| &kept.exchange)
             .collect();
         let message = message(&brief, &earlier, exchange);
-        Ok((brief, message))
+        Ok(Written {
+            brief,
+            message,
+            places,
+        })
+    }
+
+    /// The directories of this machine nothing about a run is told with: its own tree, the
+    /// project, Yunta's data, and the checkout the project belongs to when it is a linked tree
+    /// itself, which the `.git` of every tree names.
+    fn places_around(&self, tree: Option<&Path>) -> Places {
+        let shared = self.workspace().shared_git_dir().ok();
+        let checkout = shared
+            .as_deref()
+            .and_then(|dir| match dir.ends_with(".git") {
+                true => dir.parent(),
+                false => Some(dir),
+            });
+        let known = [self.project_root(), self.data_dir()];
+        Places::of(known.into_iter().chain(tree).chain(checkout))
     }
 }

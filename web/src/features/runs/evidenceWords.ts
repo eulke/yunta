@@ -66,7 +66,6 @@ export function restSays({ plan }: Pick<RunPlan, "plan">): string | null {
   return says.length > 0 ? says.join(" · ") : null;
 }
 
-/** What the proofs of a plan add up to. */
 export function proofsSay({ plan: { tasks }, base_criteria: judged }: RunPlan): string {
   const proven = tasks.filter(({ criteria, unproven }) => criteria.length > 0 && !unproven).length;
   const says = `${proven} of ${counted(tasks.length, "task has", "tasks have")} a proof.`;
@@ -84,7 +83,6 @@ export function proofsSay({ plan: { tasks }, base_criteria: judged }: RunPlan): 
 
 // ---- A task.
 
-/** How the proof of a task stands. */
 export function proofSays({ proof, commit }: ThreadTask): string {
   switch (proof) {
     case "no proof":
@@ -100,7 +98,6 @@ export function proofSays({ proof, commit }: ThreadTask): string {
   }
 }
 
-/** One thing a task has to prove. */
 export interface Proves {
   readonly proves: string;
   /** The command that tells. */
@@ -109,7 +106,6 @@ export interface Proves {
   readonly before: string | null;
 }
 
-/** What the proof of `task` is made of. */
 export function provesOf({ id, criteria }: TaskItem, judged: Judged): readonly Proves[] {
   const ofTask = judged.base_criteria.filter(({ task_id }) => task_id === id);
   return criteria.map((criterion, at) => {

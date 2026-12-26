@@ -35,12 +35,14 @@ import {
   type DecisionResolveParams,
   type DecisionResolveResult,
   type DecisionState,
+  type DecisionSummaryView,
   type DecisionView,
   type FindingView,
   type MethodMap,
   type ModelPick,
   type ModelRefresh,
   type NoteDestination,
+  type NoteView,
   type Part,
   type PartNote,
   type Passage,
@@ -97,7 +99,6 @@ export const RESUME_FROM_CHECKPOINT = "Resume from checkpoint";
  */
 export const UNCHECKED_INPUTS =
   "Nobody checked the values submitted for this operation. Verify them before you sign.";
-/** The first line of the side chat. */
 export const SIDE_CHAT_INTRO =
   "Ask what it's doing, why, or what comes next. This chat reads the run and can't change it. Only you see it.";
 
@@ -115,6 +116,9 @@ const RETRY = "retry";
 /** What a grant is called while its amount is the one a person wrote and the daemon has not read. */
 const GRANT_AS_WRITTEN = "Grant this amount";
 const DROPPED = "The connection dropped before Yunta answered.";
+/** Why words for a decision went nowhere, when somebody else's answer closed it. */
+const ANSWERED_BEFORE = "It was answered before you sent this.";
+const ALREADY_ANSWERED = "What you were about to sign is already answered.";
 /** What a quoted line stands for when the person sends work back with no word of their own. */
 const SEE_THE_PLACE = "See the quoted line.";
 /** Up to this many calls, a group shows them all: folding two saves nobody a line. */
@@ -177,7 +181,6 @@ export interface Quoted {
   readonly words: string;
 }
 
-/** What a person does in the window. */
 export type Action =
   /**
    * The window shows, or its page comes back to the front. Reads everything it paints: what a
@@ -189,15 +192,14 @@ export type Action =
   /** Brings an open decision to the box: its address, its row, `1 of 2 decisions`. */
   | { readonly kind: "go_to"; readonly decision: string }
   | { readonly kind: "write_to"; readonly to: AddresseeKind }
-  /** The text of the box is this. */
   | { readonly kind: "write"; readonly text: string }
   /** `Quote in note`, or in what the box takes. */
   | { readonly kind: "quote"; readonly place: Quoted }
   | { readonly kind: "drop_quote" }
   | { readonly kind: "keep_note" }
   /** Brings a private note back to the box. */
-  | { readonly kind: "open_note"; readonly part: Part; readonly passage: Passage | null }
-  | { readonly kind: "remove_note"; readonly part: Part; readonly passage: Passage | null }
+  | { readonly kind: "open_note"; readonly note: KeptNote }
+  | { readonly kind: "remove_note"; readonly note: KeptNote }
   /** Answers a question of a decision, or takes the answer back. */
   | {
       readonly kind: "answer_question";
@@ -230,16 +232,12 @@ export type Action =
   | { readonly kind: "read_further_back"; readonly session: string }
   | { readonly kind: "chat"; readonly act: ChatAct };
 
-/** What a person does with the model on the pill. */
 export type ModelAct =
-  /** Opens the picker. */
   | { readonly kind: "open" }
-  /** Takes a step inside it. */
   | { readonly kind: "step"; readonly step: PickerAction }
   /** Closes it, which settles on the model it shows. */
   | { readonly kind: "close" };
 
-/** What a person does in the side chat. */
 export type ChatAct =
   | { readonly kind: "open" }
   | { readonly kind: "close" }
@@ -249,7 +247,6 @@ export type ChatAct =
   | { readonly kind: "drop_about" }
   /** Asks what is written, or the question a quoted place asks by itself. */
   | { readonly kind: "ask" }
-  /** Asks one of the suggestions. */
   | { readonly kind: "suggest"; readonly question: string }
   | { readonly kind: "stop" }
   /** Asks a question that failed, or that somebody stopped, once more. */
@@ -276,8 +273,8 @@ export interface MenuItem {
 
 /**
  * A request to the daemon. The ticket goes back with the answer. Each names the method that takes its
- * answer; a refusal goes to the one beside it (`runUnread`, `messageRefused`, `questionRefused`), and
- * to `refused` where there is none.
+ * answer; a refusal goes to the one beside it (`runUnread`, `messageRefused`, `answerRefused`,
+ * `questionRefused`), and to `refused` where there is none.
  */
 export type Call =
   /** `run.get`, answered by `runRead`. */
@@ -295,7 +292,7 @@ export type Call =
   /** `session.steer`, answered by `messageAccepted`. */
   | { readonly kind: "steer"; readonly ticket: Ticket; readonly params: SessionMessageParams }
   /** `decision.resolve`, answered by `answered`. */
-  | { readonly kind: "resolve"; readonly params: DecisionResolveParams }
+  | { readonly kind: "resolve"; readonly ticket: Ticket; readonly params: DecisionResolveParams }
   /** `session.interrupt`, answered by `interrupted`. */
   | { readonly kind: "interrupt"; readonly params: SessionMessageParams }
   /** `run.stop`, answered by `runActed`, like the two below. */
@@ -362,7 +359,6 @@ export type Standing =
   | "Finished without changes"
   | "Closed";
 
-/** The top of the window. */
 export interface Header {
   readonly title: string;
   readonly standing: Standing;
@@ -379,6 +375,11 @@ export interface Header {
 export interface WaitingDecision {
   readonly decision: string;
   readonly question: string;
+  /** What to know before an answer, a line each. */
+  readonly detail: string;
+  readonly caution: string | null;
+  /** The reader is who answers it, or one of them. */
+  readonly answerable: boolean;
 }
 
 /** A button of the box. */
@@ -411,7 +412,6 @@ export interface Button {
   readonly model: ModelPill | null;
 }
 
-/** Somebody the box can write to. */
 export interface Recipient {
   readonly to: AddresseeKind;
   readonly label: string;
@@ -443,8 +443,8 @@ export interface KeptNote {
   readonly standing: NoteStanding;
   /** What the row adds to its place and words. Empty for the reader's own kept note. */
   readonly says: string;
-  /** Whether the reader can take it away: a note of somebody else is theirs. */
-  readonly removable: boolean;
+  /** The reader can open it or take it away: a note of somebody else is theirs. */
+  readonly editable: boolean;
 }
 
 /** What the box asks of a person, which its sign shows beside the heading. */
@@ -489,13 +489,6 @@ export interface Writing {
    * stands beside it. Empty while `off` says it for all.
    */
   readonly whyOff: readonly string[];
-  /** What a quote becomes in the box. `quoteWords` says it on the button of a place. */
-  readonly quotesIn: "note" | "message" | "request";
-}
-
-/** What the button that takes `place` to the box reads: `Quoted in note` once the box holds it. */
-export function quoteWords({ quote, quotesIn }: Writing, place: At): string {
-  return `${quote === placeLabel(place) ? "Quoted" : "Quote"} in ${quotesIn}`;
 }
 
 export interface NoteGoing {
@@ -538,23 +531,21 @@ export interface LimitForm {
 export interface Confirmation {
   readonly kind: "confirming";
   readonly title: string;
-  /** What follows. */
   readonly lines: readonly TonedLine[];
   /** What a published operation was given, under `UNCHECKED_INPUTS`. */
   readonly uncheckedInputs: Readonly<Record<string, string>>;
-  /** Every answer that goes. */
   readonly answers: readonly TonedLine[];
-  /** Every note that goes, and where. */
   readonly notes: readonly NoteGoing[];
   /** The places nobody opened, with the check that goes on without them. */
   readonly acknowledge: Acknowledge | null;
-  /** What `Raise a limit…` asks for. */
   readonly limit: LimitForm | null;
-  /** What it stands for: `fragua · 7KD2QX · revision 42`. */
+  /**
+   * What it stands for: `fragua · 7KD2QX · revision 42`. Without the revision when it stands for
+   * none.
+   */
   readonly signs: string;
   /** The label of its button. */
   readonly confirm: string;
-  /** Something ends with it. */
   readonly endsSomething: boolean;
   /** Why it cannot be signed at this time. */
   readonly blocked: string | null;
@@ -672,26 +663,25 @@ export interface ExchangeView {
   readonly used: string | null;
   /** Why it has no answer, or that somebody stopped it. */
   readonly problem: string | null;
-  /** It offers `Stop`, `Ask again` and `Copy`. */
   readonly stops: boolean;
   readonly asksAgain: boolean;
   readonly copies: boolean;
 }
 
-/** A row of the side chat, from top to bottom. */
 export type ChatRow =
   /** Where the run was from here on. */
   | { readonly kind: "moment"; readonly words: string }
   | ({ readonly kind: "exchange" } & ExchangeView);
 
-/** The bottom of the side chat. */
 export interface ChatBox {
   readonly about: string | null;
   readonly text: string;
   readonly placeholder: string;
   readonly suggestions: readonly string[];
-  /** Why nothing can be asked at this time. */
+  /** Why nothing can be asked at this time, or why the daemon refused the last question. */
   readonly off: string | null;
+  /** There is something to ask and it can go. What the daemon refused can go again. */
+  readonly canAsk: boolean;
   /** What answers and what it cost. Empty when nothing can answer. */
   readonly cost: string;
 }
@@ -700,6 +690,8 @@ export interface ChatBox {
 export interface Draft {
   /** Whom it is for, kept with it because the daemon stops listing them when they go. */
   readonly to: AddresseeKind;
+  /** What the daemon calls them: `To overflow · builder`. */
+  readonly label: string;
   readonly addressed: string;
   text: string;
   quote: Quoted | null;
@@ -707,13 +699,16 @@ export interface Draft {
   aside: { readonly place: Quoted; readonly text: string }[];
 }
 
-/** What the person answered of one decision and did not sign. */
+/** What the page keeps of one decision the person did not finish with. */
 interface WrittenAnswer {
   /** By question, only where the person said something. */
   readonly answers: Readonly<Record<string, string>>;
   readonly unsent: Unsent | null;
   /** `null` when they left the amount the engine proposes. */
   readonly amount: string | null;
+  readonly keeping: readonly Omit<Keeping, "ticket">[];
+  /** The last answer that went, while nobody knows what became of it. */
+  readonly went: DecisionResolveParams | null;
 }
 
 /** Words of a person that nobody sent, and whom they are for: `Answer approve-plan`. */
@@ -723,17 +718,23 @@ interface Unsent {
 }
 
 /** A message that did not arrive, as a page keeps it. */
-type WrittenMessage = Pick<Outgoing, "to" | "session" | "addressed" | "text" | "lost"> & {
-  readonly reason: string;
-  readonly seen: readonly string[];
-};
+type WrittenMessage = Omit<Outgoing, "ticket" | "state"> & { readonly reason: string };
 
-/** What a page keeps of a window over a reload. */
+/** What the person wrote in the side chat. */
+interface WrittenQuestion {
+  readonly text: string;
+  readonly about: Quoted | null;
+  readonly asked: Asked | null;
+}
+
+/** What a page keeps of a window over a reload, which drops every connection it had. */
 export interface Written {
   readonly drafts: Readonly<Record<string, Draft>>;
   /** By decision. */
   readonly answers: Readonly<Record<string, WrittenAnswer>>;
   readonly notSent: readonly WrittenMessage[];
+  readonly start: SentStart | null;
+  readonly question: WrittenQuestion | null;
 }
 
 // ---- What the parts share.
@@ -1123,7 +1124,8 @@ function addressed({ to, label }: Addressee): string {
 }
 
 function draftFor(to: Addressee): Draft {
-  return { to: to.to, addressed: addressed(to), text: "", quote: null, aside: [] };
+  const { to: kind, label } = to;
+  return { to: kind, label, addressed: addressed(to), text: "", quote: null, aside: [] };
 }
 
 function append(draft: Draft, words: string) {
@@ -1146,6 +1148,13 @@ function isEmpty(draft: Draft | undefined): boolean {
   return !draft || (!draft.text.trim() && draft.quote === null);
 }
 
+/** Whether `answer` carries what is in the box: the text, or the note on the place it quotes. */
+function wentWith({ text, quote }: Draft, answer: DecisionResolveParams): boolean {
+  const words = text.trim();
+  if (!quote) return answer.text === words;
+  return !!answer.notes?.some((note) => samePlace(note, quote) && note.text === words);
+}
+
 function buttonOf(press: Press, label: string, held: Partial<Button> = {}): Button {
   return {
     press,
@@ -1160,7 +1169,7 @@ function buttonOf(press: Press, label: string, held: Partial<Button> = {}): Butt
 }
 
 /** What a quote becomes where each addressee reads it. */
-const QUOTES_IN: Readonly<Record<AddresseeKind["kind"], Writing["quotesIn"]>> = {
+const QUOTES_IN: Readonly<Record<AddresseeKind["kind"], string>> = {
   decision: "note",
   session: "message",
   next_agent: "message",
@@ -1218,7 +1227,6 @@ function preview(call: ToolCallView): string {
   return "";
 }
 
-/** What a call does, in a line. A command runs, and any other tool goes by its own name. */
 function doing(call: ToolCallView, status: ToolRow["status"]): string {
   const about = preview(call);
   const isCommand = call.command != null && about !== "";
@@ -1312,8 +1320,7 @@ class Listening {
   read(items: readonly VoiceMessage[], cursor: string | null) {
     const first = items[0];
     if (first) {
-      // A stretch of prose keeps the time of its first word while it grows.
-      const covered = (held: VoiceMessage) => held.at >= first.at;
+      const covered = (held: VoiceMessage) => held.first_seq >= first.first_seq;
       const reaches = cursor === null || this.kept.some(covered);
       this.kept = reaches ? this.kept.filter((held) => !covered(held)) : [];
     }
@@ -1377,7 +1384,7 @@ class Listening {
       ) {
         block.text += frame.text;
       } else {
-        said.push({ kind: "prose", seq: frame.seq, at: frame.at, text: frame.text });
+        said.push({ kind: "prose", seq: frame.first_seq, at: frame.at, text: frame.text });
       }
     }
     return said;
@@ -1435,6 +1442,18 @@ interface Keeping {
   refused: string | null;
 }
 
+/** Whether `note` is the row of `held`, which the daemon did not keep. */
+function isRowOf(note: KeptNote, held: Keeping): boolean {
+  return held.refused !== null && samePlace(held.place, note) && held.text === note.words;
+}
+
+/** An answer that went, until the daemon says what became of it. */
+interface Went {
+  readonly params: DecisionResolveParams;
+  /** `null` once the connection dropped with it on its way. */
+  ticket: Ticket | null;
+}
+
 /** One decision, as the window holds it. */
 class Desk {
   view: DecisionView | null = null;
@@ -1452,14 +1471,14 @@ class Desk {
   /** The amount as the person left it. `null` holds what the engine proposes. */
   amount: string | null = null;
   readonly opened = new Set<string>();
-  /** The notes on their way to the daemon, or that it did not keep. */
   keeping: Keeping[] = [];
+  /** The last answer that went, while nobody knows what became of it. */
+  went: Went | null = null;
 
   get questions(): readonly QuestionItem[] {
     return this.view?.questions?.questions ?? [];
   }
 
-  /** What a question is answered with: the person's words, else what the agent assumes. */
   answer(question: QuestionItem): Answer | null {
     const said = this.answers.get(question.id);
     if (said !== undefined) return { words: said, assumed: false };
@@ -1488,7 +1507,6 @@ class Desk {
     return answered;
   }
 
-  /** `2 of 3 answered`. */
   answered(): string {
     const answered = this.questions.filter((asked) => this.answer(asked)).length;
     return `${answered} of ${this.questions.length} answered`;
@@ -1514,7 +1532,6 @@ class Desk {
     });
   }
 
-  /** What the person answered themselves, each under its question. */
   answersOfThePerson(): string {
     const answered = this.questions.flatMap((asked) => {
       const words = this.answers.get(asked.id);
@@ -1543,6 +1560,26 @@ class Desk {
 
   unopened(): Place[] {
     return this.places().filter((place) => !place.opened);
+  }
+
+  /** Whether `answer` has the questions answered as they are now. */
+  answersWentWith({ answers }: DecisionResolveParams): boolean {
+    return [...this.answers].every(([question, words]) => {
+      const went = answers?.[question];
+      return went === (typeof went === "boolean" ? yesOrNo(words) : words);
+    });
+  }
+
+  /**
+   * The decision as the daemon has it. A note it holds is no longer on its way, whatever happened to
+   * the answer.
+   */
+  shows(view: DecisionView) {
+    const mine = (view.notes ?? []).filter((held) => held.mine);
+    this.keeping = this.keeping.filter(
+      ({ place, text }) => !mine.some((held) => samePlace(held, place) && held.text === text),
+    );
+    this.view = view;
   }
 }
 
@@ -1627,7 +1664,6 @@ function budgetRisk(view: DecisionView, run: RunView): TonedLine[] {
   ];
 }
 
-/** The deadline as the box words it at `now`. */
 function deadlineSays(deadline: DecisionDeadline, now: number): TonedLine {
   if (deadline.at <= now) return caution("Deadline reached");
   const left = due(deadline.at, now);
@@ -1655,7 +1691,7 @@ function noteRow(place: At, words: string, standing: NoteStanding): KeptNote {
     words,
     standing,
     says: noteSays(standing),
-    removable: !(standing.kind === "keeping" || (standing.kind === "kept" && standing.by !== null)),
+    editable: !(standing.kind === "keeping" || (standing.kind === "kept" && standing.by !== null)),
   };
 }
 
@@ -1695,7 +1731,6 @@ function stopOf(decision: string | null, reason: StopReason | null | undefined):
   return decision ?? JSON.stringify(reason ?? null);
 }
 
-/** Sends the `provider.models` a picker gives, when it gives one. */
 function readModels(refresh: ModelRefresh | null): Reaction {
   return refresh === null ? NOTHING : send({ kind: "read_models", refresh });
 }
@@ -1708,6 +1743,8 @@ function askForModels(next: NextModel): Reaction {
 /** What was signed. The person sees it as it was until the box goes on. */
 interface Signed {
   readonly it: Confirmation;
+  /** The words that went with an interrupt, which the box holds until the daemon answers. */
+  readonly words: Outgoing | null;
   /**
    * The revision the daemon left the run at, once it did it. The box waits for a thread as new, because an
    * older one would give back the box of before.
@@ -1720,7 +1757,7 @@ interface Confirming {
   readonly asks: Asking;
   /** When the last thing it says appeared. */
   since: number;
-  /** The revision of the run it stands for. */
+  /** The revision of the run it stands for. `null` for an act that stands for none. */
   readonly revision: number | null;
   /** The read of the decision with the words that go, while it is on its way. */
   waitsFor: Ticket | null;
@@ -1738,6 +1775,26 @@ interface Confirming {
   readonly with: NextPick | null;
 }
 
+/**
+ * Whether what it does depends on how the run stands, so that a run that moved has to be read again.
+ * To stop a run means the same whatever it did since.
+ */
+function standsForARevision(asks: Asking): boolean {
+  if (asks.kind === "answer") return true;
+  switch (asks.act.kind) {
+    case "resume":
+    case "resume_from_checkpoint":
+    case "delete":
+    case "start_over":
+      return true;
+    case "interrupt":
+    case "stop":
+    case "close":
+    case "raise_limit":
+      return false;
+  }
+}
+
 function confirmingOf(
   asks: Asking,
   revision: number | null,
@@ -1747,7 +1804,7 @@ function confirmingOf(
   return {
     asks,
     since: now,
-    revision,
+    revision: standsForARevision(asks) ? revision : null,
     waitsFor: null,
     shown: null,
     chose: null,
@@ -1794,6 +1851,13 @@ function leadsTo(view: DecisionView, entry: DecisionMenuEntry): string | null {
   return repeatsItsStep(view, entry) ? null : (entry.next_nodes?.[0] ?? null);
 }
 
+/** How many more times an option sends work back, when its workflow limits it. */
+function whatIsLeft({ next_round: next, max_rounds: most }: DecisionMenuEntry): string {
+  if (next == null || most == null) return "";
+  if (next >= most) return " You cannot send it back again after this.";
+  return ` You can send it back ${counted(most - next, "more time", "more times")} after this.`;
+}
+
 /** What an option does to the run. `adds` is the amount that a grant adds. */
 function whatFollows(
   view: DecisionView,
@@ -1803,16 +1867,19 @@ function whatFollows(
 ): TonedLine[] {
   const lines: TonedLine[] = [];
   const failure = view.kind === "failure";
-  if (failure && entry.option === RETRY) {
+  const isStopped = run.status === "stopped";
+  const retries = failure && entry.option === RETRY;
+  if (retries) {
     lines.push(
       plain(
-        run.status === "stopped"
+        isStopped
           ? "Retry records your choice. The run stays stopped until you resume on this commit."
           : whatARetryRepeats(view),
       ),
     );
   } else if ((failure || view.kind === "cap") && entry.option === "stop") {
-    lines.push(plain("Stops this run and keeps it in its history."));
+    const stops = "Stops this run and keeps it in its history.";
+    lines.push(plain(isStopped ? "The run stays stopped." : stops));
   } else if (failure && entry.option === "rebind") {
     lines.push(plain(`Repeats ${view.node} with what the configuration says when you sign.`));
     lines.push(...driftLines(view.config_drift));
@@ -1825,11 +1892,7 @@ function whatFollows(
     lines.push(plain(`Adds ${adds} to the limit ${LIMIT_OF[cap]} of ${node ?? "the run"}.`));
   }
   if (entry.to_node != null) {
-    const { next_round: next, max_rounds: last } = entry;
-    const final = next != null && last != null && next >= last ? ", the last one" : "";
-    const of = last == null ? "" : ` of ${last}`;
-    const round = next == null ? "" : ` (round ${next}${of}${final})`;
-    lines.push(plain(`Goes back to ${entry.to_node}${round}.`));
+    lines.push(plain(`Goes back to ${entry.to_node}.${whatIsLeft(entry)}`));
   } else if (entry.next_nodes?.length && !(failure && repeatsItsStep(view, entry))) {
     const count = entry.next_task_count;
     const tasks = count == null ? "" : ` (${counted(count, "task", "tasks")})`;
@@ -1842,7 +1905,16 @@ function whatFollows(
     );
   }
   // An amount that is refused grants nothing, and the button says why.
-  return lines.length > 0 || entry.grant ? lines : [plain("Records your answer on this run.")];
+  if (lines.length === 0 && !entry.grant) lines.push(plain("Records your answer on this run."));
+  if (isStopped && !retries && entry.option !== "stop") {
+    lines.push(plain("The run stays stopped until somebody resumes it."));
+  }
+  return lines;
+}
+
+function signs({ workflow, id }: RunView, revision: number | null): string {
+  const at = revision === null ? "" : ` · revision ${revision}`;
+  return `${workflow} · ${shortRunId(id)}${at}`;
 }
 
 /** Where one note goes. Its words are the ones about to be sent, else the kept ones. */
@@ -1907,6 +1979,8 @@ function canAskAgain({ state }: SideChatExchange): boolean {
 /** A question on its way to the daemon. */
 interface Asked {
   readonly question: string;
+  /** The place it is about, when the person quoted one. */
+  readonly place: Quoted | null;
   readonly about: RunReference | null;
   /** The last exchange there was when it went. */
   readonly after: number;
@@ -1919,22 +1993,30 @@ function newestIn(chat: SideChat | null): number {
   return chat?.exchanges.at(-1)?.id ?? -1;
 }
 
+/** The agent a message went to, and the key the thread gives back. */
+interface SentTo {
+  readonly session: string;
+  readonly key: string;
+}
+
 /** A message on its way, or one that did not arrive. */
 interface Outgoing {
   readonly ticket: Ticket;
   /** Whom it was for, by `keyOf`. */
   readonly to: string;
-  readonly session: string | null;
+  /** `null` for words nobody sent. */
+  readonly sent: SentTo | null;
   readonly addressed: string;
   readonly text: string;
   state: MessageState;
-  /** The connection dropped with it on its way, so the thread can still show it. */
-  lost: boolean;
-  /** The messages to that session the thread already held, so the one that is this one is told. */
-  readonly seen: Set<string>;
 }
 
-/** The window of one run, for one reader. */
+/** A run asked for with `request`, by the key the daemon knows it by. */
+interface SentStart {
+  readonly request: string;
+  readonly key: string;
+}
+
 export class RunWindow {
   private link: Link = { kind: "online" };
   /** On screen. A hidden window asks for nothing and waits for nothing. */
@@ -1957,8 +2039,8 @@ export class RunWindow {
   private startsAFollowUp = false;
   /** The last one was refused, and New run asks for what it lacked. */
   private followUpRefused = false;
-  /** The runs this window started. */
-  private startedRuns = 0;
+  /** The start the daemon did not answer for, so the same request again starts no second run. */
+  private unansweredStart: SentStart | null = null;
   /** What the last act did, until the next one. */
   private done: readonly TonedLine[] = [];
   private readonly listening = new Map<string, Listening>();
@@ -1980,13 +2062,13 @@ export class RunWindow {
   private readonly used = new Map<number, string>();
 
   /**
-   * The window of `run`, with nothing read. Every start it sends is named after `startsAs`, which
-   * no other window uses, so a retry cannot start two runs.
+   * The window of `run`, with nothing read. The messages and the starts it sends are named after
+   * `sendsAs`, which no other window uses.
    */
   constructor(
     readonly id: string,
     readonly role: Role,
-    private readonly startsAs: string,
+    private readonly sendsAs: string,
   ) {}
 
   // What the person does.
@@ -2029,9 +2111,9 @@ export class RunWindow {
       case "keep_note":
         return this.keepNote();
       case "open_note":
-        return this.openNote(action);
+        return this.openNote(action.note);
       case "remove_note":
-        return this.removeNote(action);
+        return this.removeNote(action.note);
       case "answer_question":
         return this.answerQuestion(action.decision, action.question, action.answer);
       case "set_amount":
@@ -2140,7 +2222,7 @@ export class RunWindow {
     let decisions = NOTHING;
     if (before?.revision !== run.revision) {
       this.theRunMoved();
-      decisions = this.readDecisions();
+      decisions = all(this.readDecisions(), this.askAfterAnswers());
     }
     return all(again, decisions, this.readThread(), this.readTheSilent(now));
   }
@@ -2180,7 +2262,6 @@ export class RunWindow {
     return all(again, this.goOnOnceTold());
   }
 
-  /** The screen reaches the daemon in another way than before. */
   linked(link: Link): Reaction {
     const back = link.kind === "online" && this.link.kind !== "online";
     if (link.kind !== "online") this.theLinkDropped();
@@ -2297,14 +2378,18 @@ export class RunWindow {
   }
 
   /**
-   * The open decisions the reader can answer that are not in the box, in the thread's order. Each is
-   * a row with its question and `ANSWER`.
+   * The open decisions that are not in the box, in the thread's order. Each is a row that says what
+   * it asks, with `ANSWER` where the reader can.
    */
   waiting(): readonly WaitingDecision[] {
     const inTheBox = this.decisionInTheBox();
-    return this.answerable()
-      .filter((decision) => decision !== inTheBox)
-      .map((decision) => ({ decision, question: this.questionOf(decision) }));
+    const answerable = this.answerable();
+    return this.entries.flatMap(({ body }) => {
+      if (body.kind !== "decision" || body.state.kind !== "open") return [];
+      const { decision, question, detail, caution = null } = body;
+      if (decision === inTheBox) return [];
+      return { decision, question, detail, caution, answerable: answerable.includes(decision) };
+    });
   }
 
   /**
@@ -2353,6 +2438,7 @@ export class RunWindow {
       this.readRun(),
       this.readThread(),
       this.readDecisions(),
+      this.askAfterAnswers(),
       ...this.sessionsListenedTo().map((session) => this.readVoice(session)),
       this.askForModelsAgain(),
       this.chatWakes(),
@@ -2383,6 +2469,11 @@ export class RunWindow {
   private ticket(): Ticket {
     this.tickets += 1;
     return this.tickets;
+  }
+
+  /** What the daemon knows `ticket` by, so that a request sent again is done once. */
+  private keyFor(ticket: Ticket): string {
+    return `${this.sendsAs}-${ticket}`;
   }
 
   private may(method: ActMethod): boolean {
@@ -2449,7 +2540,6 @@ export class RunWindow {
 
   // The box.
 
-  /** What stands at the bottom of the window at `now`. */
   writingBox(now: number): WritingBox {
     const confirmation = this.confirmation(now);
     if (confirmation) return confirmation;
@@ -2489,7 +2579,7 @@ export class RunWindow {
       heading: decision ? this.questionOf(decision) : stopped ? "This run is stopped." : null,
       details: [
         ...(decision ? this.decisionDetails(run, decision, now) : []),
-        ...(stopped ? stoppedDetails(run, now) : []),
+        ...(stopped ? this.stoppedDetails(run, now) : []),
         ...(this.waitsForModels() ? [plain(READING_OPTIONS)] : []),
       ],
       uncheckedInputs: (decision && this.desks.get(decision)?.view?.operation_inputs) || {},
@@ -2509,8 +2599,41 @@ export class RunWindow {
         : buttons,
       off,
       whyOff: off ? [] : whyOff(to.to, buttons, !isEmpty(draft)),
-      quotesIn: QUOTES_IN[to.to.kind],
     };
+  }
+
+  /** Somebody answered a failure with a retry, and what failed did not start again since. */
+  private retryWaits(run: RunView): boolean {
+    const failure = run.decisions.findLast(({ open, kind }) => !open && kind === "failure");
+    const retried = failure?.resolved_option === RETRY;
+    return run.status === "stopped" && retried && !this.startedSince(failure);
+  }
+
+  /** What `failure` is about has a row of the thread after its own. */
+  private startedSince({ id, node, about_the_checks: checks }: DecisionSummaryView): boolean {
+    const { entries } = this;
+    const its = entries.findIndex(({ body }) => body.kind === "decision" && body.decision === id);
+    const later = its < 0 ? [] : entries.slice(its + 1);
+    return later.some(({ body }) => {
+      if (body.kind !== "step" && body.kind !== "plan") return checks && body.kind === "checks";
+      return !checks && (body.node === node || body.node.startsWith(`${node}/`));
+    });
+  }
+
+  private resumeWord(run: RunView): "Resume" | "Retry" {
+    // The box says that a retry waits for the resume, so it must have one.
+    return this.retryWaits(run) ? "Resume" : sameModelButton(run);
+  }
+
+  /** Why the run stopped, and what the step it stopped at was using. */
+  private stoppedDetails(run: RunView, now: number): readonly TonedLine[] {
+    const why = run.stop_reason ? stopWords(run.stop_reason, now) : null;
+    const { step, model } = run.stopped_on ?? {};
+    return [
+      ...(why ? [plain(why)] : []),
+      ...(this.retryWaits(run) ? [plain(RETRY_WAITS)] : []),
+      ...(model ? [plain(`The ${step} step was using ${model.name}.`)] : []),
+    ];
   }
 
   /** The one the box writes to: the one the person chose while the daemon lists it, else the first. */
@@ -2519,7 +2642,6 @@ export class RunWindow {
     return chosen ?? this.addressees[0] ?? null;
   }
 
-  /** The decision the box answers. */
   decisionInTheBox(): string | null {
     const to = this.addressee()?.to;
     return to?.kind === "decision" ? to.decision : null;
@@ -2548,7 +2670,6 @@ export class RunWindow {
     return { words: `${index + 1} of ${open.length} decisions`, next };
   }
 
-  /** A decision that opens takes a box nobody writes in. */
   private aDecisionTakesAnEmptyBox(before: RunThread | null) {
     if (!before) return;
     const held = new Set(before.addressees.map(({ to }) => keyOf(to)));
@@ -2576,8 +2697,21 @@ export class RunWindow {
    * Quotes a place. A confirmation that was open goes back to the box, since what it was about to
    * sign changes.
    */
+  /**
+   * What the button that takes `place` to the box reads: `Quote in note`, and `Quoted in note` once
+   * the box holds it. `null` where nothing can be quoted. A box that confirms takes a quote too, and
+   * goes back to its words.
+   */
+  quoteWords(place: At): string | null {
+    const to = this.addressee();
+    if (!to || to.external) return null;
+    const held = this.drafts.get(keyOf(to.to))?.quote;
+    const does = held && placeLabel(held) === placeLabel(place) ? "Quoted" : "Quote";
+    return `${does} in ${QUOTES_IN[to.to.kind]}`;
+  }
+
   private quote(place: Quoted): Reaction {
-    if (!this.backToTheBox()) return NOTHING;
+    if (this.addressee()?.external || !this.backToTheBox()) return NOTHING;
     const decision = this.decisionInTheBox();
     const gate = decision !== null && this.kindOf(decision) === "gate";
     const draft = this.draftInTheBox();
@@ -2680,7 +2814,7 @@ export class RunWindow {
           }),
         );
         if (this.allows({ kind: "resume" })) {
-          const same = buttonOf({ kind: "resume" }, resumeWord(run), { main: !written });
+          const same = buttonOf({ kind: "resume" }, this.resumeWord(run), { main: !written });
           buttons.push(...this.waysOn(same));
         }
       }
@@ -2730,37 +2864,37 @@ export class RunWindow {
   // Messages.
 
   private sendMessage(): Reaction {
-    const to = this.addressee();
+    const to = this.addressee()?.to;
+    const message = to?.kind === "session" ? this.messageTo(to.session) : null;
     const draft = this.draftInTheBox();
-    if (to?.to.kind !== "session" || !draft) return NOTHING;
-    const { session } = to.to;
-    const ticket = this.ticket();
-    const text = draft.text.trim();
+    if (!message || !draft) return NOTHING;
     draft.text = "";
     this.done = [];
-    this.outgoing_.push({
-      ticket,
-      to: keyOf(to.to),
-      session,
-      addressed: addressed(to),
-      text,
-      state: { kind: "sending" },
-      lost: false,
-      seen: new Set(this.messagesTo(session)),
-    });
-    return all(this.steer(ticket, session, text), focus("text"));
+    this.outgoing_.push(message);
+    return all(this.steer(message), focus("text"));
   }
 
-  private steer(ticket: Ticket, session: string, text: string): Reaction {
-    const params = { run_id: this.id, session_id: session, message: text };
-    return send({ kind: "steer", ticket, params });
+  /** What is written to `session`, as the message that goes to it. `null` while nothing is. */
+  private messageTo(session: string): Outgoing | null {
+    const to = keyOf({ kind: "session", session });
+    const draft = this.drafts.get(to);
+    const text = draft?.text.trim();
+    if (!draft || !text) return null;
+    const ticket = this.ticket();
+    const sent = { session, key: this.keyFor(ticket) };
+    return { ticket, to, sent, addressed: draft.addressed, text, state: { kind: "sending" } };
   }
 
-  /** The ids of the messages to `session` the thread holds. */
-  private messagesTo(session: string): readonly string[] {
-    return this.entries.flatMap(({ id, body }) =>
-      body.kind === "message" && body.session === session ? [id] : [],
-    );
+  /** What sends `message`. `null` for words nobody sent. */
+  private sends({ sent, text }: Outgoing): SessionMessageParams | null {
+    if (!sent) return null;
+    const { session, key } = sent;
+    return { run_id: this.id, session_id: session, message: text, idempotency_key: key };
+  }
+
+  private steer(message: Outgoing): Reaction {
+    const params = this.sends(message);
+    return params ? send({ kind: "steer", ticket: message.ticket, params }) : NOTHING;
   }
 
   messageAccepted(ticket: Ticket): Reaction {
@@ -2777,34 +2911,31 @@ export class RunWindow {
 
   private messageIs(ticket: Ticket, state: MessageState) {
     const message = this.outgoing_.find((held) => held.ticket === ticket);
-    if (message) {
-      message.state = state;
-      message.lost = false;
-    }
+    if (message) message.state = state;
+  }
+
+  /** The words that went with an interrupt leave the box when nobody knows if they arrived. */
+  private leavesTheBoxUnsent(message: Outgoing, reason: string) {
+    this.drafts.delete(message.to);
+    this.outgoing_.push({ ...message, state: { kind: "not_sent", reason } });
   }
 
   /**
-   * Lets go of every message the thread shows by itself. The daemon may word it otherwise than it
-   * was sent, so the first entry nobody saw before is the first message sent.
+   * Lets go of every message whose key the thread has. The daemon may word it otherwise than it was
+   * sent, and it may have refused a message it recorded.
    */
   private messagesArrive() {
-    for (const { id, body } of this.entries) {
-      if (body.kind !== "message") continue;
-      const mine = this.outgoing_.filter((message) => message.session === body.session);
-      const arrived = mine.find(
-        (message) => !message.seen.has(id) && (message.lost || message.state.kind !== "not_sent"),
-      );
-      this.outgoing_ = this.outgoing_.filter((message) => message !== arrived);
-      for (const message of mine) message.seen.add(id);
-    }
+    const keys = this.entries.map(({ body }) => body.kind === "message" && body.idempotency_key);
+    const arrived = new Set(keys);
+    this.outgoing_ = this.outgoing_.filter(({ sent }) => !sent || !arrived.has(sent.key));
   }
 
   private sendAgain(ticket: Ticket): Reaction {
     const offered = this.outgoing().some((held) => held.ticket === ticket && held.sendsAgain);
     const message = this.outgoing_.find((held) => held.ticket === ticket);
-    if (this.link.kind !== "online" || !offered || !message?.session) return NOTHING;
-    this.messageIs(ticket, { kind: "sending" });
-    return this.steer(ticket, message.session, message.text);
+    if (this.link.kind !== "online" || !offered || !message) return NOTHING;
+    message.state = { kind: "sending" };
+    return this.steer(message);
   }
 
   private takeBack(ticket: Ticket): Reaction {
@@ -2827,60 +2958,40 @@ export class RunWindow {
       if (state.kind === "not_sent") return `Not sent. ${state.reason}`;
       return state.kind === "sending" ? "Sending" : "Accepted by Yunta";
     };
-    return this.outgoing_.map(({ ticket, text, state, addressed, session, to }) => ({
+    return this.outgoing_.map(({ ticket, text, state, addressed, sent, to }) => ({
       ticket,
       text,
       state,
       says: `${addressed} · ${cameOfIt(state)}`,
-      sendsAgain: state.kind === "not_sent" && session !== null && listed.has(to),
+      sendsAgain: state.kind === "not_sent" && sent !== null && listed.has(to),
     }));
   }
 
   /**
-   * What is written to somebody the daemon no longer lists: what waited for a step's agent goes to
-   * that agent, and the rest becomes a message that did not arrive. The words of a decision being
-   * signed wait for what the daemon says of it.
+   * What is written to somebody the daemon no longer lists goes to the agent that goes on with their
+   * step, and becomes a message that did not arrive when there is none. The words of an answer nobody
+   * knows the end of wait for what the daemon says of it.
    */
   private draftsFollowTheirAddressee() {
     const listed = new Set(this.addressees.map(({ to }) => keyOf(to)));
-    const signing = this.beingSigned();
-    if (signing) listed.add(keyOf({ kind: "decision", decision: signing }));
-    const gone = [...this.drafts].filter(([key]) => !listed.has(key));
+    const stays = (at: string, { to }: Draft) =>
+      listed.has(at) || (to.kind === "decision" && this.waitsForItsEnd(to.decision));
+    const gone = [...this.drafts].filter(([at, draft]) => !stays(at, draft));
     // By whom they were for, as the twin keeps them, whichever was written first.
     gone.sort(([a], [b]) => (a < b ? -1 : 1));
     for (const [at, draft] of gone) {
       this.drafts.delete(at);
-      const agent = draft.to.kind === "next_agent" ? this.agentOf(draft.to.node) : null;
-      if (agent) {
-        const key = keyOf(agent.to);
-        if (this.chosen === at) this.chosen = key;
-        if (!this.drafts.has(key)) {
-          this.drafts.set(key, { ...draftFor(agent), text: draft.text });
-        }
+      const agent = this.whoGoesOnFor(draft);
+      if (!agent) {
+        this.staysUnsent(at, draft, this.whyNobodyGotIt(draft.to));
         continue;
       }
-      const text = allOf(draft);
-      if (!text) continue;
-      this.didNotGo(draft.to, { addressed: draft.addressed, text });
+      const key = keyOf(agent.to);
+      if (this.chosen === at) this.chosen = key;
+      const goesOn = this.drafts.get(key) ?? draftFor(agent);
+      if (!isEmpty(draft)) append(goesOn, draft.text);
+      this.drafts.set(key, goesOn);
     }
-  }
-
-  /**
-   * Words nobody sent, to somebody the daemon no longer lists, become a message that did not arrive,
-   * so that the person has them.
-   */
-  private didNotGo(to: AddresseeKind, { addressed, text }: Unsent) {
-    const reason = this.whyNobodyGotIt(to);
-    this.outgoing_.push({
-      ticket: this.ticket(),
-      to: keyOf(to),
-      session: null,
-      addressed,
-      text,
-      state: { kind: "not_sent", reason },
-      lost: false,
-      seen: new Set(),
-    });
   }
 
   /** Why words to somebody the daemon no longer lists were not sent. */
@@ -2889,13 +3000,28 @@ export class RunWindow {
       case "decision":
         return this.closedWithItsRun(to.decision)
           ? "The run ended before you sent this."
-          : "It was answered before you sent this.";
+          : ANSWERED_BEFORE;
       case "next_run":
-        return "The run went on before you sent this.";
+        return this.held?.status === "closed"
+          ? "The run was closed before you sent this."
+          : "The run went on before you sent this.";
       case "session":
+        return "Its turn ended before you sent this.";
       case "next_agent":
-        return "It finished before you sent this.";
+        return "It had not started when you wrote this.";
     }
+  }
+
+  /** Everything `draft` holds, as a message that did not arrive. */
+  private staysUnsent(to: string, draft: Draft, reason: string) {
+    const text = allOf(draft);
+    if (text) this.didNotGo(to, { addressed: draft.addressed, text }, reason);
+  }
+
+  private didNotGo(to: string, { addressed, text }: Unsent, reason: string) {
+    const ticket = this.ticket();
+    const state = { kind: "not_sent" as const, reason };
+    this.outgoing_.push({ ticket, to, sent: null, addressed, text, state });
   }
 
   /**
@@ -2907,22 +3033,27 @@ export class RunWindow {
       this.outgoing_.push({
         ticket,
         to: keyOf({ kind: "decision", decision }),
-        session: null,
+        sent: null,
         addressed,
         text: under(place, text),
         state: refused === null ? { kind: "sending" } : { kind: "not_sent", reason: refused },
-        lost: false,
-        seen: new Set(),
       });
     }
   }
 
-  /** The addressee that is the agent of `step`, once it started. */
-  private agentOf(step: string): Addressee | null {
-    const there = new Set(
-      this.held?.sessions.filter(({ node }) => node === step).map(({ id }) => id),
-    );
-    return this.addressees.find(({ to }) => to.kind === "session" && there.has(to.session)) ?? null;
+  /**
+   * The agent that goes on with the step a draft was for: the one that started there, or the one that
+   * has the step now.
+   */
+  private whoGoesOnFor({ to, label }: Draft): Addressee | null {
+    if (!isAnAgent(to)) return null;
+    const step = to.kind === "next_agent" ? to.node : null;
+    const started = this.held?.sessions.filter(({ node }) => node === step).map(({ id }) => id);
+    const goesOn = this.addressees.find((one) => {
+      const starts = one.to.kind === "session" && started?.includes(one.to.session);
+      return starts || (isAnAgent(one.to) && one.label === label);
+    });
+    return goesOn ?? null;
   }
 
   // The next run.
@@ -2942,16 +3073,27 @@ export class RunWindow {
       ...(run.project ? { project: run.project } : {}),
       workflow: run.workflow,
       request,
-      idempotency_key: `${this.startsAs}-${this.startedRuns}`,
+      idempotency_key: this.nameOfTheStart(request),
       return_after_commit: true,
     };
+  }
+
+  /**
+   * The daemon answers a key it knows with the run it has, whatever the request says now, so each
+   * request has its own.
+   */
+  private nameOfTheStart(request: string): string {
+    if (this.unansweredStart?.request !== request) {
+      this.unansweredStart = { request, key: this.keyFor(this.ticket()) };
+    }
+    return this.unansweredStart.key;
   }
 
   /** The run that follows this one exists: the screen goes there. */
   started(run: string): Reaction {
     this.startsAFollowUp = false;
     this.followUpRefused = false;
-    this.startedRuns += 1;
+    this.unansweredStart = null;
     this.confirming = null;
     this.done = [];
     this.drafts.delete(NEXT);
@@ -2965,17 +3107,47 @@ export class RunWindow {
    * more after it.
    */
   private readDecisions(): Reaction {
+    // What a page kept over a reload is here before the run, which alone says what is still open.
+    if (!this.held) return NOTHING;
     const open = this.openDecisions();
-    const signing = this.beingSigned();
-    for (const [id, desk] of [...this.desks]) {
-      if (open.includes(id) || id === signing) continue;
-      this.desks.delete(id);
-      this.notesOutlive(id, desk.keeping);
-      if (desk.unsent) this.didNotGo({ kind: "decision", decision: id }, desk.unsent);
+    for (const decision of [...this.desks.keys()]) {
+      if (open.includes(decision) || this.waitsForItsEnd(decision)) continue;
+      this.theDeskCloses(decision, null, this.whyNobodyGotIt({ kind: "decision", decision }));
     }
     if (!this.open) return NOTHING;
     const mine = open.filter((decision) => this.mayAnswer(decision));
     return all(...mine.map((decision) => this.readDecision(decision)));
+  }
+
+  /**
+   * The decision is over for this window. Its answers and its notes that did not go with `answer`
+   * become messages that did not arrive.
+   */
+  private theDeskCloses(decision: string, answer: DecisionResolveParams | null, reason: string) {
+    const desk = this.desks.get(decision);
+    if (!desk) return;
+    this.desks.delete(decision);
+    this.notesOutlive(decision, desk.keeping);
+    if (desk.unsent && !(answer && desk.answersWentWith(answer))) {
+      this.didNotGo(keyOf({ kind: "decision", decision }), desk.unsent, reason);
+    }
+  }
+
+  /** The same, with what the box holds for it. */
+  private theDecisionIsOver(
+    decision: string,
+    answer: DecisionResolveParams | null,
+    reason: string,
+  ) {
+    const at = keyOf({ kind: "decision", decision });
+    if (this.chosen === at) this.chosen = null;
+    const draft = this.drafts.get(at);
+    this.drafts.delete(at);
+    if (draft) {
+      const left = answer && wentWith(draft, answer) ? { ...draft, text: "", quote: null } : draft;
+      this.staysUnsent(at, left, reason);
+    }
+    this.theDeskCloses(decision, answer, reason);
   }
 
   /** Reads the decisions the reader turns out to be able to answer and nobody read. */
@@ -3012,11 +3184,11 @@ export class RunWindow {
     const again = this.askedAgain;
     if (again?.ticket === ticket) {
       this.askedAgain = null;
-      this.desk(view.id).view = view;
+      this.desk(view.id).shows(view);
       return this.withheldRead(again.option, now);
     }
     if (this.confirming?.waitsFor === ticket) {
-      this.desk(view.id).view = view;
+      this.desk(view.id).shows(view);
       this.confirmationRead(this.confirming, view, now);
       return this.theBoxShows();
     }
@@ -3025,7 +3197,7 @@ export class RunWindow {
     const next = desk.reading.done();
     desk.asked = null;
     desk.unread = null;
-    desk.view = view;
+    desk.shows(view);
     this.theOfferMayHaveChanged(view.id);
     return all(this.theBoxShows(), next ? this.readDecision(view.id) : NOTHING);
   }
@@ -3130,7 +3302,6 @@ export class RunWindow {
 
   // Questions.
 
-  /** The questions of `decision` with what they are answered with, for its card in the thread. */
   questions(decision: string): QuestionsCard | null {
     const desk = this.desks.get(decision);
     if (!desk || desk.questions.length === 0) return null;
@@ -3173,7 +3344,6 @@ export class RunWindow {
 
   // Places.
 
-  /** The places of what `decision` shows, with the ones the reader opened. */
   places(decision: string): readonly Place[] {
     return this.desks.get(decision)?.places() ?? [];
   }
@@ -3273,7 +3443,7 @@ export class RunWindow {
     const desk = this.desks.get(view.id);
     if (desk) {
       desk.keeping = desk.keeping.filter((note) => note.ticket !== ticket);
-      desk.view = view;
+      desk.shows(view);
     }
     return NOTHING;
   }
@@ -3290,56 +3460,77 @@ export class RunWindow {
   }
 
   /**
+   * The decision in the box, while `note` is one of its rows. Several can stand on one place, each
+   * somebody else's or in another state, so a row acts for itself alone.
+   */
+  private decisionOf(note: KeptNote): string | null {
+    const decision = this.decisionInTheBox();
+    const row = JSON.stringify(note);
+    const stands =
+      decision && this.keptNotes(decision).some((held) => JSON.stringify(held) === row);
+    return stands ? decision : null;
+  }
+
+  /**
    * Puts a note back in the box to be written on. A kept one stays kept until its new words take its
    * place.
    */
-  private openNote(at: At): Reaction {
-    const decision = this.decisionInTheBox();
+  private openNote(note: KeptNote): Reaction {
+    const decision = note.editable ? this.decisionOf(note) : null;
     if (!decision) return NOTHING;
-    const aside = this.aside(decision).find((note) => samePlace(note.place, at));
-    // Quoting its place brings its words back.
-    if (aside) return this.quote(aside.place);
     const desk = this.desk(decision);
-    const refused = desk.keeping.find((note) => note.refused !== null && samePlace(note.place, at));
-    const kept = desk.view?.notes?.find((note) => samePlace(note, at));
-    const place =
-      refused?.place ??
-      (kept && {
-        part: kept.part,
-        passage: kept.passage ?? null,
-        document: null,
-        removed: false,
-        words: kept.quoted_lines?.[0]?.[1] ?? "",
-      }) ??
-      null;
-    const words = refused?.text ?? kept?.text;
-    if (!place || words === undefined) return NOTHING;
-    desk.keeping = desk.keeping.filter((note) => note !== refused);
+    switch (note.standing.kind) {
+      case "keeping":
+        return NOTHING;
+      case "private": {
+        const held = this.aside(decision).find(({ place }) => samePlace(place, note));
+        // Quoting its place brings its words back.
+        return held ? this.quote(held.place) : NOTHING;
+      }
+      case "not_kept": {
+        const refused = desk.keeping.find((held) => isRowOf(note, held));
+        if (!refused) return NOTHING;
+        desk.keeping = desk.keeping.filter((held) => held !== refused);
+        return this.writeOn(refused.place, refused.text);
+      }
+      case "kept": {
+        const isIt = (held: NoteView) =>
+          held.mine && samePlace(held, note) && held.text === note.words;
+        const kept = desk.view?.notes?.find(isIt);
+        if (!kept) return NOTHING;
+        const { part, passage, quoted_lines: lines } = kept;
+        const words = lines?.[0]?.[1] ?? "";
+        return this.writeOn(
+          { part, passage: passage ?? null, document: null, removed: false, words },
+          kept.text,
+        );
+      }
+    }
+  }
+
+  private writeOn(place: Quoted, words: string): Reaction {
     const reaction = this.quote(place);
     const draft = this.draftInTheBox();
     if (draft) append(draft, words);
     return reaction;
   }
 
-  private removeNote(at: At): Reaction {
-    const decision = this.decisionInTheBox();
+  private removeNote(note: KeptNote): Reaction {
+    const decision = note.editable ? this.decisionOf(note) : null;
     if (!decision) return NOTHING;
-    const note = this.keptNotes(decision).find((held) => held.removable && samePlace(held, at));
-    switch (note?.standing.kind) {
+    switch (note.standing.kind) {
       case "kept":
         return this.link.kind === "online"
-          ? this.sendNote(this.ticket(), decision, at, "")
+          ? this.sendNote(this.ticket(), decision, note, "")
           : NOTHING;
       case "not_kept": {
         const desk = this.desk(decision);
-        desk.keeping = desk.keeping.filter(
-          (held) => held.refused === null || !samePlace(held.place, at),
-        );
+        desk.keeping = desk.keeping.filter((held) => !isRowOf(note, held));
         return NOTHING;
       }
       case "private": {
         const draft = this.drafts.get(keyOf({ kind: "decision", decision }));
-        if (draft) draft.aside = draft.aside.filter((held) => !samePlace(held.place, at));
+        if (draft) draft.aside = draft.aside.filter((held) => !samePlace(held.place, note));
         return NOTHING;
       }
       default:
@@ -3347,12 +3538,10 @@ export class RunWindow {
     }
   }
 
-  // The model it goes on with.
-  //
   // A person goes on from a stopped run, or from the question about a step that failed. Both have
-  // two ways: `Resume` or `Retry` keeps the model the session had, and `Continue` takes another one.
-  // The pill beside them says which one and opens the picker. `Continue` is there only while the pill
-  // says another model, so no two buttons do the same.
+  // two ways: `Resume` or `Retry` keeps the model the session had, and `Continue` takes another
+  // one. The pill beside them says which one and opens the picker. `Continue` is there only while
+  // the pill says another model, so no two buttons do the same.
 
   /** The sessions a person has yet to go on from. */
   private stoppedSessions(): readonly StoppedSessionView[] {
@@ -3470,7 +3659,6 @@ export class RunWindow {
     ];
   }
 
-  /** Opens the confirmation of going on with the model on the pill. */
   private askToContinue(now: number): Reaction {
     const next = this.nextModel();
     const pick = next?.pick();
@@ -3482,7 +3670,6 @@ export class RunWindow {
       : this.pressOption(RETRY, now, goesOnWith);
   }
 
-  /** The lists of models, as `provider.models` gave them for `refresh`. */
   modelsRead(refresh: ModelRefresh, lists: readonly ProviderModelsView[]): Reaction {
     return all(...this.nextModels.map(({ next }) => readModels(next.modelsListed(refresh, lists))));
   }
@@ -3493,7 +3680,6 @@ export class RunWindow {
     return NOTHING;
   }
 
-  /** Which providers start and why the others do not, as `provider.status` says it. */
   providersRead(providers: readonly ProviderStatusView[]): Reaction {
     for (const { next } of this.nextModels) next.providersRead(providers);
     return NOTHING;
@@ -3501,7 +3687,6 @@ export class RunWindow {
 
   // Confirming.
 
-  /** Whether the run and its reader allow `act` as they stand. */
   private allows(act: RunAct): boolean {
     const run = this.held;
     if (!run) return false;
@@ -3656,33 +3841,48 @@ export class RunWindow {
   }
 
   /**
-   * The run has another revision. An act it no longer allows closes; everything else waits to be read
-   * again. What is being sent moves the run by itself.
+   * The run has another revision. What it no longer allows closes, and what stands for a revision
+   * waits to be read again. What is being sent moves the run by itself.
    */
   private theRunMoved() {
     const { confirming } = this;
     if (!confirming || this.isSigning()) return;
-    confirming.moved = true;
+    confirming.moved ||= confirming.revision !== null;
     const { asks } = confirming;
     const applies =
       asks.kind === "answer" ? this.openDecisions().includes(asks.decision) : this.allows(asks.act);
     if (applies && (!confirming.with || this.waitsFor(confirming.with))) return;
     this.confirming = null;
-    this.done = [caution(this.whyItCannotBeSigned(asks))];
+    this.done = this.whyItCannotBeSigned(asks);
   }
 
-  private whyItCannotBeSigned(asks: Asking): string {
-    if (asks.kind !== "answer") return "The run moved on, and this no longer applies.";
-    return this.closedWithItsRun(asks.decision)
-      ? "The run ended before you signed."
-      : "What you were about to sign is already answered.";
+  private whyItCannotBeSigned(asks: Asking): readonly TonedLine[] {
+    if (asks.kind !== "answer") return [caution("The run moved on, and this no longer applies.")];
+    // The answer that closed it can be the one signed here.
+    if (this.waitsForItsEnd(asks.decision)) return [];
+    const ended = this.closedWithItsRun(asks.decision);
+    return [caution(ended ? "The run ended before you signed." : ALREADY_ANSWERED)];
+  }
+
+  /**
+   * Whether nobody knows yet what became of an answer to `decision` this window sent: it is on its
+   * way, or its connection dropped and the decision closed. After a reload the thread can come before
+   * the run, which says whether it did.
+   */
+  private waitsForItsEnd(decision: string): boolean {
+    if (this.beingSigned() === decision) return true;
+    const went = !!this.desks.get(decision)?.went;
+    return went && (this.held === null || this.isAnswered(decision));
+  }
+
+  /** Somebody's answer closed it. */
+  private isAnswered(decision: string): boolean {
+    return !!this.held?.decisions.find(({ id }) => id === decision)?.resolved_option;
   }
 
   /** The run ended, and nobody had answered `decision`. */
   private closedWithItsRun(decision: string): boolean {
-    const run = this.held;
-    if (run === null || !isFinal(run)) return false;
-    return !run.decisions.find(({ id }) => id === decision)?.resolved_option;
+    return this.held !== null && isFinal(this.held) && !this.isAnswered(decision);
   }
 
   /**
@@ -3693,10 +3893,12 @@ export class RunWindow {
     if (this.leftAt() !== null) this.leaveWhatIsDone();
     const { confirming } = this;
     if (confirming) {
+      const { signed } = confirming;
       confirming.moved = true;
       confirming.waitsFor = null;
-      if (confirming.signed) confirming.refused = DROPPED;
+      if (signed) confirming.refused = DROPPED;
       confirming.signed = null;
+      if (signed?.words) this.leavesTheBoxUnsent(signed.words, DROPPED);
     }
     if (this.startsAFollowUp) this.done = [bad(DROPPED)];
     this.startsAFollowUp = false;
@@ -3706,13 +3908,11 @@ export class RunWindow {
       next.connectionDropped();
     }
     for (const message of this.outgoing_) {
-      if (message.state.kind === "sending") {
-        message.state = { kind: "not_sent", reason: DROPPED };
-        message.lost = true;
-      }
+      if (message.state.kind === "sending") message.state = { kind: "not_sent", reason: DROPPED };
     }
     for (const desk of this.desks.values()) {
       for (const note of desk.keeping) note.refused ??= DROPPED;
+      if (desk.went) desk.went.ticket = null;
     }
   }
 
@@ -3720,7 +3920,6 @@ export class RunWindow {
     return Boolean(this.confirming?.signed);
   }
 
-  /** The decision whose answer is on its way. */
   private beingSigned(): string | null {
     const asks = this.isSigning() ? this.confirming?.asks : null;
     return asks?.kind === "answer" ? asks.decision : null;
@@ -3759,16 +3958,18 @@ export class RunWindow {
     return NOTHING;
   }
 
-  /** Sends what the confirmation says, unless something blocks it. */
   private confirm(now: number): Reaction {
     const { confirming } = this;
     const confirmation = this.confirmation(now);
     if (!confirming || !confirmation || confirmation.blocked !== null) return NOTHING;
-    const call = this.whatItSends(confirming);
+    const act = confirming.asks.kind === "act" ? confirming.asks.act : null;
+    const words = act?.kind === "interrupt" ? this.messageTo(act.session) : null;
+    const call = this.whatItSends(confirming, words);
     if (!call) return NOTHING;
     confirming.refused = null;
     confirming.signed = {
       it: { ...confirmation, blocked: "Sending…", refused: null, sending: true },
+      words,
       left: null,
     };
     return send(call);
@@ -3776,9 +3977,12 @@ export class RunWindow {
 
   /**
    * An answer and a resume ask for their early answer: the daemon drives the run on, and the
-   * window goes on with the person.
+   * window goes on with the person. `words` go with an interrupt.
    */
-  private whatItSends({ asks, revision, limit, with: goesOnWith }: Confirming): Call | null {
+  private whatItSends(
+    { asks, revision, limit, with: goesOnWith }: Confirming,
+    words: Outgoing | null,
+  ): Call | null {
     const run_id = this.id;
     const early = { return_after_commit: true };
     const model = goesOnWith ? { model: goesOnWith.pick } : {};
@@ -3788,7 +3992,7 @@ export class RunWindow {
       if (!chosen || !desk) return null;
       const { text, notes } = this.whatGoes(asks.decision, chosen.entry);
       const answers = desk.answersToSend();
-      const params = {
+      return this.sendAnswer({
         run_id,
         decision_id: asks.decision,
         option: asks.option,
@@ -3799,16 +4003,13 @@ export class RunWindow {
         expected_revision: revision,
         supports_criterion_scopes: true,
         ...early,
-      };
-      return { kind: "resolve", params };
+      });
     }
     const { act } = asks;
     switch (act.kind) {
       case "interrupt": {
-        const draft = this.drafts.get(keyOf({ kind: "session", session: act.session }));
-        const message = draft?.text.trim();
-        const params = { run_id, session_id: act.session, ...(message ? { message } : {}) };
-        return { kind: "interrupt", params };
+        const params = words && this.sends(words);
+        return { kind: "interrupt", params: params ?? { run_id, session_id: act.session } };
       }
       case "stop":
       case "close":
@@ -3831,21 +4032,70 @@ export class RunWindow {
     }
   }
 
-  /** The answer is recorded. The box goes on to whoever comes next. */
-  answered(result: DecisionResolveResult, now: number): Reaction {
-    const { asks } = this.confirming ?? {};
-    const done: TonedLine[] = [
+  private sendAnswer(params: DecisionResolveParams): Call {
+    const ticket = this.ticket();
+    this.desk(params.decision_id).went = { params, ticket };
+    return { kind: "resolve", ticket, params };
+  }
+
+  /**
+   * Sends again every answer the connection dropped with, once its decision is closed. The daemon
+   * alone can tell it from somebody else's, and an answer to a closed decision signs nothing.
+   */
+  private askAfterAnswers(): Reaction {
+    if (!this.open || !this.held || this.link.kind !== "online") return NOTHING;
+    const lost = [...this.desks].flatMap(([decision, { went }]) =>
+      went?.ticket === null && this.waitsForItsEnd(decision) ? [went.params] : [],
+    );
+    return { ...NOTHING, send: lost.map((params) => this.sendAnswer(params)) };
+  }
+
+  private answeredWith(ticket: Ticket): string | null {
+    const waits = [...this.desks].find(([, { went }]) => went?.ticket === ticket);
+    return waits?.[0] ?? null;
+  }
+
+  /**
+   * The answer is recorded, by this call or by the one the connection dropped with. The box goes on to
+   * whoever comes next.
+   */
+  answered(ticket: Ticket, result: DecisionResolveResult, now: number): Reaction {
+    const decision = this.answeredWith(ticket);
+    if (decision === null) return this.runRead(result.run, now);
+    const applied: TonedLine[] = [
       ...(result.rebound ?? []).map((change) => `Applied ${formatRunnerChange(change)}`),
       ...(result.granted ? [result.granted] : []),
       ...(result.picked ? [`Goes on with ${modelWords(result.picked)}`] : []),
     ].map((text) => ({ tone: "good", text }));
+    if (this.beingSigned() !== decision) {
+      this.done = [...this.done, ...applied];
+      this.theAnswerIsIn(decision);
+      return this.runRead(result.run, now);
+    }
+    const { asks } = this.confirming ?? {};
     const retries = asks?.kind === "answer" && asks.option === RETRY;
-    if (retries && result.run.status === "stopped") done.push(plain(RETRY_WAITS));
-    this.done = done;
+    if (retries && result.run.status === "stopped") applied.push(plain(RETRY_WAITS));
+    this.done = applied;
     return this.runActed(result.run, now);
   }
 
-  /** `run.grant` raised the limit. */
+  /**
+   * The daemon refused an answer. When it is the one the connection dropped with, sent again,
+   * somebody else's closed the decision.
+   */
+  answerRefused(ticket: Ticket, error: ProtocolError): Reaction {
+    const decision = this.answeredWith(ticket);
+    if (decision === null) return NOTHING;
+    if (this.beingSigned() === decision) {
+      this.desk(decision).went = null;
+      return this.refused(error);
+    }
+    const reason = error.code === "conflict" ? ANSWERED_BEFORE : error.fix;
+    this.theDecisionIsOver(decision, null, reason);
+    this.done = [...this.done, caution(ALREADY_ANSWERED)];
+    return NOTHING;
+  }
+
   granted(result: RunGrantResult, now: number): Reaction {
     this.done = [{ tone: "good", text: result.granted }];
     return this.runActed(result.run, now);
@@ -3876,25 +4126,34 @@ export class RunWindow {
   private leaveWhatIsDone(): Reaction {
     const { asks } = this.confirming ?? {};
     this.confirming = null;
-    if (asks?.kind !== "answer") return NOTHING;
-    const at = keyOf({ kind: "decision", decision: asks.decision });
-    this.desks.delete(asks.decision);
-    this.drafts.delete(at);
-    if (this.chosen === at) this.chosen = null;
-    return focus("text");
+    if (asks?.kind === "answer") {
+      this.theAnswerIsIn(asks.decision);
+      return focus("text");
+    }
+    // Whatever the box held, it says now that the run is stopped.
+    if (asks?.act.kind === "stop") this.chosen = null;
+    return NOTHING;
+  }
+
+  /**
+   * What went with the answer to `decision` leaves the window with it. What stayed out of it is still
+   * the person's.
+   */
+  private theAnswerIsIn(decision: string) {
+    const went = this.desks.get(decision)?.went?.params ?? null;
+    this.theDecisionIsOver(decision, went, "You signed without it.");
   }
 
   /** The agent ended its turn, with the words that went. */
   interrupted(): Reaction {
-    const { asks } = this.confirming ?? {};
+    const { asks, signed } = this.confirming ?? {};
+    const act = asks?.kind === "act" && signed?.left === null ? asks.act : null;
+    if (act?.kind !== "interrupt") return this.readThread();
     this.confirming = null;
-    if (asks?.kind === "act" && asks.act.kind === "interrupt") {
-      this.drafts.delete(keyOf({ kind: "session", session: asks.act.session }));
-    }
+    this.drafts.delete(keyOf({ kind: "session", session: act.session }));
     return all(focus("text"), this.readThread());
   }
 
-  /** The run is gone. */
   deleted(): Reaction {
     this.confirming = null;
     this.open = false;
@@ -3909,8 +4168,9 @@ export class RunWindow {
     const { confirming } = this;
     if (confirming?.signed?.left === null) {
       const behind = error.code === "conflict";
+      const { revision } = confirming;
       confirming.signed = null;
-      confirming.moved ||= behind || confirming.revision !== (this.held?.revision ?? null);
+      confirming.moved ||= behind || (revision !== null && revision !== this.held?.revision);
       confirming.refused = error.fix;
       const { asks } = confirming;
       if (asks.kind === "act" && asks.act.kind === "start_over") this.followUpRefused = true;
@@ -3922,7 +4182,6 @@ export class RunWindow {
     return NOTHING;
   }
 
-  /** The confirmation in place of the box at `now`, while one is open. */
   private confirmation(now: number): Confirmation | null {
     const { confirming, held: run } = this;
     if (confirming?.signed) return confirming.signed.it;
@@ -3946,7 +4205,7 @@ export class RunWindow {
       confirm: "",
       endsSomething: false,
       ...says,
-      signs: `${run.workflow} · ${shortRunId(run.id)} · revision ${confirming.revision ?? run.revision}`,
+      signs: signs(run, confirming.revision),
       blocked: this.blocked(confirming, now, armedAt),
       armedAt,
       readsAgain: confirming.moved || confirming.unread !== null,
@@ -3955,7 +4214,6 @@ export class RunWindow {
     };
   }
 
-  /** What keeps any confirmation from being signed. */
   private blocked(open: Confirming, now: number, armedAt: number): string | null {
     const link = this.linkLine();
     if (link) return link.text;
@@ -4101,7 +4359,7 @@ export class RunWindow {
         if (open.with) {
           return { title: `Continue with ${open.with.name}?`, confirm: "Continue", lines };
         }
-        const word = resumeWord(run);
+        const word = this.resumeWord(run);
         return {
           title: `${word} on this commit?`,
           confirm: word === "Resume" ? "Resume run" : word,
@@ -4202,7 +4460,6 @@ export class RunWindow {
     return send({ kind: "read_voice", params: { run_id: this.id, session_id: session } });
   }
 
-  /** A page of what a session said, with the request it answers. */
   voiceRead(
     asked: RunVoiceParams,
     page: {
@@ -4285,7 +4542,6 @@ export class RunWindow {
     return unread ? `Could not read what it said. ${unread.fix}` : null;
   }
 
-  /** What `session` is at, for the row of a step that works. */
   liveLine(session: string, now: number): LiveLine | null {
     const listening = this.listening.get(session);
     if (!listening || listening.spokeAt === null) return null;
@@ -4333,7 +4589,7 @@ export class RunWindow {
       case "ask_again": {
         const exchange = this.chat?.exchanges.find(({ id }) => id === act.id);
         if (!exchange || !canAskAgain(exchange)) return NOTHING;
-        return this.askAbout(exchange.question, exchange.about ?? null);
+        return this.askAbout(exchange.question, null, exchange.about ?? null);
       }
       case "use_draft":
         return this.takeDraft(act.id);
@@ -4365,14 +4621,14 @@ export class RunWindow {
     if (!question || this.chatOff() !== null) return NOTHING;
     const place = aboutThePlace ? this.chatAbout : null;
     if (aboutThePlace) this.chatAbout = null;
-    return this.askAbout(question, place && referenceTo(place, this.entries));
+    return this.askAbout(question, place, place && referenceTo(place, this.entries));
   }
 
-  private askAbout(question: string, reference: RunReference | null): Reaction {
+  private askAbout(question: string, place: Quoted | null, about: RunReference | null): Reaction {
     if (this.chatOff() !== null) return NOTHING;
     this.chatProblem = null;
-    this.asked = { question, about: reference, after: newestIn(this.chat), lost: false };
-    const params = { run_id: this.id, question, ...(reference ? { about: reference } : {}) };
+    this.asked = { question, place, about, after: newestIn(this.chat), lost: false };
+    const params = { run_id: this.id, question, ...(about ? { about } : {}) };
     return all(send({ kind: "ask", params }), focus("chat_text"));
   }
 
@@ -4383,7 +4639,6 @@ export class RunWindow {
     return choice ? "Why not the alternatives?" : "What does this do?";
   }
 
-  /** The daemon has the question: what `side_chat.ask` answers. */
   questionTaken(chat: SideChat): Reaction {
     this.asked = null;
     return this.chatRead(chat);
@@ -4423,9 +4678,12 @@ export class RunWindow {
     return NOTHING;
   }
 
-  /** Puts a question that did not arrive back in the box, unless something is written there. */
+  /** A question that did not arrive goes back over what was begun since. */
   private giveTheQuestionBack() {
-    if (this.asked && !this.chatText.trim()) this.chatText = this.asked.question;
+    if (!this.asked) return;
+    const { question, place } = this.asked;
+    this.chatText = this.chatText.trim() ? `${question}\n${this.chatText}` : question;
+    this.chatAbout ??= place;
     this.asked = null;
   }
 
@@ -4481,7 +4739,6 @@ export class RunWindow {
     return this.chatOpen;
   }
 
-  /** Why no question can be asked at this time. */
   private chatOff(): string | null {
     if (!this.may("side_chat.ask") && !this.chat) {
       return "You can read this run. Asking about it spends tokens.";
@@ -4565,79 +4822,75 @@ export class RunWindow {
       placeholder: "Ask about this run…",
       suggestions: off === null ? suggestions.slice(0, SUGGESTIONS_SHOWN) : [],
       off: off ?? this.chatProblem?.fix ?? null,
+      canAsk: off === null && (this.chatText.trim() !== "" || this.chatAbout !== null),
       cost: this.chat ? costSays(this.chat) : "",
     };
   }
 
   // Over a reload.
 
-  /** What the person wrote and did not send, for the page to keep. `null` when there is nothing. */
+  /**
+   * What the person wrote and nobody knows to have arrived, for the page to keep. `null` when there is
+   * nothing. What is on its way is held as the connection that drops with the page leaves it.
+   */
   written(): Written | null {
+    const words = this.confirming?.signed?.words;
     const drafts = [...this.drafts].filter(
-      ([, draft]) => !isEmpty(draft) || draft.aside.length > 0,
+      ([at, draft]) => at !== words?.to && (!isEmpty(draft) || draft.aside.length > 0),
     );
-    const answers = [...this.desks].flatMap(([decision, { answers, unsent, amount }]) =>
-      answers.size > 0 || amount !== null
-        ? [[decision, { answers: Object.fromEntries(answers), unsent, amount }] as const]
-        : [],
-    );
-    const notSent = this.outgoing_.flatMap(({ state, seen, to, session, addressed, text, lost }) =>
-      state.kind === "not_sent"
-        ? [{ to, session, addressed, text, lost, reason: state.reason, seen: [...seen] }]
-        : [],
-    );
-    if (drafts.length === 0 && answers.length === 0 && notSent.length === 0) return null;
-    return { drafts: Object.fromEntries(drafts), answers: Object.fromEntries(answers), notSent };
+    const answers = [...this.desks].flatMap(([decision, desk]) => {
+      const { answers, unsent, amount, went } = desk;
+      const keeping = desk.keeping.map(({ ticket: _, ...note }) => ({
+        ...note,
+        refused: note.refused ?? DROPPED,
+      }));
+      const holds = answers.size > 0 || amount !== null || keeping.length > 0 || went;
+      const said = Object.fromEntries(answers);
+      const kept = { answers: said, unsent, amount, keeping, went: went?.params ?? null };
+      return holds ? [[decision, kept] as const] : [];
+    });
+    const outgoing = [...this.outgoing_, ...(words ? [words] : [])];
+    const notSent = outgoing.map(({ ticket: _, state, ...message }) => ({
+      ...message,
+      reason: state.kind === "not_sent" ? state.reason : DROPPED,
+    }));
+    const { unansweredStart: start, chatText: text, chatAbout: about, asked } = this;
+    const question = text.trim() || about || asked ? { text, about, asked } : null;
+    const nothing = !drafts.length && !answers.length && !notSent.length && !start && !question;
+    if (nothing) return null;
+    return {
+      drafts: Object.fromEntries(drafts),
+      answers: Object.fromEntries(answers),
+      notSent,
+      start,
+      question,
+    };
   }
 
-  /** What `written` gave before the page reloaded. What is written since stays. */
-  restore({ drafts, answers, notSent }: Written) {
-    for (const { reason, seen, ...message } of notSent) {
-      this.outgoing_.push({
-        ...message,
-        ticket: this.ticket(),
-        state: { kind: "not_sent", reason },
-        seen: new Set(seen),
-      });
+  /** Starts a new window from what `written` gave before the page reloaded. */
+  restore({ drafts, answers, notSent, start, question }: Written) {
+    for (const { reason, ...message } of notSent) {
+      const state = { kind: "not_sent" as const, reason };
+      this.outgoing_.push({ ...message, ticket: this.ticket(), state });
     }
-    for (const [at, draft] of Object.entries(drafts)) {
-      if (!this.drafts.has(at)) this.drafts.set(at, structuredClone(draft));
-    }
+    for (const [at, draft] of Object.entries(drafts)) this.drafts.set(at, draft);
     for (const [decision, written] of Object.entries(answers)) {
       const desk = this.desk(decision);
-      for (const [question, words] of Object.entries(written.answers)) {
-        if (!desk.answers.has(question)) desk.answers.set(question, words);
-      }
-      desk.unsent ??= written.unsent;
-      desk.amount ??= written.amount;
+      for (const [asked, words] of Object.entries(written.answers)) desk.answers.set(asked, words);
+      desk.unsent = written.unsent;
+      desk.amount = written.amount;
+      desk.keeping = written.keeping.map((note) => ({ ...note, ticket: this.ticket() }));
+      desk.went = written.went && { params: written.went, ticket: null };
     }
+    this.unansweredStart = start;
+    if (!question) return;
+    this.chatText = question.text;
+    this.chatAbout = question.about;
+    this.asked = question.asked && { ...question.asked, lost: true };
   }
 }
 
 /** The run alone has this limit: no step does. */
 function belongsToRun(cap: CapKind): boolean {
   return (RUN_ONLY_CAP_KINDS as readonly CapKind[]).includes(cap);
-}
-
-/** Somebody answered a failure with a retry and the run did not go on since. */
-function retryWaits(run: RunView): boolean {
-  const answered = run.decisions.findLast(({ open, kind }) => !open && kind === "failure");
-  return run.status === "stopped" && answered?.resolved_option === RETRY;
-}
-
-/** What going on with the stopped run and the model it has is called. */
-function resumeWord(run: RunView): "Resume" | "Retry" {
-  // The box says that a retry waits for the resume, so it must have one.
-  return retryWaits(run) ? "Resume" : sameModelButton(run);
-}
-
-/** Why the run stopped, and what the step it stopped at was using. */
-function stoppedDetails(run: RunView, now: number): readonly TonedLine[] {
-  const why = run.stop_reason ? stopWords(run.stop_reason, now) : null;
-  const { step, model } = run.stopped_on ?? {};
-  return [
-    ...(why ? [plain(why)] : []),
-    ...(retryWaits(run) ? [plain(RETRY_WAITS)] : []),
-    ...(model ? [plain(`The ${step} step was using ${model.name}.`)] : []),
-  ];
 }

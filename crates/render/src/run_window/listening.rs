@@ -70,8 +70,8 @@ impl Listening {
     /// does not, something between the two is unknown and the older part goes, to be read back.
     fn read(&mut self, page: Page<VoiceMessage>) {
         let first = page.items.first();
-        // A stretch of prose keeps the time of its first word while it grows.
-        let covered = |held: &VoiceMessage| first.is_some_and(|first| held.at >= first.at);
+        let covered =
+            |held: &VoiceMessage| first.is_some_and(|first| held.first_seq >= first.first_seq);
         let reaches = page.next_cursor.is_none() || self.kept.iter().any(covered);
         if reaches && first.is_some() {
             self.kept.retain(|held| !covered(held));
@@ -130,7 +130,7 @@ impl Listening {
             match said.last_mut() {
                 Some(Said::Prose { text, .. }) if follows => text.push_str(&frame.text),
                 _ if frame.kind == "voice" => said.push(Said::Prose {
-                    seq: frame.seq,
+                    seq: frame.first_seq,
                     at: frame.at,
                     text: frame.text.clone(),
                 }),
@@ -325,7 +325,6 @@ impl RunWindow {
         }))
     }
 
-    /// A page of what a session said, with the request it answers.
     pub fn voice_read(
         &mut self,
         asked: &RunVoiceParams,
@@ -447,7 +446,6 @@ impl RunWindow {
         Some(unread_says("what it said", error))
     }
 
-    /// What `session` is at, for the row of a step that works.
     #[must_use]
     pub fn live_line(&self, session: &SessionId, now: Timestamp) -> Option<LiveLine> {
         let listening = self.listening.get(session)?;
@@ -468,7 +466,6 @@ impl RunWindow {
     }
 }
 
-/// What a call does, in a line. A command runs, and any other tool goes by its own name.
 fn doing(call: &ToolCallView, status: CallStatus) -> String {
     let about = preview(call);
     let is_command = call.command.is_some() && !about.is_empty();

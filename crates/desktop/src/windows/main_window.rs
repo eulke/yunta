@@ -2043,8 +2043,7 @@ impl MainWindow {
             .collect()
     }
 
-    /// What says that a run asks for a person. It lies over the tabs: a line of its own would push
-    /// down what somebody reads.
+    /// It lies over the tabs: a line of its own would push down what somebody reads.
     fn render_notice(&self, cx: &Context<Self>) -> Option<Div> {
         let s = self.store.read(cx);
         let t = s.theme;

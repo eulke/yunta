@@ -202,7 +202,7 @@ impl Engine {
         let cfg = self.load_config_arc();
         let base = self.base_branch(&cfg);
         let has_it = matches!(
-            self.base_with(&change, &self.project_bases(&cfg)),
+            self.base_with(&change, &self.project_bases(&cfg, &base)),
             Ok(Some(_))
         );
         let is_here = |commit: &str| {
@@ -229,14 +229,14 @@ impl Engine {
         let _ = self.sync_run(&change.by, Actor::engine()).await;
         let merge = self.get_run(&change.by).ok()?.pull_request?.merge_commit?;
         let cfg = self.load_config_arc();
-        let bases = self.project_bases(&cfg);
+        let base = self.base_branch(&cfg);
+        let bases = self.project_bases(&cfg, &base);
         if self.any_holds(&bases, &merge).unwrap_or(false) {
             return Some(merge);
         }
         let git = self.workspace().git().clone();
         let root = self.project_root().to_path_buf();
         let remote = cfg.run.forge.remote.clone();
-        let base = self.base_branch(&cfg);
         let auth = self.remote_git_auth();
         let fetch = tokio::task::spawn_blocking(move || {
             git.fetch_branch_with_auth(&root, &remote, &base, &auth)
@@ -276,7 +276,8 @@ impl Engine {
                 follows: Some(followed.link(None)),
             });
         };
-        let with_it = self.base_with(change, &self.project_bases(cfg))?;
+        let bases = self.project_bases(cfg, &self.base_branch(cfg));
+        let with_it = self.base_with(change, &bases)?;
         let base_sha = match (named, &with_it) {
             (Some(_), _) => base,
             (None, Some(with_it)) => with_it.clone(),
@@ -321,20 +322,27 @@ impl Engine {
         Ok(change.commit.clone())
     }
 
-    /// Where the project's base is: the person's own first, then the remote's as last read.
-    fn project_bases(&self, cfg: &Config) -> Vec<String> {
+    /// Where the project's base is: the person's own first, then the remote's as last read when
+    /// it is somewhere else. `branch` is what [`Self::base_branch`] calls it.
+    fn project_bases(&self, cfg: &Config, branch: &str) -> Vec<String> {
         let own = self.resolve_effective_base_sha(None, cfg);
-        let tracking = tracking_branch(&cfg.run.forge.remote, &self.base_branch(cfg));
         let git = self.workspace().git();
+        let tracking = tracking_branch(&cfg.run.forge.remote, branch);
         let remote = git.rev_parse(self.project_root(), &tracking);
-        [own, remote].into_iter().flatten().collect()
+        let mut bases: Vec<String> = [own, remote].into_iter().flatten().collect();
+        bases.dedup();
+        bases
     }
 
     /// Whether `commit` is in the repository and in the history of `holder`.
     fn holds(&self, holder: &str, commit: &str) -> Result<bool, WorkspaceError> {
         let git = self.workspace().git();
         let root = self.project_root();
-        Ok(git.commit_exists(root, commit)? && git.is_ancestor(root, commit, holder)?)
+        match git.is_ancestor(root, commit, holder) {
+            // Git fails on a commit it does not have.
+            Err(_) if !git.commit_exists(root, commit)? => Ok(false),
+            answer => answer,
+        }
     }
 
     fn any_holds(&self, holders: &[String], commit: &str) -> Result<bool, WorkspaceError> {

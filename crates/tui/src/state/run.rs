@@ -34,7 +34,7 @@ use yunta_domain::document::Part;
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, FindingId, NodePath, RunId, SessionId, TaskId, Timestamp};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{Role, SideChatGetParams};
+use yunta_protocol::methods::{AckResult, DecisionMarkOpenedParams, Role, SideChatGetParams};
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 use yunta_protocol::thread::{
     AddresseeKind, PlanStanding, StepState, ThreadEntry, ThreadEntryBody, ThreadTask,
@@ -42,8 +42,9 @@ use yunta_protocol::thread::{
 use yunta_protocol::views::{Page, ProviderModelsView, ProviderStatusView, RunView, VoiceMessage};
 use yunta_render::model_picker::{ModelRef, ModelsView, PickerAction};
 use yunta_render::run_window::{
-    unread_says, Action, Call, ChatAct, ChatRow, Confirmation, Focus, Link, MenuAct, ModelAct,
-    NoteGoing, Opens, Press, Quoted, Reaction, RunWindow, TonedLine, Writing, WritingBox,
+    unread_says, Action, Call, ChatAct, ChatRow, Confirmation, Focus, KeptNote, Link, MenuAct,
+    ModelAct, NoteGoing, Opens, Press, Quoted, Reaction, RunWindow, TonedLine, WaitingDecision,
+    Writing, WritingBox,
 };
 
 use crate::intent::TextEditBuffer;
@@ -61,7 +62,6 @@ const MARK_MS: i64 = 2_000;
 /// How often the window reads the clock again: its times are in seconds.
 const SECOND_MS: i64 = 1_000;
 
-/// Something of the thread that folds.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Fold {
     Step(String),
@@ -130,7 +130,6 @@ pub(crate) enum Wants {
     CompareInHealth,
 }
 
-/// What came of a key, an answer or a tick.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Turn {
     pub(crate) calls: Vec<RunCall>,
@@ -203,7 +202,6 @@ pub(crate) struct Texts {
     pub(crate) question: TextEditBuffer,
 }
 
-/// The window of one run, as this terminal shows it.
 #[derive(Debug, Clone)]
 pub(crate) struct RunScreen {
     pub(crate) id: RunId,
@@ -244,6 +242,8 @@ pub(crate) struct RunScreen {
     listening: BTreeSet<SessionId>,
     /// The wait for the side chat whose answer still counts.
     waits_for_chat: Option<SideChatGetParams>,
+    /// The places the daemon still has to be told were opened.
+    unmarked: Vec<DecisionMarkOpenedParams>,
     pub(crate) laid: Laid,
     /// What the painter keeps from one frame to the next, of the thread and of the evidence.
     pub(crate) memo: Memo,
@@ -255,10 +255,10 @@ pub(crate) struct RunScreen {
 }
 
 impl RunScreen {
-    /// The window of `run`, read by somebody with `role`. `starts_as` names every start it sends.
-    pub(crate) fn new(run: RunId, role: Role, starts_as: String) -> Self {
+    /// `sends_as` names this window to the daemon, beside every message and start it sends.
+    pub(crate) fn new(run: RunId, role: Role, sends_as: String) -> Self {
         Self {
-            window: RunWindow::new(run.clone(), role, starts_as),
+            window: RunWindow::new(run.clone(), role, sends_as),
             id: run,
             desk: WritingBox::Reading,
             keyboard: Keyboard::Run,
@@ -284,6 +284,7 @@ impl RunScreen {
             talk: 0,
             listening: BTreeSet::new(),
             waits_for_chat: None,
+            unmarked: Vec::new(),
             laid: Laid::default(),
             memo: Memo::default(),
             talk_memo: Memo::default(),
@@ -293,10 +294,7 @@ impl RunScreen {
         }
     }
 
-    // Opening, leaving and what goes on meanwhile.
-
-    /// Shows the window. `listed` is the run as a list has it, which the header shows until the
-    /// daemon answers.
+    /// `listed` is the run as a list has it, which the header shows until the daemon answers.
     pub(crate) fn open(&mut self, listed: Option<&RunView>, now: Timestamp) -> Turn {
         self.now = now;
         self.on_display = true;
@@ -359,15 +357,18 @@ impl RunScreen {
 
     pub(crate) fn linked(&mut self, link: Link, now: Timestamp) -> Turn {
         self.now = now;
-        if link != Link::Online {
+        let mut again = Vec::new();
+        if link == Link::Online {
+            again.extend(self.unmarked.drain(..).map(Call::MarkOpened));
+        } else {
             self.waits_for_chat = None;
             self.reads.forget_what_was_asked();
         }
-        let reaction = self.window.linked(link);
+        let mut reaction = self.window.linked(link);
+        reaction.send.append(&mut again);
         self.take(reaction, Cause::Daemon)
     }
 
-    /// Time goes by, about once a second.
     pub(crate) fn tick(&mut self, now: Timestamp) -> Turn {
         self.now = now;
         if self.mark.as_ref().is_some_and(|(_, until)| *until <= now) {
@@ -408,7 +409,6 @@ impl RunScreen {
         self.take(reaction, Cause::Daemon)
     }
 
-    /// The answer to one of the window's calls.
     pub(crate) fn answered(
         &mut self,
         call: RunCall,
@@ -494,14 +494,24 @@ impl RunScreen {
                 Ok(decision) => window.note_kept(ticket, decision),
                 Err(error) => window.note_refused(ticket, &error),
             },
-            Call::MarkOpened(_) => Reaction::default(),
+            Call::MarkOpened(params) => {
+                match decoded::<AckResult>(answer) {
+                    Ok(ack) => window.opened_places(&params.decision_id, ack.opened_places()),
+                    Err(error) if error.code == ErrorCode::Unavailable => {
+                        self.unmarked.push(params);
+                    }
+                    // The daemon says the place is of no decision that is open.
+                    Err(_) => {}
+                }
+                Reaction::default()
+            }
             Call::Steer(ticket, _) => match answer {
                 Ok(_) => window.message_accepted(ticket),
                 Err(error) => window.message_refused(ticket, &error),
             },
-            Call::Resolve(_) => match decoded(answer) {
-                Ok(result) => window.answered(result, now),
-                Err(error) => window.refused(error),
+            Call::Resolve(ticket, _) => match decoded(answer) {
+                Ok(result) => window.answered(ticket, result, now),
+                Err(error) => window.answer_refused(ticket, error),
             },
             Call::Interrupt(_) => match answer {
                 Ok(_) => window.interrupted(),
@@ -545,7 +555,6 @@ impl RunScreen {
 
     // The model, and what follows from it here.
 
-    /// Does something in the window.
     pub(crate) fn act(&mut self, action: Action) -> Turn {
         let cause = match &action {
             // The run is as the person left it when they went to the side chat.
@@ -645,7 +654,6 @@ impl RunScreen {
             .and(self.read_the_evidence())
     }
 
-    /// A confirmation whose words changed is read again.
     fn read_again_what_changed(&mut self) {
         let (Some(signing), WritingBox::Confirming(open)) = (&mut self.signing, &self.desk) else {
             return;
@@ -904,7 +912,6 @@ impl RunScreen {
 
     // Going places.
 
-    /// Takes the person to an entry and marks it for a moment.
     pub(crate) fn go_to_entry(&mut self, entry: &str) {
         if !self.entries().iter().any(|held| held.id == entry) {
             return;
@@ -933,17 +940,12 @@ impl RunScreen {
         let ThreadEntryBody::Decision { decision, .. } = &entry.body else {
             return None;
         };
-        let mut waiting = self
-            .window
-            .waiting()
-            .into_iter()
-            .map(|waits| waits.decision);
-        let in_the_box = self.window.decision_in_the_box();
-        let waits = in_the_box == Some(decision) || waiting.any(|waits| waits == *decision);
+        let answers = |waits: WaitingDecision| waits.answerable && waits.decision == *decision;
+        let waits = self.window.decision_in_the_box() == Some(decision)
+            || self.window.waiting().into_iter().any(answers);
         waits.then(|| decision.clone())
     }
 
-    /// Opens something beside the thread.
     pub(crate) fn open_evidence(&mut self, evidence: Evidence) -> Turn {
         let mut turn = Turn::default();
         for part in evidence.opens() {
@@ -993,7 +995,6 @@ impl RunScreen {
         answers.cloned()
     }
 
-    /// Goes back from a confirmation to the question that keeps it from being signed.
     fn go_to_the_question_left(&mut self) -> Turn {
         let question = self.question_left();
         let turn = self.act(Action::Back);
@@ -1141,7 +1142,6 @@ impl RunScreen {
         }
     }
 
-    /// Whether every line of the confirmation was on screen.
     fn saw_it_all(&self) -> bool {
         let rows = self.laid.above_text.roll.rows();
         (self.signing.as_ref()).is_some_and(|signing| signing.seen > 0 && signing.seen >= rows)
@@ -1279,13 +1279,11 @@ impl RunScreen {
         }
     }
 
-    /// Goes back to the end of the thread and follows it.
     fn follow(&mut self) {
         self.position = Position::end(self.window.starts_at());
         self.held_open.clear();
     }
 
-    /// Scrolls what the keys are in by `by` rows.
     fn scroll(&mut self, by: isize) {
         self.keeps_in_view = false;
         match self.keyboard {
@@ -1368,7 +1366,6 @@ impl RunScreen {
         })
     }
 
-    /// Presses the stop the cursor is on.
     fn press(&mut self, stop: Stop) -> Turn {
         match stop {
             Stop::Route(step) => {
@@ -1459,11 +1456,11 @@ impl RunScreen {
                 })
             }
             Stop::OpenNote(at) => match self.note(at) {
-                Some((part, passage)) => self.act(Action::OpenNote(part, passage)),
+                Some(note) => self.act(Action::OpenNote(note)),
                 None => Turn::default(),
             },
             Stop::RemoveNote(at) => match self.note(at) {
-                Some((part, passage)) => self.act(Action::RemoveNote(part, passage)),
+                Some(note) => self.act(Action::RemoveNote(note)),
                 None => Turn::default(),
             },
             Stop::ReadOn => {
@@ -1606,9 +1603,8 @@ impl RunScreen {
         }
     }
 
-    fn note(&self, at: usize) -> Option<(Part, Option<yunta_domain::document::Passage>)> {
-        let note = self.writing()?.notes.get(at)?;
-        Some((note.part.clone(), note.passage))
+    fn note(&self, at: usize) -> Option<KeptNote> {
+        self.writing()?.notes.get(at).cloned()
     }
 
     fn exchange(&self, id: u64) -> Option<yunta_render::run_window::ExchangeView> {
@@ -1803,7 +1799,6 @@ impl RunScreen {
 
     // The model a stopped session goes on with.
 
-    /// The picker of models as it shows, or `None` while it is closed.
     pub(crate) fn models(&self) -> Option<ModelsView> {
         self.window.models(self.now)
     }
@@ -1907,7 +1902,6 @@ impl RunScreen {
         self.written(&Stop::Text)
     }
 
-    /// An act of the header's menu.
     pub(crate) fn pick(&mut self, act: MenuAct, now: Timestamp) -> Turn {
         self.now = now;
         match act {

@@ -22,7 +22,6 @@ export function formatRunnerChange(change: RunnerChangeView): string {
   return `runners.${change.runner}  ${change.from ?? "(not in this run)"} -> ${change.to}`;
 }
 
-/** The first letters of a commit, enough to know it by. */
 export function shortCommit(commit: string): string {
   return commit.slice(0, SHORT_COMMIT);
 }

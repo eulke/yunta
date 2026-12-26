@@ -37,7 +37,6 @@ pub(super) fn steps(tell: &mut Telling, run: &RunView) {
     }
 }
 
-/// Something with a line under it.
 fn listed(tell: &mut Telling, name: &str, title: &str, says: &str) {
     tell.say(name, 6., Voice::Body, title.to_string());
     tell.say(&format!("{name}/says"), 0., Voice::Soft, says.to_string());

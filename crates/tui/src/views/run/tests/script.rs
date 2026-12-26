@@ -52,9 +52,10 @@ use yunta_render::run_window::{
     Said, Ticket, TonedLine, Writing, WritingBox,
 };
 use yunta_testkit::run_window::{
-    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownAsks, ShownBox,
-    ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing,
-    ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion, ShownSaid, Step,
+    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords, ShownAsks,
+    ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus,
+    ShownGoing, ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion,
+    ShownSaid, ShownWaiting, Step,
 };
 
 use super::*;
@@ -176,6 +177,7 @@ struct Driver<'a> {
     /// The case quotes a changed file, so the run has one.
     changed: bool,
     keeps: BTreeMap<SessionId, String>,
+    words: SentWords,
     chat: SideChat,
     /// What the app asked for and the daemon has yet to take, while it `sends`.
     effects: VecDeque<Effect>,
@@ -255,6 +257,7 @@ impl<'a> Driver<'a> {
             here,
             changed,
             keeps: BTreeMap::new(),
+            words: SentWords::default(),
             chat: script.chat("empty")?,
             effects: VecDeque::new(),
             sends: false,
@@ -363,7 +366,7 @@ impl<'a> Driver<'a> {
     fn answer(&mut self, read: Call) -> Outcome {
         let answer = match &read {
             Call::ReadRun(_) => Ok(value(&self.here.run)),
-            Call::ReadThread(_) => Ok(value(&self.here.thread)),
+            Call::ReadThread(_) => Ok(value(self.words.thread(&self.here))),
             Call::ReadDecision(_, params) => self.decision(params),
             Call::ReadModels(_) => Ok(value(&self.here.models)),
             Call::ReadProviders => Ok(json!([])),
@@ -413,7 +416,6 @@ impl<'a> Driver<'a> {
         self.key(KeyEvent::plain(code))
     }
 
-    /// Presses `key` until `there` holds.
     fn press_until(
         &mut self,
         key: KeyCode,
@@ -558,7 +560,6 @@ impl<'a> Driver<'a> {
         self.press_until(KeyCode::Esc, "the pill", |screen| screen.models().is_none())
     }
 
-    #[allow(clippy::too_many_lines)]
     fn take(&mut self, step: &Step) -> Outcome {
         match step {
             Step::Open {} => self.open()?,
@@ -587,6 +588,9 @@ impl<'a> Driver<'a> {
             Step::QuoteOffers(offer) => {
                 self.stand_on(&offer.place(), 'n')?;
                 let seen = self.at.look();
+                if offer.says.is_empty() {
+                    same(&seen.keys().contains("Quote"), &false)?;
+                }
                 seen.says(seen.keys(), &offer.says)?;
             }
             Step::DropQuote {} => {
@@ -599,13 +603,13 @@ impl<'a> Driver<'a> {
                 self.walk("Keep note", &|stop| *stop == Stop::KeepNote)?;
                 self.press(KeyCode::Enter)?;
             }
-            Step::OpenNote { place } => {
-                let at = self.note_at(place)?;
+            Step::OpenNote { place, words } => {
+                let at = self.note_at(place, words)?;
                 self.walk(place, &|stop| *stop == Stop::OpenNote(at))?;
                 self.press(KeyCode::Enter)?;
             }
-            Step::RemoveNote { place } => {
-                let at = self.note_at(place)?;
+            Step::RemoveNote { place, words } => {
+                let at = self.note_at(place, words)?;
                 self.walk("Remove", &|stop| *stop == Stop::RemoveNote(at))?;
                 self.press(KeyCode::Enter)?;
             }
@@ -846,10 +850,10 @@ impl<'a> Driver<'a> {
         self.take_from_the_list(label)
     }
 
-    fn note_at(&mut self, place: &str) -> Result<usize, String> {
+    fn note_at(&mut self, place: &str, words: &str) -> Result<usize, String> {
         self.go_to_the_run()?;
-        let notes = &self.writing()?.notes;
-        let at = notes.iter().position(|note| note.place == *place);
+        let mut notes = self.writing()?.notes.iter();
+        let at = notes.position(|note| note.place == place && note.words == words);
         at.ok_or_else(|| format!("the box has {notes:?}"))
     }
 
@@ -896,14 +900,8 @@ impl<'a> Driver<'a> {
     }
 
     fn open_place(&mut self, part: &Part) -> Outcome {
-        let place = match part {
-            Part::Task { task } => format!("task:{task}"),
-            Part::ChangedFile { path } => format!("file:{path}"),
-            _ => String::new(),
-        };
         if self.at.screen()?.confirmation().is_some() {
-            let is = |stop: &Stop| matches!(stop, Stop::Place(held) if *held == place);
-            self.walk("", &is)?;
+            self.walk_to_the_unopened(part)?;
             self.press(KeyCode::Enter)?;
             return self.press(KeyCode::Esc);
         }
@@ -919,6 +917,19 @@ impl<'a> Driver<'a> {
                 self.press(KeyCode::Esc)
             }
         }
+    }
+
+    /// Goes to `part` among the places the confirmation says nobody opened.
+    fn walk_to_the_unopened(&mut self, part: &Part) -> Outcome {
+        let place = match part {
+            Part::Task { task } => format!("task:{task}"),
+            Part::ChangedFile { path } => format!("file:{path}"),
+            _ => String::new(),
+        };
+        self.walk(
+            "",
+            &|stop| matches!(stop, Stop::Place(held) if *held == place),
+        )
     }
 
     fn walk_to_the_choice(&mut self, id: &TaskId) -> Outcome {
@@ -944,8 +955,16 @@ impl<'a> Driver<'a> {
         })
     }
 
-    /// Goes to `place` in the evidence, or to the button of a choice that does what `key` does.
+    /// Goes to `place` in the evidence, or to the button of a choice that does what `key` does. A
+    /// confirmation leads to the places nobody opened and to no other, so there it stays.
     fn stand_on(&mut self, place: &ScriptPlace, key: char) -> Outcome {
+        if let Some(open) = self.at.screen()?.confirmation() {
+            if open.acknowledge.is_none() {
+                return Ok(());
+            }
+            self.walk_to_the_unopened(&place.part)?;
+            return self.open_at(place);
+        }
         self.go_to_the_thread()?;
         if let Part::Choice { id } = &place.part {
             self.walk_to_the_choice(id)?;
@@ -970,6 +989,11 @@ impl<'a> Driver<'a> {
             return self.walk("", &is);
         }
         self.walk_to_the_card(&place.part)?;
+        self.open_at(place)
+    }
+
+    /// Opens what the cursor is on and goes to `place` in it.
+    fn open_at(&mut self, place: &ScriptPlace) -> Outcome {
         self.press(KeyCode::Enter)?;
         let is_there = |screen: &RunScreen| {
             let mark = screen.item().and_then(|item| item.mark.as_ref());
@@ -1059,7 +1083,6 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     fn daemon(&mut self, step: &Step) -> Outcome {
         self.writes = false;
         match step {
@@ -1120,7 +1143,7 @@ impl<'a> Driver<'a> {
                 granted,
                 picked,
             } => {
-                let call = self.next(|call| matches!(call, Call::Resolve(_)))?;
+                let call = self.next(|call| matches!(call, Call::Resolve(..)))?;
                 self.moves(to)?;
                 let result = DecisionResolveResult {
                     run: self.here.run.clone(),
@@ -1252,7 +1275,6 @@ impl<'a> Driver<'a> {
         same(&self.sent, &VecDeque::new())
     }
 
-    #[allow(clippy::too_many_lines)]
     fn observe(&mut self, step: &Step) -> Outcome {
         let took = |call: &Call| Err(format!("the screen sent {call:?}"));
         match step {
@@ -1269,11 +1291,19 @@ impl<'a> Driver<'a> {
                 }
                 call => took(&call),
             },
-            Step::MessageSent { session, text } => match self.taken()? {
-                Call::Steer(_, params) => same(
-                    &(params.session_id.as_ref(), params.message.as_ref()),
-                    &(Some(session), Some(text)),
-                ),
+            Step::MessageSent {
+                session,
+                text,
+                again,
+            } => match self.taken()? {
+                Call::Steer(_, params) => {
+                    same(
+                        &(params.session_id.as_ref(), params.message.as_ref()),
+                        &(Some(session), Some(text)),
+                    )?;
+                    let key = params.idempotency_key.ok_or("it has no key")?;
+                    same(&self.words.went(text, &key, &self.here), again)
+                }
                 call => took(&call),
             },
             Step::NoteSent {
@@ -1288,11 +1318,14 @@ impl<'a> Driver<'a> {
                 call => took(&call),
             },
             Step::AnswerSent(answer) => match self.taken()? {
-                Call::Resolve(DecisionSubmission {
-                    answer: params,
-                    return_after_commit: true,
-                    supports_criterion_scopes: true,
-                }) => same(
+                Call::Resolve(
+                    _,
+                    DecisionSubmission {
+                        answer: params,
+                        return_after_commit: true,
+                        supports_criterion_scopes: true,
+                    },
+                ) => same(
                     &SentAnswer {
                         decision: params.decision_id,
                         option: params.option.to_string(),
@@ -1307,10 +1340,17 @@ impl<'a> Driver<'a> {
                 call => took(&call),
             },
             Step::InterruptSent { session, text } => match self.taken()? {
-                Call::Interrupt(params) => same(
-                    &(params.session_id.as_ref(), &params.message),
-                    &(Some(session), text),
-                ),
+                Call::Interrupt(params) => {
+                    same(
+                        &(params.session_id.as_ref(), &params.message),
+                        &(Some(session), text),
+                    )?;
+                    same(&params.idempotency_key.is_some(), &text.is_some())?;
+                    if let (Some(text), Some(key)) = (text, params.idempotency_key) {
+                        self.words.went(text, &key, &self.here);
+                    }
+                    Ok(())
+                }
                 call => took(&call),
             },
             Step::ActSent {
@@ -1488,14 +1528,25 @@ impl<'a> Driver<'a> {
                     .or_else(|_| here.says(&here.thread(), words))
             }
             Step::ConfirmationShows(shown) => self.confirmation_shows(shown),
-            Step::WaitingShows { questions } => {
+            Step::WaitingShows { decisions } => {
                 let waiting = self.at.screen()?.window.waiting().into_iter();
-                same(&waiting.map(|row| row.question).collect(), questions)?;
+                let rows = waiting.map(|row| ShownWaiting {
+                    question: row.question,
+                    detail: row.detail,
+                    caution: row.caution.unwrap_or_default(),
+                    answerable: row.answerable,
+                });
+                same(&rows.collect(), decisions)?;
                 let (_, whole) = self.at.the_run();
-                let rows = questions
-                    .iter()
-                    .flat_map(|question| [question.as_str(), "Answer"]);
-                whole.says_in_order(&whole.thread(), rows)
+                let [starts, ends] = whole.theme.button_frame();
+                let button = [starts, "Answer", ends].concat();
+                let rows = decisions.iter().flat_map(|row| {
+                    let answer = if row.answerable { button.as_str() } else { "" };
+                    [&row.question, &row.detail, &row.caution, answer]
+                });
+                whole.says_in_order(&whole.thread(), rows)?;
+                let answers = decisions.iter().filter(|row| row.answerable).count();
+                same(&whole.thread().matches(&button).count(), &answers)
             }
             Step::QuestionsShow {
                 decision,
@@ -1685,11 +1736,11 @@ impl<'a> Driver<'a> {
             place: note.place.clone(),
             words: note.words.clone(),
             says: note.says(),
-            removable: note.removable(),
+            editable: note.editable(),
         });
         let kept: Vec<ShownNote> = kept.collect();
         for note in &kept {
-            let remove = if note.removable { "Remove" } else { "" };
+            let remove = if note.editable { "Remove" } else { "" };
             scrolls(&[&note.place, remove, &note.words, &note.says])?;
         }
         stated("notes", kept, notes.as_ref())?;
@@ -1983,6 +2034,7 @@ impl<'a> Driver<'a> {
             text,
             suggestions,
             off,
+            can_ask,
             cost,
         } = shown;
         let held = self.at.screen()?.window.chat_box();
@@ -2004,6 +2056,7 @@ impl<'a> Driver<'a> {
         stated("text", held.text, text.as_ref())?;
         stated("suggestions", held.suggestions, suggestions.as_ref())?;
         stated("off", held.off.unwrap_or_default(), off.as_ref())?;
+        stated("can_ask", held.can_ask, can_ask.as_ref())?;
         stated("cost", held.cost, cost.as_ref())
     }
 }

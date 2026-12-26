@@ -209,7 +209,6 @@ export const CodeDiffViewer = memo(function CodeDiffViewer({
   );
 });
 
-/** What the chosen lines say. */
 export function wordsOf(chosen: ChosenLines, rows: readonly CodeRow[]): string {
   return rows
     .filter((row) => isIn(chosen, row))

@@ -28,7 +28,6 @@ const LINE_STEP: f32 = 42.;
 /// How much of a column one page goes: a line stays, so the person finds where they were.
 const PAGE: f32 = 0.9;
 
-/// What a key of the window does, for whoever does not press it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     /// The record of the run, or back from it.
@@ -40,7 +39,6 @@ pub enum Key {
     /// The box, or what it asks to confirm.
     TheBox,
     SideChat,
-    /// The main button of the box.
     Main,
     Interrupt,
     VerifyReceipt,
@@ -86,7 +84,6 @@ fn next_unopened(places: &[OpenPlace], at: Option<&Evidence>) -> Option<Evidence
     Some(next.evidence.clone())
 }
 
-/// The key of one letter `stroke` is, if it is one.
 fn letter(stroke: &Keystroke) -> Option<Key> {
     let held = stroke.modifiers;
     if held.platform || held.control || held.function {
@@ -105,7 +102,6 @@ fn letter(stroke: &Keystroke) -> Option<Key> {
 }
 
 impl RunWindowView {
-    /// The window around everything it shows, which takes its keys.
     pub(super) fn keyed(&self, confirms: bool, cx: &Context<Self>) -> Stateful<Div> {
         let context = if confirms {
             "RunWindow Confirming"
@@ -166,7 +162,6 @@ impl RunWindowView {
         self.presses(false, cx);
     }
 
-    /// Does what `key` says, whoever asks for it.
     pub fn key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_picking_a_model(cx) {
             // Whoever goes elsewhere settled on the model the picker shows.
@@ -298,7 +293,6 @@ impl RunWindowView {
         }
     }
 
-    /// Presses the main button of the box, as a click on it would.
     fn press_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = self.store.read(cx).clock.now();
         let Some(writing) = self.screen(cx).map(|screen| screen.window.writing_box(now)) else {
@@ -372,7 +366,6 @@ impl RunWindowView {
             || self.focused_control(window).is_some_and(|id| around(&id))
     }
 
-    /// The control that has the focus.
     pub(super) fn focused_control(&self, window: &Window) -> Option<SharedString> {
         let mut held = self.handles.iter();
         let found = held.find(|(_, handle)| handle.is_focused(window))?;
@@ -416,7 +409,6 @@ impl RunWindowView {
         self.scrolls(stroke, window, cx)
     }
 
-    /// The section of the record whose tab has the focus.
     fn tab_in_hand(&self, window: &Window) -> Option<RecordSection> {
         let focused = self.focused_control(window)?;
         let mut sections = RecordSection::ALL.into_iter();
@@ -425,7 +417,6 @@ impl RunWindowView {
 
     // Tab.
 
-    /// Goes to the next control, or the one before.
     fn walk(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.focused_control(window);
         let of = at.as_ref().and_then(|at| self.side_of(at));
@@ -470,7 +461,6 @@ impl RunWindowView {
         cx.notify();
     }
 
-    /// The column whose rows have the control `id`.
     fn side_of(&self, id: &str) -> Option<Side> {
         let mut sides = [Side::Thread, Side::Evidence, Side::Chat].into_iter();
         sides.find(|side| self.roll(*side).has_control(id))
@@ -576,7 +566,6 @@ impl RunWindowView {
         self.evidence.reveal(*row);
     }
 
-    /// Copies the lines that are pointed at.
     fn copy_the_lines(&self, cx: &mut Context<Self>) {
         let Some(pointed) = self.screen(cx).and_then(RunScreen::pointed) else {
             return;

@@ -80,13 +80,11 @@ impl<P: PartialEq> Row<P> {
         self
     }
 
-    /// Gives it the control `id`, after the ones it has.
     pub(super) fn control(mut self, id: impl Into<SharedString>) -> Self {
         self.controls.push(id.into());
         self
     }
 
-    /// Whether it paints as `other` does.
     fn looks_like(&self, other: &Self) -> bool {
         (Rc::ptr_eq(&self.piece, &other.piece) || self.piece == other.piece)
             && self.controls == other.controls
@@ -179,9 +177,7 @@ impl<P: PartialEq> Roll<P> {
         }
     }
 
-    /// Keeps the words the person reads where they are on the screen when the column starts lower
-    /// or higher than it did: what stands over it said something else. It goes before the list,
-    /// which reads its place after it.
+    /// It goes before the list, which reads its place after it.
     pub(super) fn holds_its_height(&self) -> impl IntoElement {
         let stood = Rc::clone(&self.stood);
         let list = self.list.clone();
@@ -205,7 +201,6 @@ impl<P: PartialEq> Roll<P> {
         self.rows.get(at)
     }
 
-    /// Puts `next` in place of the rows it has, moving nothing the person has in front.
     pub(super) fn lay(&mut self, mut next: Vec<Row<P>>, cx: &App) {
         let first = self.rows.is_empty();
         let changes = {
@@ -262,7 +257,6 @@ impl<P: PartialEq> Roll<P> {
         }
     }
 
-    /// How much came below while the person was elsewhere.
     pub(super) fn fresh(&mut self) -> usize {
         if self.list.is_following_tail() {
             self.fresh = 0;
@@ -281,7 +275,6 @@ impl<P: PartialEq> Roll<P> {
         self.list.remeasure();
     }
 
-    /// The first row of `of`.
     pub(super) fn first_of(&self, of: &str) -> Option<usize> {
         self.rows.iter().position(|row| &*row.of == of)
     }
@@ -290,7 +283,6 @@ impl<P: PartialEq> Roll<P> {
         self.rows.iter().position(|row| is_it(&row.piece))
     }
 
-    /// The row that has the control `id`.
     pub(super) fn row_of(&self, id: &str) -> Option<usize> {
         self.row_of_control(id).map(|(at, _)| at)
     }
@@ -299,7 +291,6 @@ impl<P: PartialEq> Roll<P> {
         self.row_of_control(id).is_some()
     }
 
-    /// The rows that show, first to last.
     fn shown(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
         let view = self.list.viewport_bounds();
         (0..self.rows.len()).filter(move |at| {
@@ -330,7 +321,6 @@ impl<P: PartialEq> Roll<P> {
         }
     }
 
-    /// Puts the row `at` first in sight.
     pub(super) fn go_to(&self, at: usize) {
         self.stood.set(None);
         self.list.scroll_to(ListOffset {

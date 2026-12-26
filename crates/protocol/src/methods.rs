@@ -1240,6 +1240,10 @@ pub struct SessionMessageParams {
     pub session_id: Option<SessionId>,
     #[serde(default)]
     pub message: Option<String>,
+    /// What its sender calls it. Sent again under the same key it is recorded once, and the thread
+    /// gives the key back to its sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
 }
@@ -1760,6 +1764,19 @@ pub struct AckResult {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+impl AckResult {
+    /// What `decision.mark_opened` answers: every place its person opened of the decision, on any
+    /// screen.
+    #[must_use]
+    pub fn opened_places(&self) -> Vec<String> {
+        let places = self.detail.iter().flat_map(|places| places.split(','));
+        places
+            .filter(|place| !place.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 /// Schema entry emitted for one method in `crates/protocol/schemas/methods.json`.

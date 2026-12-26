@@ -17,8 +17,9 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 use yunta_domain::config::{HostConfig, KnownCli};
 use yunta_domain::document::{PlanChoice, TaskChange, TaskCriterion, TaskItem, TasksDocument};
-use yunta_domain::event::{Actor, RunStatus, Surface};
-use yunta_domain::id::{OptionId, ProviderId, RunId, TaskId, Timestamp};
+use yunta_domain::event::{Actor, Event, EventBody, Failure, RunStatus, Surface};
+use yunta_domain::id::{NodePath, OptionId, ProviderId, RunId, TaskId, Timestamp};
+use yunta_domain::launch::GatewaySource;
 use yunta_domain::model::{models, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine, GatewayTokenRequest};
@@ -46,6 +47,7 @@ use yunta_sandbox::process::ConfinedChild;
 use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::postgres::PostgresConfig;
+use yunta_store::traits::EventStore as _;
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 use yunta_workspace::git::HermeticGit;
 
@@ -435,15 +437,18 @@ impl World {
     /// Runs `workflow` up to where it waits for a person.
     async fn running(workflow: &str, config: &str, kept: Kept) -> Self {
         let root = TempDir::new().unwrap();
-        let repo = root.path().join("repo");
-        std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
-        std::fs::write(repo.join("retry.rs"), "let cap = 0;\n").unwrap();
-        std::fs::write(repo.join(".yunta/config.yaml"), config).unwrap();
-        std::fs::write(repo.join(".yunta/workflows/ship.yaml"), workflow).unwrap();
+        // The project is a linked tree, so the trees of its runs name the checkout it comes from.
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir_all(checkout.join(".yunta/workflows")).unwrap();
+        std::fs::write(checkout.join("retry.rs"), "let cap = 0;\n").unwrap();
+        std::fs::write(checkout.join(".yunta/config.yaml"), config).unwrap();
+        std::fs::write(checkout.join(".yunta/workflows/ship.yaml"), workflow).unwrap();
         let git =
             HermeticGit::new(root.path().join("git"), &yunta_testkit::host::path_var()).unwrap();
-        git.run(&repo, &["init", "-b", "main"]).unwrap();
-        git.commit_all(&repo, "initial").unwrap();
+        git.run(&checkout, &["init", "-b", "main"]).unwrap();
+        git.commit_all(&checkout, "initial").unwrap();
+        git.run(&checkout, &["worktree", "add", "-b", "work", "../repo"])
+            .unwrap();
         let now = Arc::new(AtomicI64::new(1_750_000_000_000));
         let (played, clis) = mpsc::unbounded_channel();
         let stage = Stage {
@@ -1111,6 +1116,74 @@ async fn an_answer_cut_inside_a_path_does_not_show_its_beginning() {
     assert_eq!(last(&chat).answer, "The cap is in");
 }
 
+/// Git writes in every tree of a run where the project is. An answer that repeats it, or that
+/// works it out, tells nobody where.
+#[tokio::test]
+async fn an_answer_about_the_project_does_not_say_where_it_is() {
+    let mut world = World::at_the_gate().await;
+    let away = named("bob");
+    world.asks(&away, "What is this project?").await;
+    let mut cli = world.cli().await;
+    let code = code_in(&cli.message().await).unwrap();
+    let link = std::fs::read_to_string(code.join(".git")).unwrap();
+    let machine = world.root.path().canonicalize().unwrap();
+    let machine = machine.display().to_string();
+    assert!(link.contains(&machine), "{link}");
+    cli.says(&format!(
+        "{link}It is in {machine}/repo and comes from {machine}/checkout"
+    ))
+    .await;
+    cli.ends(None).await;
+    let chat = world.sees_the_end(&away).await;
+    let answer = &last(&chat).answer;
+    assert!(!answer.contains(&machine), "{answer}");
+    assert!(answer.ends_with("It is in . and comes from ."), "{answer}");
+}
+
+/// A gateway whose origin a command of the daemon's machine printed is named to whoever sits at
+/// that machine, and to nobody away from it.
+///
+/// Reached by: `crates/domain/src/event.rs`
+#[tokio::test]
+async fn a_page_for_somebody_away_names_no_gateway_of_the_machine() {
+    let mut world = World::at_the_gate().await;
+    let gateway = "https://models.example.internal";
+    let last_event = world
+        .driver
+        .events_for_run(world.id())
+        .unwrap()
+        .pop()
+        .unwrap();
+    let failure = EventBody::NodeFailed {
+        node: NodePath::parse("edit").unwrap(),
+        visit: 1,
+        failure: Failure::Session {
+            cause: yunta_domain::event::SessionFailureCause::UntrustedCertificate {
+                host: gateway.to_string(),
+                gateway: Some(GatewaySource::Dynamic),
+            },
+        },
+        retry_at: None,
+    };
+    let failed = Event {
+        seq: last_event.seq.next(),
+        actor: Actor::engine(),
+        body: failure,
+        ..last_event
+    };
+    world.driver.store_arc().append(&failed).unwrap();
+    for (who, names_it) in [(local(), true), (named("bob"), false)] {
+        world.asks(&who, "Why did it fail?").await;
+        let mut cli = world.cli().await;
+        let page = cli.message().await;
+        let record = std::fs::read_to_string(cli.spec.tree.join("record.txt")).unwrap();
+        assert_eq!(page.contains(gateway), names_it, "{page}");
+        assert!(names_it || !record.contains(gateway), "{record}");
+        cli.ends(None).await;
+        world.sees_the_end(&who).await;
+    }
+}
+
 /// A CLI that fails can print all of its help. Whoever sits at the daemon's machine reads how it
 /// starts, and somebody away from it reads none of it: it names accounts and hosts.
 #[tokio::test]
@@ -1442,6 +1515,20 @@ async fn a_failed_check_is_told_with_what_it_printed() {
     let chat = world.sees_the_end(&local()).await;
     assert_eq!(last(&chat).answer, "The check ended with exit 3.");
     assert_eq!(last(&chat).cites.len(), 1);
+}
+
+/// The page says what each answer of a gate does, with how many more times it can send work back.
+///
+/// Reached by: `crates/engine/src/projection.rs`, `crates/protocol/src/views.rs`
+#[tokio::test]
+async fn each_answer_of_a_gate_is_told_by_what_it_does() {
+    let page = World::at_the_gate().await.page().await;
+    for does in [
+        "Approve and check</quoted>: the run goes on with `check`.",
+        "Ask for changes</quoted>: it sends the work back to `plan`; it can go back 2 more times after that.",
+    ] {
+        assert!(page.contains(does), "{does}: {page}");
+    }
 }
 
 /// When the run's own checks fail and no step did, the page says what failed. It lists as left out

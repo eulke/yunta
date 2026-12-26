@@ -21,7 +21,6 @@ use crate::theme::{mono_font_family, DesktopTheme};
 /// Where the words of an agent that goes on end.
 const CARET: &str = "▍";
 
-/// Which text a part is of, and its place among the parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Spot {
     pub(super) text: SharedString,
@@ -41,7 +40,6 @@ impl Spot {
     }
 }
 
-/// Words with the stretches of them that are code.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Words {
     pub(super) plain: SharedString,
@@ -100,7 +98,6 @@ pub(super) fn with_code(text: &str, t: &DesktopTheme) -> (SharedString, StyledTe
     (words.plain, painted)
 }
 
-/// What a person selected of a text.
 #[derive(Debug, Clone)]
 pub(super) struct Selection {
     text: SharedString,
@@ -122,7 +119,6 @@ impl Selection {
         }
     }
 
-    /// What of `spot`, `len` bytes long, is selected.
     fn within(&self, spot: &Spot, len: usize) -> Option<Range<usize>> {
         let (from, to) = self.ends();
         if self.text != spot.text || !(from.0..=to.0).contains(&spot.part) {
@@ -138,7 +134,6 @@ impl Selection {
     }
 }
 
-/// The word of `text` around `at`.
 fn word_at(text: &str, at: usize) -> Range<usize> {
     let part_of_a_word = |c: char| c.is_alphanumeric() || c == '_';
     let before = text.get(..at).unwrap_or_default();
@@ -153,7 +148,6 @@ fn word_at(text: &str, at: usize) -> Range<usize> {
     start..end
 }
 
-/// The line of `text` around `at`.
 fn line_at(text: &str, at: usize) -> Range<usize> {
     let before = text.get(..at).unwrap_or_default();
     let after = text.get(at..).unwrap_or_default();
@@ -163,7 +157,6 @@ fn line_at(text: &str, at: usize) -> Range<usize> {
 }
 
 impl RunWindowView {
-    /// Paints `words` as the part of a text `spot` says, for a person to read, select and copy.
     pub(super) fn text(
         &self,
         spot: &Spot,
@@ -174,8 +167,8 @@ impl RunWindowView {
         self.written(spot, words, false, t, cx)
     }
 
-    /// The same, with a caret at its end while its agent goes on. The caret is no letter of the
-    /// text: nobody copies it or hears it.
+    /// With a caret at its end while its agent goes on. The caret is no letter of the text: nobody
+    /// copies it or hears it.
     pub(super) fn written(
         &self,
         spot: &Spot,

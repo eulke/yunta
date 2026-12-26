@@ -89,6 +89,7 @@ export type ActorAttributionCeiling = "none" | "team" | "individual";
 export type ActorKind = "person" | "agent" | "bridge" | "schedule" | "engine" | "system";
 
 export type Addressee = {
+  external?: boolean | undefined;
   label: string;
   note?: string | null | undefined;
   prompt: string;
@@ -933,6 +934,7 @@ export type EventBody = {
   session: SessionId;
   step: StepId;
 } | {
+  idempotency_key?: string | null | undefined;
   interrupt: boolean;
   kind: "message_accepted";
   session: SessionId;
@@ -3465,6 +3467,7 @@ export type SessionLaunch = {
 
 export type SessionMessageParams = {
   delegated_actor?: DelegatedActor | null | undefined;
+  idempotency_key?: string | null | undefined;
   message?: string | null | undefined;
   run_id: RunId;
   session_id?: SessionId | null | undefined;
@@ -3766,6 +3769,7 @@ export type ThreadEntryBody = {
   visit: number;
 } | {
   by: string;
+  idempotency_key?: string | null | undefined;
   interrupts: boolean;
   kind: "message";
   session: SessionId;
@@ -3965,6 +3969,7 @@ export type VerifyReport = {
 
 export type VoiceMessage = {
   at: Timestamp;
+  first_seq: number;
   kind: string;
   run_id: RunId;
   seq: number;

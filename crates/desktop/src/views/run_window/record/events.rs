@@ -16,7 +16,6 @@ use crate::views::run_window::evidence::Desk;
 use crate::views::run_window::piece::{Does, EventLine, Piece, Telling, Voice};
 use crate::views::run_window::thread::talk::printed;
 
-/// What a person narrowed the events to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::views::run_window) struct Narrowed {
     pub(in crate::views::run_window) step: Option<SharedString>,
@@ -36,7 +35,6 @@ impl Lines {
     }
 }
 
-/// The steps and the kinds a person can narrow the events of `screen` to.
 pub(in crate::views::run_window) fn filters(
     screen: &RunScreen,
 ) -> (Vec<SharedString>, Vec<SharedString>) {

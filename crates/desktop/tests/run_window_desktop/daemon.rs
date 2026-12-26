@@ -15,16 +15,16 @@ use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::side_chat::SideChat;
+use yunta_protocol::thread::RunThread;
 use yunta_protocol::views::{
     DaemonStatusView, MigrationPlanView, Page, RunChange, RunView, SubscriptionEvent, VoiceMessage,
 };
 use yunta_testkit::new_run::NewRunScript;
-use yunta_testkit::run_window::{Moment, RunWindowScript};
+use yunta_testkit::run_window::{Moment, RunWindowScript, SentWords};
 
 /// The daemon of the desk. It is a remote one, so a run has an address a person can copy.
 pub const HOME: &str = "remote:https://yunta.example";
 
-/// The workspace of the run's project.
 pub const WORKSPACE: &str = "payments";
 
 /// The line of `src/retry.rs` the script quotes, and what it says at both sides of the change.
@@ -49,6 +49,8 @@ struct Waits {
 /// What the daemon keeps, and what the window asked of it.
 pub struct Served {
     pub at: Moment,
+    /// What the window sent to an agent.
+    pub words: SentWords,
     chat: SideChat,
     /// The page of the script each session answers with.
     pub voices: BTreeMap<SessionId, String>,
@@ -154,6 +156,7 @@ impl ScriptDaemon {
         let new_run = NewRunScript::load().map_err(|error| error.to_string())?;
         let served = Served {
             at: script.moment(moment)?,
+            words: SentWords::default(),
             chat: script.chat("empty")?,
             voices: BTreeMap::new(),
             said: None,
@@ -403,7 +406,7 @@ impl ScriptDaemon {
                 Ok(json!(run))
             }
             Method::RunThread => {
-                let mut thread = thread_with_parts(&served.at);
+                let mut thread = thread_with_parts(served.words.thread(&served.at));
                 thread["run"] = params["run_id"].clone();
                 Ok(thread)
             }
@@ -612,9 +615,8 @@ fn choices() -> Value {
     }])
 }
 
-/// The thread of `moment`, with the parts of its plans in it.
-fn thread_with_parts(moment: &Moment) -> Value {
-    let mut thread = json!(moment.thread);
+fn thread_with_parts(thread: RunThread) -> Value {
+    let mut thread = json!(thread);
     let entries = thread["entries"].as_array_mut().into_iter().flatten();
     for body in entries.map(|entry| &mut entry["body"]) {
         if body["kind"] != "plan" || body["standing"] == "replaced" {

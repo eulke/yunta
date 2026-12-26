@@ -31,7 +31,6 @@ import {
   outcomeRows,
   planSays,
   type Quoted,
-  quoteWords,
   type Reaction,
   RunWindow,
   restsFolded,
@@ -50,6 +49,7 @@ import {
   SCRIPT,
   type ScriptCase,
   type ScriptPlace,
+  SentWords,
   type ShownBox,
   type ShownChatRow,
   type ShownConfirmation,
@@ -68,8 +68,9 @@ type CallOf<K extends Call["kind"]> = Extract<Call, { kind: K }>;
 class Screen {
   private now = SCRIPT.now;
   private at: Moment;
-  private readonly model: RunWindow;
+  private model: RunWindow;
   private readonly keeps = new Map<string, string>();
+  private readonly words = new SentWords();
   private chat: SideChat = named(SCRIPT.chats, "empty");
   /** Reads wait for a step. */
   private holds = false;
@@ -86,9 +87,38 @@ class Screen {
   private focus: Focus | null = null;
   private opens: Opens | null = null;
 
-  constructor({ at, role = "approver" }: ScriptCase) {
+  constructor({ at, role = "approver" }: Pick<ScriptCase, "at" | "role">) {
     this.at = momentCalled(at);
     this.model = new RunWindow(this.at.run.id, role, "window");
+  }
+
+  runs(steps: readonly Step[]) {
+    for (const [at, step] of steps.entries()) {
+      try {
+        this.take(step);
+      } catch (error) {
+        if (error instanceof Error) {
+          error.message = `step ${at + 1}, ${JSON.stringify(step)}: ${error.message}`;
+        }
+        throw error;
+      }
+    }
+  }
+
+  /** What the page keeps, as the browser's storage gives it back. */
+  get written(): Written | null {
+    return JSON.parse(JSON.stringify(this.model.written()));
+  }
+
+  /** The page goes with every connection it had, and is back once the run is at `to`. */
+  reloads(to: string) {
+    const { written } = this;
+    this.at = momentCalled(to);
+    this.model = new RunWindow(this.at.run.id, "approver", "reloaded");
+    if (written) this.model.restore(written);
+    this.unanswered = [];
+    this.waiting = [];
+    this.waitsForTheChat = false;
   }
 
   private act(action: Action) {
@@ -126,7 +156,7 @@ class Screen {
       case "read_run":
         return this.react(model.runRead(structuredClone(at.run), now));
       case "read_thread":
-        return this.react(model.threadRead(structuredClone(at.thread)));
+        return this.react(model.threadRead(this.words.thread(at)));
       case "read_decision":
         return this.react(this.decision(read.ticket, read.params));
       case "read_voice": {
@@ -152,7 +182,7 @@ class Screen {
       : this.model.decisionUnread(ticket, refusal("not_found", "It is closed."));
   }
 
-  take(step: Step) {
+  private take(step: Step) {
     switch (step.step) {
       case "open":
       case "leave":
@@ -173,19 +203,17 @@ class Screen {
       case "quote":
         return this.act({ kind: "quote", place: quoted(step) });
       case "quote_offers":
-        expect(quoteWords(this.writing(), step)).toBe(step.says);
+        expect(this.model.quoteWords(quoted(step)) ?? "").toBe(step.says);
         return;
       case "keep_note":
         expect(this.writing().keepsNote).toBe(true);
         return this.act({ kind: "keep_note" });
-      case "open_note": {
-        const { part, passage } = this.note(step.place);
-        return this.act({ kind: "open_note", part, passage });
-      }
+      case "open_note":
+        return this.act({ kind: "open_note", note: this.note(step) });
       case "remove_note": {
-        const { part, passage, removable } = this.note(step.place);
-        expect(removable).toBe(true);
-        return this.act({ kind: "remove_note", part, passage });
+        const note = this.note(step);
+        expect(note.editable).toBe(true);
+        return this.act({ kind: "remove_note", note });
       }
       case "answer_question": {
         const { decision, question, answer = null } = step;
@@ -335,17 +363,19 @@ class Screen {
             return this.react(model.noteRefused(call.ticket, error));
           case "read_decision":
             return this.react(model.decisionUnread(call.ticket, error));
+          case "resolve":
+            return this.react(model.answerRefused(call.ticket, error));
           default:
             return this.react(model.refused(error));
         }
       }
       case "answered": {
-        this.next("resolve");
+        const { ticket } = this.next("resolve");
         this.at = momentCalled(step.to);
         const run = structuredClone(this.at.run);
         const { granted, picked } = step;
         const result = { run, rebound: [], ...(granted && { granted }), ...(picked && { picked }) };
-        return this.react(model.answered(result, this.now));
+        return this.react(model.answered(ticket, result, this.now));
       }
       case "acted": {
         const acts = ["stop", "close", "resume", "sync"];
@@ -435,6 +465,8 @@ class Screen {
       case "message_sent": {
         const { params } = this.taken("steer");
         expect([params.session_id, params.message]).toEqual([step.session, step.text]);
+        const key = found(params.idempotency_key, "a key");
+        expect(this.words.went(step.text, key, this.at)).toBe(step.again ?? false);
         return;
       }
       case "note_sent": {
@@ -467,6 +499,9 @@ class Screen {
       case "interrupt_sent": {
         const { params } = this.taken("interrupt");
         expect([params.session_id, params.message]).toEqual([step.session, step.text ?? undefined]);
+        const { idempotency_key: key } = params;
+        expect(typeof key).toBe(step.text ? "string" : "undefined");
+        if (step.text && key) this.words.went(step.text, key, this.at);
         return;
       }
       case "act_sent": {
@@ -559,7 +594,9 @@ class Screen {
       case "confirmation_shows":
         return states(step, shownConfirmation(this.confirmation()));
       case "waiting_shows":
-        expect(model.waiting().map(({ question }) => question)).toEqual(step.questions);
+        expect(model.waiting().map(({ decision: _, ...row }) => row)).toEqual(
+          step.decisions.map((row) => ({ detail: "", caution: null, answerable: true, ...row })),
+        );
         return;
       case "questions_show": {
         const card = model.questions(step.decision);
@@ -601,8 +638,8 @@ class Screen {
         );
         return;
       case "chat_box_shows": {
-        const seen = model.chatBox();
-        return states(step, { ...seen, about: seen.about ?? "", off: seen.off ?? "" });
+        const { about, off, canAsk, ...seen } = model.chatBox();
+        return states(step, { ...seen, about: about ?? "", off: off ?? "", can_ask: canAsk });
       }
       default:
         throw new Error(`the driver does not run ${step.step}`);
@@ -621,10 +658,11 @@ class Screen {
     return box;
   }
 
-  private note(place: string) {
+  private note({ place, words }: { place: string; words: string }) {
+    const { notes } = this.writing();
     return found(
-      this.writing().notes.find((note) => note.place === place),
-      place,
+      notes.find((note) => note.place === place && note.words === words),
+      `${place}: ${words}`,
     );
   }
 
@@ -682,8 +720,8 @@ function states(
   expect(Object.fromEntries(same)).toEqual(stated);
 }
 
-function found<T>(held: T | undefined, name: string): T {
-  if (held === undefined) throw new Error(`the screen does not show \`${name}\``);
+function found<T>(held: T | null | undefined, name: string): T {
+  if (held === undefined || held === null) throw new Error(`the screen does not show \`${name}\``);
   return held;
 }
 
@@ -768,7 +806,7 @@ function shownOpens(opens: Opens | null): ShownOpens | null {
 
 /** What a button and a note say when a step leaves it out. */
 const BUTTON = { to: null, main: false, recommended: false, off: null, model: null };
-const NOTE = { says: "", removable: true };
+const NOTE = { says: "", editable: true };
 
 function withDefaults(step: StepOf<"box_shows">) {
   const { buttons, notes } = step;
@@ -784,11 +822,11 @@ function shownBox(seen: Writing): Record<keyof ShownBox, unknown> {
     ...button,
     model: model?.label ?? null,
   }));
-  const notes = seen.notes.map(({ place, words, says, removable }) => ({
+  const notes = seen.notes.map(({ place, words, says, editable }) => ({
     place,
     words,
     says,
-    removable,
+    editable,
   }));
   return {
     to: seen.recipients.find(({ chosen }) => chosen)?.label ?? "",
@@ -871,124 +909,253 @@ function shownChatRow(row: ChatRow): ShownChatRow {
 describe("the window of a run, by its script", () => {
   it.each(SCRIPT.cases)("$name", (scriptCase) => {
     const screen = new Screen(scriptCase);
-    for (const [at, step] of scriptCase.steps.entries()) {
-      try {
-        screen.take(step);
-      } catch (error) {
-        if (error instanceof Error) {
-          error.message = `step ${at + 1}, ${JSON.stringify(step)}: ${error.message}`;
-        }
-        throw error;
-      }
-    }
+    screen.runs(scriptCase.steps);
     screen.nothingSent();
   });
 });
 
-describe("what a page keeps of the window over a reload", () => {
-  const openedAt = (moment: string, written: Written | null = null) => {
-    const at = momentCalled(moment);
-    const model = new RunWindow(at.run.id, "approver", "window");
-    if (written) model.restore(written);
-    model.act({ kind: "open" }, SCRIPT.now);
-    const asked = [model.runRead(at.run, SCRIPT.now), model.threadRead(at.thread)];
-    for (const call of asked.flatMap(({ send }) => send)) {
-      if (call.kind !== "read_decision") continue;
-      const view = at.decisions.find(({ id }) => id === call.params.decision_id);
-      if (view) model.decisionRead(call.ticket, view, SCRIPT.now);
-    }
-    return model;
-  };
-  const boxOf = (model: RunWindow) => {
-    const box = model.writingBox(SCRIPT.now);
-    if (box.kind !== "writing") throw new Error(`the model has ${JSON.stringify(box)}`);
-    return box;
-  };
-  const kept = (model: RunWindow): Written => JSON.parse(JSON.stringify(model.written()));
+const PLAN = "01J0000000000000000000P1AN";
+const ASKS = "01J0000000000000000000ASKS";
+const CAP = {
+  part: { kind: "task", task: "cap" },
+  words: "Cap the delay at one minute",
+} as const;
+const DROPPED = "Not sent. The connection dropped before Yunta answered.";
 
-  it("is the words nobody sent, back in the box they were written in", () => {
-    const before = openedAt("plan_gate");
-    before.act({ kind: "write", text: "Name the constant." }, SCRIPT.now);
-    const after = openedAt("plan_gate");
-    after.restore(kept(before));
-    expect(boxOf(after).text).toBe("Name the constant.");
-  });
+/** A person sends the plan back with words, and the page goes before the daemon answers. */
+const SENT_BACK: readonly Step[] = [
+  { step: "open_place", part: { kind: "task", task: "cap" } },
+  { step: "open_place", part: { kind: "task", task: "overflow" } },
+  { step: "open_place", part: { kind: "choice", id: "where" } },
+  { step: "write", text: "Prove attempt 64." },
+  { step: "press", button: "Adjust plan with this note" },
+  { step: "words_read", text: "Prove attempt 64." },
+  { step: "words_would_go", by_option: { adjust: [] } },
+  { step: "wait", ms: 400 },
+  { step: "confirm" },
+  {
+    step: "answer_sent",
+    decision: PLAN,
+    option: "adjust",
+    text: "Prove attempt 64.",
+    revision: 10,
+  },
+];
 
-  it("does not take the place of what is written since", () => {
-    const before = openedAt("plan_gate");
-    before.act({ kind: "write", text: "Name the constant." }, SCRIPT.now);
-    const after = openedAt("plan_gate");
-    after.act({ kind: "write", text: "Keep the jitter." }, SCRIPT.now);
-    after.restore(kept(before));
-    expect(boxOf(after).text).toBe("Keep the jitter.");
-  });
+interface Reload {
+  /** What it keeps. */
+  readonly keeps: string;
+  readonly at: string;
+  readonly before: readonly Step[];
+  /** Where the run is when the page is back. */
+  readonly to?: string;
+  readonly after: readonly Step[];
+}
 
-  it("is the answers to the questions of a decision nobody signed", () => {
-    const [decision] = momentCalled("questions").decisions;
-    const [question] = decision?.questions?.questions ?? [];
-    if (!decision || !question) throw new Error("the script asks nothing");
-    const said = (model: RunWindow) =>
-      model.questions(decision.id)?.rows.find(({ id }) => id === question.id)?.answer;
-    const before = openedAt("questions");
-    before.act(
-      { kind: "answer_question", decision: decision.id, question: question.id, answer: "true" },
-      SCRIPT.now,
-    );
-    const after = openedAt("questions");
-    expect(said(after)).not.toBe("true");
-    after.restore(kept(before));
-    expect(said(after)).toBe("true");
-  });
-
-  const notSent = (model: RunWindow) =>
-    model.outgoing().map(({ text, says, sendsAgain }) => ({ text, says, sendsAgain }));
-
-  it("is a message that did not arrive, until the person takes it back", () => {
-    const before = openedAt("planning");
-    const [steer] = [
-      { kind: "write", text: "Name the constant." } as const,
-      { kind: "press", press: { kind: "send" } } as const,
-    ].flatMap((action) => before.act(action, SCRIPT.now).send);
-    if (steer?.kind !== "steer") throw new Error("the message was not sent");
-    before.messageRefused(steer.ticket, refusal("invalid", "Try again."));
-    const after = openedAt("planning", kept(before));
-    expect(notSent(after)).toEqual([
-      { text: "Name the constant.", says: "To builder · Not sent. Try again.", sendsAgain: true },
-    ]);
-    const [message] = after.outgoing();
-    after.act({ kind: "take_back", ticket: message?.ticket ?? -1 }, SCRIPT.now);
-    expect(boxOf(after).text).toBe("Name the constant.");
-    expect(kept(after).notSent).toEqual([]);
-  });
-
-  it("is the answers to a decision somebody else answered while the page was gone", () => {
-    const [decision] = momentCalled("questions").decisions;
-    const question = decision?.questions?.questions.find(({ id }) => id === "log");
-    if (!decision || !question) throw new Error("the script asks nothing");
-    const before = openedAt("questions");
-    before.act(
-      { kind: "answer_question", decision: decision.id, question: question.id, answer: "info" },
-      SCRIPT.now,
-    );
-    const after = openedAt("planning", kept(before));
-    expect(notSent(after)).toEqual([
+const RELOADS: readonly Reload[] = [
+  {
+    keeps: "the words nobody sent, in the box they were written in",
+    at: "plan_gate",
+    before: [{ step: "write", text: "Name the constant." }],
+    after: [{ step: "box_shows", to: "Answer plan-gate", text: "Name the constant." }],
+  },
+  {
+    keeps: "the answers to the questions of a decision nobody signed",
+    at: "questions",
+    before: [{ step: "answer_question", decision: ASKS, question: "jitter", answer: "true" }],
+    after: [
       {
-        text: `> ${question.text}\ninfo`,
-        says: "Answer plan · Not sent. It was answered before you sent this.",
-        sendsAgain: false,
+        step: "questions_show",
+        decision: ASKS,
+        answered: "2 of 3 answered",
+        rows: [
+          { text: "What is the limit?", answer: "one minute", says: "Assumed" },
+          { text: "Keep the jitter?", answer: "Yes", says: "" },
+          { text: "Which level does it log at?", answer: "", says: "" },
+        ],
       },
-    ]);
+    ],
+  },
+  {
+    keeps: "the answers to a decision somebody else answered while the page was gone",
+    at: "questions",
+    before: [{ step: "answer_question", decision: ASKS, question: "log", answer: "info" }],
+    to: "building",
+    after: [
+      {
+        step: "outgoing_shows",
+        messages: [
+          {
+            text: "> Which level does it log at?\ninfo",
+            says: "Answer plan · Not sent. It was answered before you sent this.",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    keeps: "the amount typed for a limit",
+    at: "capped",
+    before: [{ step: "set_amount", amount: "45m" }],
+    after: [{ step: "box_shows", amount: "45m" }],
+  },
+  {
+    keeps: "a message that did not arrive, until the person takes it back",
+    at: "planning",
+    before: [
+      { step: "write", text: "Name the constant." },
+      { step: "press", button: "Send" },
+      { step: "message_sent", session: "01J00000000000000000S0P1AN", text: "Name the constant." },
+      { step: "refuse", code: "invalid", fix: "Try again." },
+    ],
+    after: [
+      {
+        step: "outgoing_shows",
+        messages: [
+          {
+            text: "Name the constant.",
+            says: "To builder · Not sent. Try again.",
+            sends_again: true,
+          },
+        ],
+      },
+      { step: "take_back", text: "Name the constant." },
+      { step: "box_shows", text: "Name the constant." },
+      { step: "outgoing_shows", messages: [] },
+    ],
+  },
+  {
+    keeps: "a message on its way, which goes again as the same one",
+    at: "building",
+    before: [
+      { step: "write", text: "Keep the constant private." },
+      { step: "press", button: "Send" },
+      {
+        step: "message_sent",
+        session: "01J000000000000000000S0CAP",
+        text: "Keep the constant private.",
+      },
+    ],
+    after: [
+      {
+        step: "outgoing_shows",
+        messages: [
+          {
+            text: "Keep the constant private.",
+            says: `To builder · ${DROPPED}`,
+            sends_again: true,
+          },
+        ],
+      },
+      { step: "send_again", text: "Keep the constant private." },
+      {
+        step: "message_sent",
+        session: "01J000000000000000000S0CAP",
+        text: "Keep the constant private.",
+        again: true,
+      },
+    ],
+  },
+  {
+    keeps: "a note on its way",
+    at: "plan_gate",
+    before: [
+      { step: "quote", ...CAP },
+      { step: "write", text: "Name the constant." },
+      { step: "keep_note" },
+      { step: "note_sent", part: CAP.part, text: "Name the constant." },
+    ],
+    after: [
+      {
+        step: "box_shows",
+        notes: [
+          {
+            place: "task cap",
+            words: "Name the constant.",
+            says: "Not kept. The connection dropped before Yunta answered.",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    keeps: "an answer on its way, and asks the daemon whether it is the one that counts",
+    at: "plan_gate",
+    before: SENT_BACK,
+    to: "planning_again",
+    after: [
+      { step: "outgoing_shows", messages: [] },
+      {
+        step: "answer_sent",
+        decision: PLAN,
+        option: "adjust",
+        text: "Prove attempt 64.",
+        revision: 10,
+      },
+      { step: "refuse", code: "conflict", fix: "This decision is already answered." },
+      {
+        step: "outgoing_shows",
+        messages: [
+          {
+            text: "Prove attempt 64.",
+            says: "Answer plan-gate · Not sent. It was answered before you sent this.",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    keeps: "the words of an answer that never arrived, in the box they were written in",
+    at: "plan_gate",
+    before: SENT_BACK,
+    after: [
+      { step: "box_shows", to: "Answer plan-gate", text: "Prove attempt 64." },
+      { step: "nothing_sent" },
+    ],
+  },
+  {
+    keeps: "a start on its way, so that the same request is the same run",
+    at: "delivered",
+    before: [
+      { step: "write", text: "Log every capped delay." },
+      { step: "press", button: "Start follow-up" },
+      { step: "start_sent", request: "Log every capped delay." },
+    ],
+    after: [
+      { step: "box_shows", text: "Log every capped delay." },
+      { step: "press", button: "Start follow-up" },
+      { step: "start_sent", request: "Log every capped delay.", again: true },
+    ],
+  },
+  {
+    keeps: "a question on its way, over the one begun after it",
+    at: "building",
+    before: [
+      { step: "open_chat" },
+      { step: "write_in_chat", text: "Is it on track?" },
+      { step: "ask" },
+      { step: "question_sent", question: "Is it on track?" },
+      { step: "write_in_chat", text: "And the cost?" },
+    ],
+    after: [
+      { step: "open_chat" },
+      { step: "chat_box_shows", text: "Is it on track?\nAnd the cost?" },
+    ],
+  },
+];
+
+describe("a page that reloads", () => {
+  it.each(RELOADS)("keeps $keeps", ({ at, before, to = at, after }) => {
+    const screen = new Screen({ at });
+    screen.runs([{ step: "open" }, ...before]);
+    screen.reloads(to);
+    screen.runs([{ step: "open" }, ...after]);
+    screen.nothingSent();
   });
 
-  it("is the amount typed for a limit", () => {
-    const before = openedAt("capped");
-    before.act({ kind: "set_amount", amount: "45m" }, SCRIPT.now);
-    const after = openedAt("capped");
-    after.restore(kept(before));
-    expect(boxOf(after).amount?.text).toBe("45m");
-  });
-
-  it("is nothing while nobody wrote anything", () => {
-    expect(openedAt("plan_gate").written()).toBeNull();
+  it("keeps nothing while nobody wrote anything", () => {
+    const screen = new Screen({ at: "plan_gate" });
+    screen.runs([{ step: "open" }]);
+    expect(screen.written).toBeNull();
   });
 });

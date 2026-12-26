@@ -45,12 +45,10 @@ fn toned(tone: LineTone, text: impl Into<String>) -> TonedLine {
     }
 }
 
-/// Leaves the focus where it was when a person presses `control` with the mouse.
 pub(super) fn keeps_the_focus(control: Stateful<Div>) -> Stateful<Div> {
     control.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
 }
 
-/// Lines in the color of what they say, read one by one.
 pub(super) fn lines(
     id: &str,
     lines: &[TonedLine],
@@ -148,7 +146,6 @@ pub(super) fn unchecked(
     Some(card.into_any_element())
 }
 
-/// A place somebody took, with the button that lets it go.
 pub(super) fn chip(
     id: &'static str,
     words: &SharedString,
@@ -192,7 +189,6 @@ pub(super) fn chip(
         )
 }
 
-/// How a button of the box looks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Weight {
     Main,
@@ -250,7 +246,6 @@ pub(super) fn faced(
     })
 }
 
-/// The id of a button, which tells it from the others of its box.
 fn id_of(press: &Press) -> SharedString {
     match press {
         Press::Send => "run-send".into(),
@@ -521,30 +516,20 @@ impl RunWindowView {
     }
 
     fn note(&mut self, at: usize, note: &KeptNote, t: &DesktopTheme, cx: &Context<Self>) -> Div {
-        let opens = !matches!(
-            note.standing,
-            NoteStanding::Kept { by: Some(_) } | NoteStanding::Keeping
-        );
         let says = note.says();
         let says = match (&note.standing, says.is_empty()) {
             (_, true) => Vec::new(),
             (NoteStanding::NotKept { .. }, _) => vec![toned(LineTone::Bad, says)],
             _ => vec![toned(LineTone::Plain, says)],
         };
-        let (part, passage) = (&note.part, note.passage);
-        let mut acts = Vec::new();
-        if opens {
-            let does = Does::Act(Action::OpenNote(part.clone(), passage));
-            acts.push(("Open", does));
-        }
-        if note.removable() {
-            let does = Does::Act(Action::RemoveNote(part.clone(), passage));
-            acts.push(("Remove", does));
-        }
+        let acts = [
+            ("Open", Action::OpenNote(note.clone())),
+            ("Remove", Action::RemoveNote(note.clone())),
+        ];
         let mut links = Vec::new();
-        for (word, does) in acts {
+        for (word, act) in acts.into_iter().filter(|_| note.editable()) {
             let id = format!("run-note-{at}-{}", word.to_lowercase()).into();
-            let link = self.link(&id, &word.into(), &does, 13., t, cx);
+            let link = self.link(&id, &word.into(), &Does::Act(act), 13., t, cx);
             let link = link.aria_label(format!("{word} the note on {}", note.place));
             links.push(keeps_the_focus(link).flex_shrink_0().px(t.scaled(6.)));
         }
@@ -755,7 +740,6 @@ fn faded(shade: Hsla) -> Hsla {
     shade.opacity(ASKED_SHADE)
 }
 
-/// The place a note is on.
 pub(super) fn place(words: &str, t: &DesktopTheme) -> Div {
     div()
         .font_family(mono_font_family())

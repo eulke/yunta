@@ -963,6 +963,8 @@
 }
 .run-waiting small {
   display: block;
+  /* Its questions stand one under the other. */
+  white-space: pre-line;
   font-size: 13px;
   color: var(--s-ink-muted);
 }

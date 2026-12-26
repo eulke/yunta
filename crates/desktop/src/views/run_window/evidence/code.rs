@@ -21,7 +21,6 @@ use crate::views::run_window::piece::{Piece, Telling};
 /// starts there too.
 pub(in crate::views::run_window) const CODE_STARTS: f32 = 52.;
 
-/// One line, as a screen shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::views::run_window) struct CodeLine {
     pub(in crate::views::run_window) kind: DiffLineKind,
@@ -33,7 +32,6 @@ pub(in crate::views::run_window) struct CodeLine {
     pub(in crate::views::run_window) spans: Vec<SyntaxSpan>,
     /// What tells it from the line it took the place of.
     pub(in crate::views::run_window) emphasis: Option<Range<usize>>,
-    /// The code it is of.
     pub(in crate::views::run_window) part: Rc<Part>,
 }
 
@@ -56,7 +54,6 @@ impl CodeLine {
         matches!(*self.part, Part::ChangedFile { .. })
     }
 
-    /// Whether `pointed` takes it in.
     pub(in crate::views::run_window) fn is_in(&self, pointed: &Pointed) -> bool {
         let Some(place) = self.place() else {
             return false;
@@ -98,14 +95,12 @@ pub(super) enum Folds<'a> {
     Helpers { path: &'a str, source: &'a str },
 }
 
-/// The lines of a whole file, or of a piece of code.
 pub(super) fn lines_of_text(path: &str, text: &str, part: Part) -> Rc<Vec<CodeLine>> {
     let lines = split_lines(text).into_iter().enumerate();
     let lines = lines.map(|(at, text)| (DiffLineKind::Context, at + 1, None, text));
     Rc::new(colored(path, lines.collect(), part))
 }
 
-/// The lines of a file the run changed.
 pub(super) fn lines_of_change(path: &str, lines: &[ChangedLine]) -> Rc<Vec<CodeLine>> {
     let part = Part::ChangedFile {
         path: path.to_string(),
@@ -181,7 +176,6 @@ fn runs(lines: &[CodeLine]) -> Vec<Range<usize>> {
     runs
 }
 
-/// Marks what changed inside the lines that took the place of others.
 fn mark_what_changed(lines: &mut [CodeLine]) {
     let mut marks = Vec::new();
     let runs = runs(lines);
@@ -255,7 +249,6 @@ fn side_by_side(lines: &[CodeLine]) -> Vec<(Option<CodeLine>, Option<CodeLine>)>
     pairs
 }
 
-/// Code in a page of evidence: its lines, how they fold, and the plan they are of.
 pub(super) struct Block<'a> {
     pub(super) name: &'a str,
     pub(super) lines: &'a [CodeLine],
@@ -265,8 +258,6 @@ pub(super) struct Block<'a> {
     pub(super) document: Option<&'a Digest>,
 }
 
-/// Writes `block`: its lines with what folds, the notes under their line, and what a person does
-/// with the lines they point at.
 pub(super) fn code(tell: &mut Telling, block: &Block) {
     let Some(part) = block.lines.first().map(|line| Rc::clone(&line.part)) else {
         return;
@@ -291,7 +282,7 @@ pub(super) fn code(tell: &mut Telling, block: &Block) {
     tell.notes_on(block.name, 6., &part, None);
 }
 
-/// What rests folded of `block`. A line a person chose, or that has a note, stays in sight.
+/// A line a person chose, or that has a note, stays in sight.
 fn folds_of(tell: &Telling, block: &Block, part: &Part) -> Vec<Fold> {
     let pointed = tell.screen.pointed();
     let pointed = pointed.filter(|pointed| pointed.part == *part);

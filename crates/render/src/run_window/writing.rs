@@ -3,22 +3,29 @@
 //! The text belongs to its addressee. Choosing another one, a decision that opens or an agent
 //! that ends changes which text shows and never where a text goes. When an addressee goes away
 //! with words nobody sent, they become a message that did not arrive, whose [`TAKE_BACK`] puts
-//! them in the box: words meant for one agent are never handed to another by themselves.
+//! them in the box: words meant for one agent are never handed to another by themselves. The
+//! agent that goes on with the same step is no other one.
+//!
+//! What was sent has a key, which the thread gives back to whoever sent it. A message stands here
+//! until the thread has its key, whatever happened to the connection or to its answer.
 //!
 //! A quoted place is a chip over the text only at a gate, whose notes have a place of their own.
-//! Everywhere else it is the first line of the text, where the person sees what they send.
+//! Everywhere else it is the first line of the text, where the person sees what they send. A gate
+//! that the pull request answers takes none.
 
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::id::Digest;
-use yunta_protocol::methods::RunRequest;
+use yunta_protocol::methods::{DecisionResolveParams, RunRequest};
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 use yunta_protocol::thread::DecisionDeadline;
-use yunta_protocol::views::DecisionMenuEntry;
+use yunta_protocol::views::{DecisionMenuEntry, DecisionSummaryView};
 
 use super::deciding::Keeping;
 use super::*;
 use crate::next_model::{same_model_button, ModelPill};
 
+/// Why words for a decision went nowhere, when somebody else's answer closed it.
+pub(super) const ANSWERED_BEFORE: &str = "It was answered before you sent this.";
 /// What a quoted line stands for when the person sends work back with no word of their own.
 const SEE_THE_PLACE: &str = "See the quoted line.";
 /// The one line of a reader who can neither answer nor write, while something waits.
@@ -44,7 +51,7 @@ pub struct Quoted {
 }
 
 impl Quoted {
-    /// The words on its chip: `src/retry.rs:8`, `task cap`.
+    /// The words on its chip.
     #[must_use]
     pub fn place(&self) -> String {
         place_label(&self.part, self.passage)
@@ -58,7 +65,6 @@ impl Quoted {
             .to_string()
     }
 
-    /// Words about it, under the line that says what they are about.
     fn under(&self, words: &str) -> String {
         format!("{}\n{words}", self.as_line())
     }
@@ -161,6 +167,8 @@ pub(super) fn place_label(part: &Part, passage: Option<Passage>) -> String {
 pub(super) struct Draft {
     /// Whom it is for, kept with it because the daemon stops listing them when they go.
     to: AddresseeKind,
+    /// What the daemon calls them: `To overflow · builder`.
+    label: String,
     pub(super) addressed: String,
     pub(super) text: String,
     pub(super) quote: Option<Quoted>,
@@ -172,6 +180,7 @@ impl Draft {
     fn new(to: &Addressee) -> Self {
         Self {
             to: to.to.clone(),
+            label: to.label.clone(),
             addressed: addressed(to),
             text: String::new(),
             quote: None,
@@ -190,6 +199,23 @@ impl Draft {
         } else {
             format!("{held}\n{words}")
         };
+    }
+
+    /// Whether `answer` carries what is in the box: the text, or the note on the place it quotes.
+    pub(super) fn went_with(&self, answer: &DecisionResolveParams) -> bool {
+        let words = self.text.trim();
+        let Some(quoted) = &self.quote else {
+            return answer.text.as_deref() == Some(words);
+        };
+        let mut notes = answer.notes.iter();
+        notes.any(|note| {
+            note.part == quoted.part && note.passage == quoted.passage && note.text == words
+        })
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.text.clear();
+        self.quote = None;
     }
 
     /// Everything it holds in one text, each note under the place it is about. Empty when the
@@ -248,14 +274,39 @@ pub(super) struct Outgoing {
     ticket: Ticket,
     /// Whom it was for, by [`key`].
     to: String,
-    session: Option<SessionId>,
+    /// `None` for words nobody sent.
+    sent: Option<SentTo>,
     addressed: String,
     text: String,
     state: MessageState,
-    /// The connection dropped with it on its way, so the thread can still show it.
-    lost: bool,
-    /// The messages to that session the thread already held, so the one that is this one is told.
-    seen: BTreeSet<String>,
+}
+
+/// The agent a message went to, and the key the thread gives back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SentTo {
+    session: SessionId,
+    key: String,
+}
+
+/// A run asked for with `request`, by the key the daemon knows it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SentStart {
+    request: String,
+    key: String,
+}
+
+impl Outgoing {
+    /// What sends it. `None` for words nobody sent.
+    pub(super) fn params(&self, run: &RunId) -> Option<SessionMessageParams> {
+        let to = self.sent.as_ref()?;
+        Some(SessionMessageParams {
+            run_id: run.clone(),
+            session_id: Some(to.session.clone()),
+            message: Some(self.text.clone()),
+            idempotency_key: Some(to.key.clone()),
+            delegated_actor: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,7 +361,6 @@ pub struct Button {
     pub model: Option<ModelPill>,
 }
 
-/// Somebody the box can write to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipient {
     pub to: AddresseeKind,
@@ -357,7 +407,6 @@ pub struct Writing {
     /// In bold: the question of a decision, `This run is stopped.`
     pub heading: Option<String>,
     pub details: Vec<TonedLine>,
-    /// What a published operation was given, under [`UNCHECKED_INPUTS`].
     pub unchecked_inputs: BTreeMap<String, String>,
     /// `1 of 2 decisions`, and the one that switching brings.
     pub which: Option<(String, DecisionId)>,
@@ -384,19 +433,9 @@ pub struct Writing {
 }
 
 impl Writing {
-    /// What the box's own key presses.
     #[must_use]
     pub fn main(&self) -> Option<&Button> {
         self.buttons.iter().find(|button| button.main)
-    }
-
-    /// What the box does with a place a person points at.
-    #[must_use]
-    pub fn quoting(&self) -> Quoting {
-        Quoting {
-            to: self.to.clone(),
-            held: self.quote.clone(),
-        }
     }
 }
 
@@ -461,7 +500,6 @@ fn is_a_question(text: &str) -> bool {
 }
 
 impl RunWindow {
-    /// What stands at the bottom of the window at `now`.
     #[must_use]
     pub fn writing_box(&self, now: Timestamp) -> WritingBox {
         if let Some(confirmation) = self.confirmation(now) {
@@ -568,14 +606,34 @@ impl RunWindow {
         writing
     }
 
-    /// Somebody answered a failure with a retry and the run did not go on since.
+    /// Somebody answered a failure with a retry, and what failed did not start again since.
     pub(super) fn retry_waits(&self, run: &RunView) -> bool {
         let mut answered = run.decisions.iter().rev().filter(|decision| !decision.open);
         let failure = answered.find(|decision| decision.kind == DecisionKind::Failure);
+        let retried = failure.filter(|decision| {
+            let option = decision.resolved_option.as_ref();
+            option.is_some_and(|option| option.as_str() == RETRY)
+        });
         run.status == RunStatus::Stopped
-            && failure
-                .and_then(|decision| decision.resolved_option.as_ref())
-                .is_some_and(|option| option.as_str() == RETRY)
+            && retried.is_some_and(|decision| !self.started_since(decision))
+    }
+
+    /// What `failure` is about has a row of the thread after its own.
+    fn started_since(&self, failure: &DecisionSummaryView) -> bool {
+        let its_own = |entry: &&ThreadEntry| match &entry.body {
+            ThreadEntryBody::Decision { decision, .. } => *decision == failure.id,
+            _ => false,
+        };
+        let entries = self.thread.iter().flat_map(|thread| &thread.entries);
+        let mut later = entries.skip_while(|entry| !its_own(entry)).skip(1);
+        later.any(|entry| match &entry.body {
+            ThreadEntryBody::Step { node, .. } | ThreadEntryBody::Plan { node, .. } => {
+                let of_it = *node == failure.node || node.strip_prefix(&failure.node).is_some();
+                of_it && !failure.about_the_checks
+            }
+            ThreadEntryBody::Checks { .. } => failure.about_the_checks,
+            _ => false,
+        })
     }
 
     // Whom it writes to.
@@ -589,7 +647,6 @@ impl RunWindow {
         chosen.or_else(|| listed.first())
     }
 
-    /// The decision the box answers.
     #[must_use]
     pub fn decision_in_the_box(&self) -> Option<&DecisionId> {
         match &self.addressee()?.to {
@@ -646,7 +703,6 @@ impl RunWindow {
         (open.len() > 1).then(|| (words, (*next).clone()))
     }
 
-    /// A decision that opens takes a box nobody writes in.
     pub(super) fn a_decision_takes_an_empty_box(&mut self, before: Option<&RunThread>) {
         let Some(before) = before else {
             return;
@@ -688,10 +744,22 @@ impl RunWindow {
         Reaction::default()
     }
 
+    /// What the box does with a place a person points at. `None` where nothing can be quoted. A
+    /// box that confirms takes a quote too, and goes back to its words.
+    #[must_use]
+    pub fn quoting(&self) -> Option<Quoting> {
+        let to = &self.addressee().filter(|to| !to.external)?.to;
+        let held = self.draft(to).and_then(|draft| draft.quote.as_ref());
+        Some(Quoting {
+            to: to.clone(),
+            held: held.map(Quoted::place),
+        })
+    }
+
     /// Quotes a place. A confirmation that was open goes back to the box, since what it was
     /// about to sign changes.
     pub(super) fn quote(&mut self, quoted: Quoted) -> Reaction {
-        if !self.back_to_the_box() {
+        if self.addressee().is_none_or(|to| to.external) || !self.back_to_the_box() {
             return Reaction::default();
         }
         let as_note = self.box_takes_notes() && quoted.has_a_place_in_a_note();
@@ -842,7 +910,6 @@ impl RunWindow {
         buttons
     }
 
-    /// What going on with the stopped run and the model it has is called.
     pub(super) fn resume_word(&self, run: &RunView) -> &'static str {
         // The box says that a retry waits for the resume, so it must have one.
         if self.retry_waits(run) {
@@ -903,51 +970,47 @@ impl RunWindow {
         let AddresseeKind::Session { session } = &to.to else {
             return Reaction::default();
         };
-        let ticket = self.ticket();
-        let seen = self.messages_to(session).collect();
-        let text = match self.draft_in_the_box() {
-            Some(draft) => std::mem::take(&mut draft.text).trim().to_string(),
-            None => return Reaction::default(),
+        let Some(message) = self.message_to(session) else {
+            return Reaction::default();
         };
+        if let Some(draft) = self.draft_in_the_box() {
+            draft.text.clear();
+        }
         self.done.clear();
-        self.outgoing.push(Outgoing {
-            ticket,
-            to: key(&to.to),
-            session: Some(session.clone()),
-            addressed: addressed(&to),
-            text: text.clone(),
-            state: MessageState::Sending,
-            lost: false,
-            seen,
-        });
+        let call = message
+            .params(&self.id)
+            .map(|params| Call::Steer(message.ticket, params));
+        self.outgoing.push(message);
         Reaction {
+            send: call.into_iter().collect(),
             focus: Some(Focus::Text),
-            ..Reaction::send(self.steer(ticket, session.clone(), text))
+            ..Reaction::default()
         }
     }
 
-    fn steer(&self, ticket: Ticket, session: SessionId, text: String) -> Call {
-        Call::Steer(
+    /// What is written to `session`, as the message that goes to it. `None` while nothing is.
+    pub(super) fn message_to(&mut self, session: &SessionId) -> Option<Outgoing> {
+        let to = AddresseeKind::Session {
+            session: session.clone(),
+        };
+        let draft = self.draft(&to)?;
+        let text = draft.text.trim().to_string();
+        let addressed = draft.addressed.clone();
+        if text.is_empty() {
+            return None;
+        }
+        let ticket = self.ticket();
+        Some(Outgoing {
             ticket,
-            SessionMessageParams {
-                run_id: self.id.clone(),
-                session_id: Some(session),
-                message: Some(text),
-                delegated_actor: None,
-            },
-        )
-    }
-
-    /// The ids of the messages to `session` the thread holds.
-    fn messages_to<'a>(&'a self, session: &'a SessionId) -> impl Iterator<Item = String> + 'a {
-        self.entries()
-            .iter()
-            .filter_map(move |entry| match &entry.body {
-                ThreadEntryBody::Message { session: at, .. } if at == session => {
-                    Some(entry.id.clone())
-                }
-                _ => None,
-            })
+            to: key(&to),
+            sent: Some(SentTo {
+                session: session.clone(),
+                key: self.key_for(ticket),
+            }),
+            addressed,
+            text,
+            state: MessageState::Sending,
+        })
     }
 
     pub fn message_accepted(&mut self, ticket: Ticket) -> Reaction {
@@ -967,15 +1030,13 @@ impl RunWindow {
         let mut outgoing = self.outgoing.iter_mut();
         if let Some(message) = outgoing.find(|message| message.ticket == ticket) {
             message.state = state;
-            message.lost = false;
         }
     }
 
-    /// Nobody knows whether the messages on their way arrived.
+    /// Nobody knows whether the messages on their way arrived, until the thread has their keys.
     pub(super) fn messages_are_lost(&mut self, why: &str) {
         for message in &mut self.outgoing {
             if message.state == MessageState::Sending {
-                message.lost = true;
                 message.state = MessageState::NotSent {
                     reason: why.to_string(),
                 };
@@ -983,35 +1044,29 @@ impl RunWindow {
         }
     }
 
-    /// Lets go of every message the thread shows by itself. The daemon may word it otherwise
-    /// than it was sent, so the first entry nobody saw before is the first message sent.
+    /// The words that went with an interrupt leave the box when nobody knows if they arrived.
+    pub(super) fn leaves_the_box_unsent(&mut self, message: Outgoing, why: &str) {
+        self.drafts.remove(&message.to);
+        self.outgoing.push(Outgoing {
+            state: MessageState::NotSent {
+                reason: why.to_string(),
+            },
+            ..message
+        });
+    }
+
+    /// Lets go of every message whose key the thread has. The daemon may word it otherwise than it
+    /// was sent, and it may have refused a message it recorded.
     pub(super) fn messages_arrive(&mut self) {
-        let arrived: Vec<(SessionId, String)> = self
-            .entries()
-            .iter()
-            .filter_map(|entry| match &entry.body {
-                ThreadEntryBody::Message { session, .. } => {
-                    Some((session.clone(), entry.id.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        for (session, id) in arrived {
-            let mut waits = self.outgoing.iter();
-            let at = waits.position(|message| {
-                message.session.as_ref() == Some(&session)
-                    && !message.seen.contains(&id)
-                    && (message.lost || !matches!(message.state, MessageState::NotSent { .. }))
-            });
-            if let Some(at) = at {
-                self.outgoing.remove(at);
-            }
-            for message in &mut self.outgoing {
-                if message.session.as_ref() == Some(&session) {
-                    message.seen.insert(id.clone());
-                }
-            }
-        }
+        let keys = self.entries().iter().filter_map(|entry| match &entry.body {
+            ThreadEntryBody::Message {
+                idempotency_key, ..
+            } => idempotency_key.clone(),
+            _ => None,
+        });
+        let arrived: BTreeSet<String> = keys.collect();
+        self.outgoing
+            .retain(|message| (message.sent.as_ref()).is_none_or(|to| !arrived.contains(&to.key)));
     }
 
     pub(super) fn send_again(&mut self, ticket: Ticket) -> Reaction {
@@ -1021,10 +1076,10 @@ impl RunWindow {
             return Reaction::default();
         }
         self.message_is(ticket, MessageState::Sending);
-        let message = self.outgoing.iter().find(|held| held.ticket == ticket);
-        let sent = message.and_then(|held| Some((held.session.clone()?, held.text.clone())));
-        match sent {
-            Some((session, text)) => Reaction::send(self.steer(ticket, session, text)),
+        let mut held = self.outgoing.iter();
+        let message = held.find(|message| message.ticket == ticket);
+        match message.and_then(|message| message.params(&self.id)) {
+            Some(params) => Reaction::send(Call::Steer(ticket, params)),
             None => Reaction::default(),
         }
     }
@@ -1062,50 +1117,42 @@ impl RunWindow {
                 text: message.text.clone(),
                 state: message.state.clone(),
                 says: format!("{} · {came_of_it}", message.addressed),
-                sends_again: refused && message.session.is_some() && listed(&message.to),
+                sends_again: refused && message.sent.is_some() && listed(&message.to),
             }
         });
         shown.collect()
     }
 
-    /// What is written to somebody the daemon no longer lists: what waited for a step's agent
-    /// goes to that agent, and the rest becomes a message that did not arrive. The words of a
-    /// decision being signed wait for what the daemon says of it.
+    /// What is written to somebody the daemon no longer lists goes to the agent that goes on with
+    /// their step, and becomes a message that did not arrive when there is none. The words of an
+    /// answer nobody knows the end of wait for what the daemon says of it.
     pub(super) fn drafts_follow_their_addressee(&mut self) {
         let listed: BTreeSet<String> = (self.addressees().iter()).map(|to| key(&to.to)).collect();
-        let signing = self.being_signed().map(|decision| {
-            key(&AddresseeKind::Decision {
-                decision: decision.clone(),
-            })
-        });
-        let held = self.drafts.keys();
-        let gone = held.filter(|at| !listed.contains(*at) && signing.as_ref() != Some(*at));
-        let gone: Vec<String> = gone.cloned().collect();
+        let stays = |at: &String, draft: &Draft| {
+            listed.contains(at)
+                || matches!(&draft.to, AddresseeKind::Decision { decision }
+                    if self.waits_for_its_end(decision))
+        };
+        let gone = self.drafts.iter().filter(|(at, draft)| !stays(at, draft));
+        let gone: Vec<String> = gone.map(|(at, _)| at.clone()).collect();
         for at in gone {
             let Some(draft) = self.drafts.remove(&at) else {
                 continue;
             };
-            let started = match &draft.to {
-                AddresseeKind::NextAgent { node } => self.agent_of(node).cloned(),
-                _ => None,
-            };
-            if let Some(agent) = started {
+            if let Some(agent) = self.who_goes_on_for(&draft).cloned() {
                 let agent_key = key(&agent.to);
                 if self.chosen.as_ref() == Some(&at) {
                     self.chosen = Some(agent_key.clone());
                 }
-                let mut moved = Draft::new(&agent);
-                moved.text = draft.text;
-                self.drafts.entry(agent_key).or_insert(moved);
+                let goes_on = self.drafts.entry(agent_key);
+                let goes_on = goes_on.or_insert_with(|| Draft::new(&agent));
+                if !draft.is_empty() {
+                    goes_on.append(&draft.text);
+                }
                 continue;
             }
             let reason = self.why_nobody_got_it(&draft.to);
-            let addressed = draft.addressed.clone();
-            let text = draft.into_text();
-            if text.is_empty() {
-                continue;
-            }
-            self.did_not_go(at, Unsent { addressed, text }, reason);
+            self.stays_unsent(at, draft, reason);
         }
     }
 
@@ -1115,28 +1162,40 @@ impl RunWindow {
             AddresseeKind::Decision { decision } if self.closed_with_its_run(decision) => {
                 "The run ended before you sent this."
             }
-            AddresseeKind::Decision { .. } => "It was answered before you sent this.",
-            AddresseeKind::NextRun { .. } => "The run went on before you sent this.",
-            AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. } => {
-                "It finished before you sent this."
+            AddresseeKind::Decision { .. } => ANSWERED_BEFORE,
+            AddresseeKind::NextRun { .. } if self.is_closed() => {
+                "The run was closed before you sent this."
             }
+            AddresseeKind::NextRun { .. } => "The run went on before you sent this.",
+            AddresseeKind::Session { .. } => "Its turn ended before you sent this.",
+            AddresseeKind::NextAgent { .. } => "It had not started when you wrote this.",
         }
     }
 
-    /// Words nobody sent become a message that did not arrive, so that the person has them.
+    fn is_closed(&self) -> bool {
+        (self.run.as_ref()).is_some_and(|run| run.status == RunStatus::Closed)
+    }
+
+    /// Everything `draft` holds, as a message that did not arrive.
+    pub(super) fn stays_unsent(&mut self, to: String, draft: Draft, reason: &str) {
+        let addressed = draft.addressed.clone();
+        let text = draft.into_text();
+        if !text.is_empty() {
+            self.did_not_go(to, Unsent { addressed, text }, reason);
+        }
+    }
+
     pub(super) fn did_not_go(&mut self, to: String, unsent: Unsent, reason: &str) {
         let ticket = self.ticket();
         self.outgoing.push(Outgoing {
             ticket,
             to,
-            session: None,
+            sent: None,
             addressed: unsent.addressed,
             text: unsent.text,
             state: MessageState::NotSent {
                 reason: reason.to_string(),
             },
-            lost: false,
-            seen: BTreeSet::new(),
         });
     }
 
@@ -1148,20 +1207,17 @@ impl RunWindow {
             self.outgoing.push(Outgoing {
                 ticket: note.ticket,
                 to: to.clone(),
-                session: None,
+                sent: None,
                 addressed: note.addressed,
                 text: note.quoted.under(&note.text),
                 state: match note.refused {
                     Some(reason) => MessageState::NotSent { reason },
                     None => MessageState::Sending,
                 },
-                lost: false,
-                seen: BTreeSet::new(),
             });
         }
     }
 
-    /// Whether `ticket` is one of the messages the thread does not have.
     pub(super) fn is_outgoing(&self, ticket: Ticket) -> bool {
         self.outgoing.iter().any(|message| message.ticket == ticket)
     }
@@ -1171,16 +1227,19 @@ impl RunWindow {
         self.outgoing.retain(|message| message.ticket != ticket);
     }
 
-    /// The addressee that is the agent of `step`, once it started.
-    fn agent_of(&self, step: &NodePath) -> Option<&Addressee> {
-        let sessions = &self.run.as_ref()?.sessions;
-        let works_there = |to: &&Addressee| match &to.to {
-            AddresseeKind::Session { session } => sessions
-                .iter()
-                .any(|held| held.id == *session && held.node == *step),
+    /// The agent that goes on with the step `draft` was for: the one that started there, or the
+    /// one that has the step now.
+    fn who_goes_on_for(&self, draft: &Draft) -> Option<&Addressee> {
+        let sessions = self.run.iter().flat_map(|run| &run.sessions);
+        let started = |to: &Addressee| match (&draft.to, &to.to) {
+            (AddresseeKind::NextAgent { node }, AddresseeKind::Session { session }) => sessions
+                .clone()
+                .any(|held| held.id == *session && held.node == *node),
             _ => false,
         };
-        self.addressees().iter().find(works_there)
+        let same_step = |to: &Addressee| is_an_agent(&to.to) && to.label == draft.label;
+        let mut listed = self.addressees().iter().filter(|_| is_an_agent(&draft.to));
+        listed.find(|to| started(to) || same_step(to))
     }
 
     // The next run.
@@ -1197,10 +1256,11 @@ impl RunWindow {
 
     /// The start of a run that follows this one with what the box says. It names no base: the
     /// daemon knows whether the project has this run's change already.
-    pub(super) fn next_run(&self) -> Option<Call> {
-        let run = self.run.as_ref()?;
+    pub(super) fn next_run(&mut self) -> Option<Call> {
         let at = self.addressees().iter().find(|to| key(&to.to) == "next")?;
         let request = self.draft(&at.to)?.text.trim().to_string();
+        let idempotency_key = Some(self.name_of_the_start(&request));
+        let run = self.run.as_ref()?;
         let workspace = run.target.as_ref().and_then(|at| at.workspace.clone());
         Some(Call::Start(Box::new(RunStartParams {
             follows: Some(self.id.clone()),
@@ -1209,18 +1269,33 @@ impl RunWindow {
                 project: run.project.clone(),
                 workflow: run.workflow.clone(),
                 request: Some(request),
-                idempotency_key: Some(format!("{}-{}", self.starts_as, self.started)),
+                idempotency_key,
                 ..RunRequest::default()
             },
             return_after_commit: true,
         })))
     }
 
+    /// The daemon answers a key it knows with the run it has, whatever the request says now, so
+    /// each request has its own.
+    fn name_of_the_start(&mut self, request: &str) -> String {
+        let sent = self.unanswered_start.take();
+        let sent = sent.filter(|sent| sent.request == request);
+        let start = sent.unwrap_or_else(|| {
+            let ticket = self.ticket();
+            SentStart {
+                request: request.to_string(),
+                key: self.key_for(ticket),
+            }
+        });
+        self.unanswered_start.insert(start).key.clone()
+    }
+
     /// The run that follows this one exists: the screen goes there.
     pub fn started(&mut self, run: &RunId) -> Reaction {
         self.starts_a_follow_up = false;
         self.follow_up_refused = false;
-        self.started += 1;
+        self.unanswered_start = None;
         self.confirming = None;
         self.done.clear();
         self.drafts.remove("next");
@@ -1232,7 +1307,6 @@ impl RunWindow {
 
     // What a decision writes next to its notes.
 
-    /// The deadline as the box words it at `now`.
     pub(super) fn deadline_says(deadline: &DecisionDeadline, now: Timestamp) -> TonedLine {
         if deadline.at.as_millis() <= now.as_millis() {
             return TonedLine::caution("Deadline reached");

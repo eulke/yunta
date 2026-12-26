@@ -118,7 +118,6 @@ struct Top {
     stops: Vec<Stop>,
 }
 
-/// Where the parts of the window go.
 struct Places {
     run: Rect,
     evidence: Option<Rect>,
@@ -187,7 +186,6 @@ fn centered(area: Rect) -> Rect {
     }
 }
 
-/// The rows of `area` from `from` on, `rows` of them at most.
 fn rows_from(area: Rect, from: u16, rows: u16) -> Rect {
     let from = from.min(area.height);
     Rect {
@@ -1173,7 +1171,6 @@ fn top_that_shows(pane: &Pane, row: usize) -> Option<usize> {
     (row >= shown).then(|| (row + 1).saturating_sub(pane.height))
 }
 
-/// The color of how a run stands.
 const fn standing_tone(standing: Standing) -> Tone {
     match standing {
         Standing::Running => Tone::Accent,

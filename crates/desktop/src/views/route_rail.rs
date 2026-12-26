@@ -15,7 +15,7 @@ const fn mark_words(mark: RouteStopMark) -> Option<&'static str> {
         RouteStopMark::Asks => Some("asks you"),
         RouteStopMark::Answered => Some("decided"),
         RouteStopMark::Running => Some("running"),
-        RouteStopMark::Waiting => Some("waits for you"),
+        RouteStopMark::Waiting => Some("waits for an answer"),
         RouteStopMark::Done => Some("done"),
         RouteStopMark::Failed => Some("failed"),
         RouteStopMark::Stopped => Some("stopped"),

@@ -109,7 +109,6 @@ impl Seen {
     }
 }
 
-/// One line of the thread.
 fn line(id: &str, text: &str) -> ThreadEntry {
     serde_json::from_value(json!({
         "id": id,
@@ -658,10 +657,11 @@ fn the_questions_of_a_second_decision_are_one_card() -> Outcome {
     let painted = seen.desk.painted();
     let cards = painted.iter().filter(|at| at.label == "Questions");
     assert_eq!(cards.count(), 1, "the questions are asked in the thread");
-    let waits: Vec<_> = (painted.iter())
-        .filter(|at| at.id.ends_with("/answer"))
-        .collect();
-    assert!(waits.is_empty(), "{waits:#?}");
+    let waits = painted.iter().find(|at| at.id.ends_with("/waits"));
+    let waits = waits.ok_or("nothing leads to the questions")?;
+    let to_the_box = waits.id.clone();
+    seen.desk.click(&to_the_box)?;
+    assert_eq!(seen.desk.label("run-asks"), "builder asks 3 questions");
     Ok(())
 }
 
@@ -737,7 +737,6 @@ fn the_keys_reach_everything() -> Outcome {
     Ok(())
 }
 
-/// The control that says which model a stopped run goes on with.
 const PILL: &str = "run-model-pill";
 
 /// The panel it opens, and the list in it.
@@ -1070,6 +1069,7 @@ fn long_run((lines, said): (usize, u32)) -> Outcome<(usize, Vec<Duration>)> {
             run_id: run.clone(),
             session_id: session.clone(),
             seq: u64::from(at) + 1,
+            first_seq: u64::from(at) + 1,
             at: Timestamp::from_millis(1_766_570_380_000),
             turn: Some(at + 1),
             tool_call: None,

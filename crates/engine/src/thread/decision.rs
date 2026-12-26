@@ -125,6 +125,15 @@ impl Asked {
         }
     }
 
+    /// The texts of what it asks, when it asks several. One alone is [`Self::question`].
+    pub(super) fn questions(&self) -> impl Iterator<Item = &str> {
+        let asked = match &self.about {
+            About::Questions(Some(asked)) if asked.questions.len() > 1 => &asked.questions[..],
+            _ => &[],
+        };
+        asked.iter().map(|one| one.text.trim())
+    }
+
     fn question(&self) -> String {
         let whom = self.whom();
         match &self.about {

@@ -64,7 +64,6 @@ impl Rail {
         stop.is_some_and(|stop| stop.left() < start)
     }
 
-    /// Whether the stops from `first` to `last` fit in the rail at once.
     fn fit(&self, first: usize, last: usize) -> bool {
         let first = self.scroll.bounds_for_item(first);
         let last = self.scroll.bounds_for_item(last);
@@ -74,7 +73,6 @@ impl Rail {
         wide.is_some_and(|wide| wide <= self.scroll.bounds().size.width)
     }
 
-    /// Paints over the ends of the rail past which there are more stops.
     fn fades(&self, t: &DesktopTheme) -> impl IntoElement {
         let scroll = self.scroll.clone();
         let (wide, over) = (t.scaled(FADE), t.surface_base());
@@ -99,7 +97,6 @@ impl Rail {
     }
 }
 
-/// From nothing to `over`, towards `angle`.
 fn fade(angle: f32, over: Hsla) -> Background {
     let from = linear_color_stop(over.opacity(0.), 0.);
     linear_gradient(angle, from, linear_color_stop(over, 1.))
@@ -123,7 +120,6 @@ pub(super) fn sentences(parts: &[&str]) -> SharedString {
     said.copied().collect::<Vec<_>>().join(". ").into()
 }
 
-/// How the run stands, in its word and its color.
 pub(super) fn status(header: &Header, t: &DesktopTheme) -> Div {
     div()
         .flex_shrink_0()
@@ -132,7 +128,6 @@ pub(super) fn status(header: &Header, t: &DesktopTheme) -> Div {
         .child(header.standing.words())
 }
 
-/// Where the run is: its project, its key and its workflow.
 fn crumbs(run: &RunView, t: &DesktopTheme) -> Div {
     let (key, _) = run_identity(run);
     let parts = [run_destination(run), Some(key), Some(run.workflow.clone())];
@@ -255,7 +250,6 @@ impl RunWindowView {
             .child(column)
     }
 
-    /// The stops of the run. One that has an entry goes to it.
     fn rail(
         &mut self,
         run: &RunView,
@@ -315,7 +309,6 @@ impl RunWindowView {
         Some(div().mt(t.scaled(8.)).child(rail))
     }
 
-    /// The record, the side chat and the menu.
     fn ways_out_of_the_thread(
         &mut self,
         menu: &[MenuItem],
@@ -370,7 +363,7 @@ impl RunWindowView {
         ways
     }
 
-    /// What an item of the menu does. `None` for a link while nobody can open one.
+    /// `None` for a link while nobody can open one.
     fn picks(&self, item: MenuAct, cx: &Context<Self>) -> Option<Does> {
         Some(match item {
             MenuAct::OpenWorkflow => Does::OpenWorkflow,

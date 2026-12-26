@@ -720,6 +720,7 @@ pub async fn execute_bridge_command(
                         run_id: run_id.clone(),
                         session_id,
                         message,
+                        idempotency_key: None,
                         delegated_actor,
                     },
                 )

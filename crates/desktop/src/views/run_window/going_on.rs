@@ -37,7 +37,6 @@ impl RunWindowView {
         self.handle(&PILL.into(), cx)
     }
 
-    /// Closes the picker with the person back at the pill.
     pub(super) fn leave_the_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.act(Action::Model(ModelAct::Close), cx);
         self.pill_focus(cx).focus(window, cx);

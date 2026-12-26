@@ -1,27 +1,23 @@
 import { MessageCircleQuestion, Quote } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { partKey } from "../../../lib/format";
 import type { Part, Passage } from "../../../protocol/generated";
 import { useRunScreen } from "../runScreen";
-import { type KeptNote, type Quoted, quoteWords } from "../runWindow";
+import type { KeptNote, Quoted } from "../runWindow";
 import { useOfWindow, useWindow } from "../useLiveRun";
 
 /** What a person does with something they point at: take it to the box, or ask about it. */
 export function PlaceActs({ place }: { place: Quoted }) {
   const { live, quote, askAbout } = useRunScreen();
-  const box = useWindow(live).writingBox(Date.now());
-  // While the box confirms it takes no quote. The words stay, since the first press brings it back.
-  const [words, setWords] = useState("Quote in note");
-  const says = box.kind === "writing" ? quoteWords(box, place) : words;
-  if (says !== words) setWords(says);
+  const says = useWindow(live).quoteWords(place);
   return (
     <div className="run-acts">
-      {box.kind === "read_only" ? null : (
+      {says ? (
         <button type="button" className="run-button run-small" onClick={() => quote(place)}>
           <Quote aria-hidden />
           {says}
         </button>
-      )}
+      ) : null}
       <button type="button" className="run-button run-small" onClick={() => askAbout(place)}>
         <MessageCircleQuestion aria-hidden />
         Ask about this

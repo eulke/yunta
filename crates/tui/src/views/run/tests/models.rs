@@ -187,7 +187,6 @@ impl<'a> Stopped<'a> {
         other
     }
 
-    /// The button after the pill.
     fn way_on(&self) -> Button {
         way_on(&self.at)
     }
@@ -309,7 +308,6 @@ impl Stopped<'_> {
         self.at.at.look().keys().to_string()
     }
 
-    /// The run moves on, as `change` says.
     fn moves(&mut self, change: impl FnOnce(&mut RecordedRun)) {
         let mut run = self.at.run.clone();
         run.run.revision += 1;

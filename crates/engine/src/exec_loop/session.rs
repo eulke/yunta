@@ -213,6 +213,7 @@ fn undelivered_messages(
                 session,
                 text,
                 interrupt,
+                ..
             } if roles.get(session) == Some(&role) => {
                 messages.push((text.clone(), *interrupt));
             }
@@ -1191,7 +1192,7 @@ impl OpenTaskSession {
 
     /// A store that refuses `rows` stops no agent: they wait for the next write, and the log says
     /// so.
-    fn keep_voice(&mut self, engine: &Engine, rows: Vec<crate::voice::Row>) {
+    fn keep_voice(&mut self, engine: &Engine, rows: Vec<VoiceMessage>) {
         if !rows.is_empty() {
             if let Err(err) = crate::voice::keep(&engine.store_arc(), &rows) {
                 tracing::warn!(run_id = %self.inv.run_id, session_id = %self.session_id, "cannot keep what the agent said: {err}");
@@ -1429,6 +1430,7 @@ impl OpenTaskSession {
                             run_id: self.inv.run_id.clone(),
                             session_id: self.session_id.clone(),
                             seq: self.voice_seq,
+                            first_seq: self.voice_seq,
                             at: engine.now(),
                             tool_call: None,
                             turn: Some(self.turn_ordinal),
@@ -4480,6 +4482,7 @@ mod tests {
                     session: session.clone(),
                     text: message.clone(),
                     interrupt: true,
+                    idempotency_key: None,
                 },
             ),
             event(
@@ -4584,6 +4587,7 @@ mod tests {
                     session: session.clone(),
                     text: instruction.clone(),
                     interrupt: true,
+                    idempotency_key: None,
                 },
             ),
         ];

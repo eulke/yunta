@@ -49,15 +49,8 @@ struct Body {
     tool_call: Option<Box<ToolCallView>>,
 }
 
-/// A stretch of prose, or a tool call in its latest state, with the first frame it covers. The
-/// message says the last one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Row {
-    first_seq: u64,
-    message: VoiceMessage,
-}
-
-/// Joins the frames of one session into rows, and says when each must be written.
+/// Joins the frames of one session into rows, and says when each must be written. A row is a
+/// stretch of prose, or a tool call in its latest state.
 pub(crate) struct VoiceKeeper {
     redactor: SecretRedactor,
     prose: Option<Prose>,
@@ -66,8 +59,7 @@ pub(crate) struct VoiceKeeper {
 }
 
 struct Prose {
-    first_seq: u64,
-    /// The last frame joined, with the words of the row and the time of its first one.
+    /// The last frame joined, with the words of the row, and the place and time of its first one.
     message: VoiceMessage,
     /// The end of the words, held until what follows shows that no secret starts there.
     held: StreamingRedactor,
@@ -78,7 +70,6 @@ impl Prose {
     fn starting_at(frame: VoiceMessage, mut held: StreamingRedactor) -> Self {
         let text = held.push(&frame.text);
         Self {
-            first_seq: frame.seq,
             message: VoiceMessage { text, ..frame },
             held,
             written: false,
@@ -109,20 +100,24 @@ impl VoiceKeeper {
 
     /// Takes the next frame, and returns the rows to write at once: all that wait, when a tool
     /// call starts or ends or a row of prose is full, else none.
-    pub(crate) fn hear(&mut self, frame: VoiceMessage) -> Vec<Row> {
+    pub(crate) fn hear(&mut self, frame: VoiceMessage) -> Vec<VoiceMessage> {
         let due = match frame.tool_call.as_ref().map(|call| call.id) {
             Some(id) => {
                 self.close_prose();
                 let due = id == frame.seq || frame.kind != "tool_started";
+                let latest = VoiceMessage {
+                    first_seq: id,
+                    ..frame
+                };
                 self.waiting
                     .entry(id)
                     .and_modify(|row| {
                         *row = VoiceMessage {
                             at: row.at,
-                            ..frame.clone()
+                            ..latest.clone()
                         };
                     })
-                    .or_insert(frame);
+                    .or_insert(latest);
                 due
             }
             None => self.hear_prose(frame),
@@ -161,19 +156,20 @@ impl VoiceKeeper {
             return false;
         };
         if !prose.held.holds_back() {
-            self.waiting.insert(prose.first_seq, prose.message.clone());
+            self.waiting
+                .insert(prose.message.first_seq, prose.message.clone());
             self.prose = None;
             return true;
         }
         let last_seq = prose.message.seq;
-        if prose.first_seq == last_seq {
+        if prose.message.first_seq == last_seq {
             // Its only frame cannot also open the next row. The next frame closes this one.
             return false;
         }
         let mut full = prose.message.clone();
         full.seq = last_seq.saturating_sub(1);
-        self.waiting.insert(prose.first_seq, full);
-        prose.first_seq = last_seq;
+        self.waiting.insert(full.first_seq, full);
+        prose.message.first_seq = last_seq;
         prose.message.at = at;
         prose.message.text.clear();
         prose.written = false;
@@ -182,7 +178,7 @@ impl VoiceKeeper {
 
     fn close_prose(&mut self) {
         if let Some(prose) = self.prose.take_if(|prose| !prose.written) {
-            self.waiting.insert(prose.first_seq, prose.row());
+            self.waiting.insert(prose.message.first_seq, prose.row());
         }
         self.prose = None;
     }
@@ -193,43 +189,41 @@ impl VoiceKeeper {
 
     /// Every row not written, taken as written. The prose under way goes in as it stands and
     /// goes on: a later write replaces its row.
-    pub(crate) fn unwritten(&mut self) -> Vec<Row> {
+    pub(crate) fn unwritten(&mut self) -> Vec<VoiceMessage> {
         let mut rows = std::mem::take(&mut self.waiting);
         if let Some(prose) = self.prose.as_mut().filter(|prose| !prose.written) {
-            rows.insert(prose.first_seq, prose.row());
+            rows.insert(prose.message.first_seq, prose.row());
             prose.written = true;
         }
-        rows.into_iter()
-            .map(|(first_seq, message)| Row { first_seq, message })
-            .collect()
+        rows.into_values().collect()
     }
 
     /// Takes back rows that could not be written, for the next write to carry.
-    pub(crate) fn keep_waiting(&mut self, rows: Vec<Row>) {
+    pub(crate) fn keep_waiting(&mut self, rows: Vec<VoiceMessage>) {
         for row in rows {
             self.waiting
                 .entry(row.first_seq)
-                .and_modify(|later| later.at = row.message.at)
-                .or_insert(row.message);
+                .and_modify(|later| later.at = row.at)
+                .or_insert(row);
         }
     }
 }
 
-pub(crate) fn keep(store: &ControlStore, rows: &[Row]) -> Result<(), StoreError> {
+pub(crate) fn keep(store: &ControlStore, rows: &[VoiceMessage]) -> Result<(), StoreError> {
     let records = rows
         .iter()
-        .map(|Row { first_seq, message }| {
+        .map(|row| {
             Ok(VoiceRecord {
-                run: message.run_id.clone(),
-                session: message.session_id.clone(),
-                first_seq: *first_seq,
-                seq: message.seq,
-                at: message.at,
-                kind: message.kind.clone(),
+                run: row.run_id.clone(),
+                session: row.session_id.clone(),
+                first_seq: row.first_seq,
+                seq: row.seq,
+                at: row.at,
+                kind: row.kind.clone(),
                 body: serde_json::to_string(&Body {
-                    turn: message.turn,
-                    text: message.text.clone(),
-                    tool_call: message.tool_call.clone(),
+                    turn: row.turn,
+                    text: row.text.clone(),
+                    tool_call: row.tool_call.clone(),
                 })?,
             })
         })
@@ -237,25 +231,19 @@ pub(crate) fn keep(store: &ControlStore, rows: &[Row]) -> Result<(), StoreError>
     store.keep_voice(&records)
 }
 
-impl TryFrom<VoiceRecord> for Row {
-    type Error = StoreError;
-
-    fn try_from(record: VoiceRecord) -> Result<Self, StoreError> {
-        let body: Body = serde_json::from_str(&record.body)?;
-        Ok(Self {
-            first_seq: record.first_seq,
-            message: VoiceMessage {
-                run_id: record.run,
-                session_id: record.session,
-                seq: record.seq,
-                at: record.at,
-                turn: body.turn,
-                tool_call: body.tool_call,
-                kind: record.kind,
-                text: body.text,
-            },
-        })
-    }
+fn row_of(record: VoiceRecord) -> Result<VoiceMessage, StoreError> {
+    let body: Body = serde_json::from_str(&record.body)?;
+    Ok(VoiceMessage {
+        run_id: record.run,
+        session_id: record.session,
+        seq: record.seq,
+        first_seq: record.first_seq,
+        at: record.at,
+        turn: body.turn,
+        tool_call: body.tool_call,
+        kind: record.kind,
+        text: body.text,
+    })
 }
 
 /// One message of a page while its earlier rows may still join it.
@@ -271,6 +259,7 @@ struct Joined {
 impl Joined {
     fn into_message(self) -> VoiceMessage {
         VoiceMessage {
+            first_seq: self.first.sequence(),
             at: self.at,
             text: self.texts.into_iter().rev().collect(),
             ..self.last
@@ -314,15 +303,14 @@ pub(crate) fn page(
             .map_err(store_error_to_protocol)?;
         let earliest = rows.len() < batch;
         for record in rows.into_iter().rev() {
-            let Row { first_seq, message } =
-                Row::try_from(record).map_err(store_error_to_protocol)?;
-            before = Some(first_seq);
+            let message = row_of(record).map_err(store_error_to_protocol)?;
+            before = Some(message.first_seq);
             let cursor = message.cursor();
             if let Some(later) = newest_first
                 .last_mut()
                 .filter(|later| later.first.continues_prose(&cursor))
             {
-                later.first = cursor.at_frame(first_seq);
+                later.first = cursor.at_frame(message.first_seq);
                 later.at = message.at;
                 later.texts.push(message.text);
                 continue;
@@ -332,7 +320,7 @@ pub(crate) fn page(
                 return Ok(oldest_first(newest_first, next_cursor));
             }
             newest_first.push(Joined {
-                first: cursor.at_frame(first_seq),
+                first: cursor.at_frame(message.first_seq),
                 at: message.at,
                 texts: vec![message.text.clone()],
                 last: message,
@@ -366,6 +354,7 @@ mod tests {
             run_id: RunId::example(),
             session_id: SessionId::example(),
             seq,
+            first_seq: seq,
             at: at(seq),
             turn: Some(turn),
             tool_call: None,
@@ -395,9 +384,9 @@ mod tests {
     }
 
     /// `(first_seq, seq, text)` of each row.
-    fn told(rows: &[Row]) -> Vec<(u64, u64, String)> {
+    fn told(rows: &[VoiceMessage]) -> Vec<(u64, u64, String)> {
         rows.iter()
-            .map(|row| (row.first_seq, row.message.seq, row.message.text.clone()))
+            .map(|row| (row.first_seq, row.seq, row.text.clone()))
             .collect()
     }
 
@@ -421,7 +410,7 @@ mod tests {
             prose(13, 2, "g"),
         ];
         let mut keeper = keeper(&[]);
-        let mut kept: BTreeMap<u64, Row> = BTreeMap::new();
+        let mut kept: BTreeMap<u64, VoiceMessage> = BTreeMap::new();
         let mut heard: BTreeMap<u64, u64> = BTreeMap::new();
         for frame in frames {
             // The row that must cover the frame: its call, or the prose it is part of.
@@ -430,13 +419,13 @@ mod tests {
             for row in keeper.hear(frame) {
                 kept.insert(row.first_seq, row);
             }
-            let last = kept.values().map(|row| row.message.seq).max().unwrap_or(0);
+            let last = kept.values().map(|row| row.seq).max().unwrap_or(0);
             for (seq, first) in heard.range(..=last) {
                 assert!(
-                    kept.values().any(|row| if row.message.tool_call.is_some() {
-                        row.first_seq == *first && row.message.seq >= *seq
+                    kept.values().any(|row| if row.tool_call.is_some() {
+                        row.first_seq == *first && row.seq >= *seq
                     } else {
-                        (row.first_seq..=row.message.seq).contains(seq)
+                        (row.first_seq..=row.seq).contains(seq)
                     }),
                     "frame {seq} is at or below the last kept one, {last}, and in no kept row"
                 );
@@ -456,7 +445,7 @@ mod tests {
         assert_eq!(keeper.hear(prose(2, 1, "the parser.")), []);
         let rows = keeper.unwritten();
         assert_eq!(told(&rows), [(1, 2, "I read the parser.".to_string())]);
-        assert_eq!(rows.first().unwrap().message.at, at(1));
+        assert_eq!(rows.first().unwrap().at, at(1));
     }
 
     #[test]
@@ -486,7 +475,7 @@ mod tests {
             prose(3, 1, "56789abcdef, in the "),
             prose(4, 1, "environment"),
         ];
-        let mut rows: BTreeMap<u64, Row> = BTreeMap::new();
+        let mut rows: BTreeMap<u64, VoiceMessage> = BTreeMap::new();
         for frame in frames {
             for row in keeper.hear(frame) {
                 rows.insert(row.first_seq, row);
@@ -496,7 +485,7 @@ mod tests {
             rows.insert(row.first_seq, row);
         }
         assert!(rows.len() > 1, "the filling closes a row");
-        let written: String = rows.values().map(|row| row.message.text.as_str()).collect();
+        let written: String = rows.values().map(|row| row.text.as_str()).collect();
         assert_eq!(
             written,
             format!("{filling}the key is [REDACTED], in the environment")
@@ -507,7 +496,7 @@ mod tests {
                 row.first_seq, next,
                 "a row starts where the one before ends"
             );
-            next = row.message.seq + 1;
+            next = row.seq + 1;
         }
     }
 
@@ -528,6 +517,6 @@ mod tests {
                 (3, 3, "b".to_string())
             ]
         );
-        assert_eq!(rows.get(1).unwrap().message.at, at(2));
+        assert_eq!(rows.get(1).unwrap().at, at(2));
     }
 }

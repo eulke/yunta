@@ -80,14 +80,11 @@ impl Chord {
     }
 }
 
-/// What a key does.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Does {
     Next,
     Previous,
-    /// Presses the stop the cursor is on.
     Press(Stop),
-    /// Presses a button of the box.
     Button(Press),
     Scroll(isize),
     ToTheStart,
@@ -234,7 +231,6 @@ impl Table {
         });
     }
 
-    /// An entry of the row at the bottom.
     fn row(
         &mut self,
         keys: impl Into<Cow<'static, str>>,
@@ -245,7 +241,6 @@ impl Table {
         self.add(Shown::Row, keys, chords, word, does);
     }
 
-    /// An entry of the list alone.
     fn list(
         &mut self,
         keys: impl Into<Cow<'static, str>>,
@@ -477,7 +472,6 @@ impl RunScreen {
         leads.or(says).or_else(|| ways.next())
     }
 
-    /// `u` and `o`, while the box has a way on.
     fn way_on_keys(&self, table: &mut Table) {
         let Some(way_on) = self.way_on() else {
             return;
@@ -504,7 +498,12 @@ impl RunScreen {
         });
         let elsewhere =
             self.evidence.is_some() || self.on.is_some() || self.position != Position::Tail;
-        let next = || (self.window.waiting().into_iter().next()).map(|waits| waits.decision);
+        let next = || {
+            let mut waiting = self.window.waiting().into_iter();
+            waiting
+                .find(|waits| waits.answerable)
+                .map(|waits| waits.decision)
+        };
         let sought = match in_the_box {
             Some(decision) => elsewhere.then_some(decision),
             None => next(),
@@ -660,13 +659,8 @@ impl RunScreen {
             table.row("Enter", &[key(KeyCode::Enter)], word, Does::Item);
         }
         let marked = item.is_some_and(|item| item.mark.is_some());
-        if let (Some(place), Some(writing)) = (self.quoted(), self.writing()) {
-            table.row(
-                "n",
-                &[letter('n')],
-                writing.quoting().words(&place),
-                Does::Quote,
-            );
+        if let (Some(place), Some(quoting)) = (self.quoted(), self.window.quoting()) {
+            table.row("n", &[letter('n')], quoting.words(&place), Does::Quote);
         }
         if marked {
             table.row("a", &[letter('a')], "Ask about this", Does::AskAbout);
@@ -766,8 +760,7 @@ impl RunScreen {
         let asks = self.window.chat_box();
         match on {
             Stop::ChatText => {
-                let written = !asks.text.trim().is_empty() || asks.about.is_some();
-                if written && self.window.takes_a_question() {
+                if asks.can_ask {
                     table.row(
                         "Enter",
                         &[key(KeyCode::Enter)],
@@ -882,7 +875,7 @@ impl RunScreen {
             Stop::RoundBefore(_) => words("Open the round before"),
             Stop::QuoteChoice { entry, choice } => {
                 let place = self.quoted_choice(entry, choice)?;
-                Some(self.writing()?.quoting().words(&place).into())
+                Some(self.window.quoting()?.words(&place).into())
             }
             Stop::AskChoice { .. } => words("Ask about this"),
             Stop::Question { .. } => words("Write the answer"),
@@ -1145,7 +1138,6 @@ impl RunScreen {
         !self.writes && self.keyboard != Keyboard::Chat
     }
 
-    /// The buttons and what stands on them, for the painter: the digit that presses each option.
     pub(crate) fn digit_of(&self, press: &Press) -> Option<char> {
         let WritingBox::Writing(writing) = &self.desk else {
             return None;

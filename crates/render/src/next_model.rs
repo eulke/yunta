@@ -174,7 +174,6 @@ impl NextModel {
         self.lists.unanswered(refresh);
     }
 
-    /// The connection dropped with a question on its way, which never gets its answer.
     pub const fn connection_dropped(&mut self) {
         self.lists.connection_dropped();
     }

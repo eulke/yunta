@@ -2218,7 +2218,7 @@ mod tests {
         for line in [
             "Document fallback when HOME is unset",
             "implement",
-            "round 2 of 3",
+            "1 more time after this",
             "Required answers: 1",
             "proof",
         ] {

@@ -43,7 +43,6 @@ pub(crate) enum StartsAt {
     },
 }
 
-/// The windows of the runs a person opened.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RunScreens {
     opened: BTreeMap<RunId, RunScreen>,
@@ -93,7 +92,6 @@ impl RunScreens {
 impl TuiApp {
     // Opening and leaving.
 
-    /// Opens the window of `run`, as it was left when it was open before.
     pub(in crate::state) fn open_run(&mut self, run: &RunId, at: StartsAt) -> UpdateOutcome {
         self.detail_origin = match self.screen {
             ScreenId::Inbox => ScreenId::Inbox,
@@ -138,8 +136,6 @@ impl TuiApp {
         }
     }
 
-    /// Reads the run on display again: the person was elsewhere, and what they changed there can
-    /// change what a decision offers with no event to say so.
     pub(in crate::state) fn come_back_to_the_run(&mut self) -> Vec<Effect> {
         let now = self.now;
         self.with_the_shown(|screen| {
@@ -202,7 +198,6 @@ impl TuiApp {
         UpdateOutcome::handled(self.with_the_shown(|screen| screen.paste(raw, now)))
     }
 
-    /// The text of the box, back from the person's editor.
     pub(crate) fn text_of_the_run_edited(
         &mut self,
         edited: Result<String, (String, String)>,
@@ -438,8 +433,6 @@ impl TuiApp {
         done
     }
 
-    /// Asks for what the record shows of the app's own reads: the map of the workflow at this
-    /// revision, and the prices of the models.
     fn read_beside_the_run(&mut self) -> Vec<Effect> {
         let Some(screen) = self.run_screens.shown() else {
             return Vec::new();
@@ -470,7 +463,6 @@ impl TuiApp {
 
     // What the windows read of the app.
 
-    /// The list the person came from, which is where leaving goes.
     pub(crate) fn run_origin(&self) -> &'static str {
         match self.detail_origin {
             ScreenId::Inbox => "Inbox",
@@ -478,7 +470,6 @@ impl TuiApp {
         }
     }
 
-    /// The run on display, as its window last read it.
     fn shown_run(&self) -> Option<RunView> {
         self.run_screens.shown()?.window.run().cloned()
     }

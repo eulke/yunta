@@ -130,7 +130,6 @@ const COPIED: Duration = Duration::from_secs(2);
 /// focus are made again when they are painted.
 const MOST_HANDLES: usize = 512;
 
-/// One of the columns of rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
     Thread,
@@ -217,13 +216,11 @@ struct Measured {
     height: f32,
 }
 
-/// The window of one run in one pane.
 pub struct RunWindowView {
     run: RunId,
     origin: WindowOrigin,
     store: Entity<DesktopStore>,
     connection: Entity<DaemonConnection>,
-    /// The New run screen of the pane left the box and the rail where these say.
     kept: KeptFrom,
 
     /// The window of the app around it.
@@ -255,7 +252,6 @@ pub struct RunWindowView {
     written: Option<Written>,
     measured: Rc<Cell<Option<Measured>>>,
     shares: Shares,
-    /// It has less height than [`SHORT`].
     short: bool,
     zoom: f32,
     talks: Talks,
@@ -264,7 +260,6 @@ pub struct RunWindowView {
     narrow: Narrowed,
     /// The evidence on show has lines the arrows walk.
     reads_code: bool,
-    /// The side chat holds its last question in sight until the person scrolls.
     holds_the_question: Rc<Cell<bool>>,
 
     texts: Vec<TextField>,
@@ -272,7 +267,6 @@ pub struct RunWindowView {
     box_height: Rc<Cell<Pixels>>,
     list: Option<OpenList>,
     rail: header::Rail,
-    /// The picker of the model on the pill, while it is open and closed.
     models: ModelPanel,
     models_left: PanelLeft,
     signing: Option<Signing>,
@@ -494,7 +488,6 @@ impl RunWindowView {
         });
     }
 
-    /// Opens `evidence`, at the line it is about.
     fn show(
         &mut self,
         evidence: Evidence,
@@ -530,7 +523,6 @@ impl RunWindowView {
         self.show_evidence(Some(Evidence::Record(section)), None, cx);
     }
 
-    /// Closes the evidence and goes back to what it was opened from.
     fn close_evidence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.list = None;
         self.show_evidence(None, None, cx);
@@ -595,7 +587,6 @@ impl RunWindowView {
         cx.notify();
     }
 
-    /// Compares the receipt of the run with its record.
     pub fn verify_receipt(&self, cx: &mut Context<Self>) {
         let run = self.run.clone();
         self.connection
@@ -667,18 +658,7 @@ impl RunWindowView {
 
     // Writing the rows.
 
-    /// What the box does with a place a person points at. `None` where nobody writes.
-    fn quoting(&self, writing: &WritingBox) -> Option<Quoting> {
-        match writing {
-            WritingBox::Writing(writing) => Some(writing.quoting()),
-            // The box comes back when the person leaves the confirmation.
-            WritingBox::Confirming(_) => self.written.as_ref()?.quoting.clone(),
-            WritingBox::Reading | WritingBox::ReadOnly(_) => None,
-        }
-    }
-
-    /// Writes the rows of every column, when what they are written from moved.
-    fn write(&mut self, writing: &WritingBox, cx: &mut Context<Self>) {
+    fn write(&mut self, cx: &mut Context<Self>) {
         let store = self.store.clone();
         let s = store.read(cx);
         let Some(screen) = s.run_screen(&self.run) else {
@@ -689,7 +669,7 @@ impl RunWindowView {
         let written = Written {
             revision: screen.revision(),
             voices: screen.voices_revision(),
-            quoting: self.quoting(writing),
+            quoting: screen.window.quoting(),
             split: s.diff_mode == DiffViewMode::Split && self.shares.evidence_width() >= SPLIT_FITS,
             narrow: self.narrow.clone(),
             receipt: run.and_then(|run| s.inbox.check(run)).cloned(),
@@ -767,7 +747,6 @@ impl RunWindowView {
 
     // Following.
 
-    /// Starts the thread where the run needs its reader, when it is first on show.
     fn start(&mut self, cx: &App) {
         let starts = self.screen(cx).and_then(|screen| screen.window.starts_at());
         let Some(at) = starts.and_then(|entry| self.thread.first_of(entry)) else {
@@ -776,7 +755,6 @@ impl RunWindowView {
         self.thread.go_to(at);
     }
 
-    /// Goes where the person was sent, once.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(entry) = self.goes_to.take() {
             self.arrive_at(&entry, window, cx);
@@ -823,7 +801,6 @@ impl RunWindowView {
         }
     }
 
-    /// Shows `entry` first, marks it for a moment and puts the keyboard on it.
     fn arrive_at(&mut self, entry: &SharedString, window: &Window, cx: &mut Context<Self>) {
         let Some(at) = self.thread.first_of(entry) else {
             return;
@@ -876,7 +853,6 @@ impl RunWindowView {
         (shows, ARRIVAL_RISE * (1. - shows))
     }
 
-    /// Paints again while something moves.
     fn keep_moving(&mut self, window: &Window, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         self.arrived
@@ -939,7 +915,6 @@ impl RunWindowView {
             .child(list(self.roll(side).list.clone(), rows).size_full())
     }
 
-    /// The thread, with what says that something came below it.
     fn thread(&mut self, t: &DesktopTheme, cx: &Context<Self>) -> Div {
         let fresh = self.thread.fresh();
         let column = self.column(
@@ -1000,7 +975,6 @@ impl RunWindowView {
         middle
     }
 
-    /// The evidence: what it is, a way out of it, and its rows.
     fn evidence_pane(&mut self, t: &DesktopTheme, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.screen(cx).and_then(|screen| {
             let evidence = screen.evidence()?;
@@ -1042,7 +1016,6 @@ impl RunWindowView {
             .into_any_element()
     }
 
-    /// The top of what lies beside the thread, with the button that closes it.
     fn side_header(
         &mut self,
         title: impl Into<SharedString>,
@@ -1109,7 +1082,6 @@ impl RunWindowView {
             )
     }
 
-    /// The sections of the record, and what its events are narrowed to.
     fn record_bar(
         &mut self,
         section: RecordSection,
@@ -1162,7 +1134,6 @@ impl RunWindowView {
             .children(filters)
     }
 
-    /// What the events of the record are narrowed to.
     fn event_filters(&mut self, t: &DesktopTheme, cx: &Context<Self>) -> Div {
         let (steps, kinds) = self.screen(cx).map(record::filters).unwrap_or_default();
         let narrow = self.narrow.clone();
@@ -1212,7 +1183,6 @@ impl RunWindowView {
         });
     }
 
-    /// The words of a part of a text, wherever it stands.
     fn part_of_a_text(&self, text: &SharedString, part: usize) -> Option<SharedString> {
         let sides = [Side::Thread, Side::Evidence, Side::Chat].into_iter();
         let mut parts = sides.map(|side| part_of_a_text(self.roll(side).rows(), text, part));
@@ -1237,7 +1207,6 @@ impl RunWindowView {
         measured.map_or(expected, |was| was.width)
     }
 
-    /// Measures the window as it is painted, and paints it again when it shares another width.
     fn measures_itself(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let expected = pane_width(self.store.read(cx), self.origin, window);
         let used = self.width(window, cx);
@@ -1267,7 +1236,6 @@ impl RunWindowView {
         !(self.short && self.shares.evidence == Lies::Over)
     }
 
-    /// What the page says while it knows nothing of the run.
     fn reading_the_run(&self, t: &DesktopTheme) -> Div {
         let says = SharedString::from(reading_says("the run"));
         div()
@@ -1351,7 +1319,7 @@ impl Render for RunWindowView {
         }
         let comes = std::mem::take(&mut self.comes);
         self.starts |= comes;
-        self.write(&writing, cx);
+        self.write(cx);
         if self.starts && !self.entries(cx).is_empty() {
             self.starts = false;
             self.start(cx);

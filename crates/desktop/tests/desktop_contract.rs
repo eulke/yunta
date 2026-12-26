@@ -3888,6 +3888,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                 run_id: spoken.id.clone(),
                 session_id: yunta_domain::id::SessionId::example(),
                 seq,
+                first_seq: seq,
                 at: yunta_domain::id::Timestamp::example(),
                 tool_call: None,
                 turn: Some(1),
@@ -5931,7 +5932,6 @@ fn inbox_counts_only_project_actions_even_when_the_picker_targets_another_projec
     assert_eq!(store.pending_decision_count(), 0);
 }
 
-/// A last-known badge survives a disconnect.
 #[test]
 fn the_inbox_keeps_its_last_known_count_while_it_is_offline() {
     use yunta_desktop::workspace::ConnectionState;
@@ -6218,7 +6218,6 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     assert!(!editor(&ui).is_dirty());
 }
 
-/// What the box of a run's window holds, whatever window shows it.
 fn box_text(store: &DesktopStore, run: &yunta_domain::id::RunId) -> String {
     use yunta_render::run_window::WritingBox;
     let screen = store.run_screen(run).expect("a person came to the run");
@@ -7475,7 +7474,6 @@ mod new_run_script {
             assert!(tx.send(answer(&asked)).is_ok(), "the {what} was dropped");
         }
 
-        /// The run a request is about.
         fn run_named(&self, params: &Value) -> Result<RunView, ProtocolError> {
             let runs = self.runs.lock().unwrap();
             let named = runs.iter().find(|run| params["run_id"] == run.id.as_str());
@@ -7876,7 +7874,6 @@ mod new_run_script {
             panic!("the window and the daemon never settled");
         }
 
-        /// Lets `ms` go by, with everything the app does meanwhile.
         fn passes(&mut self, ms: u32) {
             self.later.fetch_add(i64::from(ms), Ordering::SeqCst);
             let ms = Duration::from_millis(u64::from(ms));

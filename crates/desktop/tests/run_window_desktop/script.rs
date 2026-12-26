@@ -96,11 +96,6 @@ fn labels(painted: Vec<Painted>) -> Vec<String> {
     painted.into_iter().map(|at| at.label).collect()
 }
 
-/// What a label says after `before`.
-fn after(label: &str, before: &str) -> Option<String> {
-    label.strip_prefix(before).map(str::to_string)
-}
-
 /// `Note on cap: Keep it.` in its two parts.
 fn note_of(label: &str) -> Outcome<(String, String)> {
     let said = label
@@ -120,7 +115,6 @@ fn inputs(given: &BTreeMap<String, String>) -> Vec<String> {
     .collect()
 }
 
-/// The model a request goes on with, when it names one.
 fn model_of(params: &Value) -> Outcome<Option<ModelPick>> {
     serde_json::from_value(params["model"].clone()).map_err(|error| error.to_string())
 }
@@ -248,7 +242,6 @@ impl<'a> Driver<'a> {
             .ok_or_else(|| "the side chat has no text".to_string())
     }
 
-    /// The entry `is` is true of.
     fn entry(&self, what: &str, is: impl Fn(&ThreadEntryBody) -> bool) -> Outcome<String> {
         let served = self.desk.daemon.served();
         let mut entries = served.at.thread.entries.iter();
@@ -283,7 +276,6 @@ impl<'a> Driver<'a> {
         self.desk.goes_to_the_run(&self.run.clone())
     }
 
-    /// Closes what lies over the thread.
     fn uncovers(&mut self) -> Outcome {
         if !self.desk.shows("run-thread") && self.desk.shows("run-close-evidence") {
             self.desk.click("run-close-evidence")?;
@@ -291,7 +283,6 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    /// The row of `part` in the plan on show.
     fn row_of(&mut self, part: &Part) -> Outcome<String> {
         let name = match part {
             Part::Task { task } => format!("/task:{task}"),
@@ -340,13 +331,16 @@ impl<'a> Driver<'a> {
     }
 
     /// Presses what can be done with the place that is open: `Quote in note`, `Ask about this`.
+    /// Presses it, where the window offers it.
     fn does_with_the_place(&mut self, place: &ScriptPlace, does: &str) -> Outcome {
-        let act = self.act_on_the_place(place, does)?;
-        self.desk.click(&act.id)
+        match self.act_on_the_place(place, does)? {
+            Some(act) => self.desk.click(&act.id),
+            None => Ok(()),
+        }
     }
 
     /// The button under `place`, open, that starts with `does`.
-    fn act_on_the_place(&mut self, place: &ScriptPlace, does: &str) -> Outcome<Painted> {
+    fn act_on_the_place(&mut self, place: &ScriptPlace, does: &str) -> Outcome<Option<Painted>> {
         self.opens_place(place)?;
         let holds = match &place.part {
             Part::Choice { id } => format!("choice:{id}/acts/"),
@@ -360,12 +354,11 @@ impl<'a> Driver<'a> {
             .collect();
         // Under the chosen lines there are some of their own.
         let mut acts = acts.into_iter();
-        let act = if place.passage.is_some() {
+        Ok(if place.passage.is_some() {
             acts.next_back()
         } else {
             acts.next()
-        };
-        act.ok_or_else(|| format!("nothing says `{does}`"))
+        })
     }
 
     fn answers(&mut self, decision: &DecisionId, question: &str, answer: Option<&str>) -> Outcome {
@@ -387,13 +380,14 @@ impl<'a> Driver<'a> {
         self.desk.click(&value.id.clone())
     }
 
-    /// The way to act on the note of `place`.
-    fn note(&mut self, place: &str, act: &str) -> Outcome<String> {
-        let label = format!("{act} the note on {place}");
-        let button = self.desk.find(|at| at.label == label);
-        button
-            .map(|button| button.id)
-            .ok_or_else(|| format!("nothing says `{label}`"))
+    fn does_with_the_note(&mut self, place: &str, words: &str, act: &str) -> Outcome {
+        for note in self.numbered("run-note-") {
+            let (on, says) = note_of(&note.label)?;
+            if on == place && says == words {
+                return self.desk.click(&format!("{}-{act}", note.id));
+            }
+        }
+        Err(format!("no note on {place} says `{words}`"))
     }
 
     /// The start of the ids of the message on its way that says `text`.
@@ -469,7 +463,7 @@ impl<'a> Driver<'a> {
             }
             Step::GoTo { decision } => {
                 self.uncovers()?;
-                let row = format!("{}/answer", self.entry_of_decision(decision)?);
+                let row = format!("{}/waits", self.entry_of_decision(decision)?);
                 self.desk.click(&row)
             }
             Step::WriteTo { to } => self.desk.pick("run-recipient", to),
@@ -484,14 +478,8 @@ impl<'a> Driver<'a> {
             Step::AskAbout(place) => self.does_with_the_place(place, "Ask about this"),
             Step::DropQuote {} => self.desk.click("run-drop-quote"),
             Step::KeepNote {} => self.desk.click("run-keep-note"),
-            Step::OpenNote { place } => {
-                let opens = self.note(place, "Open")?;
-                self.desk.click(&opens)
-            }
-            Step::RemoveNote { place } => {
-                let removes = self.note(place, "Remove")?;
-                self.desk.click(&removes)
-            }
+            Step::OpenNote { place, words } => self.does_with_the_note(place, words, "open"),
+            Step::RemoveNote { place, words } => self.does_with_the_note(place, words, "remove"),
             Step::AnswerQuestion {
                 decision,
                 question,
@@ -760,6 +748,15 @@ impl<'a> Driver<'a> {
         }
     }
 
+    /// Whether `params` send `text` to an agent once more, under the key it had before.
+    fn went(&self, text: &str, params: &Value) -> Outcome<bool> {
+        let key = params["idempotency_key"].as_str();
+        let key = key.ok_or("it has no key")?;
+        let mut served = self.desk.daemon.served();
+        let at = served.at.clone();
+        Ok(served.words.went(text, key, &at))
+    }
+
     fn nothing_sent(&self) -> Outcome {
         let sent = self.desk.daemon.served().sent.clone();
         if sent.is_empty() {
@@ -793,10 +790,15 @@ impl<'a> Driver<'a> {
                 same(&said(&params["text"]), text)?;
                 same(&notes(&params["notes"])?, stated)
             }
-            Step::MessageSent { session, text } => {
+            Step::MessageSent {
+                session,
+                text,
+                again,
+            } => {
                 let params = self.taken(Method::SessionSteer)?;
                 same(&params["session_id"], &json!(session))?;
-                same(&params["message"], &json!(text))
+                same(&params["message"], &json!(text))?;
+                same(&self.went(text, &params)?, again)
             }
             Step::NoteSent {
                 part,
@@ -830,7 +832,11 @@ impl<'a> Driver<'a> {
             Step::InterruptSent { session, text } => {
                 let params = self.taken(Method::SessionInterrupt)?;
                 same(&params["session_id"], &json!(session))?;
-                same(&said(&params["message"]), text)
+                same(&said(&params["message"]), text)?;
+                match text {
+                    Some(text) => self.went(text, &params).map(drop),
+                    None => same(&said(&params["idempotency_key"]), &None),
+                }
             }
             Step::ActSent {
                 method,
@@ -943,7 +949,8 @@ impl<'a> Driver<'a> {
             Step::HeaderShows(header) => self.header_shows(header),
             Step::QuoteOffers(offer) => {
                 let act = self.act_on_the_place(&offer.place(), "Quote")?;
-                same(&act.label, &offer.says)
+                let label = act.map(|act| act.label);
+                same(&label.unwrap_or_default(), &offer.says)
             }
             Step::BoxShows(stated) => self.box_shows(stated),
             Step::NoBox { words } => {
@@ -959,14 +966,25 @@ impl<'a> Driver<'a> {
             }
             Step::ModelsOpen { open } => same(&self.desk.shows("model-list"), open),
             Step::ConfirmationShows(stated) => self.confirmation_shows(stated),
-            Step::WaitingShows { questions } => {
+            Step::WaitingShows { decisions } => {
                 self.uncovers()?;
                 let painted = self.desk.painted().into_iter();
-                let waiting: Vec<String> = painted
-                    .filter(|at| at.id.ends_with("/answer"))
-                    .filter_map(|at| after(&at.label, &format!("{ANSWER}: ")))
-                    .collect();
-                same(&waiting, questions)
+                let waiting: Vec<Painted> =
+                    painted.filter(|at| at.id.ends_with("/waits")).collect();
+                let told = decisions.iter().map(|waits| {
+                    let says = [waits.detail.as_str(), waits.caution.as_str()];
+                    let says = says.into_iter().filter(|says| !says.is_empty());
+                    let (role, label) = if waits.answerable {
+                        ("Button", format!("{ANSWER}: {}", waits.question))
+                    } else {
+                        ("Note", waits.question.clone())
+                    };
+                    (role.to_string(), label, says.collect::<Vec<_>>().join("\n"))
+                });
+                let shown = waiting
+                    .into_iter()
+                    .map(|at| (at.role, at.label, at.description));
+                same(&shown.collect::<Vec<_>>(), &told.collect())
             }
             Step::QuestionsShow {
                 decision,
@@ -1145,7 +1163,7 @@ impl<'a> Driver<'a> {
                 place,
                 words,
                 says: self.desk.label(&format!("{}-says-0", note.id)),
-                removable: self.desk.shows(&format!("{}-remove", note.id)),
+                editable: self.desk.shows(&format!("{}-remove", note.id)),
             });
         }
         Ok(notes)
@@ -1453,6 +1471,8 @@ impl<'a> Driver<'a> {
             (String::new(), says.label)
         };
         stated("off", off, it.off.as_ref())?;
+        let can_ask = self.desk.at("run-chat-ask")?.description.is_empty();
+        stated("can_ask", can_ask, it.can_ask.as_ref())?;
         stated("cost", cost, it.cost.as_ref())
     }
 }

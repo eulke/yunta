@@ -294,7 +294,6 @@ pub struct TuiApp {
     pub new_runs: new_run::NewRuns,
     /// Whether the screen on display settles what stopped a New run, so leaving it goes back there.
     settles_new_run: bool,
-    /// The windows of the runs a person opened.
     pub(crate) run_screens: run::opened::RunScreens,
     /// The time, as the program in the terminal last read it.
     pub now: Timestamp,

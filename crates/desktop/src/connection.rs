@@ -1239,7 +1239,6 @@ pub struct DaemonConnection {
     run_pressed: bool,
     run_calls: run_window::RunCalls,
     _maintenance_poll_task: Option<gpui::Task<()>>,
-    /// Goes on until a daemon that dropped the connection is there again.
     waits_for_the_daemon: Option<gpui::Task<()>>,
 }
 

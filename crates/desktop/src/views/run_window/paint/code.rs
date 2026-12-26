@@ -42,7 +42,6 @@ pub(super) fn counts(added: usize, removed: usize, beside: &SharedString, t: &De
         .child(beside.clone())
 }
 
-/// The letters of a line, in the colors of its language and with what changed in it marked.
 fn letters(line: &CodeLine, t: &DesktopTheme) -> StyledText {
     let mut at = 0;
     let mut colors = Vec::with_capacity(line.spans.len());
@@ -91,7 +90,6 @@ impl RunWindowView {
         pointed.is_some_and(|pointed| line.is_in(pointed))
     }
 
-    /// One line as a person reads it and points at it: its number, its sign and its letters.
     fn line(
         &self,
         id: SharedString,
@@ -187,7 +185,6 @@ impl RunWindowView {
         self.line(key.clone(), line, t, cx)
     }
 
-    /// A line as the base has it, and beside it what took its place.
     pub(super) fn split_line(
         &self,
         key: &SharedString,
@@ -212,7 +209,6 @@ impl RunWindowView {
             .into_any_element()
     }
 
-    /// Lines that rest folded, as one row of the code.
     pub(super) fn folded(
         &mut self,
         key: &SharedString,
@@ -242,7 +238,6 @@ impl RunWindowView {
             .into_any_element()
     }
 
-    /// One of the risks, or of what a plan leaves out.
     pub(super) fn pointable(
         &mut self,
         key: &SharedString,

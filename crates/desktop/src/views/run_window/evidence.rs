@@ -97,7 +97,6 @@ pub(super) struct Desk<'a> {
     pub(super) narrow: &'a record::Narrowed,
 }
 
-/// The name of what is open.
 pub(super) fn title(screen: &RunScreen, evidence: &Evidence) -> SharedString {
     let entries = entries(screen);
     let title = match evidence {
@@ -247,7 +246,6 @@ fn file(tell: &mut Telling, desk: &mut Desk, path: &str) {
     }
 }
 
-/// A piece of code of the plan `document`, with its path over it.
 fn planned_code(
     tell: &mut Telling,
     desk: &mut Desk,

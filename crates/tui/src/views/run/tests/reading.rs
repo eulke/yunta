@@ -96,7 +96,6 @@ fn what_somebody_reads_stays_under_their_eyes() {
     assert!(!seen.grid().contains(" new "), "{}", seen.grid());
 }
 
-/// The row a person is on while an agent talks under it.
 #[test]
 fn an_agent_that_talks_moves_nobody_who_reads_above_it() {
     let mut watched = Watched::open("building", SMALL, &plain());
@@ -163,8 +162,6 @@ fn said_by(run: &RecordedRun, session: &SessionId, count: u64) -> Vec<VoiceMessa
     more.collect()
 }
 
-/// A step, a file and the side chat open beside the thread or over it, and the thread is where it
-/// was when they close.
 #[test]
 fn what_opens_beside_the_thread_leaves_it_where_it_was() {
     for size in [WIDE, SMALL, (160, 40)] {
@@ -229,7 +226,6 @@ fn a_run_opens_where_the_command_says() {
     assert_eq!(on(InitialView::Run(id.clone())), None);
 }
 
-/// What a person writes stays in the window of its run, whatever they look at meanwhile.
 #[test]
 fn a_draft_is_there_when_somebody_comes_back() {
     let mut watched = Watched::open("building", WIDE, &plain());
@@ -419,7 +415,6 @@ fn the_runs_before_and_after_open_from_the_thread() {
     }
 }
 
-/// Words with no space to break at show every letter of them, at any width.
 #[test]
 fn a_word_longer_than_the_screen_shows_every_letter() {
     let long: String = ('a'..='z').cycle().take(400).collect();

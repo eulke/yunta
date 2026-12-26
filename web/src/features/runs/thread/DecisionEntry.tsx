@@ -9,7 +9,7 @@ import { AnswerBubble } from "./PersonSays";
 
 /**
  * A decision of the run. What an open one asks stands in the box, so the thread shows only its
- * questions, how to recover from a failure, or the way to it while another one is in the box.
+ * questions and how to recover from a failure. One that is not in the box says here what it asks.
  */
 export function DecisionEntry({ decision }: { decision: Decision }) {
   const { state } = decision;
@@ -48,10 +48,12 @@ function RecoveryGuide({ says }: { says: readonly string[] }) {
   );
 }
 
-function WaitingRow({ decision: { decision, question, detail, caution } }: { decision: Decision }) {
+function WaitingRow({ decision: { decision } }: { decision: Decision }) {
   const { live } = useRunScreen();
-  const model = useWindow(live);
-  if (!model.waiting().some((one) => one.decision === decision)) return null;
+  const waiting = useWindow(live).waiting();
+  const asked = waiting.find((one) => one.decision === decision);
+  if (!asked) return null;
+  const { question, detail, caution, answerable } = asked;
   return (
     <div className="run-card run-waiting">
       <div>
@@ -69,13 +71,15 @@ function WaitingRow({ decision: { decision, question, detail, caution } }: { dec
           </small>
         ) : null}
       </div>
-      <button
-        type="button"
-        className="run-button"
-        onClick={() => live.act({ kind: "go_to", decision })}
-      >
-        {ANSWER}
-      </button>
+      {answerable ? (
+        <button
+          type="button"
+          className="run-button"
+          onClick={() => live.act({ kind: "go_to", decision })}
+        >
+          {ANSWER}
+        </button>
+      ) : null}
     </div>
   );
 }

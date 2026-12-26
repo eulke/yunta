@@ -627,10 +627,12 @@ async fn voice_isolation_resync_run_deleted_and_topics_contract() {
     assert_eq!(run_a.status, RunStatus::Finished);
 
     for i in 0..VOICE_FLOOD_COUNT {
+        let seq = u64::try_from(i + 1).unwrap_or(1);
         disp.publish_voice(VoiceMessage {
             run_id: run_a.id.clone(),
             session_id: SessionId::example(),
-            seq: u64::try_from(i + 1).unwrap_or(1),
+            seq,
+            first_seq: seq,
             at: yunta_domain::id::Timestamp::example(),
             tool_call: None,
             turn: None,

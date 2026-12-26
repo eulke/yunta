@@ -16,6 +16,7 @@ use yunta_protocol::thread::{ChangedFile, FactTone, StepState, ThreadTask};
 use yunta_protocol::views::FindingView;
 use yunta_render::run_window::{
     Action, ChatAct, KeptNote, LineTone, NoteStanding, QuestionRow, Quoted, Quoting, ToolRow,
+    WaitingDecision,
 };
 
 use super::evidence::code::CodeLine;
@@ -56,7 +57,6 @@ pub(super) enum Does {
     OpenRun(RunId),
     Browse(String),
     Copy(String),
-    /// Reads again what could not be read.
     ReadAgain,
     EarlierEvents,
     VerifyReceipt,
@@ -64,7 +64,6 @@ pub(super) enum Does {
     OpenInEditor(String),
     OpenWorkflow,
     CompareInHealth,
-    /// Narrows the events of the record.
     Narrow(Narrowed),
 }
 
@@ -75,7 +74,6 @@ pub(super) enum Aside {
     Press { label: SharedString, does: Does },
 }
 
-/// How a text reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Voice {
     /// What an agent says.
@@ -145,7 +143,6 @@ pub(super) struct StepLine {
     pub(super) open: bool,
 }
 
-/// The top of a card.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Title {
     pub(super) title: SharedString,
@@ -181,7 +178,6 @@ impl NamedValue {
     }
 }
 
-/// What one row paints.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Piece {
     // Words.
@@ -229,7 +225,6 @@ pub(super) enum Piece {
         words: SharedString,
     },
     Values(Vec<NamedValue>),
-    /// Small buttons, one beside the other.
     Buttons(Vec<(SharedString, Does)>),
     /// Something that opens in place, by its own words.
     Fold {
@@ -272,7 +267,7 @@ pub(super) enum Piece {
     },
 
     // The rows of a card.
-    Title(Title),
+    Title(Box<Title>),
     Task {
         document: Digest,
         task: Box<ThreadTask>,
@@ -289,13 +284,7 @@ pub(super) enum Piece {
     },
     File(ChangedFile),
     Finding(FindingView),
-    Asks {
-        decision: DecisionId,
-        question: SharedString,
-        detail: SharedString,
-        /// What deserves a look before an answer.
-        caution: Option<SharedString>,
-    },
+    Waits(Box<WaitingDecision>),
     Question {
         decision: DecisionId,
         row: Box<QuestionRow>,
@@ -307,7 +296,6 @@ pub(super) enum Piece {
     Folded(SharedString),
     /// A line of a change side by side: as the base has it, and as the run left it.
     Split(Box<(Option<CodeLine>, Option<CodeLine>)>),
-    /// How many lines a file gained and lost.
     Counts {
         added: usize,
         removed: usize,
@@ -375,7 +363,7 @@ impl Piece {
                 | Self::Rest { .. }
                 | Self::File(_)
                 | Self::Finding(_)
-                | Self::Asks { .. }
+                | Self::Waits(_)
                 | Self::Question { .. }
         )
     }
@@ -457,7 +445,6 @@ impl<'a> Telling<'a> {
         self.add(row.control(id));
     }
 
-    /// Buttons beside one another.
     pub(super) fn buttons(&mut self, name: &str, above: f32, buttons: Vec<(SharedString, Does)>) {
         let count = buttons.len();
         let mut row = self.row(name, above, Piece::Buttons(buttons));
@@ -468,7 +455,6 @@ impl<'a> Telling<'a> {
         self.add(row);
     }
 
-    /// Names with their values, one under the other.
     pub(super) fn values(&mut self, name: &str, above: f32, values: Vec<NamedValue>) {
         let opens: Vec<bool> = values.iter().map(|value| value.opens.is_some()).collect();
         let mut row = self.row(name, above, Piece::Values(values));
@@ -501,7 +487,6 @@ impl<'a> Telling<'a> {
         of_part.any(|note| note.passage.is_some_and(|at| at.end == line))
     }
 
-    /// The notes on `part`, or on one passage of it.
     pub(super) fn notes_on(
         &mut self,
         name: &str,
@@ -561,14 +546,12 @@ impl<'a> Telling<'a> {
         }
     }
 
-    /// Writes what `inside` does this much further in.
     pub(super) fn inside(&mut self, inset: f32, inside: impl FnOnce(&mut Self)) {
         let before = std::mem::replace(&mut self.inset, inset);
         inside(self);
         self.inset = before;
     }
 
-    /// Frames what `rows` writes as one card.
     pub(super) fn card(&mut self, above: f32, rows: impl FnOnce(&mut Self)) {
         let from = self.rows.len();
         rows(self);

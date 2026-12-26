@@ -21,7 +21,6 @@ afterEach(() => {
   offScreen();
 });
 
-/** What stands beside `name`. */
 function beside(name: string): string | null | undefined {
   const named = [...document.querySelectorAll(".run-facts dt")].find(
     ({ textContent }) => textContent === name,

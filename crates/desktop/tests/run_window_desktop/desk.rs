@@ -240,7 +240,6 @@ impl Desk {
         Err("the window and the daemon never settled".to_string())
     }
 
-    /// Lets `ms` go by, with everything the app does meanwhile.
     pub fn passes(&mut self, ms: i64) -> Outcome {
         let mut left = ms;
         while left > 0 {
@@ -468,7 +467,6 @@ impl Desk {
         self.settle()
     }
 
-    /// Makes `text` what the field `selector` holds.
     pub fn write(&mut self, selector: &str, text: &str) -> Outcome {
         self.click(selector)?;
         self.press(&primary("a"))?;

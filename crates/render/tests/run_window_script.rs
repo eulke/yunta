@@ -21,14 +21,15 @@ use yunta_protocol::thread::ThreadEntryBody;
 use yunta_render::model_picker::PickerAction;
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    plan_says, Action, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, Link,
-    ModelAct, Opens, OutgoingMessage, Quoted, Reaction, RunWindow, Said, Ticket, TonedLine,
+    plan_says, Action, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, KeptNote,
+    Link, ModelAct, Opens, OutgoingMessage, Quoted, Reaction, RunWindow, Said, Ticket, TonedLine,
     Writing, WritingBox,
 };
 use yunta_testkit::run_window::{
-    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownAsks, ShownBox,
-    ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing,
-    ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion, ShownSaid, Step,
+    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords, ShownAsks,
+    ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus,
+    ShownGoing, ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion,
+    ShownSaid, ShownWaiting, Step,
 };
 
 /// A screen ticks once a second.
@@ -94,6 +95,7 @@ struct Screen<'a> {
     now: Timestamp,
     at: Moment,
     keeps: BTreeMap<SessionId, String>,
+    words: SentWords,
     chat: SideChat,
     /// Reads wait for a step.
     holds: bool,
@@ -120,6 +122,7 @@ impl<'a> Screen<'a> {
             now: script.now,
             at,
             keeps: BTreeMap::new(),
+            words: SentWords::default(),
             chat: script.chat("empty")?,
             holds: false,
             waiting: VecDeque::new(),
@@ -175,7 +178,7 @@ impl<'a> Screen<'a> {
     fn answer(&mut self, read: Call) -> Outcome {
         let reaction = match read {
             Call::ReadRun(_) => self.model.run_read(self.at.run.clone(), self.now),
-            Call::ReadThread(_) => self.model.thread_read(self.at.thread.clone()),
+            Call::ReadThread(_) => self.model.thread_read(self.words.thread(&self.at)),
             Call::ReadDecision(ticket, params) => self.decision(ticket, &params)?,
             Call::ReadVoice(params) => {
                 let kept = self.keeps.get(&params.session_id).map(String::as_str);
@@ -217,27 +220,26 @@ impl<'a> Screen<'a> {
                 self.act(Action::Write(text.clone()))
             }
             Step::Quote(place) => self.act(Action::Quote(quoted(place))),
-            Step::QuoteOffers(offer) => same(
-                &self.writing()?.quoting().words(&quoted(&offer.place())),
-                &offer.says,
-            ),
+            Step::QuoteOffers(offer) => {
+                let quoting = self.model.quoting();
+                let says = quoting.map(|quoting| quoting.words(&quoted(&offer.place())));
+                same(&says.unwrap_or_default(), &offer.says)
+            }
             Step::DropQuote {} => self.act(Action::DropQuote),
             Step::KeepNote {} => {
                 same(&self.writing()?.keeps_note, &true)?;
                 self.act(Action::KeepNote)
             }
-            Step::OpenNote { place } => {
-                let notes = self.writing()?.notes;
-                let note = notes.into_iter().find(|note| note.place == *place);
-                let note = note.ok_or("no note is there")?;
-                self.act(Action::OpenNote(note.part, note.passage))
+            Step::OpenNote { place, words } => {
+                let note = self.note(place, words)?;
+                self.act(Action::OpenNote(note))
             }
-            Step::RemoveNote { place } => {
-                let notes = self.writing()?.notes;
-                let mut notes = notes.into_iter().filter(|note| note.removable());
-                let note = notes.find(|note| note.place == *place);
-                let note = note.ok_or("no note of the reader is there")?;
-                self.act(Action::RemoveNote(note.part, note.passage))
+            Step::RemoveNote { place, words } => {
+                let note = self.note(place, words)?;
+                if !note.editable() {
+                    return Err("it is not the reader's to remove".into());
+                }
+                self.act(Action::RemoveNote(note))
             }
             Step::AnswerQuestion {
                 decision,
@@ -431,6 +433,7 @@ impl<'a> Screen<'a> {
                     Call::Steer(ticket, _) => self.model.message_refused(ticket, &error),
                     Call::KeepNote(ticket, _) => self.model.note_refused(ticket, &error),
                     Call::ReadDecision(ticket, _) => self.model.decision_unread(ticket, error),
+                    Call::Resolve(ticket, _) => self.model.answer_refused(ticket, error),
                     _ => self.model.refused(error),
                 }
             }
@@ -439,7 +442,11 @@ impl<'a> Screen<'a> {
                 granted,
                 picked,
             } => {
-                self.next(|call| matches!(call, Call::Resolve(_)))?;
+                let Call::Resolve(ticket, _) =
+                    self.next(|call| matches!(call, Call::Resolve(..)))?
+                else {
+                    return Err("no answer waits".to_string());
+                };
                 self.at = self.script.moment(to)?;
                 let result = DecisionResolveResult {
                     run: self.at.run.clone(),
@@ -447,7 +454,7 @@ impl<'a> Screen<'a> {
                     granted: granted.clone(),
                     picked: picked.clone(),
                 };
-                self.model.answered(result, self.now)
+                self.model.answered(ticket, result, self.now)
             }
             Step::Acted { to } => {
                 let acts = |call: &Call| {
@@ -541,11 +548,19 @@ impl<'a> Screen<'a> {
                 }
                 _ => took(),
             },
-            Step::MessageSent { session, text } => match self.taken()? {
-                Call::Steer(_, params) => same(
-                    &(params.session_id.as_ref(), params.message.as_ref()),
-                    &(Some(session), Some(text)),
-                ),
+            Step::MessageSent {
+                session,
+                text,
+                again,
+            } => match self.taken()? {
+                Call::Steer(_, params) => {
+                    same(
+                        &(params.session_id.as_ref(), params.message.as_ref()),
+                        &(Some(session), Some(text)),
+                    )?;
+                    let key = params.idempotency_key.ok_or("it has no key")?;
+                    same(&self.words.went(text, &key, &self.at), again)
+                }
                 _ => took(),
             },
             Step::NoteSent {
@@ -560,11 +575,14 @@ impl<'a> Screen<'a> {
                 _ => took(),
             },
             Step::AnswerSent(answer) => match self.taken()? {
-                Call::Resolve(DecisionSubmission {
-                    answer: params,
-                    return_after_commit: true,
-                    supports_criterion_scopes: true,
-                }) => same(
+                Call::Resolve(
+                    _,
+                    DecisionSubmission {
+                        answer: params,
+                        return_after_commit: true,
+                        supports_criterion_scopes: true,
+                    },
+                ) => same(
                     &SentAnswer {
                         decision: params.decision_id,
                         option: params.option.to_string(),
@@ -579,10 +597,17 @@ impl<'a> Screen<'a> {
                 _ => took(),
             },
             Step::InterruptSent { session, text } => match self.taken()? {
-                Call::Interrupt(params) => same(
-                    &(params.session_id.as_ref(), &params.message),
-                    &(Some(session), text),
-                ),
+                Call::Interrupt(params) => {
+                    same(
+                        &(params.session_id.as_ref(), &params.message),
+                        &(Some(session), text),
+                    )?;
+                    same(&params.idempotency_key.is_some(), &text.is_some())?;
+                    if let (Some(text), Some(key)) = (text, params.idempotency_key) {
+                        self.words.went(text, &key, &self.at);
+                    }
+                    Ok(())
+                }
                 _ => took(),
             },
             Step::ActSent {
@@ -679,9 +704,15 @@ impl<'a> Screen<'a> {
                 other => Err(format!("the model has {other:?}")),
             },
             Step::ConfirmationShows(shown) => self.confirmation_shows(shown),
-            Step::WaitingShows { questions } => {
+            Step::WaitingShows { decisions } => {
                 let waiting = self.model.waiting().into_iter();
-                same(&waiting.map(|row| row.question).collect(), questions)
+                let rows = waiting.map(|row| ShownWaiting {
+                    question: row.question,
+                    detail: row.detail,
+                    caution: row.caution.unwrap_or_default(),
+                    answerable: row.answerable,
+                });
+                same(&rows.collect(), decisions)
             }
             Step::QuestionsShow {
                 decision,
@@ -742,6 +773,7 @@ impl<'a> Screen<'a> {
                     text,
                     suggestions,
                     off,
+                    can_ask,
                     cost,
                 } = shown;
                 let seen = self.model.chat_box();
@@ -749,6 +781,7 @@ impl<'a> Screen<'a> {
                 stated("text", seen.text, text.as_ref())?;
                 stated("suggestions", seen.suggestions, suggestions.as_ref())?;
                 stated("off", seen.off.unwrap_or_default(), off.as_ref())?;
+                stated("can_ask", seen.can_ask, can_ask.as_ref())?;
                 stated("cost", seen.cost, cost.as_ref())
             }
             other => Err(format!("the driver does not run {other:?}")),
@@ -828,7 +861,7 @@ impl<'a> Screen<'a> {
             place: note.place.clone(),
             words: note.words.clone(),
             says: note.says(),
-            removable: note.removable(),
+            editable: note.editable(),
         });
         stated("notes", kept.collect(), notes.as_ref())?;
         stated("quote", seen.quote.unwrap_or_default(), quote.as_ref())?;
@@ -910,6 +943,15 @@ impl<'a> Screen<'a> {
             WritingBox::Writing(writing) => Ok(*writing),
             other => Err(format!("the model has {other:?}")),
         }
+    }
+
+    fn note(&self, place: &str, words: &str) -> Result<KeptNote, String> {
+        let notes = self.writing()?.notes;
+        let mut on_it = notes
+            .iter()
+            .filter(|note| note.place == place && note.words == words);
+        let note = on_it.next().cloned();
+        note.ok_or_else(|| format!("the box has {notes:?}"))
     }
 
     fn confirmation(&self) -> Result<Confirmation, String> {

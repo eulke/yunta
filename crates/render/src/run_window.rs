@@ -23,12 +23,10 @@
 //! to nobody else. What a person typed stays with its addressee, so an entry that arrives, a
 //! decision that opens or a run that moves never takes words away from under them.
 //!
-//! Nothing is signed by accident or blind. Every act that spends, ends or answers something
-//! turns the box into its confirmation, which takes a second act after [`ARMED_AFTER_MS`], says
-//! what follows, and reads the decision again with the very words that would be sent, because
-//! only the daemon knows where they go. A run that moves meanwhile makes it unsignable until it
-//! is read again. What the model cannot see stays with the screen: a key held down is not a
-//! second act, and a confirmation that does not fit is confirmed after its last line was shown.
+//! Nothing is signed by accident or blind: every act that spends, ends or answers something
+//! turns the box into its confirmation, by the rules in `confirming`. What the model cannot see
+//! stays with the screen: a key held down is not a second act, and a confirmation that does not
+//! fit is confirmed after its last line was shown.
 //!
 //! The model has no clock. [`RunWindow::act`], [`RunWindow::tick`] and the methods that speak of
 //! time take the reader's own.
@@ -60,7 +58,9 @@ use yunta_protocol::methods::{
     RunIdParams, RunStartParams, RunVoiceParams, SessionMessageParams, SideChatAskParams,
     SideChatGetParams,
 };
-use yunta_protocol::thread::{Addressee, AddresseeKind, RunThread, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::thread::{
+    Addressee, AddresseeKind, DecisionState, RunThread, ThreadEntry, ThreadEntryBody,
+};
 use yunta_protocol::views::{DecisionView, RunView};
 
 use crate::next_model::NextModel;
@@ -70,9 +70,9 @@ use confirming::{Confirming, RETRY_WAITS};
 use deciding::Desk;
 use going_on::Stop;
 use listening::Listening;
-use writing::{Drafts, Outgoing};
+use writing::{Drafts, Outgoing, SentStart};
 
-pub use asking::{ChatAct, ChatBox, ChatRow, ExchangeView, SIDE_CHAT_INTRO};
+pub use asking::{side_chat_cost, ChatAct, ChatBox, ChatRow, ExchangeView, SIDE_CHAT_INTRO};
 pub use confirming::{Acknowledge, Confirmation, LimitForm, NoteGoing, RunAct, ARMED_AFTER_MS};
 pub use deciding::{
     KeptNote, NoteStanding, Place, QuestionControl, QuestionRow, QuestionsCard, UNCHECKED_INPUTS,
@@ -127,7 +127,6 @@ pub enum Link {
     },
 }
 
-/// What a person does in the window.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// The window shows, or its app comes back to the front. Reads everything it paints: what a
@@ -138,15 +137,14 @@ pub enum Action {
     /// Brings an open decision to the box: its address, its row, `1 of 2 decisions`.
     GoTo(DecisionId),
     WriteTo(AddresseeKind),
-    /// The text of the box is this.
     Write(String),
     /// `Quote in note`, or in what the box takes.
     Quote(Quoted),
     DropQuote,
     KeepNote,
     /// Brings a private note back to the box.
-    OpenNote(Part, Option<yunta_domain::document::Passage>),
-    RemoveNote(Part, Option<yunta_domain::document::Passage>),
+    OpenNote(KeptNote),
+    RemoveNote(KeptNote),
     /// Answers a question of a decision, or takes the answer back.
     AnswerQuestion {
         decision: DecisionId,
@@ -205,7 +203,7 @@ pub struct MenuItem {
 
 /// A request to the daemon. The ticket goes back with the answer. Each names the method that takes
 /// its answer; a refusal goes to the one beside it (`run_unread`, `message_refused`,
-/// `question_refused`), and to [`RunWindow::refused`] where there is none.
+/// `answer_refused`, `question_refused`), and to [`RunWindow::refused`] where there is none.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     /// `run.get`, answered by [`RunWindow::run_read`].
@@ -223,7 +221,7 @@ pub enum Call {
     /// `session.steer`, answered by [`RunWindow::message_accepted`].
     Steer(Ticket, SessionMessageParams),
     /// `decision.resolve`, answered by [`RunWindow::answered`].
-    Resolve(DecisionSubmission),
+    Resolve(Ticket, DecisionSubmission),
     /// `session.interrupt`, answered by [`RunWindow::interrupted`].
     Interrupt(SessionMessageParams),
     /// `run.stop`, answered by [`RunWindow::run_acted`], like the four below.
@@ -295,7 +293,6 @@ impl Reaction {
         }
     }
 
-    /// The two as one, in order.
     #[must_use]
     pub fn and(mut self, other: Self) -> Self {
         self.send.extend(other.send);
@@ -312,7 +309,6 @@ pub enum Focus {
     Text,
     /// The confirmation, whatever it holds.
     Confirmation,
-    /// The text of the side chat.
     ChatText,
 }
 
@@ -390,7 +386,6 @@ impl Standing {
     }
 }
 
-/// The top of the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
     pub title: String,
@@ -409,6 +404,11 @@ pub struct Header {
 pub struct WaitingDecision {
     pub decision: DecisionId,
     pub question: String,
+    /// What to know before an answer, a line each.
+    pub detail: String,
+    pub caution: Option<String>,
+    /// The reader is who answers it, or one of them.
+    pub answerable: bool,
 }
 
 /// A read of which one is in flight at most, and one more waits.
@@ -441,7 +441,6 @@ fn unread_line(error: &ProtocolError) -> TonedLine {
     TonedLine::bad(unread_says("the run", error))
 }
 
-/// The window of one run, for one reader.
 #[derive(Debug, Clone)]
 pub struct RunWindow {
     id: RunId,
@@ -467,10 +466,10 @@ pub struct RunWindow {
     starts_a_follow_up: bool,
     /// The last one was refused, and New run asks for what it lacked.
     follow_up_refused: bool,
-    /// What the starts of this window are named after, so a retry cannot start two runs.
-    starts_as: String,
-    /// The runs this window started.
-    started: u32,
+    /// What everything this window sends is named after.
+    sends_as: String,
+    /// The start the daemon did not answer for, so the same request again starts no second run.
+    unanswered_start: Option<SentStart>,
     /// What the last act did, until the next one.
     done: Vec<TonedLine>,
     listening: BTreeMap<SessionId, Listening>,
@@ -481,10 +480,10 @@ pub struct RunWindow {
 }
 
 impl RunWindow {
-    /// The window of `run`, with nothing read. Every start it sends is named after `starts_as`,
-    /// which no other window uses.
+    /// The window of `run`, with nothing read. The messages and the starts it sends are named after
+    /// `sends_as`, which no other window uses.
     #[must_use]
-    pub fn new(run: RunId, role: Role, starts_as: String) -> Self {
+    pub fn new(run: RunId, role: Role, sends_as: String) -> Self {
         Self {
             id: run,
             role,
@@ -503,8 +502,8 @@ impl RunWindow {
             asked_again: None,
             starts_a_follow_up: false,
             follow_up_refused: false,
-            starts_as,
-            started: 0,
+            sends_as,
+            unanswered_start: None,
             done: Vec::new(),
             listening: BTreeMap::new(),
             next_models: Vec::new(),
@@ -513,14 +512,12 @@ impl RunWindow {
         }
     }
 
-    /// What the reader is to the daemon, as the window last heard.
     #[must_use]
     pub const fn role(&self) -> Role {
         self.role
     }
 
-    /// The reader may do something else than before: their role changed, or the grant on the
-    /// project of the run. What they wrote stays, and the window offers what they may do now.
+    /// Their role changed, or the grant on the project of the run. What they wrote stays.
     pub const fn read_as(&mut self, role: Role) {
         self.role = role;
     }
@@ -549,8 +546,8 @@ impl RunWindow {
             Action::Quote(quoted) => self.quote(quoted),
             Action::DropQuote => self.drop_quote(),
             Action::KeepNote => self.keep_note(),
-            Action::OpenNote(part, passage) => self.open_note(&part, passage),
-            Action::RemoveNote(part, passage) => self.remove_note(&part, passage),
+            Action::OpenNote(note) => self.open_note(&note),
+            Action::RemoveNote(note) => self.remove_note(&note),
             Action::AnswerQuestion {
                 decision,
                 question,
@@ -646,7 +643,9 @@ impl RunWindow {
         }
         if moved {
             self.the_run_moved();
-            reaction = reaction.and(self.read_decisions());
+            reaction = reaction
+                .and(self.read_decisions())
+                .and(self.ask_after_answers());
         }
         reaction
             .and(self.read_thread())
@@ -688,7 +687,6 @@ impl RunWindow {
         reaction.and(self.go_on_once_told())
     }
 
-    /// The screen reaches the daemon in another way than before.
     pub fn linked(&mut self, link: Link) -> Reaction {
         let back = link == Link::Online && self.link != Link::Online;
         if link != Link::Online {
@@ -834,19 +832,30 @@ impl RunWindow {
         self.thread.as_ref()
     }
 
-    /// The open decisions the reader can answer that are not in the box, in the thread's order.
-    /// Each is a row with its question and [`ANSWER`].
+    /// The open decisions that are not in the box, in the thread's order. Each is a row that says
+    /// what it asks, with [`ANSWER`] where the reader can.
     #[must_use]
     pub fn waiting(&self) -> Vec<WaitingDecision> {
         let in_the_box = self.decision_in_the_box();
-        let others = self.answerable().into_iter();
-        others
-            .filter(|decision| Some(*decision) != in_the_box)
-            .map(|decision| WaitingDecision {
+        let answerable = self.answerable();
+        let waits = |entry: &ThreadEntry| match &entry.body {
+            ThreadEntryBody::Decision {
+                decision,
+                question,
+                detail,
+                caution,
+                state: DecisionState::Open { .. },
+                ..
+            } if Some(decision) != in_the_box => Some(WaitingDecision {
                 decision: decision.clone(),
-                question: self.question_of(decision),
-            })
-            .collect()
+                question: question.clone(),
+                detail: detail.clone(),
+                caution: caution.clone(),
+                answerable: answerable.contains(&decision),
+            }),
+            _ => None,
+        };
+        self.entries().iter().filter_map(waits).collect()
     }
 
     /// The entry a long thread starts at: what the decision in the box is about, the failure, the
@@ -905,7 +914,10 @@ impl RunWindow {
         if self.run_reading.ask() {
             reaction.send.push(Call::ReadRun(self.this_run()));
         }
-        reaction = reaction.and(self.read_thread()).and(self.read_decisions());
+        reaction = reaction
+            .and(self.read_thread())
+            .and(self.read_decisions())
+            .and(self.ask_after_answers());
         for session in self.sessions_listened_to() {
             reaction = reaction.and(self.read_voice(&session));
         }
@@ -944,6 +956,11 @@ impl RunWindow {
     fn ticket(&mut self) -> Ticket {
         self.tickets += 1;
         Ticket(self.tickets)
+    }
+
+    /// What the daemon knows `ticket` by, so that a request sent again is done once.
+    fn key_for(&self, ticket: Ticket) -> String {
+        format!("{}-{ticket}", self.sends_as)
     }
 
     fn revision(&self) -> Option<u64> {

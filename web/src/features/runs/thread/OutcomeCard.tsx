@@ -3,7 +3,6 @@ import type { ThreadEntryBody } from "../../../protocol/generated";
 import { useRunScreen } from "../runScreen";
 import { outcomeRows } from "../runWindow";
 
-/** How the run ended. */
 export function OutcomeCard({
   outcome,
 }: {

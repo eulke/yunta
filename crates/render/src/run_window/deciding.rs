@@ -6,12 +6,13 @@
 //! when a person turns to it.
 
 use yunta_domain::document::{parse_bool_answer, Passage, QuestionItem, QuestionType};
-use yunta_protocol::methods::DecisionGetParams;
+use yunta_protocol::methods::{DecisionGetParams, DecisionResolveParams};
 use yunta_protocol::thread::DecisionState;
 use yunta_protocol::views::{
     ConfigDriftView, DecisionMenuEntry, DecisionView, FindingView, NoteState,
 };
 
+use super::confirming::Went;
 use super::writing::{
     addressed, inner, key, place_label, AmountField, Button, Press, Quoted, Unsent, READING_OPTIONS,
 };
@@ -46,8 +47,9 @@ pub(super) struct Desk {
     /// The amount as the person left it. `None` holds what the engine proposes.
     pub(super) amount: Option<String>,
     opened: OpenedPlaces,
-    /// The notes on their way to the daemon, or that it did not keep.
     keeping: Vec<Keeping>,
+    /// The last answer that went, while nobody knows what became of it.
+    pub(super) went: Option<Went>,
 }
 
 impl Desk {
@@ -65,7 +67,6 @@ impl Desk {
         document.map_or(&[], |document| document.questions.as_slice())
     }
 
-    /// What a question is answered with: the person's words, else what the agent assumes.
     fn answer(&self, question: &QuestionItem) -> Answer {
         if let Some(said) = self.answers.get(question.id.as_str()) {
             return Answer::Said(said.clone());
@@ -138,7 +139,6 @@ impl Desk {
         said.collect()
     }
 
-    /// What the person answered themselves, each under its question.
     fn answers_of_the_person(&self) -> String {
         let answered = self.questions().iter().filter_map(|asked| {
             let words = self.answers.get(asked.id.as_str())?;
@@ -196,6 +196,32 @@ impl Desk {
         places.filter(|place| !place.opened).collect()
     }
 
+    /// Whether `answer` has the questions answered as they are now.
+    fn answers_went_with(&self, answer: &DecisionResolveParams) -> bool {
+        self.answers.iter().all(|(question, words)| {
+            let words = words.as_str();
+            match answer.answers.get(question) {
+                Some(serde_json::Value::Bool(yes)) => parse_bool_answer(words) == Some(*yes),
+                Some(went) => went.as_str() == Some(words),
+                None => false,
+            }
+        })
+    }
+
+    /// The decision as the daemon has it. A note it holds is no longer on its way, whatever
+    /// happened to the answer.
+    fn shows(&mut self, view: DecisionView) {
+        self.keeping.retain(|note| {
+            let mut held = view.notes.iter().filter(|held| held.mine);
+            !held.any(|held| {
+                held.part == note.quoted.part
+                    && held.passage == note.quoted.passage
+                    && held.text == note.text
+            })
+        });
+        self.view = Some(view);
+    }
+
     /// The notes of the person nobody else has: put aside in the box, on their way, or refused.
     pub(super) fn notes_not_kept(&self) -> usize {
         self.keeping.len()
@@ -225,7 +251,6 @@ impl Answer {
     }
 }
 
-/// `Yes` or `No` for a question that takes nothing else.
 fn shown_answer(question: &QuestionItem, words: &str) -> String {
     match (question.kind, parse_bool_answer(words)) {
         (QuestionType::Bool, Some(true)) => "Yes".to_string(),
@@ -242,7 +267,6 @@ pub struct Place {
     pub opened: bool,
 }
 
-/// The place `part` is in.
 fn place_of(part: &Part) -> String {
     match inner(part) {
         Part::Task { task }
@@ -269,6 +293,13 @@ pub(super) struct Keeping {
     pub(super) refused: Option<String>,
 }
 
+impl Keeping {
+    /// Whether `note` is the row of this one, which the daemon did not keep.
+    fn is(&self, note: &KeptNote) -> bool {
+        self.refused.is_some() && note.is_on(&self.quoted) && self.text == note.words
+    }
+}
+
 /// A note above the text, with [`Action::OpenNote`] and [`Action::RemoveNote`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptNote {
@@ -280,6 +311,10 @@ pub struct KeptNote {
 }
 
 impl KeptNote {
+    fn is_on(&self, quoted: &Quoted) -> bool {
+        self.part == quoted.part && self.passage == quoted.passage
+    }
+
     /// What the row adds to its place and words. Empty for the reader's own kept note.
     #[must_use]
     pub fn says(&self) -> String {
@@ -292,9 +327,9 @@ impl KeptNote {
         }
     }
 
-    /// Whether the reader can take it away: a note of somebody else is theirs.
+    /// Whether the reader can open it or take it away: a note of somebody else is theirs.
     #[must_use]
-    pub const fn removable(&self) -> bool {
+    pub const fn editable(&self) -> bool {
         !matches!(
             self.standing,
             NoteStanding::Kept { by: Some(_) } | NoteStanding::Keeping
@@ -337,13 +372,11 @@ pub struct QuestionRow {
 }
 
 impl QuestionRow {
-    /// Whether nothing is answered until this is.
     #[must_use]
     pub fn is_missing(&self) -> bool {
         self.says == REQUIRED
     }
 
-    /// Whether the answer is the agent's, which stands until the person gives theirs.
     #[must_use]
     pub fn is_assumed(&self) -> bool {
         self.says == ASSUMED
@@ -366,19 +399,13 @@ impl RunWindow {
     /// way once more after it.
     pub(super) fn read_decisions(&mut self) -> Reaction {
         let open = self.open_decisions();
-        let signing = self.being_signed().cloned();
         let held = self.desks.keys();
-        let closed = held.filter(|id| !open.contains(id) && signing.as_ref() != Some(*id));
+        let closed = held.filter(|id| !open.contains(id) && !self.waits_for_its_end(id));
         for decision in closed.cloned().collect::<Vec<_>>() {
-            if let Some(desk) = self.desks.remove(&decision) {
-                let to = AddresseeKind::Decision {
-                    decision: decision.clone(),
-                };
-                self.notes_outlive(decision, desk.keeping);
-                if let Some(unsent) = desk.unsent {
-                    self.did_not_go(key(&to), unsent, self.why_nobody_got_it(&to));
-                }
-            }
+            let to = AddresseeKind::Decision {
+                decision: decision.clone(),
+            };
+            self.the_desk_closes(&decision, None, self.why_nobody_got_it(&to));
         }
         if !self.open {
             return Reaction::default();
@@ -390,6 +417,47 @@ impl RunWindow {
             }
         }
         reaction
+    }
+
+    /// The decision is over for this window. Its answers and its notes that did not go with
+    /// `answer` become messages that did not arrive.
+    fn the_desk_closes(
+        &mut self,
+        decision: &DecisionId,
+        answer: Option<&DecisionResolveParams>,
+        reason: &str,
+    ) {
+        let Some(desk) = self.desks.remove(decision) else {
+            return;
+        };
+        let went = answer.is_some_and(|answer| desk.answers_went_with(answer));
+        self.notes_outlive(decision.clone(), desk.keeping);
+        if let Some(unsent) = desk.unsent.filter(|_| !went) {
+            let to = AddresseeKind::Decision {
+                decision: decision.clone(),
+            };
+            self.did_not_go(key(&to), unsent, reason);
+        }
+    }
+
+    /// The same, with what the box holds for it.
+    pub(super) fn the_decision_is_over(
+        &mut self,
+        decision: &DecisionId,
+        answer: Option<&DecisionResolveParams>,
+        reason: &str,
+    ) {
+        let to = key(&AddresseeKind::Decision {
+            decision: decision.clone(),
+        });
+        self.chosen.take_if(|chosen| *chosen == to);
+        if let Some(mut draft) = self.drafts.remove(&to) {
+            if answer.is_some_and(|answer| draft.went_with(answer)) {
+                draft.clear();
+            }
+            self.stays_unsent(to, draft, reason);
+        }
+        self.the_desk_closes(decision, answer, reason);
     }
 
     /// Reads the decisions the reader turns out to be able to answer and nobody read.
@@ -441,11 +509,11 @@ impl RunWindow {
         let decision = view.id.clone();
         let again = self.asked_again.take_if(|(asked, _)| *asked == ticket);
         if let Some((_, option)) = again {
-            self.desk(&decision).view = Some(view);
+            self.desk(&decision).shows(view);
             return self.withheld_read(&option, now);
         }
         if self.confirmation_waits_for(ticket) {
-            self.desk(&decision).view = Some(view.clone());
+            self.desk(&decision).shows(view.clone());
             self.confirmation_read(view, now);
             return self.the_box_shows();
         }
@@ -456,7 +524,7 @@ impl RunWindow {
         let next = desk.reading.done();
         desk.asked = None;
         desk.unread = None;
-        desk.view = Some(view);
+        desk.shows(view);
         self.the_offer_may_have_changed(&decision);
         let mut reaction = self.the_box_shows();
         if next {
@@ -550,7 +618,7 @@ impl RunWindow {
         lines
     }
 
-    /// The options of `decision`. The menu names first what goes forward, and it stands last.
+    /// The menu names first what goes forward, and it stands last.
     pub(super) fn option_buttons(
         &self,
         decision: &DecisionId,
@@ -620,7 +688,6 @@ impl RunWindow {
 
     // Questions.
 
-    /// The questions of `decision` with what they are answered with, for its card in the thread.
     #[must_use]
     pub fn questions(&self, decision: &DecisionId) -> Option<QuestionsCard> {
         let desk = self.desks.get(decision)?;
@@ -678,7 +745,6 @@ impl RunWindow {
 
     // Places.
 
-    /// The places of what `decision` shows, with the ones the reader opened.
     #[must_use]
     pub fn places(&self, decision: &DecisionId) -> Vec<Place> {
         self.desks
@@ -845,7 +911,7 @@ impl RunWindow {
         self.settle(ticket);
         if let Some(desk) = self.desks.get_mut(&view.id) {
             desk.keeping.retain(|note| note.ticket != ticket);
-            desk.view = Some(view);
+            desk.shows(view);
         }
         Reaction::default()
     }
@@ -866,42 +932,62 @@ impl RunWindow {
         Reaction::default()
     }
 
+    /// The decision in the box, while `note` is one of its rows. Several can stand on one place,
+    /// each somebody else's or in another state, so a row acts for itself alone.
+    fn decision_of(&self, note: &KeptNote) -> Option<DecisionId> {
+        let decision = self.decision_in_the_box()?;
+        let stands = self.kept_notes(decision).contains(note);
+        stands.then(|| decision.clone())
+    }
+
     /// Puts a note back in the box to be written on. A kept one stays kept until its new words
     /// take its place.
-    pub(super) fn open_note(&mut self, part: &Part, passage: Option<Passage>) -> Reaction {
-        let Some(decision) = self.decision_in_the_box().cloned() else {
+    pub(super) fn open_note(&mut self, note: &KeptNote) -> Reaction {
+        let decision = self.decision_of(note).filter(|_| note.editable());
+        let Some(decision) = decision else {
             return Reaction::default();
         };
-        let at = |quoted: &Quoted| quoted.part == *part && quoted.passage == passage;
-        if self.aside(&decision).iter().any(|(quoted, _)| at(quoted)) {
+        let (quoted, words) = match &note.standing {
+            NoteStanding::Keeping => return Reaction::default(),
             // Quoting its place brings its words back.
-            let held = self.aside(&decision).iter().find(|(quoted, _)| at(quoted));
-            return match held.map(|(quoted, _)| quoted.clone()) {
-                Some(quoted) => self.quote(quoted),
-                None => Reaction::default(),
-            };
-        }
-        let desk = self.desk(&decision);
-        let refused = |note: &Keeping| note.refused.is_some() && at(&note.quoted);
-        let (quoted, words) = if let Some(index) = desk.keeping.iter().position(refused) {
-            let note = desk.keeping.remove(index);
-            (note.quoted, note.text)
-        } else {
-            let notes = desk.view.iter().flat_map(|view| &view.notes);
-            let mut notes = notes.filter(|note| note.part == *part && note.passage == passage);
-            let Some(note) = notes.next() else {
-                return Reaction::default();
-            };
-            let quoted = Quoted {
-                part: note.part.clone(),
-                passage: note.passage,
-                document: None,
-                removed: false,
-                words: (note.quoted_lines.first())
-                    .map(|(_, line)| line.clone())
-                    .unwrap_or_default(),
-            };
-            (quoted, note.text.clone())
+            NoteStanding::Private => {
+                let mut held = self.aside(&decision).iter();
+                let held = held.find(|(quoted, _)| note.is_on(quoted)).cloned();
+                return held.map_or_else(Reaction::default, |(quoted, _)| self.quote(quoted));
+            }
+            NoteStanding::NotKept { .. } => {
+                let desk = self.desk(&decision);
+                let Some(at) = desk.keeping.iter().position(|held| held.is(note)) else {
+                    return Reaction::default();
+                };
+                let held = desk.keeping.remove(at);
+                (held.quoted, held.text)
+            }
+            NoteStanding::Kept { .. } => {
+                let view = self
+                    .desks
+                    .get(&decision)
+                    .and_then(|desk| desk.view.as_ref());
+                let mut notes = view.into_iter().flat_map(|view| &view.notes);
+                let Some(held) = notes.find(|held| {
+                    held.mine
+                        && held.part == note.part
+                        && held.passage == note.passage
+                        && held.text == note.words
+                }) else {
+                    return Reaction::default();
+                };
+                let quoted = Quoted {
+                    part: held.part.clone(),
+                    passage: held.passage,
+                    document: None,
+                    removed: false,
+                    words: (held.quoted_lines.first())
+                        .map(|(_, line)| line.clone())
+                        .unwrap_or_default(),
+                };
+                (quoted, held.text.clone())
+            }
         };
         let reaction = self.quote(quoted);
         if let Some(draft) = self.draft_in_the_box() {
@@ -910,46 +996,32 @@ impl RunWindow {
         reaction
     }
 
-    pub(super) fn remove_note(&mut self, part: &Part, passage: Option<Passage>) -> Reaction {
-        let Some(decision) = self.decision_in_the_box().cloned() else {
-            return Reaction::default();
-        };
-        let notes = self.kept_notes(&decision);
-        let mut here = notes
-            .iter()
-            .filter(|note| note.part == *part && note.passage == passage && note.removable());
-        let Some(note) = here.next() else {
+    pub(super) fn remove_note(&mut self, note: &KeptNote) -> Reaction {
+        let decision = self.decision_of(note).filter(|_| note.editable());
+        let Some(decision) = decision else {
             return Reaction::default();
         };
         match note.standing {
             NoteStanding::Kept { .. } if self.link == Link::Online => {
                 let ticket = self.ticket();
-                Reaction::send(self.note_call(ticket, &decision, part, passage, ""))
+                let call = self.note_call(ticket, &decision, &note.part, note.passage, "");
+                return Reaction::send(call);
             }
             NoteStanding::NotKept { .. } => {
-                let desk = self.desk(&decision);
-                desk.keeping.retain(|note| {
-                    note.refused.is_none()
-                        || note.quoted.part != *part
-                        || note.quoted.passage != passage
-                });
-                Reaction::default()
+                self.desk(&decision).keeping.retain(|held| !held.is(note));
             }
             NoteStanding::Private => {
                 let at = AddresseeKind::Decision { decision };
                 if let Some(draft) = self.drafts.get_mut(&writing::key(&at)) {
-                    draft
-                        .aside
-                        .retain(|(quoted, _)| quoted.part != *part || quoted.passage != passage);
+                    draft.aside.retain(|(quoted, _)| !note.is_on(quoted));
                 }
-                Reaction::default()
             }
-            _ => Reaction::default(),
+            NoteStanding::Kept { .. } | NoteStanding::Keeping => {}
         }
+        Reaction::default()
     }
 }
 
-/// Whether `amount` is the one `entry` proposes to grant.
 pub(super) fn proposes(entry: &DecisionMenuEntry, amount: &str) -> bool {
     (entry.grant.as_ref()).is_some_and(|grant| grant.amount == amount)
 }
@@ -961,7 +1033,6 @@ pub(super) fn repeats_its_step(view: &DecisionView, entry: &DecisionMenuEntry) -
     its_own && !view.about_the_checks
 }
 
-/// The step `entry` leads to, which its button names after an arrow.
 fn leads_to<'a>(view: &DecisionView, entry: &'a DecisionMenuEntry) -> Option<&'a NodePath> {
     let next = || entry.next_nodes.first();
     let next = next().filter(|_| !repeats_its_step(view, entry));

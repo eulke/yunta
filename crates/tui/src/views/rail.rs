@@ -19,7 +19,6 @@ pub(crate) fn rail_lines(
     lay_out(stops, width, theme).0
 }
 
-/// Where a stop is painted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Placed {
     pub(crate) row: usize,

@@ -52,7 +52,6 @@ pub(super) struct Watched {
 }
 
 impl Watched {
-    /// Opens the run recorded in `state`.
     pub(super) fn open(state: &str, size: (u16, u16), theme: &TuiTheme) -> Self {
         let run = RecordedRun::in_state(state).expect("the run is recorded");
         Self::open_run(run, size, theme)
@@ -111,7 +110,6 @@ impl Watched {
         last.saturating_add_millis(LOOKS_AFTER)
     }
 
-    /// The run goes on to what `run` recorded.
     pub(super) fn moves_to(&mut self, run: RecordedRun) {
         self.run = run;
         self.at.app.now = self.looks_at();

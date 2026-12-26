@@ -38,7 +38,7 @@ it("tells where the run is and what became of each stop, with no color needed", 
 });
 
 it.each([
-  ["what waits for a person", ["waiting", "running", "failed"], "a, waits for you"],
+  ["what waits for a person", ["waiting", "running", "failed"], "a, waits for an answer"],
   ["what is at work", ["running", "failed", "ahead"], "a, running"],
   ["what failed", ["done", "failed", "ahead"], "b, failed"],
   ["where it stopped", ["done", "stopped", "ahead"], "b, stopped"],

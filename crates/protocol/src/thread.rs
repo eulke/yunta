@@ -88,6 +88,9 @@ pub enum ThreadEntryBody {
         by: String,
         text: String,
         interrupts: bool,
+        /// The key its sender gave it. Only they read it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
     /// A plan and the state of its tasks.
     Plan {
@@ -303,6 +306,10 @@ pub struct Addressee {
     /// What the person should know before writing: `From this run's branch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// A gate the pull request answers. What is said about a place goes there, so nothing can be
+    /// quoted here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
 }
 
 /// Where the reader's words go.

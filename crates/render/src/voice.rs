@@ -3,7 +3,6 @@
 
 use yunta_protocol::views::ToolCallView;
 
-/// How a call of a tool stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallStatus {
     Running,

@@ -76,7 +76,6 @@ impl InUse {
 }
 
 impl DaemonConnection {
-    /// Hears when the connection drops.
     pub(super) fn follow_the_link(&self, cx: &Context<Self>) {
         let Some(mut losses) = self.transport.losses() else {
             return;
@@ -107,7 +106,6 @@ impl DaemonConnection {
         self.wait_for_the_daemon(cx);
     }
 
-    /// Looks for the daemon until it is there, and then reads everything again.
     pub(super) fn wait_for_the_daemon(&mut self, cx: &mut Context<Self>) {
         let generation = self.epoch.load(Ordering::Acquire);
         let epoch = Arc::clone(&self.epoch);

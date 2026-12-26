@@ -1780,6 +1780,20 @@ enum SteeringTarget {
     Worker(SessionId, yunta_domain::cluster::WorkerLeaseRecord),
 }
 
+/// Whether the log has the message `sender` calls `key`.
+fn has_message(events: &[Event], key: &str, sender: &Actor) -> bool {
+    events.iter().any(|event| {
+        let EventBody::MessageAccepted {
+            idempotency_key: Some(held),
+            ..
+        } = &event.body
+        else {
+            return false;
+        };
+        held == key && event.actor.id == sender.id
+    })
+}
+
 pub(crate) struct RecordedCall {
     pub(crate) frame: Option<ActiveCallFrame>,
     pub(crate) completed: bool,
@@ -12217,32 +12231,56 @@ impl Engine {
     }
 
     /// Records acceptance for one live target. The dispatcher forwards only to the selected lease.
+    /// A message the log has under its key is accepted already: it goes nowhere again, also when
+    /// its target is gone.
     pub async fn steer_session(
         &self,
         params: &SessionMessageParams,
         interrupt: bool,
         actor: Actor,
     ) -> Result<Option<yunta_domain::cluster::WorkerLeaseRecord>, ProtocolError> {
-        let state = self.load_existing_run_state(&params.run_id)?;
-        let target = self.steering_target(params, &state)?;
-        let session = match &target {
-            SteeringTarget::Local(id, _) | SteeringTarget::Worker(id, _) => id,
-        };
         let msg = params.message.as_deref().unwrap_or("");
-        let digest = self
-            .blobs
-            .put(msg.as_bytes(), effective_object_size_limit(&state.config))
-            .map_err(store_err)?;
-        let _steer_blob_pin = self.pin_in_flight_blob(digest.clone());
-        self.append_next(
-            &params.run_id,
-            actor,
-            EventBody::MessageAccepted {
+        let (target, digest) = loop {
+            let events = self.events_for_run(&params.run_id)?;
+            let key = params.idempotency_key.as_deref();
+            if key.is_some_and(|key| has_message(&events, key, &actor)) {
+                return Ok(None);
+            }
+            let state = events.iter().fold(RunState::default(), fold);
+            if state.last_seq == 0 {
+                return Err(ProtocolError::not_found("run", params.run_id.as_str()));
+            }
+            let target = self.steering_target(params, &state)?;
+            let session = match &target {
+                SteeringTarget::Local(id, _) | SteeringTarget::Worker(id, _) => id,
+            };
+            let digest = self
+                .blobs
+                .put(msg.as_bytes(), effective_object_size_limit(&state.config))
+                .map_err(store_err)?;
+            let _steer_blob_pin = self.pin_in_flight_blob(digest.clone());
+            let accepted = EventBody::MessageAccepted {
                 session: session.clone(),
                 text: digest.clone(),
                 interrupt,
-            },
-        )?;
+                idempotency_key: params.idempotency_key.clone(),
+            };
+            match self.store.append_checked_batch(
+                &params.run_id,
+                state.last_seq,
+                (self.clock)(),
+                vec![(actor.clone(), accepted)],
+            ) {
+                Ok(Some(_)) => {
+                    self.emit_run_event(&params.run_id);
+                    break (target, digest);
+                }
+                Ok(None) => return Err(ProtocolError::not_found("run", params.run_id.as_str())),
+                // The run moved: the same message may be in it, and its target may not.
+                Err(StoreError::SequenceMismatch { .. }) => {}
+                Err(error) => return Err(store_err(error)),
+            }
+        };
         match target {
             SteeringTarget::Worker(_, lease) => Ok(Some(lease)),
             SteeringTarget::Local(_, handle) => {

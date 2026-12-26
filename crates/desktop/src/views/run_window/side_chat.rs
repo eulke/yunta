@@ -52,7 +52,6 @@ pub(super) fn rows(screen: &RunScreen, copied: Option<&str>) -> Vec<Row<Piece>> 
     tell.end(APART)
 }
 
-/// How many questions `rows` hold.
 pub(super) fn questions(rows: &[Row<Piece>]) -> usize {
     rows.iter().filter(|row| row.begins).count()
 }
@@ -122,7 +121,6 @@ fn exchange(tell: &mut Telling, it: &ExchangeView, copied: Option<&str>) {
     }
 }
 
-/// An answer cites an entry of the thread, or something that opens beside it.
 fn goes_to(to: &ReferenceTarget) -> Option<Does> {
     if let ReferenceTarget::Entry { id } = to {
         return Some(Does::GoTo(id.to_string().into()));
@@ -305,17 +303,11 @@ impl RunWindowView {
                 t,
             ))
         });
-        let nothing_to_ask = asks.text.trim().is_empty() && asks.about.is_none();
-        // A question the daemon refused can be asked again under the reason it gave.
-        let takes = self
-            .screen(cx)
-            .is_some_and(|screen| screen.window.takes_a_question());
-        let off = !takes || nothing_to_ask;
         let ask = Does::Act(Action::Chat(ChatAct::Ask));
         let send = self
             .control(&"run-chat-ask".into(), Role::Button, "Ask", &ask, t, cx)
             .aria_keyshortcuts("Enter")
-            .when(off, |button| {
+            .when(!asks.can_ask, |button| {
                 button.aria_description("Unavailable").opacity(0.45)
             })
             .flex_shrink_0()
@@ -326,7 +318,7 @@ impl RunWindowView {
             .justify_center()
             .rounded(t.scaled(7.))
             .bg(t.control_active())
-            .when(!off, |button| {
+            .when(asks.can_ask, |button| {
                 button.hover(|button| button.bg(t.border_default()))
             })
             .child(Icon::Up.draw(t, 16., t.ink_primary()));

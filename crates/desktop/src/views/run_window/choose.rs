@@ -19,7 +19,6 @@ use crate::views::picker::{beside, select_list, select_option, Room, Select};
 /// has to show.
 const SELECT_MOST: f32 = 270.;
 
-/// One value of a list.
 #[derive(Debug, Clone)]
 pub(super) struct Value {
     pub(super) label: SharedString,
@@ -27,7 +26,6 @@ pub(super) struct Value {
     pub(super) does: Does,
 }
 
-/// The list that is open.
 pub(super) struct OpenList {
     /// The control it hangs from.
     of: SharedString,
@@ -40,7 +38,6 @@ impl RunWindowView {
         self.list.as_ref().is_some_and(|list| *list.of == *of)
     }
 
-    /// A select that shows the value picked.
     pub(super) fn select(
         &mut self,
         id: &'static str,
@@ -74,7 +71,6 @@ impl RunWindowView {
         )
     }
 
-    /// `control`, with the list of `values` it opens.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn opens(
         &self,

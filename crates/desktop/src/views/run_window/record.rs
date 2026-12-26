@@ -33,7 +33,6 @@ pub(super) fn record(tell: &mut Telling, desk: &mut Desk, section: RecordSection
     }
 }
 
-/// The id of the tab of `section`.
 pub(super) fn tab(section: RecordSection) -> SharedString {
     format!("run-record-{}", section.label().to_lowercase()).into()
 }
@@ -53,7 +52,6 @@ fn said_in(at: Timestamp, zone: TimeZone) -> String {
     }
 }
 
-/// Facts as rows of names and values.
 fn named(facts: Vec<Fact>) -> Vec<NamedValue> {
     let named = facts.into_iter().map(|fact| {
         let value = NamedValue::new(fact.name, fact.value);

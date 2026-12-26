@@ -23,7 +23,6 @@ use super::*;
 const RUN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FBX";
 const QUESTION: &str = "01ARZ3NDEKTSV4RRFFQ69G5FBY";
 
-/// The control that says which model the run goes on with.
 const PILL: &str = "run-model-pill";
 
 /// Longer than what a confirmation waits before it can be signed, in milliseconds.
@@ -205,7 +204,6 @@ fn model_of(words: &str) -> (String, String) {
 }
 
 impl Desk {
-    /// Goes to `id` with Tab.
     fn tab_until(&mut self, id: &str) {
         // More presses than the window has controls.
         for _ in 0..80 {
@@ -514,7 +512,6 @@ fn each(steps: &[PickerStep], mut take: impl FnMut(&PickerStep)) {
     }
 }
 
-/// The window of the run whose session stopped in `case`.
 fn stopped_desk(
     cx: &mut TestAppContext,
     script: &ModelPickerScript,

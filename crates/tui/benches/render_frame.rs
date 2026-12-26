@@ -96,7 +96,6 @@ fn listed_runs() -> Result<TuiApp, Box<dyn std::error::Error>> {
     Ok(app)
 }
 
-/// The window of one long run.
 #[cfg(unix)]
 mod long_run {
     use serde_json::json;
@@ -199,6 +198,7 @@ mod long_run {
         fn message(&self, seq: u64) -> VoiceMessage {
             VoiceMessage {
                 seq,
+                first_seq: seq,
                 turn: u32::try_from(seq).ok(),
                 text: format!(
                     "Turn {seq}. `Attempt::factor` shifts by the number of the attempt, which is \

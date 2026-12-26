@@ -63,7 +63,6 @@ impl RecordSection {
     }
 }
 
-/// One thing that lies beside the thread, or over it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Evidence {
     Task {
@@ -194,7 +193,6 @@ impl Evidence {
         }
     }
 
-    /// The task it is about, as the thread tells how it goes.
     pub(crate) fn task_in<'a>(&self, entries: &'a [ThreadEntry]) -> Option<&'a ThreadTask> {
         let Self::Task { document, task } = self else {
             return None;
@@ -209,7 +207,6 @@ impl Evidence {
         })
     }
 
-    /// The finding it is, of a step of the thread or of the run.
     pub(crate) fn finding_in<'a>(
         &self,
         entries: &'a [ThreadEntry],
@@ -313,7 +310,6 @@ impl Events {
         Some(EvidenceRead::Events { after, limit: None })
     }
 
-    /// The events before the first one held.
     pub(crate) fn earlier(&mut self) -> Option<EvidenceRead> {
         let before = self.first()?.saturating_sub(1);
         if self.on_their_way || before == 0 {
@@ -349,7 +345,6 @@ impl Events {
     }
 }
 
-/// Everything read for the evidence of one run.
 #[derive(Debug, Clone, Default)]
 pub struct Shelf {
     pub plans: BTreeMap<Digest, Paper<RunPlan>>,
@@ -360,7 +355,6 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    /// What failed is read again: the person asked, or the daemon is back.
     pub(crate) fn retry(&mut self) {
         self.plans.values_mut().for_each(Paper::retry);
         self.files.values_mut().for_each(Paper::retry);
@@ -372,7 +366,6 @@ impl Shelf {
     }
 }
 
-/// A document to read for the evidence that is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EvidenceRead {
     /// `run.plan`.
@@ -448,7 +441,6 @@ impl RunScreen {
         reads
     }
 
-    /// Reads what came before the first event held.
     pub(crate) fn earlier_events(&mut self) -> Option<EvidenceRead> {
         self.shelf.events.earlier()
     }

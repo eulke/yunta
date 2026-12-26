@@ -12,6 +12,11 @@ pub(super) struct Places(Vec<String>);
 impl Places {
     /// Each of `dirs` as it was given and with its links resolved.
     pub(super) fn of<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> Self {
+        Self::default().and(dirs)
+    }
+
+    /// These places, and `dirs` beside them.
+    pub(super) fn and<'a>(&self, dirs: impl IntoIterator<Item = &'a Path>) -> Self {
         let mut ways: Vec<String> = dirs
             .into_iter()
             .flat_map(|dir| [std::fs::canonicalize(dir).ok(), Some(dir.to_path_buf())])
@@ -19,6 +24,7 @@ impl Places {
             .map(|dir| dir.display().to_string())
             // A place this short would take apart words that have nothing to do with it.
             .filter(|dir| dir.matches('/').count() > 1)
+            .chain(self.0.iter().cloned())
             .collect();
         ways.sort_by_key(|way| std::cmp::Reverse(way.len()));
         ways.dedup();

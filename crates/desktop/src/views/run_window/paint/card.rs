@@ -9,7 +9,9 @@ use yunta_domain::id::{DecisionId, Digest};
 use yunta_protocol::thread::{ChangedFile, ThreadTask, ThreadTaskState};
 use yunta_protocol::views::FindingView;
 use yunta_render::run_window::evidence::short_commit;
-use yunta_render::run_window::{moved_says, Action, QuestionControl, QuestionRow, ANSWER};
+use yunta_render::run_window::{
+    moved_says, Action, QuestionControl, QuestionRow, WaitingDecision, ANSWER,
+};
 
 use super::{chevron, round_as_its_card, severity};
 use crate::run_window::Evidence;
@@ -25,7 +27,6 @@ use crate::views::run_window::RunWindowView;
 /// The start of a row, where its number or its mark stands.
 const SIGN_WIDTH: f32 = 18.;
 
-/// A heading inside a card, with what stands beside it.
 pub(super) fn rule(
     key: &SharedString,
     words: &SharedString,
@@ -60,7 +61,6 @@ pub(super) fn rule(
         .into_any_element()
 }
 
-/// How bad something is, in its word and its color.
 pub(super) fn severity_word(words: &SharedString, bad: bool, t: &DesktopTheme) -> Div {
     div()
         .flex_shrink_0()
@@ -151,7 +151,6 @@ impl RunWindowView {
             .into_any_element()
     }
 
-    /// A row of a card a person presses as a whole.
     fn card_row(
         &mut self,
         row: &Row<Piece>,
@@ -468,34 +467,36 @@ impl RunWindowView {
             .into_any_element()
     }
 
-    /// A decision that waits while another one is in the box.
-    pub(super) fn asks(
+    /// A decision that is not in the box: what it asks, with the way to it for whoever answers.
+    pub(super) fn waits(
         &mut self,
         row: &Row<Piece>,
-        decision: &DecisionId,
-        question: &SharedString,
-        says: [Option<(&SharedString, Hsla)>; 2],
+        waits: &WaitingDecision,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let says = says
-            .into_iter()
-            .flatten()
-            .filter(|(line, _)| !line.is_empty());
-        let says: Vec<_> = says.collect();
-        let told: Vec<_> = says.iter().map(|(line, _)| line.to_string()).collect();
-        let does = Does::Act(Action::GoTo(decision.clone()));
-        let label = format!("{ANSWER}: {question}");
-        let pressed = self.control(&row.key, Role::Button, label, &does, t, cx);
-        round_as_its_card(pressed, row.frame, t)
-            .aria_description(told.join(" "))
+        let question = &waits.question;
+        let detail = waits.detail.lines().map(|line| (line, t.ink_muted()));
+        let caution = waits.caution.as_deref();
+        let caution = caution.map(|line| (line, t.tone_warning_fg()));
+        let says: Vec<(&str, Hsla)> = detail.chain(caution).collect();
+        let told: Vec<&str> = says.iter().map(|(line, _)| *line).collect();
+        let asks = if waits.answerable {
+            let does = Does::Act(Action::GoTo(waits.decision.clone()));
+            let label = format!("{ANSWER}: {question}");
+            let pressed = self.control(&row.key, Role::Button, label, &does, t, cx);
+            round_as_its_card(pressed, row.frame, t).hover(|row| row.bg(t.control_highlight()))
+        } else {
+            let read = div().id(row.key.clone()).role(Role::Note);
+            read.aria_label(question.clone())
+        };
+        asks.aria_description(told.join("\n"))
             .w_full()
             .flex()
             .items_center()
             .gap(t.scaled(10.))
             .px(t.scaled(14.))
             .py(t.scaled(10.))
-            .hover(|row| row.bg(t.control_highlight()))
             .child(Icon::Waiting.draw(t, 16., t.tone_warning_fg()))
             .child(
                 div()
@@ -515,14 +516,14 @@ impl RunWindowView {
                             .child(with_code(line, t).1)
                     })),
             )
-            .child(
+            .children(waits.answerable.then(|| {
                 div()
                     .flex_shrink_0()
                     .text_size(t.scaled(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.tone_accent_fg())
-                    .child(ANSWER),
-            )
+                    .child(ANSWER)
+            }))
             .into_any_element()
     }
 

@@ -37,7 +37,6 @@ export const SENTENCES = {
   no_events: "No events match these filters.",
 } as const;
 
-/** A name and what stands beside it. */
 export interface RecordFact {
   readonly name: string;
   readonly value: string;
@@ -88,7 +87,6 @@ export function costSays(shows: boolean | null, tokens: number): string {
   return `About $${dollars}.${rest}, at $3 per million weighted tokens`;
 }
 
-/** What one session spent. */
 export interface SessionCounts {
   readonly session: SessionView;
   readonly accounting: SessionAccounting;
@@ -304,7 +302,6 @@ const READ_MODES = {
   allowlist: "allowlist",
 } as const;
 
-/** What a run may read. */
 export function readsSay(target: RunTarget): string {
   const { read_paths: paths = [], knowledge_sources: knowledge = [], read_mode: mode } = target;
   const parts = [...paths, ...(knowledge.length > 0 ? [`knowledge: ${knowledge.join(", ")}`] : [])];
@@ -312,7 +309,6 @@ export function readsSay(target: RunTarget): string {
   return `${parts.join(", ") || "The repository"} (${READ_MODES[mode]})`;
 }
 
-/** What a run may write. */
 export function writesSay({ writable_paths: paths, dynamic_scope: dynamic }: RunTarget): string {
   if (paths.length === 0) return dynamic ? "Chosen as it runs" : "Nothing";
   return `${paths.join(", ")}${dynamic ? ", and paths chosen as it runs" : ""}`;

@@ -317,6 +317,7 @@ impl Project {
             run_id: run.clone(),
             session_id: None,
             message: Some(text.to_owned()),
+            idempotency_key: None,
             delegated_actor: None,
         };
         self.engine

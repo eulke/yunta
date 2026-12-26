@@ -2,9 +2,12 @@
 //! compares the whole thread, so a row that says too much fails it as one that says too little.
 
 use serde_json::{json, Value};
+use yunta_domain::event::{Actor, RunStatus, Surface};
 use yunta_domain::id::{GateId, OptionId, RunId};
 use yunta_forge::port::PullRequestState;
-use yunta_protocol::methods::{RunResumeParams, RunStartParams, WorkerClaimParams};
+use yunta_protocol::methods::{
+    RunResumeParams, RunStartParams, SessionMessageParams, WorkerClaimParams,
+};
 use yunta_protocol::thread::{AddresseeKind, RunThread, ThreadEntryBody};
 
 use crate::cast::{answers_notes, says, stays_in, submits, writes, Act, Scene};
@@ -799,6 +802,7 @@ async fn an_answer_nobody_gave_says_where_it_came_from() {
         takes(&waits),
         ["Answer merged: Comment on the pull request, not here"]
     );
+    assert!(waits.addressees[0].external);
     at.forge
         .set_state(number, PullRequestState::Merged)
         .unwrap();
@@ -923,6 +927,104 @@ async fn words_to_an_agent_have_a_row_and_so_has_stopping_it() {
     );
     let ben = lines(&at.read(&run, "ben", false));
     assert_eq!(ben[2], "ana wrote to answer · builder: Say it in one line.");
+}
+
+/// A window that lost the answer to a message sends it again. Its name for the message is between
+/// the two of them.
+///
+/// Reached by: `crates/render/src/run_window/writing.rs`, `web/src/features/runs/runWindow.ts`
+#[tokio::test]
+async fn a_message_sent_again_is_written_once() {
+    let mut at = project();
+    at.cast.hold("answer");
+    let run = at.starts("say", Some(SMALL_REQUEST)).await;
+    at.is_there("answer").await;
+    let mut said = SessionMessageParams {
+        run_id: run.clone(),
+        session_id: None,
+        message: Some("Say it in one line.".to_owned()),
+        idempotency_key: Some("window-1".to_owned()),
+        delegated_actor: None,
+    };
+    let ben = Actor::person("ben", Surface::Web);
+    for sender in [ana(), ana(), ben] {
+        at.engine.steer_session(&said, false, sender).await.unwrap();
+    }
+    let written = |thread: &RunThread| -> Vec<(String, Option<String>)> {
+        let messages = thread.entries.iter().filter_map(|entry| match &entry.body {
+            ThreadEntryBody::Message {
+                by,
+                idempotency_key,
+                ..
+            } => Some((by.clone(), idempotency_key.clone())),
+            _ => None,
+        });
+        messages.collect()
+    };
+    let key = Some("window-1".to_owned());
+    assert_eq!(
+        written(&at.thread(&run)),
+        [("you".to_owned(), key.clone()), ("ben".to_owned(), None)]
+    );
+    assert_eq!(
+        written(&at.read(&run, "ben", false)),
+        [("ana".to_owned(), None), ("you".to_owned(), key)]
+    );
+
+    at.cast.let_go("answer");
+    at.settles().await;
+    at.engine.steer_session(&said, false, ana()).await.unwrap();
+    said.idempotency_key = Some("window-2".to_owned());
+    let late = at.engine.steer_session(&said, false, ana()).await;
+    assert!(late.is_err(), "its agent ended before this one: {late:?}");
+    assert_eq!(written(&at.thread(&run)).len(), 2);
+}
+
+/// Who only reads has no box to read the questions in.
+#[tokio::test]
+async fn who_cannot_answer_reads_what_an_agent_asks() {
+    let mut at = project();
+    let run = at.runs("brief", Some(SMALL_REQUEST)).await;
+    assert_eq!(
+        lines(&at.read(&run, "ben", false))[2],
+        "brief asks 3 questions | brief waits for the answer.\nWho reads this guide?\nShould it list every wait in a table?\nAny words to avoid? | open"
+    );
+    let run = at.two_agents_ask().await;
+    assert_eq!(
+        lines(&at.read(&run, "ben", false))[3],
+        "Who reads this table? | check · reviewer waits for the answer. | open",
+        "one question alone is the heading already"
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_run_takes_the_answer_it_waited_for() {
+    let mut at = project();
+    let run = at.runs("wording", None).await;
+    at.engine.stop_run(&run, ana()).await.unwrap();
+    assert_eq!(
+        takes(&at.thread(&run)),
+        [
+            "Start over: What should change? (From a fresh base)",
+            "Answer copy: Add a note to your answer…",
+        ]
+    );
+    at.signs(&run, "short", |_| {});
+    let answered = at.thread(&run);
+    assert_eq!(at.view(&run).status, RunStatus::Stopped);
+    assert_eq!(
+        takes(&answered),
+        ["Start over: What should change? (From a fresh base)"]
+    );
+    let resume = RunResumeParams {
+        run_id: run.clone(),
+        grant_tokens: None,
+        runner_override: None,
+        model: None,
+        delegated_actor: None,
+    };
+    at.engine.resume_run(&resume, ana()).await.unwrap();
+    assert_eq!(at.view(&run).status, RunStatus::Finished);
 }
 
 #[tokio::test]

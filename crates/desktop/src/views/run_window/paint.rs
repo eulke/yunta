@@ -52,7 +52,6 @@ pub(super) const fn severity(of: FindingSeverity) -> (&'static str, bool) {
     }
 }
 
-/// The color of a line that says how something is.
 pub(super) fn ink_of(tone: LineTone, t: &DesktopTheme) -> Hsla {
     match tone {
         LineTone::Plain => t.ink_muted(),
@@ -77,7 +76,6 @@ impl Mark {
 }
 
 impl Does {
-    /// What it is to somebody who does not see it: a way to somewhere, or an act.
     const fn role(&self) -> Role {
         match self {
             Self::Show(..) | Self::GoTo(_) | Self::OpenRun(_) | Self::Browse(_) => Role::Link,
@@ -87,7 +85,6 @@ impl Does {
 }
 
 impl RunWindowView {
-    /// Paints the row `at` of the column of `side`.
     pub(super) fn row(&mut self, side: Side, at: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.roll(side).row(at).cloned() else {
             return div().into_any_element();
@@ -255,18 +252,7 @@ impl RunWindowView {
             Piece::Rest { document, says } => self.rest(row, document, says, t, cx),
             Piece::File(file) => self.file(row, file, t, cx),
             Piece::Finding(finding) => self.finding(row, finding, in_card, t, cx),
-            Piece::Asks {
-                decision,
-                question,
-                detail,
-                caution,
-            } => {
-                let says = [
-                    Some((detail, t.ink_muted())),
-                    caution.as_ref().map(|says| (says, t.tone_warning_fg())),
-                ];
-                self.asks(row, decision, question, says, t, cx)
-            }
+            Piece::Waits(waits) => self.waits(row, waits, t, cx),
             Piece::Question {
                 decision,
                 row: question,
@@ -336,7 +322,6 @@ impl RunWindowView {
 
     // Controls.
 
-    /// A control `id` that does `does`, with its place in the order of the keyboard.
     pub(super) fn control(
         &mut self,
         id: &SharedString,
@@ -441,10 +426,7 @@ impl RunWindowView {
             .child(label.clone())
     }
 
-    // Marks and time.
-
-    /// The sign of how something stands. One that works turns, unless the person asked their
-    /// system for less motion.
+    /// One that works turns, unless the person asked their system for less motion.
     pub(super) fn mark(&self, mark: Mark, size: f32, t: &DesktopTheme) -> AnyElement {
         let (icon, ink) = match mark {
             Mark::Working => {
@@ -462,7 +444,6 @@ impl RunWindowView {
         icon.draw(t, size, ink).into_any_element()
     }
 
-    /// How long something took, or takes so far.
     fn elapsed(
         &self,
         began: yunta_domain::id::Timestamp,
@@ -772,7 +753,6 @@ impl RunWindowView {
             .into_any_element()
     }
 
-    /// What a session is at, and when it was last heard.
     fn live(
         &self,
         key: &SharedString,
@@ -805,7 +785,6 @@ impl RunWindowView {
         Some(line)
     }
 
-    /// One tool an agent used.
     fn call(
         &mut self,
         row: &Row<Piece>,
@@ -923,7 +902,6 @@ impl RunWindowView {
             .into_any_element()
     }
 
-    /// What an answer is about, each one a way to it.
     fn cites(
         &mut self,
         row: &Row<Piece>,
@@ -976,7 +954,6 @@ impl RunWindowView {
     }
 }
 
-/// What a person said, and how much of it shows.
 struct Said<'a> {
     spot: &'a Spot,
     place: Option<&'a SharedString>,
@@ -1005,7 +982,6 @@ fn padded(in_card: bool, piece: impl IntoElement, t: &DesktopTheme) -> AnyElemen
         .into_any_element()
 }
 
-/// The sign of what opens in place.
 pub(super) fn chevron(open: bool, t: &DesktopTheme) -> AnyElement {
     let turned = if open { 0.5 } else { 0. };
     Icon::Down
@@ -1074,7 +1050,6 @@ fn model(key: &SharedString, cli: Option<KnownCli>, words: &SharedString, t: &De
         )
 }
 
-/// What somebody wrote about the place over it.
 fn noted(
     key: &SharedString,
     words: &SharedString,
@@ -1108,7 +1083,6 @@ fn noted(
     )
 }
 
-/// A line that says something happened. `name` is the start of `text` that says to what.
 fn fact(
     key: &SharedString,
     mark: Mark,
@@ -1139,7 +1113,6 @@ fn fact(
         .child(div().min_w_0().child(words))
 }
 
-/// Where the run was from here on, between two exchanges.
 fn moment(key: &SharedString, words: &SharedString, t: &DesktopTheme) -> AnyElement {
     let rule = || div().flex_1().h(px(1.)).bg(t.border_subtle());
     div()

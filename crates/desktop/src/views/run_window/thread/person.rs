@@ -63,7 +63,6 @@ fn press(label: impl Into<SharedString>, does: Does) -> Aside {
     }
 }
 
-/// What the person asked for.
 pub(super) fn request(tell: &mut Telling, text: &str, follows: Option<&RunFollows>) {
     let text = text.trim();
     let long = text.chars().count() > LONG_REQUEST || text.lines().count() > LONG_REQUEST_LINES;
@@ -103,7 +102,6 @@ pub(super) fn request(tell: &mut Telling, text: &str, follows: Option<&RunFollow
     }
 }
 
-/// What the person told an agent.
 pub(super) fn message(tell: &mut Telling, to: &str, by: &str, text: &str, interrupts: bool) {
     let above = if text.is_empty() {
         ENTRY

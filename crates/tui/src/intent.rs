@@ -115,7 +115,6 @@ pub enum Effect {
         workflow: String,
         run_id: RunId,
     },
-    /// A call of the window of `run_id`.
     Run {
         run_id: RunId,
         call: RunCall,

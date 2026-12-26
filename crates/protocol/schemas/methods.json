@@ -18402,6 +18402,13 @@
               },
               {
                 "properties": {
+                  "idempotency_key": {
+                    "description": "What its sender calls it, so that sending it again records nothing.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "interrupt": {
                     "type": "boolean"
                   },
@@ -25380,6 +25387,10 @@
           "Addressee": {
             "description": "Who can take the reader's words.",
             "properties": {
+              "external": {
+                "description": "A gate the pull request answers. What is said about a place goes there, so nothing can be\nquoted here.",
+                "type": "boolean"
+              },
               "label": {
                 "description": "`To overflow · builder`.",
                 "type": "string"
@@ -26145,6 +26156,13 @@
                   "by": {
                     "type": "string"
                   },
+                  "idempotency_key": {
+                    "description": "The key its sender gave it. Only they read it.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "interrupts": {
                     "type": "boolean"
                   },
@@ -26751,6 +26769,12 @@
                 "$ref": "#/$defs/Timestamp",
                 "description": "When the engine heard it, by the engine's clock. On a kept stretch of prose, when its\nfirst word was heard."
               },
+              "first_seq": {
+                "description": "The first frame it covers, which names a kept message while it grows. A live frame covers\nitself alone.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "kind": {
                 "type": "string"
               },
@@ -26794,6 +26818,7 @@
               "run_id",
               "session_id",
               "seq",
+              "first_seq",
               "at",
               "kind",
               "text"
@@ -28154,6 +28179,7 @@
                 "type": "string"
               },
               "max_rounds": {
+                "description": "The most returns its workflow allows. Absent when it sets no limit.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": [
@@ -28170,6 +28196,7 @@
                 "type": "array"
               },
               "next_round": {
+                "description": "Which return to `to_node` taking it would be, from 1. Not the round of the plan that comes\nback: the first return brings the second plan.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": [
@@ -30273,6 +30300,7 @@
                 "type": "string"
               },
               "max_rounds": {
+                "description": "The most returns its workflow allows. Absent when it sets no limit.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": [
@@ -30289,6 +30317,7 @@
                 "type": "array"
               },
               "next_round": {
+                "description": "Which return to `to_node` taking it would be, from 1. Not the round of the plan that comes\nback: the first return brings the second plan.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": [
@@ -34079,6 +34108,13 @@
               }
             ]
           },
+          "idempotency_key": {
+            "description": "What its sender calls it. Sent again under the same key it is recorded once, and the thread\ngives the key back to its sender.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "message": {
             "default": null,
             "type": [
@@ -34186,6 +34222,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "idempotency_key": {
+            "description": "What its sender calls it. Sent again under the same key it is recorded once, and the thread\ngives the key back to its sender.",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "message": {
@@ -54201,6 +54244,13 @@
               },
               {
                 "properties": {
+                  "idempotency_key": {
+                    "description": "What its sender calls it, so that sending it again records nothing.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "interrupt": {
                     "type": "boolean"
                   },
@@ -59827,6 +59877,12 @@
                 "$ref": "#/$defs/Timestamp",
                 "description": "When the engine heard it, by the engine's clock. On a kept stretch of prose, when its\nfirst word was heard."
               },
+              "first_seq": {
+                "description": "The first frame it covers, which names a kept message while it grows. A live frame covers\nitself alone.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "kind": {
                 "type": "string"
               },
@@ -59870,6 +59926,7 @@
               "run_id",
               "session_id",
               "seq",
+              "first_seq",
               "at",
               "kind",
               "text"
@@ -62087,6 +62144,12 @@
                 "$ref": "#/$defs/Timestamp",
                 "description": "When the engine heard it, by the engine's clock. On a kept stretch of prose, when its\nfirst word was heard."
               },
+              "first_seq": {
+                "description": "The first frame it covers, which names a kept message while it grows. A live frame covers\nitself alone.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "kind": {
                 "type": "string"
               },
@@ -62130,6 +62193,7 @@
               "run_id",
               "session_id",
               "seq",
+              "first_seq",
               "at",
               "kind",
               "text"

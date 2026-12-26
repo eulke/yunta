@@ -248,7 +248,6 @@ export function useSteadyScroll(pane: RefObject<HTMLElement | null>): SteadyScro
   return scroll;
 }
 
-/** How many rows came since the person left the end. */
 export function useFresh(scroll: SteadyScroll): number {
   return useSyncExternalStore(
     scroll.subscribe,

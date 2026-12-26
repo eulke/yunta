@@ -17,7 +17,6 @@ interface Shown {
   readonly chosen: Chosen | null;
 }
 
-/** The evidence on screen, and what a person does with it. */
 interface OpenEvidence {
   readonly open: Evidence | null;
   readonly chosen: Chosen | null;

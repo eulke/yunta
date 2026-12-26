@@ -152,7 +152,6 @@ impl Driver<'_> {
         self.paint();
     }
 
-    /// Presses the button `opens` in the window on screen.
     fn presses(&mut self, button: &Press) {
         for _ in 0..MOST_KEYS {
             let on = self.app.run_screens.shown().and_then(|run| run.on.clone());
@@ -264,6 +263,7 @@ fn next_run() -> Addressee {
         label: "Start over".into(),
         prompt: "What should change?".into(),
         note: None,
+        external: false,
     }
 }
 
@@ -357,6 +357,7 @@ fn a_started_run_opens_its_window_ready_to_write_to_its_agent() {
         label: label.into(),
         prompt: "Message reviewer…".into(),
         note: None,
+        external: false,
     };
     let waits = to(
         AddresseeKind::NextAgent { node: step },
@@ -481,6 +482,7 @@ fn a_run_that_asks_before_any_agent_works_opens_on_what_it_asks() {
             label: "Answer review".into(),
             prompt: "What should change?".into(),
             note: None,
+            external: false,
         };
         driver.reads_the_run(&run, vec![asks]);
         assert!(driver.shows("What should change?"), "{workflow}");

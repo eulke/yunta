@@ -83,7 +83,6 @@ export class LiveRun {
     private readonly keep: (written: Written | null) => void,
   ) {}
 
-  /** What `session` says, for the part of the screen that paints it. */
   voice(session: string): Painted {
     const voice = this.voices.get(session) ?? new Painted();
     this.voices.set(session, voice);
@@ -339,9 +338,9 @@ export class LiveRun {
           call.params,
           (result) => {
             this.runMoved(result.run);
-            return model.answered(result, Date.now());
+            return model.answered(call.ticket, result, Date.now());
           },
-          refused,
+          (error) => model.answerRefused(call.ticket, error),
         );
         break;
       case "stop":

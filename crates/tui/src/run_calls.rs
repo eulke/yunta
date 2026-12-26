@@ -15,7 +15,6 @@ use yunta_protocol::methods::{
 };
 use yunta_render::run_window::Call;
 
-/// One request of a run's window.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunCall {
     /// What the shared model asks for.
@@ -34,7 +33,6 @@ pub enum RunCall {
 }
 
 impl RunCall {
-    /// The method that answers it.
     #[must_use]
     pub const fn method(&self) -> Method {
         match self {
@@ -46,7 +44,7 @@ impl RunCall {
                 Call::KeepNote(..) => Method::DecisionNote,
                 Call::MarkOpened(_) => Method::DecisionMarkOpened,
                 Call::Steer(..) => Method::SessionSteer,
-                Call::Resolve(_) => Method::DecisionResolve,
+                Call::Resolve(..) => Method::DecisionResolve,
                 Call::Interrupt(_) => Method::SessionInterrupt,
                 Call::Stop(_) => Method::RunStop,
                 Call::Close(_) => Method::RunClose,
@@ -87,7 +85,6 @@ impl RunCall {
             if matches!(&**call, Call::ReadChat(params) if params.after.is_some()))
     }
 
-    /// The parameters, as the method takes them.
     #[must_use]
     pub fn params(&self) -> Value {
         match self {
@@ -101,7 +98,7 @@ impl RunCall {
                 Call::KeepNote(_, params) => value(params),
                 Call::MarkOpened(params) => value(params),
                 Call::Steer(_, params) | Call::Interrupt(params) => value(params),
-                Call::Resolve(params) => value(params),
+                Call::Resolve(_, params) => value(params),
                 Call::Stop(params) | Call::Close(params) => value(params),
                 Call::Resume(params) => value(params),
                 Call::Grant(params) => value(params),

@@ -107,7 +107,6 @@ export function Header({
 /** The id of the button that opens the side chat, which takes the focus back from it. */
 export const SIDE_CHAT_BUTTON = "run-side-chat-button";
 
-/** Whether the run needs the reader, and when. */
 export function Status({ standing, calm }: { standing: Standing; calm: string }) {
   return (
     <>

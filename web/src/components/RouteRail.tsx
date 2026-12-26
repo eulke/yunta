@@ -17,7 +17,7 @@ const MARK_WORDS: Record<RouteStopMark, string | null> = {
   asks: "asks you",
   answered: "decided",
   running: "running",
-  waiting: "waits for you",
+  waiting: "waits for an answer",
   done: "done",
   failed: "failed",
   stopped: "stopped",

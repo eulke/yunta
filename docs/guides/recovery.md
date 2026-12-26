@@ -84,6 +84,7 @@ yunta resume <run-id>
 ### Multiple open decisions and binary Git conflicts
 
 - **Multiple open decisions:** Each answer resolves one decision. The box of the run then shows the next one, and `yunta decide <run-id> --json` lists those still open. Parallel tasks keep isolated worktrees while waiting.
+- **A decision that a stop left open:** You can answer it before or after you resume the run. The answer does not resume it.
 - **Unresolved Git index conflicts:** When Git cannot write inline conflict markers (such as binary additions or edit/delete conflicts), inspect `git status` inside the task worktree under `<data_dir>/worktrees`, resolve and stage with `git add` or `git rm`, leave the commit to Yunta, and run `yunta resume <run-id>`.
 
 ### Native session resume vs. Handover Digest

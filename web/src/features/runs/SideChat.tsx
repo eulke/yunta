@@ -225,8 +225,7 @@ function AskBox({ act }: { act: (act: ChatAct) => void }) {
   const box = useWindow(live).chatBox();
   const suggestions = useRef<HTMLDivElement>(null);
   const why = useId();
-  const { about, text, off } = box;
-  const empty = text.trim() === "" && about === null;
+  const { about, text, off, suggestions: offered } = box;
   const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing) return;
     if (event.key === "Enter" && !event.shiftKey) {
@@ -242,14 +241,14 @@ function AskBox({ act }: { act: (act: ChatAct) => void }) {
   };
   return (
     <>
-      {off ? null : (
+      {offered.length === 0 ? null : (
         // biome-ignore lint/a11y/noStaticElementInteractions: the arrows walk its buttons
         <div
           ref={suggestions}
           className="run-suggestions"
           onKeyDown={(event) => walk(event, suggestions.current)}
         >
-          {box.suggestions.map((question) => (
+          {offered.map((question) => (
             <button key={question} type="button" onClick={() => act({ kind: "suggest", question })}>
               {question}
             </button>
@@ -284,7 +283,7 @@ function AskBox({ act }: { act: (act: ChatAct) => void }) {
           type="button"
           className="run-ask-send"
           aria-label="Ask"
-          aria-disabled={off !== null || empty}
+          aria-disabled={!box.canAsk}
           onMouseDown={keepFocus}
           onClick={() => act({ kind: "ask" })}
         >

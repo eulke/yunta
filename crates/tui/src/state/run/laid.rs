@@ -137,7 +137,6 @@ pub(crate) struct Spot {
     pub(crate) cells: usize,
 }
 
-/// One painted row.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Row {
     pub(crate) line: Line<'static>,
@@ -185,7 +184,6 @@ impl PieceId {
         }
     }
 
-    /// The entry it is of.
     pub(crate) fn entry(&self) -> Option<&str> {
         match self {
             Self::Entry(entry) | Self::Said { entry, .. } | Self::Part { entry, .. } => Some(entry),
@@ -215,7 +213,6 @@ impl Piece {
         }
     }
 
-    /// Something the run said or did.
     pub(crate) fn counted(self) -> Self {
         Self {
             counts: true,
@@ -224,7 +221,6 @@ impl Piece {
     }
 }
 
-/// The rows of a part that scrolls, one piece under another.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Roll {
     pieces: Vec<Arc<Piece>>,
@@ -273,7 +269,6 @@ impl Roll {
         Some(self.starts.get(at)? + blank)
     }
 
-    /// Where the text cursor is, by row and cell.
     pub(crate) fn cursor(&self) -> Option<(usize, usize)> {
         let pieces = self.pieces.iter().zip(&self.starts);
         let mut written = pieces.filter_map(|(piece, start)| Some((piece.cursor?, start)));
@@ -313,7 +308,6 @@ impl Roll {
     }
 }
 
-/// What a person reads in a [`Roll`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) enum Position {
     /// Its end as it grows, or where the run needs them first. `past` is the place they went past
@@ -412,7 +406,6 @@ impl Position {
     }
 }
 
-/// What a piece was painted from.
 #[derive(Debug, Clone, PartialEq)]
 enum PaintedFrom {
     Entry(Box<ThreadEntry>),
@@ -574,7 +567,6 @@ impl Pane {
     }
 }
 
-/// The whole window as it was last painted.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Laid {
     /// The stops of the header, in order.

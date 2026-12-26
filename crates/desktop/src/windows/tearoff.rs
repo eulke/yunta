@@ -230,7 +230,6 @@ impl TearOffWindow {
         window.remove_window();
     }
 
-    /// The run's window, while this window holds one.
     fn run_on_show(&self, cx: &App) -> Option<Entity<RunWindowView>> {
         let run = run_of(&self.tab)?;
         self.run.showing(run, cx)

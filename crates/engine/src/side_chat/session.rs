@@ -52,6 +52,9 @@ pub(super) struct Ask {
     pub(super) answerer: Answerer,
     pub(super) brief: Brief,
     pub(super) message: String,
+    /// The directories of this machine the page and the message were written without. The answer
+    /// is too.
+    pub(super) places: Places,
     /// The id Yunta's gateway counts this question under.
     pub(super) ledger: RunId,
     pub(super) reserved: u64,
@@ -521,11 +524,7 @@ impl<'a> Words<'a> {
         redactor: SecretRedactor,
     ) -> Self {
         let desk = scratch.desk();
-        let places = Places::of(
-            [desk.as_path(), scratch.root()]
-                .into_iter()
-                .chain(tree.as_deref()),
-        );
+        let places = ask.places.and([desk.as_path(), scratch.root()]);
         let tree = Places::of(tree.as_deref());
         Self {
             ask,

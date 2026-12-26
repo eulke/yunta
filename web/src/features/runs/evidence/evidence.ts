@@ -120,7 +120,6 @@ export function evidenceAt(search: EvidenceSearch): Evidence | null {
   return section ? { kind: "plan", document, section } : null;
 }
 
-/** The lines an address chooses. */
 export function chosenAt({ lines, in: block = "" }: EvidenceSearch): Chosen | null {
   const [, from, to] = /^(\d+)(?:-(\d+))?$/.exec(lines?.trim() ?? "") ?? [];
   if (from === undefined) return null;
@@ -158,7 +157,6 @@ export function evidenceCited(
 
 type PlanEntry = Extract<ThreadEntry["body"], { kind: "plan" }>;
 
-/** The plan `evidence` is of: the one it names, else the last one of the thread that has it. */
 export function planOf(thread: RunThread | null, evidence: Evidence): PlanEntry | null {
   const plans = (thread?.entries ?? []).flatMap(({ body }) => (body.kind === "plan" ? [body] : []));
   switch (evidence.kind) {

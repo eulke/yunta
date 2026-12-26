@@ -5,6 +5,7 @@
 
 use yunta_domain::config::LoadsPolicy;
 use yunta_domain::event::RunFollows;
+use yunta_protocol::error::ErrorCode;
 use yunta_protocol::views::{LaunchIssueView, RouteStopKind, RunTargetView};
 use yunta_testkit::model_picker::CaseLists;
 use yunta_testkit::new_run::{NewRunScript, ScriptWorkflow, Verdict};
@@ -1475,7 +1476,10 @@ fn a_correction_of_the_same_commit_starts_only_when_the_person_repeats_it() {
     assert_eq!(screen.model.notice(), None);
     let start = screen.start.expect("repeating it is starting it");
     assert_eq!(start.follows, Some(stopped_run().id));
-    assert_eq!(start.run.idempotency_key.as_deref(), Some("one-correction"));
+    assert_eq!(
+        start.run.idempotency_key.as_deref(),
+        Some("one-correction-0")
+    );
 }
 
 fn finished_run() -> RunView {
@@ -1511,8 +1515,7 @@ fn follow_up(includes: Option<RunId>) -> Screen {
 }
 
 /// A finished run is followed by the next request, so its own is not written again, and its
-/// commit needs no fix: the start goes out at once. It names no commit, so the daemon looks where
-/// the change is when it has the start.
+/// commit needs no fix: the start goes out at once.
 /// Reached by: `crates/engine/src/follow.rs`
 #[test]
 fn a_run_that_follows_a_finished_one_starts_where_the_daemon_says() {
@@ -1536,7 +1539,28 @@ fn a_run_that_follows_a_finished_one_starts_where_the_daemon_says() {
     assert_eq!(start.follows, Some(finished_run().id));
     assert_eq!(start.run.base, None);
     assert_eq!(start.run.request.as_deref(), Some("Round credits too"));
-    assert_eq!(start.run.idempotency_key.as_deref(), Some("one-follow-up"));
+    let key = start.run.idempotency_key;
+    assert_eq!(key.as_deref(), Some("one-follow-up-0"));
+}
+
+/// The daemon answers a key it knows with the run it has, whatever the request says by then.
+#[test]
+fn each_request_that_follows_a_run_keeps_a_key_of_its_own() {
+    let mut screen = follow_up(Some(finished_run().id));
+    let mut key_of = |text: &str| {
+        screen.act(Action::Type {
+            field: Field::Text,
+            text: text.into(),
+        });
+        screen.act(Action::Start);
+        let start = screen.start.take().expect("the start is sent");
+        let error = ProtocolError::new(ErrorCode::Unavailable, None, "The connection dropped.");
+        let _ = screen.model.start_failed(error);
+        start.run.idempotency_key.expect("the start has a key")
+    };
+    let first = key_of("Round credits too");
+    assert_ne!(key_of("Round debits too"), first);
+    assert_eq!(key_of("Round credits too"), first);
 }
 
 /// Once the project's branch has the change of the finished run, the title names that branch, and
@@ -1625,8 +1649,6 @@ fn a_follow_up_whose_change_is_gone_can_start_from_a_branch() {
     }
 }
 
-/// The project's branch is a place of its own beside the change of the finished run: picking it
-/// names it, and picking the change again takes that back.
 #[test]
 fn a_follow_up_can_leave_the_change_of_the_finished_run_and_take_it_back() {
     let mut screen = follow_up(Some(finished_run().id));

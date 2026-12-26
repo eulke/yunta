@@ -58,6 +58,7 @@ import {
   type ShownNote,
   type ShownQuestion,
   type ShownSaid,
+  type ShownWaiting,
   type Step,
 } from "./runWindowScript";
 
@@ -113,8 +114,7 @@ function labelOf(button: HTMLElement): string {
 
 /** What a button and a note say when a step leaves it out. */
 const BUTTON = { to: null, main: false, recommended: false, model: null, off: null };
-const NOTE = { says: "", removable: true };
-/** The control that says which model the button after it goes on with. */
+const NOTE = { says: "", editable: true };
 const PILL = ".run-goes-on > .pill";
 
 function shownButton(button: HTMLElement) {
@@ -145,7 +145,16 @@ function shownNote(note: HTMLElement): Required<ShownNote> {
     place: words(one("small", note)),
     words: text(one("p:not(.run-line)", note)),
     says: words(note.querySelector(".run-line")),
-    removable: all("button", note).some((button) => labelOf(button).startsWith("Remove")),
+    editable: all("button", note).some((button) => labelOf(button).startsWith("Remove")),
+  };
+}
+
+function shownWaiting(row: HTMLElement): Required<ShownWaiting> {
+  return {
+    question: words(one("strong", row)),
+    detail: text(row.querySelector("small:not([data-tone])")),
+    caution: words(row.querySelector("small[data-tone=caution]")),
+    answerable: all("button", row).some((button) => labelOf(button) === ANSWER),
   };
 }
 
@@ -325,8 +334,15 @@ class Driver {
     return this.button(offers, found(at, question));
   }
 
-  private note(place: string, act_: "Open" | "Remove"): HTMLElement {
-    return within(this.box()).getByRole("button", { name: `${act_} the note on ${place}` });
+  /** A button of the note with these words, since a place can have several. */
+  private note(step: { place: string; words: string }, act_: "Open" | "Remove"): HTMLElement {
+    const row = all(".run-note", this.box()).find((note) => {
+      const shown = shownNote(note);
+      return shown.place === step.place && shown.words === step.words;
+    });
+    return within(found(row, `${step.place}: ${step.words}`)).getByRole("button", {
+      name: `${act_} the note on ${step.place}`,
+    });
   }
 
   private outgoing(written: string): HTMLElement {
@@ -403,14 +419,14 @@ class Driver {
   }
 
   /** What can be done with the place that is open: `Quote in note`, `Ask about this`. */
-  private act(place: ScriptPlace, name: RegExp): HTMLElement {
+  private acts(place: ScriptPlace): HTMLElement[] {
     const where =
       place.part.kind === "choice"
         ? found(this.inTheThread(place.part).nextElementSibling, "the choice")
         : one(".run-side");
-    const acts = within(where as HTMLElement).getAllByRole("button", { name });
+    const rows = all(".run-acts", where);
     // Under the chosen lines there are some of their own.
-    return found(place.passage ? acts.at(-1) : acts[0], String(name));
+    return all("button", found(place.passage ? rows.at(-1) : rows[0], "what can be done"));
   }
 
   async take(step: Step) {
@@ -442,24 +458,33 @@ class Driver {
       }
       case "write":
         return this.write(this.text, step.text);
-      case "quote":
+      case "quote": {
         await this.open(step);
-        return this.click(this.act(step, /^Quote in /));
-      case "ask_about":
+        const quotes = this.acts(step).find((act_) => words(act_).startsWith("Quote in "));
+        // Where nothing can be quoted there is nothing to press.
+        return quotes && this.click(quotes);
+      }
+      case "ask_about": {
         await this.open(step);
-        return this.click(this.act(step, /^Ask about this/));
-      case "quote_offers":
+        const asks = this.acts(step).find((act_) => words(act_) === "Ask about this");
+        return this.click(found(asks, "Ask about this"));
+      }
+      case "quote_offers": {
         await this.open(step);
-        expect(words(this.act(step, /^Quoted? in /))).toBe(step.says);
+        const offers = this.acts(step).map(words);
+        expect(offers.filter((says) => says.startsWith("Quote"))).toEqual(
+          step.says ? [step.says] : [],
+        );
         return;
+      }
       case "drop_quote":
         return this.click(this.button("Remove quote", this.box()));
       case "keep_note":
         return this.click(this.button("Keep note", this.box()));
       case "open_note":
-        return this.click(this.note(step.place, "Open"));
+        return this.click(this.note(step, "Open"));
       case "remove_note":
-        return this.click(this.note(step.place, "Remove"));
+        return this.click(this.note(step, "Remove"));
       case "answer_question":
         return this.answers(step);
       case "set_amount": {
@@ -735,8 +760,10 @@ class Driver {
         return;
       }
       case "message_sent": {
-        const params = this.taken("session.steer");
-        expect([params.session_id, params.message]).toEqual([step.session, step.text]);
+        const { session_id, message, idempotency_key: key } = this.taken("session.steer");
+        expect([session_id, message]).toEqual([step.session, step.text]);
+        expect(key).toBeTruthy();
+        expect(daemon.words.went(step.text, key, daemon.at)).toBe(step.again ?? false);
         return;
       }
       case "note_sent": {
@@ -763,11 +790,9 @@ class Driver {
         return;
       }
       case "interrupt_sent": {
-        const params = this.taken("session.interrupt");
-        expect([params.session_id, params.message ?? undefined]).toEqual([
-          step.session,
-          step.text ?? undefined,
-        ]);
+        const { session_id, message, idempotency_key: key } = this.taken("session.interrupt");
+        expect([session_id, message ?? undefined]).toEqual([step.session, step.text ?? undefined]);
+        if (step.text) daemon.words.went(step.text, key, daemon.at);
         return;
       }
       case "act_sent": {
@@ -887,7 +912,9 @@ class Driver {
       case "confirmation_shows":
         return this.confirmationShows(step);
       case "waiting_shows":
-        expect(all(".run-waiting strong").map(words)).toEqual(step.questions);
+        expect(all(".run-waiting").map(shownWaiting)).toEqual(
+          step.decisions.map((row) => ({ detail: "", caution: "", answerable: true, ...row })),
+        );
         return;
       case "questions_show": {
         const card = one(".run-questions");
@@ -1098,6 +1125,7 @@ class Driver {
       text: one<HTMLTextAreaElement>("#run-question", chat).value,
       suggestions: all(".run-suggestions > button", chat).map(words),
       off: isOff ? words(cost) : "",
+      can_ask: within(chat).getByRole("button", { name: "Ask" }).ariaDisabled !== "true",
       cost: isOff ? "" : words(cost),
     };
     states(step, seen);

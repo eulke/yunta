@@ -226,7 +226,6 @@ impl Terminal {
         drawn
     }
 
-    /// Paints the window and reads it.
     fn look(&mut self) -> Seen {
         let drawn = self.paint();
         Seen::of(&drawn, &self.theme)
