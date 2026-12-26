@@ -16,15 +16,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::config::{Config, HostConfig};
-use yunta_domain::fold::RunState;
+use yunta_domain::fold::{RunState, TakenSeat};
 use yunta_domain::id::{NodePath, ProviderId, RunId, RunnerName, WorkflowName};
 use yunta_domain::model::{Candidate, PickedModel, RunModels};
+use yunta_domain::workflow::Seat;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{RunRequest, RunResumeParams};
 
 use crate::engine::{
     apply_run_request_overrides_raw, launches_of_unused_overrides, provider_bindings, Engine,
 };
+use crate::live_models::ToGoOn;
 use crate::model_picks::{launches_judged, of_a_start, Asked, StartModels};
 use crate::reach::ReachedSession;
 
@@ -86,28 +88,33 @@ impl Engine {
         params: &RunResumeParams,
     ) -> Result<(Config, Vec<Candidate>), ProtocolError> {
         let state = self.load_existing_run_state(&params.run_id)?;
-        let picks = self.picks_of_a_resume(params, &state)?.picks;
+        let given = self.picks_of_a_resume(params, &state)?;
         let config = self.run_launch_config(&state)?;
-        let launches = self.launches_resumed(params, &state, &picks, &config)?;
+        let launches = self.launches_resumed(params, &state, &given, &config)?;
         Ok((config, launches))
     }
 
-    /// What a resume of the run of `state` launches: the runner or the `picks` the person goes on
-    /// with, else what the run still has to open.
+    /// What a resume of the run of `state` launches: the runner or the picks the person has
+    /// `given` it to go on with, else what the run still has to open.
     pub(crate) fn launches_resumed(
         &self,
         params: &RunResumeParams,
         state: &RunState,
-        picks: &[PickedModel],
+        given: &ToGoOn,
         config: &Config,
     ) -> Result<Vec<Candidate>, ProtocolError> {
-        if let Some(runner) = &params.runner_override {
+        let (run, models) = (&config.run, &state.models);
+        if let Some(TakenSeat { step, runner }) = &given.seat {
             let events = self.events_for_run(&params.run_id)?;
-            let loads = self.loads_where_it_stopped(&params.run_id, &events, state);
-            return Ok((state.models).candidates_without_picks(&config.run, loads, runner));
+            let loads = self.loads_of_step(&params.run_id, &events, state, step);
+            return Ok(models.candidates(run, loads, step, &Seat::alone(runner.clone())));
         }
-        if !picks.is_empty() {
-            return Ok(picks.iter().map(PickedModel::candidate).collect());
+        if let Some(runner) = &params.runner_override {
+            return Ok(models.candidates_without_picks(run, run.default_loads, runner));
+        }
+        if !given.picks.is_empty() {
+            let picks = given.picks.iter();
+            return Ok(picks.map(PickedModel::candidate).collect());
         }
         self.launches_to_come(&params.run_id, state, config)
     }
@@ -184,8 +191,9 @@ impl Engine {
             return Ok(());
         }
         let state = self.load_existing_run_state(&params.run_id)?;
+        let given = self.picks_of_a_resume(params, &state)?;
         let config = self.run_launch_config(&state)?;
-        let launches = self.launches_resumed(params, &state, &[], &config)?;
+        let launches = self.launches_resumed(params, &state, &given, &config)?;
         let providers = launches.into_iter().map(|each| each.provider).collect();
         self.ask_for_missing_models(&config, &providers, is_remote)
             .await;

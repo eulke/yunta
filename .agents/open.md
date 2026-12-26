@@ -23,7 +23,7 @@ The `idempotency` map starts empty with each daemon, so a key retried after a re
 ### Quota, credential and rate-limit causes come from the CLI's text
 Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
 
-`classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::ContextExhausted` has no producer. A refused model comes from each CLI's own protocol, with the words as a fallback. The other causes follow once their driver reads one; the variant no driver produces is deleted.
+`classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::ContextExhausted` has no producer. A refused model comes from each CLI's own protocol, with the words as a fallback, and a request flagged as unsafe from the protocol of Claude Code alone. The other causes follow once their driver reads one; the variant no driver produces is deleted.
 
 ### `ProxyConfig::private_hosts` is always empty
 Paths: `crates/sandbox/src/proxy.rs`, `crates/engine/src/exec_loop/confinement.rs`

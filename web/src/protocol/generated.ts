@@ -777,6 +777,7 @@ export type EventBody = {
 } | {
   kind: "run_resumed";
   runner_override?: RunnerName | null | undefined;
+  step?: NodePath | null | undefined;
 } | {
   kind: "run_finished";
   outcome: RunOutcome;

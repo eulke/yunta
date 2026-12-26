@@ -847,21 +847,13 @@ mod unix_driver_contract {
                 })
                 .await
                 .unwrap();
-            let mut saw_quota = false;
-            while let Some(ev) = s.events.recv().await {
-                if matches!(
-                    ev,
-                    SessionEvent::Ended(SessionEnd::Failed(
-                        SessionFailureCause::QuotaExhausted { .. }
-                    ))
-                ) {
-                    saw_quota = true;
-                    break;
-                }
-            }
+            let (_, stop, _) = collect_until_turn_end(&mut s.events).await;
             assert!(
-                saw_quota,
-                "driver {} must classify QuotaExhausted",
+                matches!(
+                    stop,
+                    StopReason::Failed(SessionFailureCause::QuotaExhausted { .. })
+                ),
+                "driver {} must classify QuotaExhausted, got {stop:?}",
                 kind.as_str()
             );
             s.control.close().await.unwrap();
@@ -892,22 +884,16 @@ mod unix_driver_contract {
                 })
                 .await
                 .unwrap();
-            let mut saw_limit = false;
-            while let Some(ev) = s.events.recv().await {
-                if matches!(
-                    ev,
-                    SessionEvent::Ended(SessionEnd::Failed(SessionFailureCause::Limit {
+            let (_, stop, _) = collect_until_turn_end(&mut s.events).await;
+            assert!(
+                matches!(
+                    stop,
+                    StopReason::Failed(SessionFailureCause::Limit {
                         come_back_at: Some(_),
                         ..
-                    }))
-                ) {
-                    saw_limit = true;
-                    break;
-                }
-            }
-            assert!(
-                saw_limit,
-                "driver {} must classify transient Limit",
+                    })
+                ),
+                "driver {} must classify transient Limit, got {stop:?}",
                 kind.as_str()
             );
             s.control.close().await.unwrap();
@@ -2731,6 +2717,123 @@ done
         }
     }
 
+    /// A request that Claude Code's model does not take ends the turn when the session hands its
+    /// work over, and when the person turned off that switch of Claude Code themselves. No other
+    /// model answers, and what Claude Code signs as no model is not an answer: it is neither
+    /// shown nor the last thing said. Its process stays, and nothing else says why the turn ended.
+    ///
+    /// Reached by: `crates/providers/src/claude.rs`
+    #[tokio::test]
+    async fn a_flagged_request_ends_the_turn_when_no_other_model_of_claude_code_takes_it() {
+        let [own, other] = ["claude-opus-9-9", "claude-haiku-5-5"];
+        let says = |text: &str| TurnAction::StreamedVoice {
+            chunks: vec![text.to_string()],
+        };
+        let flags = TurnAction::SwapModel {
+            to: other.to_string(),
+            trigger: Some("refusal".to_string()),
+        };
+        for (when_flagged, flags) in [
+            (WhenFlagged::HandsOver, flags),
+            (WhenFlagged::CliChooses, TurnAction::RefuseRequest),
+        ] {
+            let h = Harness::new().await;
+            let script = DoubleScript {
+                session_id: "flagged".to_string(),
+                resolved_model: Some(own.to_string()),
+                turns: vec![vec![
+                    says("the first words"),
+                    flags,
+                    says("the other model"),
+                ]],
+                ..DoubleScript::default()
+            };
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-flagged-{when_flagged:?}-{}", std::process::id()),
+            );
+            let model = Some(own.to_string());
+            let kind = ProviderKind::Claude;
+            let mut spec = h.session_spec(
+                kind,
+                &script,
+                &mark,
+                None,
+                &[],
+                &BTreeMap::new(),
+                model,
+                None,
+            );
+            spec.when_flagged = when_flagged;
+            let mut session = driver_for_kind(kind).open(spec).await.unwrap();
+            let turn = Turn {
+                id: "flagged".into(),
+                prompt: "go".into(),
+            };
+            session.control.send(turn).await.unwrap();
+            let (events, stop, text) = collect_until_turn_end(&mut session.events).await;
+            assert!(
+                matches!(
+                    stop,
+                    StopReason::Failed(SessionFailureCause::FlaggedRequest { .. })
+                ),
+                "{when_flagged:?}: {stop:?}"
+            );
+            assert_eq!(text, "the first words", "{when_flagged:?}");
+            let voice = events.iter().filter_map(|event| match event {
+                SessionEvent::Voice { delta } => Some(delta.as_str()),
+                _ => None,
+            });
+            assert_eq!(voice.collect::<String>(), "the first words");
+            let mut heard = models_heard(&events).into_iter();
+            assert!(heard.all(|said| said.model == own), "{when_flagged:?}");
+            session.control.close().await.unwrap();
+        }
+    }
+
+    /// Only Claude Code has a switch to turn off, and only a session that hands its work over
+    /// turns it off: it reads it in the environment that Yunta builds for the session.
+    ///
+    /// Reached by: `crates/providers/src/claude.rs`, `crates/providers/src/codex.rs`, `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn claude_code_reads_that_a_session_hands_over_in_its_environment() {
+        for kind in ALL_KINDS {
+            for when_flagged in [WhenFlagged::HandsOver, WhenFlagged::CliChooses] {
+                let case = format!("{}-{when_flagged:?}", kind.as_str());
+                let h = Harness::new().await;
+                let script = DoubleScript {
+                    session_id: "switch".to_string(),
+                    turns: vec![vec![TurnAction::PrintEnv]],
+                    ..DoubleScript::default()
+                };
+                let name = format!("dc-switch-{case}-{}", std::process::id());
+                let mark = ProcessMark::new(&h.data_dir, &name);
+                let mut spec = h.session_spec(
+                    kind,
+                    &script,
+                    &mark,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    None,
+                    None,
+                );
+                spec.when_flagged = when_flagged;
+                let mut session = driver_for_kind(kind).open(spec).await.unwrap();
+                let turn = Turn {
+                    id: "switch".into(),
+                    prompt: "go".into(),
+                };
+                session.control.send(turn).await.unwrap();
+                let (_, _, env) = collect_until_turn_end(&mut session.events).await;
+                let off = kind == ProviderKind::Claude && when_flagged == WhenFlagged::HandsOver;
+                let line = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1";
+                assert_eq!(env.lines().any(|it| it == line), off, "{case}: {env}");
+                session.control.close().await.unwrap();
+            }
+        }
+    }
+
     /// An agent answers a change of one option with all of them, and says them all once more. Its
     /// session opens with the level it answered, its own when it refuses the one asked for, and
     /// what it repeats is not news.
@@ -2781,10 +2884,11 @@ done
         }
     }
 
-    /// A model the provider does not run ends the session with that cause, whatever the CLI calls
-    /// it, and an ACP agent does not go on with another of the models it lists.
+    /// A model the provider does not run is said as that cause, whatever the CLI calls it: by the
+    /// turn it refuses, or by the end of the session of an ACP agent, which refuses it before a
+    /// turn and does not go on with another of the models it lists.
     #[tokio::test]
-    async fn a_refused_model_ends_the_session_as_one_across_all_drivers() {
+    async fn a_refused_model_is_said_as_one_across_all_drivers() {
         for kind in ALL_KINDS {
             let h = Harness::new().await;
             let script = DoubleScript {
@@ -2817,19 +2921,26 @@ done
                     prompt: "go".into(),
                 })
                 .await;
-            let mut ends = Vec::new();
+            let mut said = None;
             while let Some(event) = session.events.recv().await {
-                if let SessionEvent::Ended(end) = event {
-                    ends.push(end);
-                    break;
-                }
+                said = match event {
+                    SessionEvent::Ended(SessionEnd::Failed(cause)) => Some((cause, true)),
+                    SessionEvent::TurnEnded {
+                        stop_reason: StopReason::Failed(cause),
+                        ..
+                    } => Some((cause, false)),
+                    _ => continue,
+                };
+                break;
             }
+            let ends_the_session = kind == ProviderKind::Acp;
             assert!(
                 matches!(
-                    ends.as_slice(),
-                    [SessionEnd::Failed(SessionFailureCause::RefusedModel { .. })]
+                    &said,
+                    Some((SessionFailureCause::RefusedModel { .. }, ended))
+                        if *ended == ends_the_session
                 ),
-                "{kind:?}: {ends:?}"
+                "{kind:?}: {said:?}"
             );
             session.control.close().await.unwrap();
             assert!(

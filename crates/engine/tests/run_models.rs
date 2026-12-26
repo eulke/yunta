@@ -12,14 +12,18 @@
 )]
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
 use yunta_domain::config::{HostConfig, KnownCli};
 use yunta_domain::document::TokenTotals;
-use yunta_domain::event::{Actor, DecisionKind, Event, EventBody, Failure, RunStatus, Surface};
-use yunta_domain::id::{OptionId, ProviderId, RunnerName, SessionId, Timestamp, WorkerId};
+use yunta_domain::event::{
+    Actor, DecisionKind, Event, EventBody, Failure, RunStatus, SessionFailureCause as LoggedCause,
+    Surface,
+};
+use yunta_domain::id::{OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp, WorkerId};
 use yunta_domain::model::{models, ExactModel, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::session_model::{ModelSaid, RelayCause, StandInView};
@@ -28,16 +32,19 @@ use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     DecisionResolveParams, ModelRefresh, PreflightMode, RunRequest, RunResumeParams,
-    WorkerAppendEventsParams, WorkerClaimParams,
+    SessionMessageParams, WorkerAppendEventsParams, WorkerClaimParams,
 };
 use yunta_protocol::views::{
     DecisionView, Distinct, ExecutionFallback, PreflightIssueKind, PreflightReport, RunView,
     SeatView, SessionView, StoppedSessionView,
 };
 use yunta_providers::declaration::ProviderKind;
-use yunta_providers::port::{ModelReport, SessionEnd, SessionEvent, SessionFailureCause};
+use yunta_providers::port::{
+    ModelReport, SessionEnd, SessionEvent, SessionFailureCause, ToolPhase, Usage,
+};
+use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::{
-    ProtocolTestMode, ProtocolTestProvider, SaidInTurn, TestProviderTrace,
+    ProtocolTestMode, ProtocolTestProvider, SaidInTurn, TestProviderTrace, TurnWork,
 };
 
 const RUNNERS: &str = "version: 1
@@ -48,6 +55,7 @@ runners:
   reviewer: { provider: claude, model: opus }
   reviewer-alt: { provider: codex, model: gpt-astra }
   spare: { provider: codex, model: gpt-astra }
+  gpt-backed: { provider: codex, model: gpt-astra, fallback: [plain] }
 ";
 
 /// One step, on the runner `builder`.
@@ -696,7 +704,7 @@ fn saying(provider: &str, events: Vec<SessionEvent>) -> ProtocolTestMode {
         provider: provider.to_owned(),
         turns: vec![SaidInTurn {
             before_its_work: events,
-            after_its_end: Vec::new(),
+            ..SaidInTurn::default()
         }],
     }
 }
@@ -798,9 +806,6 @@ async fn a_session_keeps_the_model_it_was_asked_for_when_its_cli_moves_to_anothe
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/protocol/src/views.rs`
 #[tokio::test]
 async fn an_answer_keeps_the_model_that_wrote_it() {
-    let says = |text: &str| SessionEvent::Voice {
-        delta: text.to_owned(),
-    };
     let project = Project::new(&[("build", BUILD)]);
     let engine = Arc::new(project.engine(saying(
         "claude",
@@ -881,8 +886,8 @@ async fn a_model_said_at_the_end_of_a_turn_is_not_lost() {
     let late = |said: &[&str]| ProtocolTestMode::Saying {
         provider: "claude".to_owned(),
         turns: vec![SaidInTurn {
-            before_its_work: Vec::new(),
             after_its_end: said.iter().copied().map(answers).collect(),
+            ..SaidInTurn::default()
         }],
     };
     let project = Project::new(&[("build", BUILD)]);
@@ -1147,21 +1152,11 @@ async fn a_restart_keeps_the_runner_a_resume_named() {
     let stopped = answer(&engine, &run, "stop", None).await.unwrap();
 
     from_here_on(&engine, ProtocolTestMode::WaitForSteerOrInterrupt);
-    let (says, mut said) = tokio::sync::mpsc::channel(1);
-    engine.set_voice_sink(Arc::new(move |voice| drop(says.try_send(voice.run_id))));
-    let shutdown = async {
-        said.recv().await.expect("a session that speaks");
-        engine.shutdown_async().await;
-    };
-    let _ = tokio::join!(resume(&engine, &stopped, Some("spare"), None), shutdown);
+    stop_the_daemon_in(&engine, resume(&engine, &stopped, Some("spare"), None)).await;
     drop(engine);
 
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
-    engine
-        .resume_interrupted_run(&run.id, Actor::engine())
-        .await
-        .unwrap();
-    let run = engine.get_run(&run.id).unwrap();
+    let run = goes_on_by_itself(&engine, &run.id).await;
     assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
     assert_eq!(
         asked_of_the_clis(&engine, &run),
@@ -1171,6 +1166,7 @@ async fn a_restart_keeps_the_runner_a_resume_named() {
             "build: gpt-6.3-astra"
         ]
     );
+    assert_eq!(links(&run), [None, None, Some(1)], "the restart cut it");
 }
 
 /// Whoever took over a step and asked the person something goes on with the answer. The model that
@@ -1208,6 +1204,7 @@ async fn the_one_that_asked_goes_on_with_the_answer() {
     assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
     let since = asked_of_the_clis(&engine, &run).split_off(took_over.len());
     assert_eq!(since, ["build: gpt-6.3-astra"]);
+    assert_eq!(links(&run), [None, Some(0), Some(1)]);
 }
 
 /// A worker sends many events at once, and the one turn it reports of a session can come before or
@@ -1357,9 +1354,9 @@ async fn a_quota_question_says_that_the_fallbacks_could_not_go_on() {
          could not go on either. Wait and retry, or go on with another model."
     );
     let stopped = asked.stopped_on.expect("a session stopped");
-    // The pick is for the runner the step asks for, not for the fallback that stopped last.
+    // A retry starts on the runner the step asks for, not on the fallback that stopped last.
     assert_eq!(stopped.runner.as_str(), "backed");
-    assert_eq!(stopped.model.unwrap().name, "GPT 6.3 Astra");
+    assert_eq!(stopped.model.unwrap().name, "Opus 5.6");
 }
 
 /// The account a person waits for is the one that ran out, which is the fallback's when the
@@ -2145,4 +2142,802 @@ async fn the_organization_judges_the_exact_version() {
         assert_eq!(started, ends, "{allowed} {workflow} {picks:?}");
         assert_eq!(report.ok(), ends.is_ok(), "{allowed} {report:#?}");
     }
+}
+
+const ASTRA: &str = "gpt-6.3-astra";
+const SOL: &str = "gpt-6.2-sol";
+
+/// [`BUILD`] on `runner`.
+fn build_on(runner: &str) -> String {
+    BUILD.replace("runner: builder", &format!("runner: {runner}"))
+}
+
+/// `provider` flags every request of its models as unsafe. Its CLI goes on with `to` where the
+/// session lets it, and ends the turn where it does not or nobody says where to go.
+fn flags(provider: &str, to: Option<&str>) -> ProtocolTestMode {
+    ProtocolTestMode::Flagged {
+        provider: provider.to_owned(),
+        to: to.map(str::to_owned),
+    }
+}
+
+/// What a model that was turned down writes before the interrupt reaches its CLI.
+const TURNED_DOWN: &str = "Words of a model that was turned down.";
+
+/// Every session of `provider` moves from `from` to `to`, whatever it was asked, writes at once,
+/// and does its work before the interrupt can stop it.
+fn moves_anyway(provider: &str, from: &str, to: &str, because: RelayCause) -> ProtocolTestMode {
+    ProtocolTestMode::Saying {
+        provider: provider.to_owned(),
+        turns: vec![SaidInTurn {
+            before_its_work: vec![
+                moves(from, to, Some(because)),
+                says(TURNED_DOWN),
+                SessionEvent::ToolActivity {
+                    call_id: "call-1".to_owned(),
+                    tool: "Edit".to_owned(),
+                    phase: ToolPhase::Started,
+                    details: Box::default(),
+                },
+            ],
+            work: TurnWork::FulfillOnceInterrupted,
+            after_its_end: Vec::new(),
+        }],
+    }
+}
+
+fn says(text: &str) -> SessionEvent {
+    SessionEvent::Voice {
+        delta: text.to_owned(),
+    }
+}
+
+/// Which session of `run` each one goes on from, by its place in it.
+fn links(run: &RunView) -> Vec<Option<usize>> {
+    let place = |id: &SessionId| run.sessions.iter().position(|session| session.id == *id);
+    let from = |session: &SessionView| session.goes_on_from.as_ref().and_then(place);
+    run.sessions.iter().map(from).collect()
+}
+
+/// Whom each session of `run` took over from, and why.
+fn takeovers(run: &RunView) -> Vec<Option<(&str, RelayCause)>> {
+    let took = run
+        .sessions
+        .iter()
+        .map(|session| session.took_over.as_ref());
+    took.map(|took| took.map(|took| (took.from.as_str(), took.because)))
+        .collect()
+}
+
+/// While somebody is next in the line of a session, a flagged request goes to that one, and the
+/// model its CLI would go on with never answers. It is so when the CLI ends the turn itself, as
+/// Claude Code does when it is asked to, and when it moves all the same, as Codex always does. The
+/// first way ends the turn with its cause alone: the process stays, and never says that it ended.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/model_views.rs`, `crates/providers/src/port.rs`
+#[tokio::test]
+async fn a_flagged_request_goes_to_the_next_one_of_the_line() {
+    let claude_first = [
+        "build backed: Opus 5.6 medium",
+        "build spare: GPT 6.3 Astra medium",
+    ];
+    let codex_first = [
+        "build gpt-backed: GPT 6.3 Astra medium",
+        "build plain: Opus 5.6 medium",
+    ];
+    let flagged = RelayCause::Flagged;
+    for (runner, mode, sessions, from) in [
+        (
+            "backed",
+            flags("claude", Some(HAIKU)),
+            claude_first,
+            "Opus 5.6",
+        ),
+        (
+            "backed",
+            moves_anyway("claude", OPUS, HAIKU, flagged),
+            claude_first,
+            "Opus 5.6",
+        ),
+        (
+            "gpt-backed",
+            moves_anyway("codex", ASTRA, SOL, flagged),
+            codex_first,
+            "GPT 6.3 Astra",
+        ),
+    ] {
+        let case = format!("{runner}, {mode:?}");
+        let project = Project::new(&[("build", &build_on(runner))]);
+        let engine = project.engine(mode);
+        let run = start(&engine, "build", &[]).await;
+        assert_eq!(run.status, RunStatus::Finished, "{case}: {run:#?}");
+        assert_eq!(ran(&run), sessions, "{case}");
+        assert_eq!(links(&run), [None, Some(0)], "{case}");
+        assert_eq!(takeovers(&run), [None, Some((from, flagged))], "{case}");
+        for session in &run.sessions {
+            assert_eq!(others_of(session), [""; 0], "{case}: nobody else answered");
+        }
+        let receipt = engine.get_receipt(&run.id).unwrap();
+        for (kept, session) in receipt.sessions.iter().zip(&run.sessions) {
+            assert_eq!(kept.id, session.id, "{case}");
+            assert_eq!(kept.goes_on_from, session.goes_on_from, "{case}");
+            assert_eq!(kept.took_over, session.took_over, "{case}");
+            assert_eq!(kept.stand_in, None, "{case}");
+        }
+    }
+}
+
+/// A CLI writes its first words some milliseconds after it says that it moved, before any interrupt
+/// can reach it. Nothing of a model that was turned down is taken from that notice on, whether its
+/// request goes to the next one or the organization does not allow it: no words or calls of it are
+/// shown, none of its words are told to the next session, and Yunta's own tools answer it that the
+/// session is over. What the turn used counts for that model.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/tools/mod.rs`
+#[tokio::test]
+async fn nothing_of_a_model_that_was_turned_down_is_taken() {
+    let project = Project::new(&[("build", &build_on("backed"))]);
+    for (because, allowed) in [
+        (RelayCause::Flagged, &["claude/*", "codex/*"]),
+        (RelayCause::Down, &[OPUS, "codex/*"]),
+    ] {
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        only(&engine, allowed);
+        let trace = TestProviderTrace::new();
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            moves_anyway("claude", OPUS, HAIKU, because),
+            Arc::clone(&trace),
+        ));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let keeps = Arc::clone(&heard);
+        engine.set_voice_sink(Arc::new(move |voice| {
+            keeps.lock().unwrap().push((voice.session_id, voice.text));
+        }));
+        let spent = spend(&engine);
+        let run = start(&engine, "build", &[]).await;
+        assert_eq!(run.status, RunStatus::Finished, "{because:?}: {run:#?}");
+        assert_eq!(spent.lock().unwrap()[0], HAIKU, "{because:?}");
+        assert_eq!(run.sessions.len(), 2, "{because:?}");
+        let turned_down = &run.sessions[0].id;
+
+        let heard = heard.lock().unwrap();
+        let shown: Vec<_> = heard.iter().filter(|(of, _)| of == turned_down).collect();
+        assert!(shown.is_empty(), "{because:?}: {shown:?}");
+        let prompts = trace.received_prompts.lock().unwrap();
+        let told = prompts.last().unwrap();
+        assert!(!told.contains(TURNED_DOWN), "{because:?}: {told}");
+
+        let answers = trace.tool_answers.lock().unwrap();
+        let refused = answers.iter().map(|answer| {
+            let rule = answer.pointer("/result/structuredContent/refused/rule");
+            rule.map(|rule| rule.as_str().unwrap().to_owned())
+        });
+        assert_eq!(
+            refused.collect::<Vec<_>>(),
+            [Some("session-over".to_owned()), None],
+            "{because:?}: {answers:#?}"
+        );
+    }
+}
+
+/// What stops a turn first decides. One that is over its limit when its request is flagged asks for
+/// a greater one, because the next model would start on a limit of its own. One whose request was
+/// flagged before goes to the next.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn a_turn_that_went_over_its_limit_first_is_not_handed_over() {
+    let limited = "prompt: Build it, max_weighted_tokens: 5000";
+    let limited = build_on("backed").replace("prompt: Build it", limited);
+    let project = Project::new(&[("build", &limited)]);
+    let used = || SessionEvent::Usage(Usage::from_counters(6_000, 0, 0, 0, None));
+    let flagged = || moves(OPUS, HAIKU, Some(RelayCause::Flagged));
+    let next = "build spare: GPT 6.3 Astra medium";
+    for (said, went_on, asks) in [
+        (vec![used(), flagged()], None, Some(DecisionKind::Cap)),
+        (vec![flagged(), used()], Some(next), None),
+    ] {
+        let engine = project.engine(saying("claude", said));
+        let run = start(&engine, "build", &[]).await;
+        assert_eq!(ran(&run).get(1).map(String::as_str), went_on, "{run:#?}");
+        let open = run.decisions.iter().find(|decision| decision.open);
+        assert_eq!(open.map(|decision| decision.kind), asks);
+    }
+}
+
+/// With nobody to hand the work to, the model a CLI chooses goes on with a flagged request: for a
+/// role without fallbacks, for the last one of a line, and for a reviewer that must not share its
+/// model, who has no line whatever its role says.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn with_nobody_next_the_model_a_cli_chooses_goes_on() {
+    let chosen = ["runs Haiku 5.5 for Opus 5.6, flagged request"];
+    let reviewer = "reviewer: { provider: claude, model: opus";
+    let backed = RUNNERS.replace(reviewer, &format!("{reviewer}, fallback: [plain]"));
+    for (workflow, codex, last) in [
+        (
+            build_on("builder"),
+            ProtocolTestMode::AutoFulfill,
+            "build builder: Opus 5.6 high",
+        ),
+        (
+            build_on("gpt-backed"),
+            ProtocolTestMode::AlwaysQuotaExhausted,
+            "build plain: Opus 5.6 medium",
+        ),
+        (
+            REVIEWED.to_owned(),
+            saying("codex", vec![answers(ASTRA)]),
+            "review reviewer: Opus 5.6 medium",
+        ),
+    ] {
+        let project = Project::new(&[("work", &workflow)]);
+        project.configure(&backed);
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        apart(&engine, flags("claude", Some(HAIKU)), codex);
+        let run = start(&engine, "work", &[]).await;
+        assert_eq!(run.status, RunStatus::Finished, "{last}: {run:#?}");
+        let sessions = ran(&run);
+        let at = sessions.iter().position(|session| session == last);
+        let session = &run.sessions[at.unwrap_or_else(|| panic!("{last}: {sessions:#?}"))];
+        assert_eq!(others_of(session), chosen, "{last}");
+    }
+}
+
+/// What a request was flagged for is its own: the next step starts on the first of its line again.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn the_step_after_a_flagged_request_starts_on_its_own_model() {
+    let steps = build_on("backed")
+        + "  polish: { kind: agent, after: [build], prompt: Polish it, outputs: { summary: text } }\n";
+    let project = Project::new(&[("steps", &steps)]);
+    let engine = project.engine(flags("claude", Some(HAIKU)));
+    let run = start(&engine, "steps", &[]).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(
+        asked_of_the_clis(&engine, &run),
+        [
+            "build: claude-opus-5-6",
+            "build: gpt-6.3-astra",
+            "polish: claude-opus-5-6",
+            "polish: gpt-6.3-astra",
+        ]
+    );
+}
+
+/// A person can turn off the switch of Claude Code themselves, and then no model goes on with a
+/// flagged request that has nobody next. The same model would meet the same request, so no route of
+/// the workflow starts it again: the person decides, and reads which model did not take it and why
+/// the step was on it. What they go on with starts at the top of the line, and no screen proposes a
+/// model that did not take the request.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/model_views.rs`, `crates/engine/src/projection.rs`, `crates/domain/src/event.rs`
+#[tokio::test]
+async fn a_flagged_request_nobody_takes_asks_the_person() {
+    let quota = ProtocolTestMode::AlwaysQuotaExhausted;
+    let [opus, astra] = ["Opus 5.6", "GPT 6.3 Astra"];
+    for (runner, claude, codex, refused, question) in [
+        (
+            "builder",
+            flags("claude", None),
+            ProtocolTestMode::AutoFulfill,
+            vec![opus],
+            "Opus 5.6 does not take requests flagged as unsafe\nThe build step was using Opus \
+             5.6, and builder has no fallback. Go on with another model.",
+        ),
+        (
+            "backed",
+            flags("claude", None),
+            flags("codex", None),
+            vec![opus, astra],
+            "Opus 5.6 does not take requests flagged as unsafe\nThe build step was using Opus \
+             5.6, and its fallbacks could not go on either. Go on with another model.",
+        ),
+        (
+            "backed",
+            quota.clone(),
+            flags("codex", None),
+            vec![astra],
+            "GPT 6.3 Astra does not take requests flagged as unsafe\nThe build step went on with \
+             GPT 6.3 Astra because Opus 5.6 ran out of quota. Go on with another model.",
+        ),
+        (
+            "backed",
+            flags("claude", None),
+            quota,
+            vec![opus],
+            "Codex ran out of quota\nThe build step went on with GPT 6.3 Astra because Opus 5.6 \
+             does not take requests flagged as unsafe. Wait and retry, or go on with another model.",
+        ),
+    ] {
+        let retried = build_on(runner).replace(
+            r#"on_failure: { "*": ask }"#,
+            r#"on_failure: { session: { retry: 2 }, "*": { retry: 2 } }"#,
+        );
+        let project = Project::new(&[("build", &retried)]);
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        apart(&engine, claude, codex);
+        let run = start(&engine, "build", &[]).await;
+        assert_eq!(run.status, RunStatus::Waiting, "{question}: {run:#?}");
+        let sessions = if runner == "backed" { 2 } else { 1 };
+        assert_eq!(run.sessions.len(), sessions, "{question}: {run:#?}");
+        let asks = failure(&engine, &run);
+        assert_eq!(asks.question, question);
+        let selector = asks.stopped_on.unwrap();
+        assert_eq!(selector.model.unwrap().name, opus, "{question}");
+        let not_proposed = selector.refused.iter().map(|model| model.name.as_str());
+        assert_eq!(not_proposed.collect::<Vec<_>>(), refused, "{question}");
+
+        from_here_on(&engine, ProtocolTestMode::AutoFulfill);
+        let run = answer(&engine, &run, "retry", None).await.unwrap();
+        assert_eq!(run.status, RunStatus::Finished, "{question}: {run:#?}");
+        let last = asked_of_the_clis(&engine, &run).pop().unwrap();
+        assert_eq!(last, "build: claude-opus-5-6", "{question}");
+        assert_eq!(links(&run).pop().unwrap(), None, "a person started it");
+    }
+}
+
+/// The task of a plan has a line as a step has: the next one takes a flagged request, and with
+/// nobody next the person decides.
+///
+/// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn a_flagged_request_of_a_task_goes_to_the_next_one_of_its_line() {
+    let workflow = |runner: &str| {
+        format!(
+            r#"version: 1
+defaults: {{ runner: {runner}, on_failure: {{ "*": ask }} }}
+nodes:
+  plan: {{ kind: agent, permissions: read, runner: spare, prompt: Plan it, outputs: {{ tasks: tasks }} }}
+  impl: {{ kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Do it }}
+"#
+        )
+    };
+    let project = Project::new(&[
+        ("backed", &workflow("backed")),
+        ("alone", &workflow("builder")),
+    ]);
+    let engine = project.engine(flags("claude", Some(HAIKU)));
+    let run = start(&engine, "backed", &[]).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(
+        ran(&run),
+        [
+            "plan spare: GPT 6.3 Astra medium",
+            "impl backed: Opus 5.6 medium",
+            "impl spare: GPT 6.3 Astra medium",
+        ]
+    );
+    assert_eq!(links(&run), [None, None, Some(1)]);
+    let took = Some(("Opus 5.6", RelayCause::Flagged));
+    assert_eq!(takeovers(&run), [None, None, took]);
+
+    let engine = project.engine(flags("claude", None));
+    let run = start(&engine, "alone", &[]).await;
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+    assert_eq!(
+        failure(&engine, &run).question,
+        "Opus 5.6 does not take requests flagged as unsafe\nThe impl step was using Opus 5.6, and \
+         builder has no fallback. Go on with another model."
+    );
+}
+
+/// A model the organization does not allow that a CLI moved to because of a flagged request is the
+/// flagged request while somebody is next, and the forbidden model with nobody next.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn a_forbidden_model_for_a_flagged_request_is_a_flagged_request_while_somebody_is_next() {
+    let project = Project::new(&[
+        ("backed", &build_on("backed")),
+        ("alone", &build_on("builder")),
+    ]);
+    let engine = project.engine(moves_anyway("claude", OPUS, HAIKU, RelayCause::Flagged));
+    only(&engine, &[OPUS, "codex/*"]);
+    let lost = |run: &RunView| {
+        let events = events(&engine, run);
+        let refusal = events.iter().find_map(|event| match &event.body {
+            EventBody::SessionLost { refusal, .. } => Some(refusal.clone()),
+            _ => None,
+        });
+        refusal.flatten()
+    };
+    let run = start(&engine, "backed", &[]).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(lost(&run), Some(LoggedCause::FlaggedRequest));
+    let run = start(&engine, "alone", &[]).await;
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+    let asks = failure(&engine, &run).question;
+    assert!(asks.contains("[policy_model_denied]"), "{asks}");
+}
+
+/// Several reviewers of a step have no single seat, so a runner to resume with cannot take it: the
+/// resume is refused before it writes anything, and says what to do.
+///
+/// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_runner_for_a_step_with_several_reviewers_is_refused() {
+    let project = Project::new(&[("reviewed", REVIEWED)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    apart(
+        &engine,
+        ProtocolTestMode::AutoFulfill,
+        ProtocolTestMode::AlwaysQuotaExhausted,
+    );
+    let run = start(&engine, "reviewed", &[]).await;
+    let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+    let before = events(&engine, &run);
+    let refused = resume(&engine, &stopped, Some("backed"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("runner_for_reviewers"));
+    assert_eq!(
+        refused.fix,
+        "review has several reviewers, each with its own runner. Pick a model for one of them, as \
+         review@reviewer=codex/gpt-6.3-astra."
+    );
+    assert_eq!(events(&engine, &run), before);
+}
+
+/// A runner a person resumes with has the seat of the step the run goes back to, for every reader:
+/// the map says it, and the question of the step is about it. The step after it is its own role's
+/// again, and so is the same step when the person resumes without naming a runner.
+///
+/// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/reach.rs`, `crates/engine/src/model_views.rs`
+#[tokio::test]
+async fn a_runner_a_resume_names_has_the_seat_until_the_step_is_done() {
+    let steps = BUILD.to_owned()
+        + "  polish: { kind: agent, after: [build], prompt: Polish it, outputs: { summary: text } }\n";
+    let project = Project::new(&[("steps", &steps)]);
+    let engine = project.engine(quota_spent(2));
+    let run = start(&engine, "steps", &[]).await;
+    let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+    let run = resume(&engine, &stopped, Some("spare"), None)
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+    assert_eq!(seats(&run, "build"), ["spare: GPT 6.3 Astra · Medium"]);
+    assert_eq!(seats(&run, "polish"), ["builder: Opus 5.6 · High"]);
+    assert_eq!(
+        failure(&engine, &run).question,
+        "Codex ran out of quota\nThe build step was using GPT 6.3 Astra, and spare has no \
+         fallback. Wait and retry, or go on with another model."
+    );
+
+    let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+    assert_eq!(
+        stopped.stopped_on.as_ref().unwrap().runner.as_str(),
+        "spare"
+    );
+    let after = asked_of_the_clis(&engine, &run).len();
+    let run = resume(&engine, &stopped, None, None).await.unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(
+        asked_of_the_clis(&engine, &run).split_off(after),
+        ["build: claude-opus-5-6", "polish: claude-opus-5-6"]
+    );
+
+    let engine = project.engine(quota_spent(1));
+    let run = start(&engine, "steps", &[]).await;
+    let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+    let run = resume(&engine, &stopped, Some("spare"), None)
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(
+        asked_of_the_clis(&engine, &run),
+        [
+            "build: claude-opus-5-6",
+            "build: gpt-6.3-astra",
+            "polish: claude-opus-5-6"
+        ]
+    );
+}
+
+/// Stops the daemon of `engine` in the middle of the first session of `work` that speaks, and
+/// says which run it was of.
+async fn stop_the_daemon_in(engine: &Engine, work: impl Future) -> RunId {
+    let (says, mut said) = tokio::sync::mpsc::channel(1);
+    engine.set_voice_sink(Arc::new(move |voice| drop(says.try_send(voice.run_id))));
+    let shutdown = async {
+        let run = said.recv().await.expect("a session that speaks");
+        engine.shutdown_async().await;
+        run
+    };
+    tokio::join!(work, shutdown).1
+}
+
+/// The daemon of `engine` starts again and goes on with `run` by itself.
+async fn goes_on_by_itself(engine: &Engine, run: &RunId) -> RunView {
+    engine
+        .resume_interrupted_run(run, Actor::engine())
+        .await
+        .unwrap();
+    engine.get_run(run).unwrap()
+}
+
+/// A daemon can stop between the refusal of one session and the start of the next one. Once it
+/// starts again the work goes to the next one, which says whom it took over from, and the one that
+/// could not go on is not asked again. With nobody next, the person decides.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_restart_between_one_and_the_next_goes_on_with_the_next() {
+    for (runner, cause, because) in [
+        ("backed", LoggedCause::FlaggedRequest, RelayCause::Flagged),
+        (
+            "backed",
+            LoggedCause::QuotaExhausted,
+            RelayCause::OutOfQuota,
+        ),
+        ("builder", LoggedCause::FlaggedRequest, RelayCause::Flagged),
+    ] {
+        let project = Project::new(&[("build", &build_on(runner))]);
+        let engine = project.engine(ProtocolTestMode::WaitForSteerOrInterrupt);
+        let work = request("build", &[]);
+        let run = stop_the_daemon_in(&engine, engine.start_run(&work, alice())).await;
+        drop(engine);
+
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        let log = engine.events_for_run(&run).unwrap();
+        let last = log.last().unwrap();
+        let session = engine.get_run(&run).unwrap().sessions[0].id.clone();
+        let lost = Event {
+            seq: last.seq.next(),
+            actor: Actor::engine(),
+            body: EventBody::SessionLost {
+                session,
+                cause: "the request was not taken".to_owned(),
+                refusal: Some(cause),
+            },
+            ..last.clone()
+        };
+        engine.store_arc().append(&lost).unwrap();
+        let run = goes_on_by_itself(&engine, &run).await;
+        if runner == "builder" {
+            assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+            assert_eq!(ran(&run), ["build builder: Opus 5.6 high"]);
+            let asks = failure(&engine, &run).question;
+            assert!(asks.starts_with("Opus 5.6 does not take"), "{asks}");
+            continue;
+        }
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        assert_eq!(
+            asked_of_the_clis(&engine, &run),
+            ["build: claude-opus-5-6", "build: gpt-6.3-astra"]
+        );
+        assert_eq!(links(&run), [None, Some(0)]);
+        assert_eq!(takeovers(&run), [None, Some(("Opus 5.6", because))]);
+    }
+}
+
+/// A line that a restart cuts goes on with the one that was at work, also when it had taken over
+/// from another. A line that a person starts again, with a resume, starts at its top.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`
+#[tokio::test]
+async fn a_restart_goes_on_where_the_line_was_and_a_person_starts_it_again() {
+    for by_a_person in [false, true] {
+        let project = Project::new(&[("build", &build_on("backed"))]);
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        let (spent, waits) = (
+            ProtocolTestMode::AlwaysQuotaExhausted,
+            ProtocolTestMode::WaitForSteerOrInterrupt,
+        );
+        apart(&engine, spent, waits);
+        let work = request("build", &[]);
+        if by_a_person {
+            let (says, mut said) = tokio::sync::mpsc::channel(1);
+            engine.set_voice_sink(Arc::new(move |voice| drop(says.try_send(voice.run_id))));
+            let stop = async {
+                let run = said.recv().await.expect("a session that speaks");
+                engine.stop_run(&run, alice()).await.unwrap()
+            };
+            let (_, stopped) = tokio::join!(engine.start_run(&work, alice()), stop);
+            from_here_on(&engine, ProtocolTestMode::AutoFulfill);
+            let run = resume(&engine, &stopped, None, None).await.unwrap();
+            assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+            assert_eq!(
+                asked_of_the_clis(&engine, &run)[2..],
+                ["build: claude-opus-5-6"]
+            );
+            assert_eq!(links(&run), [None, Some(0), None]);
+            continue;
+        }
+        let run = stop_the_daemon_in(&engine, engine.start_run(&work, alice())).await;
+        drop(engine);
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        let run = goes_on_by_itself(&engine, &run).await;
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        assert_eq!(
+            asked_of_the_clis(&engine, &run)[2..],
+            ["build: gpt-6.3-astra"]
+        );
+        assert_eq!(links(&run), [None, Some(0), Some(1)]);
+        let took = Some(("Opus 5.6", RelayCause::OutOfQuota));
+        assert_eq!(takeovers(&run), [None, took, None]);
+    }
+}
+
+/// What a person told a session goes with its work: the one that takes over reads each instruction
+/// once and in order, the ones that travelled in the refused turn included.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/exec/src/prompt.rs`
+#[tokio::test]
+async fn what_the_person_said_goes_to_the_next_one_once_and_in_order() {
+    let waits = |text: &str| SaidInTurn {
+        before_its_work: vec![says(text)],
+        work: TurnWork::WaitForInterrupt,
+        after_its_end: Vec::new(),
+    };
+    let refuses = SaidInTurn {
+        work: TurnWork::Refused,
+        ..SaidInTurn::default()
+    };
+    let project = Project::new(&[("build", &build_on("backed"))]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let trace = TestProviderTrace::new();
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::Saying {
+            provider: "claude".to_owned(),
+            turns: vec![waits("one"), waits("two"), refuses],
+        },
+        Arc::clone(&trace),
+    ));
+    let (speaks, mut spoke) = tokio::sync::mpsc::channel(8);
+    engine.set_voice_sink(Arc::new(move |voice| {
+        if ["one", "two"].contains(&voice.text.as_str()) {
+            speaks.try_send((voice.run_id, voice.session_id)).unwrap();
+        }
+    }));
+    let told = ["Keep the old name.", "Skip the docs.", "Use tabs."];
+    let steer = async {
+        for (messages, last) in [(&told[..0], told[0]), (&told[1..2], told[2])] {
+            let (run_id, session_id) = spoke.recv().await.expect("a session that speaks");
+            let say = |message: &str| SessionMessageParams {
+                run_id: run_id.clone(),
+                session_id: Some(session_id.clone()),
+                message: Some(message.to_owned()),
+                delegated_actor: None,
+            };
+            for message in messages {
+                engine
+                    .steer_session(&say(message), false, alice())
+                    .await
+                    .unwrap();
+            }
+            engine
+                .steer_session(&say(last), true, alice())
+                .await
+                .unwrap();
+        }
+    };
+    let work = request("build", &[]);
+    let (run, ()) = tokio::join!(engine.start_run(&work, alice()), steer);
+    let run = run.unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(run.sessions.len(), 2);
+    let prompts = trace.received_prompts.lock().unwrap();
+    let [.., to_the_next] = &prompts[..] else {
+        panic!("a prompt");
+    };
+    assert_eq!(prompts.len(), 4, "three turns of one, one of the next");
+    let at = told.map(|text| {
+        let found: Vec<_> = to_the_next.match_indices(text).map(|(at, _)| at).collect();
+        assert_eq!(found.len(), 1, "{text}: {to_the_next}");
+        found[0]
+    });
+    assert!(at.is_sorted(), "{to_the_next}");
+}
+
+/// A worker writes the events of its sessions itself, so a session can say that it goes on from one
+/// that the log does not have, that opens later, that is itself or that is of another step. That
+/// is no link, so no reader joins two seats or goes round in circles.
+///
+/// Reached by: `crates/engine/src/model_views.rs`, `crates/engine/src/projection.rs`
+#[tokio::test]
+async fn a_link_that_makes_no_sense_is_no_link() {
+    let gated = BUILD.to_owned()
+        + "  polish: { kind: agent, after: [build], prompt: Polish it, outputs: { summary: text } }\n"
+        + "  ship: { kind: gate, after: [polish], options: [{ id: go }] }\n";
+    let project = Project::new(&[("gated", &gated)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let run = start(&engine, "gated", &[]).await;
+    let of = |step: &str| {
+        let log = events(&engine, &run);
+        let opened = log.into_iter().map(|event| event.body);
+        let mut opened = opened.filter(
+            |body| matches!(body, EventBody::SessionOpened { node, .. } if node.as_str() == step),
+        );
+        opened.next().unwrap()
+    };
+    let id = |number: u128| SessionId::from_parts(1, number);
+    let opens = |step: &str, number: u128, from: Option<u128>| {
+        let mut opened = of(step);
+        if let EventBody::SessionOpened {
+            session,
+            goes_on_from,
+            ..
+        } = &mut opened
+        {
+            *session = id(number);
+            *goes_on_from = from.map(id);
+        }
+        opened
+    };
+    let lost = |number: u128| EventBody::SessionLost {
+        session: id(number),
+        cause: "quota_exhausted".to_owned(),
+        refusal: Some(LoggedCause::QuotaExhausted),
+    };
+    let worker_id = WorkerId::example().to_string();
+    let claim = WorkerClaimParams {
+        run_id: Some(run.id.clone()),
+        worker_id: worker_id.clone(),
+        pool: None,
+    };
+    let lease_epoch = engine.worker_claim(&claim).unwrap().lease.lease_epoch;
+    let batch = WorkerAppendEventsParams {
+        run_id: run.id.clone(),
+        worker_id,
+        lease_epoch,
+        bodies: vec![
+            opens("build", 1, None),
+            lost(1),
+            opens("build", 2, Some(1)),
+            opens("polish", 3, Some(1)),
+            opens("build", 4, Some(99)),
+            opens("build", 5, Some(5)),
+            opens("build", 6, Some(7)),
+            opens("build", 7, Some(6)),
+        ],
+    };
+    engine.worker_append_events(&batch).unwrap();
+    let run = engine.get_run(&run.id).unwrap();
+    let ours = &run.sessions[..7];
+    let from: Vec<_> = ours.iter().map(|it| it.goes_on_from.clone()).collect();
+    assert_eq!(
+        from,
+        [None, Some(id(1)), None, None, None, None, Some(id(6))]
+    );
+    let took = &takeovers(&run)[..7];
+    let from_the_first = Some(("Opus 5.6", RelayCause::OutOfQuota));
+    assert_eq!(took, [None, from_the_first, None, None, None, None, None]);
+}
+
+/// A reviewer whose CLI moved for the turn that wrote the findings, and came back after it, wrote
+/// them with the other model. A review is by every model that wrote part of it, so two that share
+/// one of theirs are one review.
+///
+/// Reached by: `crates/engine/src/model_views.rs`, `crates/domain/src/session_model.rs`
+#[tokio::test]
+async fn a_review_is_by_every_model_that_wrote_part_of_it() {
+    let project = Project::new(&[("reviewed", REVIEWED)]);
+    project.configure(&RUNNERS.replace(
+        "reviewer-alt: { provider: codex, model: gpt-astra }",
+        "reviewer-alt: { provider: antigravity, model: claude-haiku-5-5 }",
+    ));
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    offer(&engine, "antigravity", &[HAIKU]);
+    let moves_and_comes_back = ProtocolTestMode::Saying {
+        provider: "claude".to_owned(),
+        turns: vec![SaidInTurn {
+            before_its_work: vec![moves(OPUS, HAIKU, Some(RelayCause::Down))],
+            after_its_end: vec![answers(OPUS)],
+            ..SaidInTurn::default()
+        }],
+    };
+    let stays = saying("antigravity", vec![answers(HAIKU)]);
+    apart(&engine, moves_and_comes_back, stays);
+    let run = start(&engine, "reviewed", &[]).await;
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+    let asks = failure(&engine, &run);
+    assert_eq!(
+        asks.question,
+        "review failed: reviewer-alt and reviewer both ran on Claude Haiku 5.5, and this step asks \
+         for different models."
+    );
+    assert_eq!(asks.stopped_on.unwrap().runner.as_str(), "reviewer");
 }

@@ -522,6 +522,9 @@ fn main() -> ExitCode {
                         TurnAction::FailTurn { message } => {
                             failed_msg = Some(message);
                         }
+                        TurnAction::RefuseRequest => {
+                            failed_msg = Some("This request was flagged as unsafe.".to_string());
+                        }
                         // Refused before any turn, by `session/set_model`.
                         TurnAction::RefuseModel => {}
                         TurnAction::SwapModel { to, .. } => {

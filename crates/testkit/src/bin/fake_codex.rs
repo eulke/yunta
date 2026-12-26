@@ -689,6 +689,9 @@ fn main() -> ExitCode {
                             failed_msg = Some("It is not a model you can use.".to_string());
                             error_info = json!("modelNotFound");
                         }
+                        TurnAction::RefuseRequest => {
+                            failed_msg = Some("This request was flagged as unsafe.".to_string());
+                        }
                         TurnAction::SwapModel { to, .. } => {
                             emit(
                                 &mut stdout,

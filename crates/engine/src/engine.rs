@@ -103,7 +103,7 @@ use crate::projection::{
     project_decision_view, project_run_view, verify_run_receipt,
 };
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
-use crate::reach::{distinct, Reach, ReachedSession, ReachedWorkflows, RecordedCalls};
+use crate::reach::{distinct, seats, Reach, ReachedSession, ReachedWorkflows, RecordedCalls};
 use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// What an answer to a decision applied to its run, in the words of a screen.
@@ -5179,6 +5179,7 @@ impl Engine {
             ask_always: false,
             runners: &no_overrides,
             picked_steps: Vec::new(),
+            taken_seat: None,
             recorded: None,
         };
         let reachable = reach.from(wf.clone(), Some(wf_name_raw), None);
@@ -7260,6 +7261,7 @@ impl Engine {
             picked_steps: (req.models.iter())
                 .filter_map(|pick| pick.step.as_ref())
                 .collect(),
+            taken_seat: None,
             recorded: None,
         }
     }
@@ -10797,6 +10799,7 @@ impl Engine {
             picked_steps: (state.models.picks.iter())
                 .filter_map(|pick| pick.step.as_ref())
                 .collect(),
+            taken_seat: state.taken_seat.as_ref(),
             recorded: Some(recorded),
         }
     }
@@ -10943,10 +10946,8 @@ impl Engine {
         let roots = self
             .workflow_for_node_path(run_id, events, node)
             .and_then(|workflow| {
-                workflow
-                    .nodes
-                    .get(&node.leaf())
-                    .map(|n| n.seats(&workflow.defaults))
+                let (step, taken) = (workflow.nodes.get(&node.leaf())?, state.taken_seat.as_ref());
+                Some(seats(node, step, &workflow.defaults, &state.config, taken))
             })
             .unwrap_or_default();
         let roots: Vec<_> = roots.into_iter().map(|seat| seat.runner).collect();
@@ -11113,7 +11114,7 @@ impl Engine {
         let state = self.load_existing_run_state(&params.run_id)?;
         let given = self.picks_of_a_resume(params, &state)?;
         let launch_config = self.run_launch_config(&state)?;
-        let resumed = || self.launches_resumed(params, &state, &given.picks, &launch_config);
+        let resumed = || self.launches_resumed(params, &state, &given, &launch_config);
         let names_a_runner = params.runner_override.is_some();
         let of_a_runner = names_a_runner.then(&resumed).transpose()?;
         validate_resume_gateways(&launch_config, of_a_runner.as_deref())?;
@@ -11517,6 +11518,7 @@ impl Engine {
         let given = self.checked_resume(params)?;
         let picked = given.picks.first().map(|pick| pick.model.clone());
         let warnings = given.warnings.clone();
+        let step = given.seat.as_ref().map(|seat| seat.step.clone());
         let mut batch = Vec::new();
         if let Some(amount) = params.grant_tokens {
             batch.push((
@@ -11536,6 +11538,7 @@ impl Engine {
             actor,
             EventBody::RunResumed {
                 runner_override: params.runner_override.clone(),
+                step,
             },
         ));
         self.store
@@ -12685,6 +12688,7 @@ impl Engine {
                         actor.clone(),
                         EventBody::RunResumed {
                             runner_override: None,
+                            step: None,
                         },
                     )]
                 } else {

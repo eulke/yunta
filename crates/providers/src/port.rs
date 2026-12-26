@@ -206,7 +206,9 @@ pub enum StopReason {
     EndTurn,
     Interrupted,
     MaxTokens,
-    Error { message: String },
+    /// The provider did not finish the turn, for this cause. The turn is the one that says it, so
+    /// whoever waits for its end knows why, and the session stays open until it is closed.
+    Failed(SessionFailureCause),
 }
 
 /// Classified cause when a session ends abnormally.
@@ -247,9 +249,23 @@ pub enum SessionFailureCause {
 }
 
 impl SessionFailureCause {
-    /// Whether the provider refused the account or the model, or the model the request. The
-    /// session has no later turn: the same request meets the same answer until something outside
-    /// it changes.
+    /// What the CLI, or the process it ran as, said of it.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Limit { message, .. }
+            | Self::QuotaExhausted { message }
+            | Self::RefusedAuthentication { message }
+            | Self::RefusedModel { message }
+            | Self::FlaggedRequest { message }
+            | Self::ProtocolError { message } => message,
+            Self::Died { stderr_tail, .. } => stderr_tail,
+            Self::Silent | Self::CapExceeded { .. } => "",
+        }
+    }
+
+    /// Whether the provider refused the account or the model, or the model the request: the same
+    /// request meets the same answer until something outside the session changes.
     #[must_use]
     pub fn is_refusal(&self) -> bool {
         matches!(

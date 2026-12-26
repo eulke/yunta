@@ -317,6 +317,27 @@ pub enum SessionFailureCause {
 }
 
 impl SessionFailureCause {
+    /// Whether the work of a session it ended goes to the next one of its line: the same model
+    /// would meet it again, and another one may not.
+    #[must_use]
+    pub const fn hands_over(&self) -> bool {
+        match self {
+            Self::QuotaExhausted
+            | Self::RefusedAuthentication
+            | Self::RefusedModel
+            | Self::FlaggedRequest
+            | Self::DisallowedModel { .. } => true,
+            Self::Died
+            | Self::Silent
+            | Self::RefusedFinal { .. }
+            | Self::Unreachable
+            | Self::ContextExhausted
+            | Self::Limit { .. }
+            | Self::UntrustedCertificate { .. }
+            | Self::LoginAccountChanged { .. } => false,
+        }
+    }
+
     /// What happened, as every screen shows it.
     #[must_use]
     pub fn message(&self) -> String {
@@ -564,11 +585,9 @@ impl Failure {
     }
 
     /// Whether a workflow's `on_failure` may take this failure, under its own key or `*`. A
-    /// session the provider account refused, its quota exhausted, or its credential or model
-    /// refused, once every runner of the chain was tried, never takes a route or an automatic
-    /// retry: the cause is the account's, not the step's, and a retry meets the same refusal. The
-    /// same goes for a session whose CLI moved to a model the organization does not allow, and for
-    /// one whose model does not take the request because it was flagged as unsafe. Its failure
+    /// session lost to a cause that [`SessionFailureCause::hands_over`], once nobody was left in
+    /// its line, never takes a route or an automatic retry: the cause is the account's, the
+    /// organization's or the model's, not the step's, and a retry meets it again. Its failure
     /// decision opens, where a person can pick another model or apply another runner.
     ///
     /// A refused launch does take a route, because a workflow may send it to another node. An
@@ -578,16 +597,7 @@ impl Failure {
     /// session again before it meets the refusal.
     #[must_use]
     pub fn takes_workflow_route(&self) -> bool {
-        !matches!(
-            self,
-            Self::Session {
-                cause: SessionFailureCause::QuotaExhausted
-                    | SessionFailureCause::RefusedAuthentication
-                    | SessionFailureCause::RefusedModel
-                    | SessionFailureCause::FlaggedRequest
-                    | SessionFailureCause::DisallowedModel { .. }
-            }
-        )
+        !matches!(self, Self::Session { cause } if cause.hands_over())
     }
 }
 
@@ -922,9 +932,16 @@ pub enum EventBody {
     RunStopped {
         reason: StopReason,
     },
+    /// The run goes on: a person started it again, or the engine did after a restart of its
+    /// daemon, which goes on with what that person left.
     RunResumed {
+        /// The runner a person named to go on with.
         #[serde(default)]
         runner_override: Option<RunnerName>,
+        /// The step whose seat that runner takes, which is the one the run goes back to. Absent
+        /// without a runner, and for a run that goes back to no session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<NodePath>,
     },
     RunFinished {
         outcome: RunOutcome,

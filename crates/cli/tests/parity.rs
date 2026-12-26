@@ -872,7 +872,7 @@ nodes:
             matches!(
                 &ev.body,
                 EventBody::RunResumed {
-                    runner_override: Some(r),
+                    runner_override: Some(r), ..
                 } if r.as_str() == "reviewer"
             )
         });

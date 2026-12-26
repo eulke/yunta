@@ -357,6 +357,7 @@ pub fn project_call_state(
         ask_always: root_state.ask_always,
         runner_overrides: root_state.runner_overrides.clone(),
         models: root_state.models.clone(),
+        taken_seat: root_state.taken_seat.clone(),
         merge_repair_item_id: root_state.merge_repair_item_id.clone(),
         worker_interruptions: root_state.worker_interruptions.clone(),
         active_calls: BTreeMap::new(),

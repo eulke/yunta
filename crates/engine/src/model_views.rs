@@ -3,8 +3,8 @@
 //!
 //! [`SessionModels`] is the one reading of what a session runs, live and from the log. What a
 //! person picked never changes by itself, so a session goes by its own model, the one it was
-//! asked to run. The one its CLI put in its place is said beside it, and it is the one a review,
-//! a spend and a loss are counted on.
+//! asked to run. The one its CLI put in its place is said beside it, and it is the one a spend and
+//! a loss are counted on. A review is by every model that wrote part of it.
 //!
 //! A view names what a session ran from the session's own record, and what a step starts with
 //! from [`RunModels::candidates`](yunta_domain::model::RunModels::candidates), the reading its
@@ -18,7 +18,7 @@ use yunta_domain::event::{
     DecisionKind, Event, EventBody, Failure, SessionFailureCause, StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{Digest, NodePath, OutputName, ProviderId, RunnerName, SessionId, TaskId};
+use yunta_domain::id::{Digest, NodePath, OutputName, ProviderId, RunnerName, SessionId};
 use yunta_domain::model::{name_of, same_model, ExactModel, ModelRule, ProviderModels};
 use yunta_domain::session_model::{RelayCause, SessionModel, TookOverView};
 use yunta_domain::workflow::{Node, Seat, WorkflowDefaults};
@@ -26,6 +26,7 @@ use yunta_protocol::views::{Distinct, DistinctFrom, SeatView, StoppedSessionView
 
 use crate::execution::by_its_list;
 use crate::reach::{distinct, loads, seats};
+use crate::session_links::{SessionLinks, Work};
 
 /// What a session records as its model when it leaves it to its CLI.
 pub(crate) const UNSAID: &str = "auto";
@@ -34,22 +35,12 @@ pub(crate) const UNSAID: &str = "auto";
 #[derive(Clone)]
 struct Ran<'e> {
     session: &'e SessionId,
-    /// The visit of a step it worked for. A fallback takes over within one.
-    turn: Turn<'e>,
-    runner: Option<&'e RunnerName>,
-    /// The provider, the ID and the level it was opened with. The list of a runner can put
-    /// several models in its place.
-    asked: (&'e ProviderId, &'e str, Option<&'e str>),
-    model: SessionModel,
-}
-
-/// One session a visit of a step owes: one of its reviewers, or one of its tasks.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Turn<'e> {
-    step: &'e NodePath,
+    work: Work<'e>,
     visit: u32,
-    task: Option<&'e TaskId>,
-    role: Option<&'e RunnerName>,
+    runner: Option<&'e RunnerName>,
+    /// The model and the level its CLI was launched with, or [`UNSAID`].
+    asked: (&'e str, Option<&'e str>),
+    model: SessionModel,
 }
 
 impl Ran<'_> {
@@ -134,25 +125,17 @@ fn sessions(events: &[Event]) -> Vec<Ran<'_>> {
     let opened = events.iter().filter_map(|event| match &event.body {
         EventBody::SessionOpened {
             session,
-            task,
-            node,
             visit,
-            review_role,
             runner_name,
-            provider,
             model,
             effort,
             ..
         } => Some(Ran {
             session,
-            turn: Turn {
-                step: node,
-                visit: *visit,
-                task: task.as_ref(),
-                role: review_role.as_ref(),
-            },
+            work: Work::opened(&event.body)?.1,
+            visit: *visit,
             runner: runner_name.as_ref(),
-            asked: (provider, model, effort.as_deref()),
+            asked: (model, effort.as_deref()),
             model: models.take(session)?,
         }),
         _ => None,
@@ -169,44 +152,44 @@ pub(crate) fn models_run<'e>(events: impl IntoIterator<Item = &'e Event>) -> Ses
     models
 }
 
-/// The sessions of `events` that run in place of another one, whose account could not go on.
-pub(crate) fn takeovers(events: &[Event]) -> BTreeMap<SessionId, TookOverView> {
-    let ran = sessions(events);
-    let find = |session: &SessionId| ran.iter().find(|ran| ran.session == session);
-    let mut lost: BTreeMap<Turn<'_>, (&Ran<'_>, &SessionFailureCause)> = BTreeMap::new();
-    let mut takeovers = BTreeMap::new();
-    for event in events {
-        match &event.body {
-            EventBody::SessionLost {
-                session,
-                refusal: Some(cause),
-                ..
-            } => {
-                if let Some(ran) = find(session) {
-                    lost.insert(ran.turn, (ran, cause));
-                }
-            }
-            EventBody::SessionOpened { session, .. } => {
-                let Some(ran) = find(session) else {
-                    continue;
-                };
-                let before = lost.get(&ran.turn);
-                let next = |(lost, _): &&(&Ran<'_>, _)| {
-                    (lost.runner, lost.asked) != (ran.runner, ran.asked)
-                };
-                if let Some((first, cause)) = before.filter(next) {
-                    takeovers.insert(session.clone(), handed_over(&first.model, cause));
-                }
-            }
-            _ => {}
-        }
-    }
-    takeovers
+/// Why each session of `events` that handed its work over could not go on.
+fn handed_over(events: &[Event]) -> BTreeMap<&SessionId, &SessionFailureCause> {
+    let lost = events.iter().filter_map(|event| match &event.body {
+        EventBody::SessionLost {
+            session,
+            refusal: Some(cause),
+            ..
+        } if cause.hands_over() => Some((session, cause)),
+        _ => None,
+    });
+    lost.collect()
+}
+
+/// How a session came to do its work, when it goes on with the one of another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WentOn {
+    /// The session whose work it goes on with.
+    pub(crate) from: SessionId,
+    /// The model that could not go on, when that session handed its work over.
+    pub(crate) took_over: Option<TookOverView>,
+}
+
+/// The sessions of `events` that go on with the work of another one.
+pub(crate) fn sessions_that_went_on(events: &[Event]) -> BTreeMap<SessionId, WentOn> {
+    let (links, models) = (SessionLinks::of(events), models_run(events));
+    let handed_over = handed_over(events);
+    let went_on = links.iter().map(|(session, before)| {
+        let took_over = models.of(before).zip(handed_over.get(before));
+        let took_over = took_over.map(|(lost, cause)| could_not_go_on(lost, cause));
+        let from = before.clone();
+        (session.clone(), WentOn { from, took_over })
+    });
+    went_on.collect()
 }
 
 /// Which model of `lost`, a session that `cause` ended, could not go on. When its CLI had moved
 /// to one the organization does not allow, what people need to know is why it moved.
-fn handed_over(lost: &SessionModel, cause: &SessionFailureCause) -> TookOverView {
+fn could_not_go_on(lost: &SessionModel, cause: &SessionFailureCause) -> TookOverView {
     let disallowed = matches!(cause, SessionFailureCause::DisallowedModel { .. });
     let moved = lost.last_stand_in().filter(|_| disallowed);
     if let Some((moved, why)) = moved.and_then(|moved| Some((moved, moved.because?))) {
@@ -230,7 +213,13 @@ pub(crate) fn seat_views(
     defaults: &WorkflowDefaults,
     state: &RunState,
 ) -> Vec<SeatView> {
-    let seats = seats(node, defaults, &state.config);
+    let seats = seats(
+        step,
+        node,
+        defaults,
+        &state.config,
+        state.taken_seat.as_ref(),
+    );
     let loads = loads(node, defaults, &state.config);
     let view = |seat: Seat| {
         let (model, picked) = start_of(step, loads, &seat, state)?;
@@ -279,16 +268,16 @@ pub(crate) struct Review<'e> {
     pub(crate) candidate: &'e str,
     pub(crate) contract: &'e Digest,
     pub(crate) outputs: &'e BTreeMap<OutputName, serde_json::Value>,
-    /// The one that ran when it was done.
-    pub(crate) model: ExactModel,
-    /// Whether its CLI put that one in the place of the reviewer's own.
+    /// Every model that wrote part of it, each once.
+    pub(crate) models: Vec<ExactModel>,
+    /// Whether its CLI put one of them in the place of the reviewer's own.
     pub(crate) moved: bool,
 }
 
 /// The reviews of a step that count beside each other.
 pub(crate) struct Reviews<'e> {
     pub(crate) counted: Vec<Review<'e>>,
-    /// Why a review is made again: its reviewer ended on the model of another one, and the step
+    /// Why a review is made again: a model wrote part of it and part of another one, and the step
     /// asks for different models.
     pub(crate) alike: Option<String>,
 }
@@ -302,8 +291,17 @@ pub(crate) fn reviews_of<'e>(
 ) -> Vec<Review<'e>> {
     let mut models = SessionModels::default();
     let mut reviews = Vec::new();
+    // The sessions whose own model ran when something of the review was kept or a turn ended. One
+    // whose CLI moved before that wrote none of it.
+    let mut own_wrote = BTreeSet::new();
     for event in events {
         models.read(&event.body);
+        if let Some(writer) = writer_of(event) {
+            let is_its_own = |model: &SessionModel| model.stand_in().is_none();
+            if models.of(&writer).is_some_and(is_its_own) {
+                own_wrote.insert(writer);
+            }
+        }
         match &event.body {
             EventBody::NodeFinished {
                 node, visit: of, ..
@@ -318,14 +316,17 @@ pub(crate) fn reviews_of<'e>(
                 ..
             } if node == step => {
                 if let Some(model) = models.of(session) {
+                    let own = own_wrote.contains(session).then_some(model.own());
+                    let put_there = model.stand_in().into_iter().chain(model.earlier());
+                    let put_there: Vec<_> = put_there.map(|it| &it.model).collect();
                     reviews.push(Review {
                         role,
                         session,
                         candidate,
                         contract,
                         outputs,
-                        model: model.now().clone(),
-                        moved: model.stand_in().is_some(),
+                        moved: !put_there.is_empty(),
+                        models: own.into_iter().chain(put_there).cloned().collect(),
                     });
                 }
             }
@@ -333,6 +334,19 @@ pub(crate) fn reviews_of<'e>(
         }
     }
     reviews
+}
+
+/// The session that wrote what `event` keeps, or whose turn it ends.
+fn writer_of(event: &Event) -> Option<SessionId> {
+    match &event.body {
+        EventBody::TurnFinished { session, .. }
+        | EventBody::DocumentAccepted {
+            session: Some(session),
+            ..
+        } => Some(session.clone()),
+        EventBody::FindingPosted { .. } => SessionId::parse(&event.actor.id).ok(),
+        _ => None,
+    }
 }
 
 impl<'e> Reviews<'e> {
@@ -352,16 +366,21 @@ impl<'e> Reviews<'e> {
             alike: None,
         };
         for review in last {
-            let shares = |other: &&Review<'_>| {
-                let (one, other) = (&review.model, &other.model);
-                is_one_model((one.cli, &one.id), (other.cli, &other.id))
+            let wrote_too = |model: &&ExactModel| {
+                let is_it =
+                    |one: &ExactModel| is_one_model((one.cli, &one.id), (model.cli, &model.id));
+                review.models.iter().any(is_it)
+            };
+            let shared = |other: &Review<'e>| {
+                let model = other.models.iter().find(wrote_too)?;
+                Some((other.role, model.name.clone()))
             };
             let must_differ = distinct == Some(Distinct::Model);
-            let same = these.counted.iter().find(shares).filter(|_| must_differ);
-            if let Some(first) = same {
+            let same = these.counted.iter().find_map(shared);
+            if let Some((first, model)) = same.filter(|_| must_differ) {
                 these.alike.get_or_insert(format!(
-                    "{} and {} both ran on {}, and this step asks for different models.",
-                    first.role, review.role, first.model.name
+                    "{first} and {} both ran on {model}, and this step asks for different models.",
+                    review.role
                 ));
             } else {
                 these.counted.push(review);
@@ -371,10 +390,10 @@ impl<'e> Reviews<'e> {
     }
 
     /// What each reviewer whose review counts ran.
-    pub(crate) fn models(&self) -> BTreeMap<RunnerName, ExactModel> {
+    pub(crate) fn models(&self) -> BTreeMap<RunnerName, Vec<ExactModel>> {
         let counted = self.counted.iter();
         counted
-            .map(|review| (review.role.clone(), review.model.clone()))
+            .map(|review| (review.role.clone(), review.models.clone()))
             .collect()
     }
 }
@@ -425,6 +444,14 @@ pub(crate) fn stopped_step(events: &[Event], state: &RunState) -> Option<NodePat
     }
 }
 
+/// The step a resume of the run of `state` goes back to: the one it stopped on, or the one whose
+/// question a person has yet to answer. `None` for a run that stopped between two sessions.
+pub(crate) fn step_to_go_back_to(events: &[Event], state: &RunState) -> Option<NodePath> {
+    stopped_step(events, state)
+        .or_else(|| failed_step(events, state))
+        .or_else(|| Some(open_session(events, state)?.work.step.clone()))
+}
+
 /// The failed steps of the run of `state` whose question a person has not answered.
 pub(crate) fn failures_that_wait(state: &RunState) -> impl Iterator<Item = &NodePath> {
     let open = state.open_decisions.values();
@@ -446,16 +473,21 @@ fn limited_step(events: &[Event]) -> Option<NodePath> {
     let last = events.iter().rev().find_map(of_turn)?;
     let ran = sessions(events);
     let of_session = ran.iter().find(|ran| *ran.session == last);
-    of_session.map(|ran| ran.turn.step.clone())
+    of_session.map(|ran| ran.work.step.clone())
 }
 
 /// The step of the last session, while its visit is not over and no question holds it.
 fn cut_step(events: &[Event], state: &RunState) -> Option<NodePath> {
-    let ran = sessions(events);
-    let Ran { session, turn, .. } = ran.last()?;
-    let visit = state.nodes.get(turn.step)?.last_finished_visit;
-    let goes_on = visit != Some(turn.visit) && !state.parked_sessions.contains_key(*session);
-    goes_on.then(|| turn.step.clone())
+    let last = open_session(events, state)?;
+    let is_parked = state.parked_sessions.contains_key(last.session);
+    (!is_parked).then(|| last.work.step.clone())
+}
+
+/// The last session, while its visit is not over.
+fn open_session<'e>(events: &'e [Event], state: &RunState) -> Option<Ran<'e>> {
+    let last = sessions(events).pop()?;
+    let finished = state.nodes.get(last.work.step)?.last_finished_visit;
+    (finished != Some(last.visit)).then_some(last)
 }
 
 fn failed_step(events: &[Event], state: &RunState) -> Option<NodePath> {
@@ -497,9 +529,10 @@ fn failure_answered_by_stopping(events: &[Event]) -> Option<&NodePath> {
     })
 }
 
-/// The session `node`, at `step`, failed on in the run of `state`: what a retry can run on
-/// another model. `None` for a step that opens no session. Each provider has the name its list
-/// has under `host`, to be found among the models to pick from.
+/// What `node`, at `step`, failed on in the run of `state`, and what a plain retry of it starts
+/// on: the first model of its line, whoever ran last. `None` for a step that opens no session.
+/// Each provider has the name its list has under `host`, to be found among the models to pick
+/// from.
 pub(crate) fn stopped_on(
     step: &NodePath,
     node: &Node,
@@ -508,40 +541,46 @@ pub(crate) fn stopped_on(
     state: &RunState,
     host: &HostConfig,
 ) -> Option<StoppedSessionView> {
-    let seats = seats(node, defaults, &state.config);
+    let seats = seats(
+        step,
+        node,
+        defaults,
+        &state.config,
+        state.taken_seat.as_ref(),
+    );
     let loads = loads(node, defaults, &state.config);
-    let visit = state.nodes.get(step).map_or(0, |node| node.visits);
-    let ran = sessions(events);
     let distinct = distinct(&node.kind);
     let finished = reviews_done(events, state, step, distinct).models();
-    let still_owed =
-        |role: Option<&RunnerName>| role.is_none_or(|role| !finished.contains_key(role));
-    let last = ran
-        .iter()
+    let is_owed = |role: &RunnerName| !finished.contains_key(role);
+    let ran = sessions(events);
+    let last = last_visit(&ran, events, step)
+        .into_iter()
         .rev()
-        .find(|ran| ran.turn.step == step && ran.turn.visit == visit && still_owed(ran.turn.role));
-    let role = last.and_then(|ran| ran.turn.role);
+        .find(|ran| ran.work.role.is_none_or(is_owed));
+    let role = last.and_then(|ran| ran.work.role);
     let seat = seats
         .iter()
-        .find(|seat| match role {
-            Some(role) => seat.role == *role,
-            None => still_owed(Some(&seat.role)),
-        })
+        .find(|seat| role.map_or_else(|| is_owed(&seat.role), |role| seat.role == *role))
         .or(seats.first())?;
     let start = |seat: &Seat| Some(by_its_list(host, &start_of(step, loads, seat, state)?.0));
-    let (provider, model) = match last {
-        Some(ran) => (ran.model.own().provider.clone(), ran.known()),
-        None => {
-            let candidates = state.models.candidates(&state.config, loads, step, seat);
-            let first = candidates.first()?;
-            let known = first.name.is_some().then(|| start(seat)).flatten();
-            (host.launches_as(&first.provider), known)
-        }
+    let candidates = state.models.candidates(&state.config, loads, step, seat);
+    let first = candidates.first()?;
+    let provider = host.launches_as(&first.provider);
+    // Its CLI said what it is when it ran, which the run may not know in any other way.
+    let is_the_first = |ran: &&Ran<'_>| {
+        let (model, effort) = ran.asked;
+        let effort_is_its_own = first.effort.as_deref() == Some("adaptive");
+        ran.work.step == step
+            && ran.model.own().provider == provider
+            && model == first.model.as_deref().unwrap_or(UNSAID)
+            && (effort_is_its_own || effort == first.effort.as_deref())
     };
+    let known = ran.iter().rev().find(is_the_first).and_then(Ran::known);
+    let model = known.or_else(|| first.name.is_some().then(|| start(seat)).flatten());
     let others = seats.iter().filter(|other| other.role != seat.role);
-    let others = others.filter_map(|other| {
-        let ran = finished.get(&other.role).cloned();
-        ran.or_else(|| start(other))
+    let others = others.flat_map(|other| match finished.get(&other.role) {
+        Some(ran) => ran.clone(),
+        None => start(other).into_iter().collect(),
     });
     let is_one_of_several = seat.role != seat.runner && distinct.is_some();
     Some(StoppedSessionView {
@@ -550,7 +589,7 @@ pub(crate) fn stopped_on(
         role: is_one_of_several.then(|| seat.role.clone()),
         provider,
         model,
-        refused: refused_models(events),
+        refused: refused_models(events, step),
         distinct: distinct.map(|by| DistinctFrom {
             by,
             others: others.collect(),
@@ -558,25 +597,52 @@ pub(crate) fn stopped_on(
     })
 }
 
-/// The models whose last session in `events` was refused by its provider, which does not have
-/// them for the account.
-fn refused_models(events: &[Event]) -> Vec<ExactModel> {
+/// The sessions of `ran` that the last visit of `step` in `events` opened. A restart cuts a visit
+/// in two, and the session it cut is of the same one.
+fn last_visit<'r, 'e>(ran: &'r [Ran<'e>], events: &[Event], step: &NodePath) -> Vec<&'r Ran<'e>> {
+    let (mut ended, mut open): (Vec<&SessionId>, Vec<_>) = (Vec::new(), Vec::new());
+    for event in events {
+        match &event.body {
+            EventBody::SessionOpened { session, node, .. } if node == step => open.push(session),
+            EventBody::NodeStarted { node, .. } if node == step => ended.clear(),
+            EventBody::NodeFailed { node, .. } | EventBody::NodeFinished { node, .. }
+                if node == step =>
+            {
+                ended = std::mem::take(&mut open);
+            }
+            _ => {}
+        }
+    }
+    let its = if open.is_empty() { ended } else { open };
+    let of_visit = ran.iter().filter(|ran| its.contains(&ran.session));
+    of_visit.collect()
+}
+
+/// The models whose last session in `events` says that one more would end as it did: its provider
+/// does not have them for the account, or they did not take a flagged request of `step`. Another
+/// step makes requests of its own.
+fn refused_models(events: &[Event], step: &NodePath) -> Vec<ExactModel> {
     let refusals = events.iter().filter_map(|event| match &event.body {
         EventBody::SessionLost {
             session,
-            refusal: Some(SessionFailureCause::RefusedModel),
+            refusal: Some(cause),
             ..
-        } => Some(session),
+        } => Some((session, cause)),
         _ => None,
     });
-    let refusals: BTreeSet<&SessionId> = refusals.collect();
+    let refusals: BTreeMap<&SessionId, _> = refusals.collect();
     let mut refused: Vec<ExactModel> = Vec::new();
     for ran in sessions(events) {
         let Some(model) = ran.known() else {
             continue;
         };
         refused.retain(|it| (&it.provider, &it.id) != (&model.provider, &model.id));
-        if refusals.contains(ran.session) {
+        let is_refused = match refusals.get(ran.session) {
+            Some(SessionFailureCause::RefusedModel) => true,
+            Some(SessionFailureCause::FlaggedRequest) => ran.work.step == step,
+            _ => false,
+        };
+        if is_refused {
             refused.push(model);
         }
     }
@@ -594,57 +660,68 @@ pub(crate) fn reviews_alike(events: &[Event], step: &NodePath) -> Option<String>
     red.contains(&alike).then_some(alike)
 }
 
-/// What a person reads when the last failure of `step` in `events` is an account without quota:
-/// the account, then what the step was using and why nothing took over. When the account is that
-/// of a fallback, why the step was on it comes first. `None` when no session of that visit says
-/// so.
-pub(crate) fn out_of_quota(events: &[Event], step: &NodePath) -> Option<String> {
-    let state = events.iter().fold(RunState::default(), fold);
-    let visit = state.nodes.get(step)?.visits;
-    let ran = sessions(events);
-    let refused = |event: &Event| match &event.body {
-        EventBody::SessionLost {
-            session,
-            refusal: Some(SessionFailureCause::QuotaExhausted),
-            ..
-        } => {
-            let mut of_visit = ran
-                .iter()
-                .filter(|ran| ran.turn.step == step && ran.turn.visit == visit);
-            of_visit.find(|ran| ran.session == session)
-        }
-        _ => None,
+/// What a person reads when `step` failed last in `events` on `cause` and nobody was left to go
+/// on: what could not, then what the step was using and why nothing took over. When it is a
+/// fallback, why the step was on it comes first. `None` when no session says so, and for a cause
+/// that says all there is by itself.
+pub(crate) fn nobody_left(
+    events: &[Event],
+    step: &NodePath,
+    cause: &SessionFailureCause,
+) -> Option<String> {
+    let way_on = match cause {
+        SessionFailureCause::QuotaExhausted => "Wait and retry, or go on with another model.",
+        SessionFailureCause::FlaggedRequest => "Go on with another model.",
+        _ => return None,
     };
-    let last = events.iter().rev().find_map(refused)?;
-    // The one the others of its chain took over from is the account a person knows about.
-    let first = |event: &Event| refused(event).filter(|ran| ran.turn == last.turn);
-    let out = events.iter().find_map(first)?;
+    let state = events.iter().fold(RunState::default(), fold);
+    let (ran, handed_over) = (sessions(events), handed_over(events));
+    let links = SessionLinks::of(events);
+    let ended_so = |ran: &&&Ran<'_>| handed_over.get(ran.session) == Some(&cause);
+    let of_step = ran.iter().filter(|ran| ran.work.step == step);
+    let last = of_step.rev().find(|ran| ended_so(&ran))?;
+    // The one the others of its line took over from is the one a person knows about.
+    let line = links.up_to(last.session);
+    let line: Vec<&Ran<'_>> = line
+        .iter()
+        .filter_map(|session| ran.iter().find(|ran| ran.session == *session))
+        .collect();
+    let at = line.iter().position(|ran| ended_so(&ran))?;
+    let out = line.get(at)?;
     let ran_out = out.model.now();
     let account = provider_name(&ran_out.provider, ran_out.cli);
-    let model = if ran_out.id == UNSAID {
+    let is_unsaid = ran_out.id == UNSAID;
+    let model = if is_unsaid {
         "its default model"
     } else {
         &ran_out.name
+    };
+    let words = RelayCause::from(cause).words();
+    let what = match cause {
+        SessionFailureCause::QuotaExhausted => format!("{account} {words}"),
+        _ if is_unsaid => format!("The default model of {account} {words}"),
+        _ => format!("{model} {words}"),
     };
     let runner = out.runner?;
     let falls_back = |name: &RunnerName| {
         let runner = state.config.runners.get(name);
         runner.is_some_and(|runner| !runner.fallback.is_empty())
     };
-    let tried = ran.iter().filter(|ran| ran.turn == out.turn).count();
-    let was = if let Some(before) = takeovers(events).get(out.session) {
-        let TookOverView { from, because } = before;
+    let went_on = sessions_that_went_on(events);
+    let before = line.iter().take(at + 1).rev();
+    let took_over = before
+        .filter_map(|ran| went_on.get(ran.session)?.took_over.as_ref())
+        .next();
+    let was = if let Some(TookOverView { from, because }) = took_over {
         format!("went on with {model} because {from} {}", because.words())
     } else if !falls_back(runner) {
         format!("was using {model}, and {runner} has no fallback")
-    } else if tried > 1 {
+    } else if at + 1 < line.len() {
         format!("was using {model}, and its fallbacks could not go on either")
     } else {
         format!("was using {model}")
     };
-    Some(format!(
-        "{account} ran out of quota\nThe {step} step {was}. Wait and retry, or go on with another model."
-    ))
+    Some(format!("{what}\nThe {step} step {was}. {way_on}"))
 }
 
 #[cfg(test)]
@@ -672,13 +749,13 @@ mod tests {
                 candidate: "head",
                 contract: &contract,
                 outputs: &outputs,
-                model: ExactModel {
+                models: vec![ExactModel {
                     provider: ProviderId::parse("claude").unwrap(),
                     cli: Some(KnownCli::Claude),
                     id: "claude-haiku-5-5".to_owned(),
                     name: "Haiku 5.5".to_owned(),
                     effort: None,
-                },
+                }],
                 moved,
             });
             let count = |distinct| Reviews::that_count(reviews.to_vec(), distinct);

@@ -566,6 +566,7 @@ mod tests {
                 actor: Actor::engine(),
                 body: EventBody::RunResumed {
                     runner_override: None,
+                    step: None,
                 },
             },
         );

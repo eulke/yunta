@@ -926,8 +926,8 @@ pub(crate) fn launches_judged(
     launches
 }
 
-/// The reviewers of a step that asks them to differ, each with what it starts with, or with what
-/// it ran when its review stays.
+/// The reviewers of a step that asks them to differ, each with what it starts with, or with every
+/// model that wrote its review when that one stays.
 pub(crate) struct Reviewers<'a> {
     step: &'a NodePath,
     distinct: Distinct,
@@ -939,18 +939,24 @@ impl<'a> Reviewers<'a> {
     pub(crate) fn of(place: &'a Place, config: &Config, models: &RunModels) -> Option<Self> {
         let start = |seat: &'a Seat| {
             let candidates = models.candidates(&config.run, place.loads, &place.path, seat);
-            let mut start = candidates.into_iter().next()?;
-            if let Some(ran) = place.reviewed.get(&seat.role) {
-                start.provider.clone_from(&ran.provider);
-                start.model = Some(ran.id.clone());
-                start.name = Some(ran.name.clone());
-            }
-            Some((&seat.role, start))
+            let Some(start) = candidates.into_iter().next() else {
+                return Vec::new();
+            };
+            let Some(ran) = place.reviewed.get(&seat.role) else {
+                return vec![(&seat.role, start)];
+            };
+            let ran = ran.iter().map(|ran| Candidate {
+                provider: ran.provider.clone(),
+                model: Some(ran.id.clone()),
+                name: Some(ran.name.clone()),
+                ..start.clone()
+            });
+            ran.map(|ran| (&seat.role, ran)).collect()
         };
         Some(Self {
             step: &place.path,
             distinct: place.distinct?,
-            starts: place.seats.iter().filter_map(start).collect(),
+            starts: place.seats.iter().flat_map(start).collect(),
         })
     }
 
@@ -978,7 +984,8 @@ impl<'a> Reviewers<'a> {
                 Distinct::Provider => *its == id,
                 Distinct::Model => is_one_model((*its_cli, its), (cli, &id)),
             };
-            if let Some((other, ..)) = seen.iter().find(shares) {
+            let mut others = seen.iter().filter(|(other, ..)| other != role);
+            if let Some((other, ..)) = others.find(shares) {
                 return Some(Problem::of_request(
                     match self.distinct {
                         Distinct::Provider => "reviewers_share_provider",

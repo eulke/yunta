@@ -79,7 +79,10 @@ yunta resume <run-id>
 - **Amounts:** The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits, or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 10m --cap wall_time --node sort` prints `granted node sort 10m more of wall time`; `600000` for wall time is refused, because a duration needs its unit. Quote an amount that holds a space, such as `'1h 30m'`, so the shell passes it as one argument.
 - **Only existing limits:** A grant adds to a limit the run has and never sets one. A cap the run does not limit, such as a token budget of `0` or wall time at a node with no `timeout` and no session wall limit, is refused, because there is nothing to raise.
 
-`yunta resume <run-id>` goes on as the run was. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to continue the interrupted visit on another runner of your configuration, with its fallbacks. Use one or the other. The command follows the run until it settles, as `yunta run` does, and `Ctrl+C` stops following while the run goes on. Either way the worktree stays as it is, the tasks that are done stay done, and the new session reads a Handover Digest of what happened.
+`yunta resume <run-id>` starts the step the run stopped on again, on the first model its runner asks for. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to give that step to another runner of your configuration. Use one or the other. The command follows the run until it settles, as `yunta run` does, and `Ctrl+C` stops following while the run goes on. Either way the worktree stays as it is, and the tasks that are done stay done.
+
+- **Who has the step:** A runner you name with `--runner` keeps the step until it finishes or you resume again, through a retry and through a restart of the daemon. Only its own fallbacks come after it, never the ones of the runner it replaced.
+- **Steps with several reviewers:** `--runner` is refused with `runner_for_reviewers`, because each reviewer has a runner of its own. Pick a model for one of them, as `--model review@logic=codex/gpt-6.3-astra`.
 
 ### Multiple open decisions and binary Git conflicts
 
@@ -88,7 +91,11 @@ yunta resume <run-id>
 
 ### Native session resume vs. Handover Digest
 
-When a parked agent session resumes after a decision, Yunta resumes the provider natively through its `resume_handle` and delivers a concise turn with the resolved answer. If native resume is unavailable or fails on the first turn (or when another model or runner takes over), Yunta records `capability_degraded` (`capability: "resume"`), opens a fresh confined session over the intact worktree, and injects a deterministic Handover Digest containing all resolved answers and accepted outputs.
+A step goes on with work that was cut in two cases: you answered what its session asked, or the daemon restarted while it worked. It goes on where the work was, with the model that was at work, also when that one had taken over from another. When the session was lost because its model could not go on, the next fallback takes it, and with no fallback left the step fails and asks you. Any other start of a step, such as a retry, a resume or a route back to it, begins with the first model its runner asks for.
+
+- **In the same conversation:** Yunta resumes the provider natively through its `resume_handle` and delivers a concise turn: your answer, or that Yunta restarted. A reviewer in a step with several starts a new conversation instead, because what it read before the restart can have changed.
+- **In a new one:** If native resume is unavailable or fails on the first turn, Yunta records `capability_degraded` (`capability: "resume"`) and opens a fresh confined session over the intact worktree.
+- **What a new one reads:** A session in a conversation of its own, whether the same model opens it or another one takes over, gets the step's instructions, your answers and a deterministic Handover Digest: the changes so far, the checks that passed and failed, the notes still owed an answer, and what you told the sessions before it while they worked.
 
 ### Ending and reclaiming runs
 
@@ -122,14 +129,14 @@ yunta resume <run-id> --model opus:high
 `yunta status <run-id>` prints the command with a model that can run, and `yunta provider models` lists the others. A model is written as [`[<provider>/]<model>[:<effort>]`](../reference/cli-and-config.md#pick-the-models-of-one-run). The web app, the desktop app and the terminal UI offer the same list beside **Retry** and **Resume**.
 
 - **What it covers:** A pick is for the runner of the session that stopped, in the sessions the run has yet to open. When the step asks its reviewers to differ, it is for that one reviewer in this run. A review that finished stays as it was.
-- **What Yunta proposes:** The same model while it can still run, or the first one that can. It never proposes a model its provider refused in this run, nor a provider that ran out of quota within the last hour. You can still pick those.
+- **What Yunta proposes:** The same model while it can still run, or the first one that can. It never proposes a model its provider refused in this run, one that did not take a flagged request of that step, nor a provider that ran out of quota within the last hour. You can still pick those.
 - **While the question is open:** Stopping the run does not answer it. A resume goes back to the question, so the model of that step goes with `retry`. One for a runner (`--model @builder=opus`) goes with either.
 - **Checks:** The pick passes the checks a start makes: the provider can launch, the organization allows the model, and reviewers that must not share a model or a provider still differ from the ones that finished. A refusal changes nothing in the run and says what to pick instead. What a start only warns about, such as a model its provider does not list, is said before the run goes on.
 - **What stays:** The configuration and what takes over from the runner stay as the run started with them. A later pick for the same session wins over an earlier one, and `rebind` drops the picks of the runners it changes.
 
 ### Rebind a runner after an account failure
 
-A runner whose account runs out of quota, or refuses its credential or its model, with nothing left in its `fallback` list, fails its node. So does one whose CLI moved to a model your organization does not allow. The failure decision offers `retry`, `rebind`, and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same refusal. When you change the runner in your configuration after the failure, the decision shows what changed:
+A runner whose account runs out of quota, or refuses its credential or its model, with nothing left in its `fallback` list, fails its node. So does one whose model does not take a request flagged as unsafe when its CLI has no other model for it, and one whose CLI moved to a model your organization does not allow. The failure decision offers `retry`, `rebind`, and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same refusal. When you change the runner in your configuration after the failure, the decision shows what changed:
 
 ```text
 Claude Code ran out of quota

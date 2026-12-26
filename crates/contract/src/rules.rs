@@ -33,6 +33,9 @@ pub enum RuleId {
     ProtectedPaths,
     SilencersForbidden,
     ToolNotOffered,
+    /// The session ended before its CLI heard of it. Not a rule of [`RULES`]: no session can keep
+    /// it, so no contract says it.
+    SessionOver,
 }
 
 impl RuleId {
@@ -59,6 +62,7 @@ impl RuleId {
             Self::ProtectedPaths => "protected-paths",
             Self::SilencersForbidden => "silencers-forbidden",
             Self::ToolNotOffered => "tool-not-offered",
+            Self::SessionOver => "session-over",
         }
     }
 }

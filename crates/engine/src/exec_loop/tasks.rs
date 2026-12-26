@@ -28,11 +28,12 @@ use crate::engine::Engine;
 use crate::exec_loop::closing::{
     eval_criterion_command, judge_specs_with_command_specs, task_check_specs, task_gone_specs,
 };
+use crate::exec_loop::cut::CutSession;
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased, evaluate_gone_criterion};
 use crate::exec_loop::prompt::{
-    collect_carried_notes, collect_resolved_parked_context, find_parked_resume_candidate,
-    frame_documents, load_and_render_prompt, load_node_skills, resolve_context_reads,
-    resolve_runner_chain, BoundDocument, PlanSource, ResolvedRunner,
+    collect_carried_notes, collect_resolved_parked_context, frame_documents, line_of_the_step,
+    load_and_render_prompt, load_node_skills, resolve_context_reads, BoundDocument, PlanSource,
+    ResolvedRunner,
 };
 use crate::exec_loop::session::{
     run_confined_session, OpenTaskSession, ProcessEnd, SessionInvocation, VisitOutcome,
@@ -43,6 +44,7 @@ use crate::exec_loop::{
     next_temp_nonce, session_approved_judge_paths, short_run_id,
 };
 use crate::refusal::LaunchFailure;
+use crate::session_links::Work;
 use crate::tools::session_handler::CommandEvalTarget;
 use crate::tools::validate::{is_safe_tree_relative_path, ProofFiles};
 
@@ -107,14 +109,7 @@ pub async fn execute_run_tasks(
     ensure_run_tree_leased(engine, run_id, state, &node, true)?;
     let run_tree = engine.resolve_tree_for_run(run_id);
     let loads = crate::reach::loads(wf_node, &checked.workflow.defaults, &state.config);
-    let runners = resolve_runner_chain(
-        &launch_config,
-        &state.models,
-        events,
-        &node,
-        loads,
-        wf_node.seats(&checked.workflow.defaults).first(),
-    )?;
+    let runners = line_of_the_step(&launch_config, state, &node, wf_node, &checked.workflow)?;
 
     let mcp_hosts: Vec<String> = tasks_node
         .mcp
@@ -188,6 +183,12 @@ pub async fn execute_run_tasks(
             } else {
                 vec!["**".to_string()]
             };
+            let work = Work {
+                step: &node,
+                task: None,
+                role: None,
+            };
+            let cut = CutSession::find(events, work, &runners);
             let outcome = Box::pin(run_confined_session(
                 engine,
                 SessionInvocation {
@@ -236,7 +237,7 @@ pub async fn execute_run_tasks(
                     keep_open_for_integration: false,
                     recovered_feedback: None,
                     repairing_integration: false,
-                    parked_resume: find_parked_resume_candidate(events, &node, None),
+                    cut,
                     knowledge_rag: tasks_node.knowledge_rag.clone(),
                     run_starter_actor_kind: super::session::run_starter_actor_kind(events),
                     node_timeout,
@@ -1083,6 +1084,16 @@ pub async fn execute_run_tasks(
                                                         | Failure::Guards { .. },
                                                     )) => {}
                                                     Ok(VisitOutcome::Failed(failure)) => {
+                                                        if let Failure::Session { cause } = &failure
+                                                        {
+                                                            lose_live(
+                                                                engine,
+                                                                &mut live_session,
+                                                                &mut login_changed,
+                                                                cause,
+                                                            )
+                                                            .await;
+                                                        }
                                                         blocking_failure = Some(failure);
                                                     }
                                                     Err(error) => {
@@ -1542,6 +1553,22 @@ async fn close_live(
     }
 }
 
+/// Closes the wave's live task session as lost to `cause`, so the question of the failed step says
+/// which model could not go on. Not [`close_live`], which says that its work is done.
+async fn lose_live(
+    engine: &Engine,
+    live: &mut Option<Box<OpenTaskSession>>,
+    login_changed: &mut Option<LoginChange>,
+    cause: &DomainSessionFailureCause,
+) {
+    if let Some(open) = live.take() {
+        let lost = open.close_lost(engine, cause.message(), Some(cause.clone()));
+        // best-effort: a session that fails to close has no login change to report.
+        let end = lost.await.ok();
+        note_login_change(login_changed, end.and_then(ProcessEnd::into_login_change));
+    }
+}
+
 enum TaskRunResult {
     Closed {
         commit: Option<String>,
@@ -1729,10 +1756,15 @@ async fn run_single_plan_task(
         }
     }
 
-    let parked_resume = find_parked_resume_candidate(plan_events, node, Some(&task.id));
-    let checkout = if !restored_tree && parked_resume.is_none() {
+    let work = Work {
+        step: node,
+        task: Some(&task.id),
+        role: None,
+    };
+    let cut = CutSession::find(plan_events, work, runners);
+    let checkout = if !restored_tree && cut.is_none() {
         ProofCheckout::Fresh
-    } else if parked_resume.is_some()
+    } else if cut.is_some()
         || plan_events.iter().any(|event| {
             matches!(
                 &event.body, EventBody::SessionOpened { node: n, task: owner, .. }
@@ -1917,7 +1949,7 @@ async fn run_single_plan_task(
                         if owner == node && id == &task.id
                 )
             }),
-        parked_resume,
+        cut,
         knowledge_rag: tasks_node.knowledge_rag.clone(),
         run_starter_actor_kind: super::session::run_starter_actor_kind(&fresh_events),
         node_timeout,

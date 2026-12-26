@@ -8,7 +8,6 @@ use yunta_domain::document::{
 };
 use yunta_domain::event::{
     CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, NoteKey, RunOutcome,
-    SessionFailureCause,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::GrantProposal;
@@ -24,7 +23,7 @@ use yunta_protocol::views::{
 use yunta_store::traits::BlobStore;
 
 use crate::model_views::{
-    models_run, out_of_quota, reviews_alike, reviews_done, seat_views, takeovers,
+    models_run, nobody_left, reviews_alike, reviews_done, seat_views, sessions_that_went_on,
 };
 use crate::notes::{compare_passage_across_rounds, derive_note_state, route_note_for_option};
 use crate::reach::distinct;
@@ -67,7 +66,7 @@ pub fn project_run_view(
     let mut checkpoint_digest: Option<String> = None;
     let mut interrupted_non_repeatable = false;
     let models_run = models_run(events);
-    let takeovers = takeovers(events);
+    let went_on = sessions_that_went_on(events);
 
     for ev in events {
         let duplicate = matches!(&ev.body, EventBody::TurnFinished { session,metrics,.. } if !state.owns_charge(session,metrics.as_ref()));
@@ -83,7 +82,6 @@ pub fn project_run_view(
                 provider,
                 cli,
                 runner_name,
-                goes_on_from,
                 task,
                 launch,
                 ..
@@ -92,6 +90,7 @@ pub fn project_run_view(
                     continue;
                 };
                 let own = ran.own();
+                let before = went_on.get(session);
                 if let Some(id) = task {
                     session_tasks.insert(session.clone(), id.to_string());
                 }
@@ -115,8 +114,8 @@ pub fn project_run_view(
                         model_name: own.name.clone(),
                         effort: own.effort.clone(),
                         distinct: None,
-                        goes_on_from: goes_on_from.clone(),
-                        took_over: takeovers.get(session).cloned(),
+                        goes_on_from: before.map(|before| before.from.clone()),
+                        took_over: before.and_then(|before| before.took_over.clone()),
                         stand_in: ran.stand_in_view(),
                         earlier_stand_ins: ran.earlier_views(),
                         active: true,
@@ -1079,14 +1078,13 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                     .map(yunta_protocol::views::LaunchIssueView::from)
                                     .collect();
                             } else if let Some(cause) = session_failures.get(node) {
-                                let quota = (*cause == &SessionFailureCause::QuotaExhausted)
-                                    .then(|| out_of_quota(events.get(..at)?, node))
-                                    .flatten();
+                                let before = events.get(..at).unwrap_or_default();
                                 let message = cause.message();
-                                request_question = quota.or(Some(match cause.fix() {
-                                    Some(fix) => format!("{node} failed: {message}; {fix}"),
-                                    None => format!("{node} failed: {message}"),
-                                }));
+                                request_question =
+                                    nobody_left(before, node, cause).or(Some(match cause.fix() {
+                                        Some(fix) => format!("{node} failed: {message}; {fix}"),
+                                        None => format!("{node} failed: {message}"),
+                                    }));
                             } else if let Some(alike) = events
                                 .get(..at)
                                 .and_then(|before| reviews_alike(before, node))

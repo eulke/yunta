@@ -6550,7 +6550,7 @@ nodes:
 
     let trace_a = TestProviderTrace::new();
     engine_a.set_provider_factory(ProtocolTestProvider::factory(
-        ProtocolTestMode::TurnErrorOnly {
+        ProtocolTestMode::FailsFirst {
             message: "HTTP 500 internal server error".into(),
             fail_count: 10,
         },
@@ -6650,7 +6650,7 @@ nodes:
 
     let trace_b = TestProviderTrace::new();
     engine_b.set_provider_factory(ProtocolTestProvider::factory(
-        ProtocolTestMode::TurnErrorOnly {
+        ProtocolTestMode::FailsFirst {
             message: "insufficient_quota: billing limit reached".into(),
             fail_count: 1,
         },
@@ -9980,8 +9980,8 @@ mod review_recovery {
     use yunta_protocol::views::RunView;
     use yunta_providers::declaration::ProviderKind;
     use yunta_providers::port::{
-        BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl,
-        SessionEvent, SessionSpec, StopReason as TurnStop, Turn, Usage,
+        classify_provider_error, BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session,
+        SessionControl, SessionEvent, SessionSpec, StopReason as TurnStop, Turn, Usage,
     };
 
     fn project(implement: bool) -> TempDir {
@@ -10195,24 +10195,12 @@ nodes:
                     self.tx
                         .send(SessionEvent::TurnEnded {
                             turn_id: turn.id,
-                            stop_reason: TurnStop::Error {
-                                message: message.into(),
-                            },
+                            stop_reason: TurnStop::Failed(classify_provider_error(message)),
                             usage,
                             response_text: String::new(),
                         })
                         .await
                         .map_err(|_| ProviderError::Closed)?;
-                    if !message.starts_with("429") {
-                        self.tx
-                            .send(SessionEvent::Ended(
-                                yunta_providers::port::SessionEnd::Failed(
-                                    yunta_providers::port::classify_provider_error(message),
-                                ),
-                            ))
-                            .await
-                            .map_err(|_| ProviderError::Closed)?;
-                    }
                     return Ok(());
                 }
                 if self.model.as_deref() == Some("lost-ack") {
@@ -10299,9 +10287,7 @@ nodes:
                 let (stop_reason, charge) = if self.interrupted {
                     self.completed.notified().await;
                     (
-                        TurnStop::Error {
-                            message: "insufficient_quota".into(),
-                        },
+                        TurnStop::Failed(classify_provider_error("insufficient_quota")),
                         17,
                     )
                 } else {

@@ -733,6 +733,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
                         Actor::engine(),
                         EventBody::RunResumed {
                             runner_override: None,
+                            step: None,
                         },
                     ),
                 ],

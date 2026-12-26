@@ -48,7 +48,7 @@ use crate::exec_loop::{
     compute_run_changed_paths_with_git, effective_inline_limit, is_non_contestable_criterion,
     next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
-use crate::model_views::{models_run, takeovers};
+use crate::model_views::{models_run, sessions_that_went_on};
 use crate::notes::parse_unified_diff_lines;
 use crate::refusal::LaunchFailure;
 use crate::tools::validate::path_in_scope_list;
@@ -2518,7 +2518,7 @@ fn build_and_store_receipt(
     let mut unkeyed = BTreeMap::new();
 
     let models_run = models_run(prefix.iter().copied());
-    let takeovers = takeovers(events);
+    let went_on = sessions_that_went_on(events);
     for ev in &prefix {
         match &ev.body {
             EventBody::RunCreated {
@@ -2541,13 +2541,13 @@ fn build_and_store_receipt(
                 node,
                 task,
                 review_role,
-                goes_on_from,
                 launch,
                 ..
             } => {
                 let first = seen_sessions.insert(session.clone());
                 if let Some(ran) = models_run.of(session).filter(|_| first) {
                     let own = ran.own();
+                    let before = went_on.get(session);
                     sessions.push(ReceiptSession {
                         id: session.clone(),
                         node: node.clone(),
@@ -2556,8 +2556,8 @@ fn build_and_store_receipt(
                         provider: own.provider.clone(),
                         model: own.id.clone(),
                         model_name: own.name.clone(),
-                        goes_on_from: goes_on_from.clone(),
-                        took_over: takeovers.get(session).cloned(),
+                        goes_on_from: before.map(|before| before.from.clone()),
+                        took_over: before.and_then(|before| before.took_over.clone()),
                         stand_in: ran.stand_in_view(),
                         earlier_stand_ins: ran.earlier_views(),
                         sandbox: receipt_sandbox_label(launch),

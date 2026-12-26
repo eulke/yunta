@@ -11,13 +11,13 @@ use serde_with::serde_as;
 use crate::config::RunConfig;
 use crate::document::{FindingSeverity, TokenTotals};
 use crate::event::{
-    CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody,
-    Failure, NoteKey, RunOutcome, RunStatus, RunTarget, StopReason,
+    ActorKind, CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event,
+    EventBody, Failure, NoteKey, RunOutcome, RunStatus, RunTarget, StopReason,
 };
 use crate::grant::GrantScope;
 use crate::id::{
     DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodePath, OptionId, OutputName,
-    ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
+    ProjectId, RunId, RunnerName, Seq, SessionId, StepId, Timestamp, WorkflowName,
 };
 
 /// A pass certifies the obligations present at this sequence and coverage.
@@ -105,6 +105,14 @@ pub struct ActiveCallFrame {
     pub prompt_files: BTreeMap<String, Digest>,
 }
 
+/// A runner that a person resumed a run with, in the one seat of the step the run went back to.
+/// Not a pick, which gives a runner another model and leaves it in its seat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakenSeat {
+    pub step: NodePath,
+    pub runner: RunnerName,
+}
+
 /// Complete deterministic run state derived purely by folding recorded events.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +191,9 @@ pub struct RunState {
     /// The versions the run fixed and the models people picked for it.
     #[serde(default)]
     pub models: crate::model::RunModels,
+    /// Until its step finishes or a person resumes again. A restart of the daemon leaves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_seat: Option<TakenSeat>,
     /// Engine-assigned merge-queue item identifier when this run is an authentic repair child.
     #[serde(default)]
     pub merge_repair_item_id: Option<String>,
@@ -242,6 +253,7 @@ impl Default for RunState {
             ask_always: false,
             runner_overrides: BTreeMap::new(),
             models: crate::model::RunModels::default(),
+            taken_seat: None,
             merge_repair_item_id: None,
             worker_interruptions: BTreeMap::new(),
             active_calls: BTreeMap::new(),
@@ -425,7 +437,14 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.status = RunStatus::Stopped;
             state.stop_reason = Some(reason.clone());
         }
-        EventBody::RunResumed { .. } => {
+        EventBody::RunResumed {
+            runner_override,
+            step,
+        } => {
+            if event.actor.kind != ActorKind::Engine {
+                let taken = step.clone().zip(runner_override.clone());
+                state.taken_seat = taken.map(|(step, runner)| TakenSeat { step, runner });
+            }
             state.stop_reason = None;
             // A restart owns no previous processes. Outstanding charges and
             // parked questions have their own lifetimes across the restart.
@@ -530,6 +549,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             if state.writer_lease_held_by.as_ref() == Some(node) {
                 state.writer_lease_held_by = None;
             }
+            state.taken_seat.take_if(|taken| taken.step == *node);
             state
                 .active_calls
                 .retain(|p, _| p != node && p.strip_prefix(node).is_none());
