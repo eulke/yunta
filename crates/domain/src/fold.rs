@@ -479,11 +479,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::RunnerRebound {
             runner,
             config,
-            model,
+            versions,
             ..
         } => {
             state.config.runners.insert(runner.clone(), config.clone());
-            state.models.rebind(runner, model.clone());
+            state.models.rebind(runner, versions.clone());
         }
         EventBody::ModelPicked { pick, .. } => state.models.picks.push(pick.clone()),
         EventBody::NodeStarted {
@@ -1076,6 +1076,7 @@ mod tests {
     use super::*;
     use crate::event::{Actor, DecisionKind, RunOutcome, Surface};
     use crate::id::{DecisionId, Digest, RunId, Seq, SessionId, Timestamp};
+    use crate::model::RunnerVersions;
 
     #[test]
     fn run_finished_and_run_closed_clear_in_flight_and_parked_sessions() {
@@ -1312,7 +1313,7 @@ mod tests {
                 body: EventBody::RunnerRebound {
                     runner: builder.clone(),
                     config: rebound.clone(),
-                    model: None,
+                    versions: RunnerVersions::default(),
                     warnings: Vec::new(),
                 },
             },

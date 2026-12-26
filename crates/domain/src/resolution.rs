@@ -154,6 +154,7 @@ mod tests {
     use crate::id::{
         Digest, NodePath, OptionId, ProjectId, ProviderId, RunId, Seq, Timestamp, WorkflowName,
     };
+    use crate::model::RunnerVersions;
 
     fn runner(provider: &str, model: &str) -> RunnerConfig {
         RunnerConfig {
@@ -247,7 +248,7 @@ mod tests {
             self.push(EventBody::RunnerRebound {
                 runner: name(runner_name),
                 config,
-                model: None,
+                versions: RunnerVersions::default(),
                 warnings: vec![
                     "nobody lists it".to_owned(),
                     format!("{runner_name} is new"),

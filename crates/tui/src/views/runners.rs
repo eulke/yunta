@@ -12,8 +12,8 @@ use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_render::model_picker::{Footer, CHOOSE_A_MODEL};
 use yunta_render::runner_settings::{
-    FallbackList, FallbackRow, OpenView, RulePicker, RuleState, RunnerRef, RunnerRow, Tab,
-    FALLBACKS_IN_ORDER, IF_IT_CANNOT_RUN,
+    FallbackKind, FallbackList, FallbackRow, OpenView, RulePicker, RuleState, RunnerRef, RunnerRow,
+    Tab, FALLBACKS_IN_ORDER, IF_IT_CANNOT_RUN,
 };
 
 use super::model_picker::{self, Extras};
@@ -312,7 +312,9 @@ fn fallback_keys(
 ) -> Vec<(&'static str, &'static str)> {
     let mut hints = vec![(theme.up_down_keys(), "select")];
     if runners.at(list) < list.entries.len() {
-        hints.push((theme.left_right_keys(), "move"));
+        if list.moves {
+            hints.push((theme.left_right_keys(), "move"));
+        }
         hints.push(("x", "remove"));
         hints.push(("Enter", "done"));
     } else {
@@ -341,7 +343,7 @@ fn fallbacks_popup(
         head.extend(wrapped(&fallbacks.title, inside), theme.primary());
     }
     let mut list = Region::default();
-    if let Some(words) = fallbacks.empty {
+    if let Some(words) = &fallbacks.empty {
         list.extend(wrapped(words, inside), theme.body());
     }
     for (place, entry) in fallbacks.entries.iter().enumerate() {
@@ -371,13 +373,17 @@ fn fallbacks_popup(
     }
 }
 
-/// A runner of the open list: its sign, its name and its model at the right.
+/// A row of the open list: its sign, then a runner with its model at the right, or a model with
+/// its provider there.
 fn fallback(sign: &str, row: &FallbackRow, on: bool, width: usize, theme: &TuiTheme) -> Region {
     let cursor = if on { theme.cursor_glyph() } else { " " };
-    let model = row.model.as_ref();
-    let model = model.map_or_else(String::new, |model| theme.words(&model.label));
-    let name = format!("{cursor} {sign} {}", row.name);
-    let (name_style, model_style) = if on {
+    let (name, beside) = match (&row.model, row.kind) {
+        (None, _) => (row.name.clone(), String::new()),
+        (Some(model), FallbackKind::Runner) => (row.name.clone(), theme.words(&model.label)),
+        (Some(model), FallbackKind::Model) => (theme.words(&model.label), model.provider.clone()),
+    };
+    let name = format!("{cursor} {sign} {name}");
+    let (name_style, beside_style) = if on {
         (theme.selected(), theme.selected())
     } else {
         (theme.body(), theme.muted())
@@ -385,7 +391,7 @@ fn fallback(sign: &str, row: &FallbackRow, on: bool, width: usize, theme: &TuiTh
     let mut region = Region::default();
     region.lines.extend(ends(
         Span::styled(name, name_style),
-        Span::styled(model, model_style),
+        Span::styled(beside, beside_style),
         width,
     ));
     if let Some(problem) = &row.problem {

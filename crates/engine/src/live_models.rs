@@ -22,7 +22,7 @@ use yunta_domain::config::LoadsPolicy;
 use yunta_domain::event::{DecisionKind, Event, EventBody};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{NodePath, OptionId, RunId, WorkflowName};
-use yunta_domain::model::{ModelPick, PickedModel, RunModels};
+use yunta_domain::model::{ModelPick, Origin, PickedModel, RunModels};
 use yunta_domain::workflow::Seat;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunResumeParams;
@@ -198,8 +198,11 @@ impl Engine {
         }
         let config = self.run_launch_config(state)?;
         let launches = self.launches_resumed(params, state, &[], &config)?;
-        let runners = launches.iter().map(|candidate| &candidate.runner);
-        Ok(runner_warnings(runners, &config, &self.providers(&config)))
+        Ok(runner_warnings(
+            &launches,
+            &config,
+            &self.providers(&config),
+        ))
     }
 
     /// The workflows the calls in `events` entered, as they were then.
@@ -278,7 +281,10 @@ impl Engine {
             let reviewed = |seat: &&Seat| place.reviewed.contains_key(&seat.role);
             for seat in place.seats.iter().filter(|seat| !reviewed(seat)) {
                 let candidates = models.candidates(&config.run, place.loads, &place.path, seat);
-                let Some(start) = candidates.first().filter(|start| start.picked) else {
+                let Some(start) = candidates
+                    .first()
+                    .filter(|start| start.origin == Origin::Pick)
+                else {
                     continue;
                 };
                 let issues = check.issues(&start.provider, place.loads);

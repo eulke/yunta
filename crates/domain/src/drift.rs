@@ -119,7 +119,7 @@ pub fn runner_change(
         let Some(definition) = now.runners.get(&runner) else {
             continue;
         };
-        queue.extend(definition.fallback.iter().cloned());
+        queue.extend(definition.fallback_runners().cloned());
         if frozen.runners.get(&runner) != Some(definition) {
             change.insert(runner, definition.clone());
         }
@@ -160,10 +160,7 @@ mod tests {
             provider: ProviderId::parse(provider).unwrap(),
             model: Some(model.into()),
             effort: None,
-            fallback: fallback
-                .iter()
-                .map(|f| RunnerName::parse(f).unwrap())
-                .collect(),
+            fallback: fallback.iter().map(|each| each.parse().unwrap()).collect(),
         }
     }
 

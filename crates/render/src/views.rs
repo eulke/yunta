@@ -18,14 +18,15 @@ use yunta_domain::event::{
     StopReason,
 };
 use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, RunnerName};
-use yunta_domain::model::{at_effort, name_of, Model, ModelFamily};
+use yunta_domain::model::{at_effort, name_of, ExactModel, Model, ModelFamily};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
-    DaemonNoticeTone, DaemonStatusView, Distinct, ExecutionRunner, ExecutionStep, LaunchIssueView,
-    MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
-    PackSummary, PreflightReport, ProviderModelsView, ProviderStatusView, RunTargetView, RunView,
-    RunnerModelView, SessionView, StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView,
-    WorkflowInputKind, WorkflowInputView, WorkflowSourceView, WorkflowSummaryView,
+    DaemonNoticeTone, DaemonStatusView, Distinct, ExecutionFallback, ExecutionRunner,
+    ExecutionStep, LaunchIssueView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
+    MigrationRisk, MigrationSeverity, PackSummary, PreflightReport, ProviderModelsView,
+    ProviderStatusView, RunTargetView, RunView, RunnerModelView, SessionView, StatsView,
+    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind, WorkflowInputView,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{
@@ -1087,9 +1088,17 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
             };
             if !each.fallback.is_empty() {
                 let next: Vec<String> = (each.fallback.iter())
-                    .map(|next| match runner(next) {
-                        Some(runner) => format!("{next} ({})", starts_with(runner)),
-                        None => next.to_string(),
+                    .map(|next| match next {
+                        ExecutionFallback::Runner { name } => match runner(name) {
+                            Some(runner) => format!("{name} ({})", starts_with(runner)),
+                            None => name.to_string(),
+                        },
+                        ExecutionFallback::Model {
+                            rule,
+                            model,
+                            effort,
+                            ..
+                        } => runs(model.as_ref(), rule, effort.as_deref()),
                     })
                     .collect();
                 line.push_str(&format!(" · if it can't run: {}", next.join(", then ")));
@@ -1116,12 +1125,21 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
     ))
 }
 
-/// The model a session of `runner` starts with: `Opus 5.6 · High`, or its rule while no list says
-/// the version.
+/// The model a session of `runner` starts with.
 fn starts_with(runner: &ExecutionRunner) -> String {
-    match &runner.model {
+    runs(
+        runner.model.as_ref(),
+        &runner.rule,
+        runner.effort.as_deref(),
+    )
+}
+
+/// `Opus 5.6 · High` for `model`, or `rule` at the `effort` it asks for while no list says the
+/// version.
+fn runs(model: Option<&ExactModel>, rule: &str, effort: Option<&str>) -> String {
+    match model {
         Some(model) => model.to_string(),
-        None => at_effort(&runner.rule, runner.effort.as_deref()),
+        None => at_effort(rule, effort),
     }
 }
 

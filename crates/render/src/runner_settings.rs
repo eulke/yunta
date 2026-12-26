@@ -34,7 +34,9 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{IdError, ProviderId, RunnerName, Timestamp};
-use yunta_domain::model::{at_effort, Model, ModelRule, ProviderModels};
+use yunta_domain::model::{
+    at_effort, Fallback, FallbackModel, Model, ModelRule, ProviderModels, OWN_EFFORT,
+};
 use yunta_domain::settings::{ConfigEdit, ConfigForm, ConfigRunnerChoice};
 use yunta_protocol::methods::ModelRefresh;
 use yunta_protocol::views::{ProviderModelsView, ProviderStatusView};
@@ -56,8 +58,10 @@ const STOP_THE_RUN: &str = "Stop the run";
 pub const FROM_OTHER_LAYERS: &str = "Inherited from other layers";
 /// What the search of [`Tab::Fixed`] reads while it is empty.
 pub const SEARCH_OR_TYPE: &str = "Search or type a model ID";
-/// The last line of [`FallbackList`].
-pub const FALLBACKS_IN_ORDER: &str = "In order. The run says which one took over.";
+/// The row of a [`FallbackList`] that opens its models: [`RunnersAction::AnotherModel`].
+pub const ANOTHER_MODEL: &str = "Another model";
+/// The last line of a [`FallbackList`].
+pub const FALLBACKS_IN_ORDER: &str = "In order, also when a request is flagged.";
 const STOPS_AND_WAITS: &str = "The run stops and waits for you.";
 const PICK_ONE: &str = "Pick what this runner should use.";
 const NOT_REPORTED: &str = "not reported";
@@ -117,6 +121,11 @@ pub enum RunnersAction {
     Close,
     /// Adds a runner to its open list of fallbacks, as the last one.
     AddFallback(String),
+    /// Opens the models the open list of fallbacks can take, or closes them.
+    AnotherModel,
+    /// Takes a step in those models. A pick adds the model to the list, as the last one, and
+    /// closes them.
+    FallbackModels(PickerAction),
     /// The fallback at this place of the list takes the one before.
     MoveFallbackUp(usize),
     MoveFallbackDown(usize),
@@ -150,8 +159,8 @@ pub struct RunnerRow {
     /// `None` for a runner nobody chose a model for:
     /// [`CHOOSE_A_MODEL`](crate::model_picker::CHOOSE_A_MODEL).
     pub model: Option<RuleWords>,
-    /// `reviewer, builder`, or `Stop the run`. `None` for the one being added, whose fallbacks
-    /// are chosen once it exists.
+    /// `reviewer, GPT 6.3 Astra`, or `Stop the run`. `None` for the one being added, whose
+    /// fallbacks are chosen once it exists.
     pub fallbacks: Option<String>,
     /// Another layer writes it: [`FROM_OTHER_LAYERS`]. There is nothing here to remove.
     pub inherited: bool,
@@ -217,20 +226,47 @@ pub struct FallbackList {
     /// `If builder can't run`.
     pub title: String,
     pub entries: Vec<FallbackRow>,
+    /// Whether the entries have an order to change.
+    pub moves: bool,
     /// What it says in place of the entries when there is none.
-    pub empty: Option<&'static str>,
-    /// `Then try`, or `Try first`, over `others`.
+    pub empty: Option<String>,
+    /// `Then try`, or `Try first`, over `others` and [`ANOTHER_MODEL`].
     pub add: &'static str,
     /// The runners that can be added: none is itself or already there.
     pub others: Vec<FallbackRow>,
+    /// The models that can be added, under [`ANOTHER_MODEL`] while it is open.
+    pub models: Option<FallbackModels>,
 }
 
+/// One that takes over from a runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackRow {
+    pub kind: FallbackKind,
+    /// `reviewer` or `GPT 6.3 Astra`: what the table calls it, and what is done with it.
     pub name: String,
+    /// `GPT 6.3 Astra · High`. `None` for a runner nobody defines.
     pub model: Option<RuleWords>,
     /// Why it takes over from nobody.
     pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackKind {
+    /// Another runner, whose model stands beside its name.
+    Runner,
+    /// A model, which is all it shows.
+    Model,
+}
+
+/// The models a list can take: every one the pickers have, but the runner's own and the ones it
+/// has already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackModels {
+    /// The text of the search, under [`SEARCH_MODELS`](crate::model_picker::SEARCH_MODELS).
+    pub search: String,
+    pub sections: Vec<Section>,
+    /// `No model matches “x”.`, in place of the sections.
+    pub no_match: Option<String>,
 }
 
 /// One runner as a layer writes it. What is not text there reads as absent.
@@ -239,7 +275,7 @@ struct Entry {
     provider: Option<ProviderId>,
     model: Option<String>,
     effort: Option<String>,
-    fallback: Vec<String>,
+    fallback: Vec<Fallback>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -257,7 +293,11 @@ enum Open {
         /// The provider the runner had when it opened.
         came_with: Option<ProviderId>,
     },
-    Fallbacks(String),
+    Fallbacks {
+        of: String,
+        /// The models that can be added, while they are open.
+        models: Option<OpenPicker>,
+    },
 }
 
 /// The runners of one layer of the configuration.
@@ -324,7 +364,7 @@ impl RunnerSettings {
         }
         let gone = match &self.open {
             Some(Open::Rule { of, .. }) => self.entry(of).is_none(),
-            Some(Open::Fallbacks(name)) => self.named(name).is_none(),
+            Some(Open::Fallbacks { of, .. }) => self.named(of).is_none(),
             None => false,
         };
         if gone {
@@ -362,7 +402,8 @@ impl RunnerSettings {
     /// Takes a step. One the screen does not offer now does nothing.
     pub fn act(&mut self, action: RunnersAction) -> RunnersReaction {
         let edits = match action {
-            RunnersAction::Picker(PickerAction::LookForNew) => {
+            RunnersAction::Picker(PickerAction::LookForNew)
+            | RunnersAction::FallbackModels(PickerAction::LookForNew) => {
                 return RunnersReaction {
                     ask: self.lists.look_for_new(),
                     ..RunnersReaction::default()
@@ -386,12 +427,27 @@ impl RunnerSettings {
                     ..RunnersReaction::default()
                 };
             }
-            RunnersAction::OpenFallbacks(name) => {
-                if self.named(&name).is_some() {
-                    self.open = Some(Open::Fallbacks(name));
+            RunnersAction::OpenFallbacks(of) => {
+                if self.named(&of).is_some() {
+                    self.open = Some(Open::Fallbacks { of, models: None });
                 }
                 Vec::new()
             }
+            RunnersAction::AnotherModel => {
+                let Some(Open::Fallbacks { models, .. }) = &mut self.open else {
+                    return RunnersReaction::default();
+                };
+                *models = match models {
+                    Some(_) => None,
+                    None => Some(OpenPicker::default()),
+                };
+                let ask = models.is_some().then(|| self.lists.opened());
+                return RunnersReaction {
+                    ask: ask.flatten(),
+                    ..RunnersReaction::default()
+                };
+            }
+            RunnersAction::FallbackModels(action) => self.act_in_fallback_models(action),
             RunnersAction::Close => {
                 self.open = None;
                 Vec::new()
@@ -409,7 +465,7 @@ impl RunnerSettings {
                 latest.map_or_else(Vec::new, |rule| self.pick(rule))
             }
             RunnersAction::AddFallback(name) => self.change_fallbacks(|fallback| {
-                fallback.push(name);
+                fallback.extend(RunnerName::parse(&name).ok().map(Fallback::Runner));
             }),
             RunnersAction::MoveFallbackUp(at) => self.change_fallbacks(|fallback| {
                 if let Some(before) = at.checked_sub(1).filter(|_| at < fallback.len()) {
@@ -459,18 +515,19 @@ impl RunnerSettings {
     pub fn runners(&self) -> Vec<RunnerRow> {
         let row = |name: &String| {
             let entry = self.named(name)?;
-            let mut problems = self.fallbacks(name, entry).into_iter();
+            let fallbacks = self.fallbacks(name, entry);
+            let names: Vec<&str> = fallbacks.iter().map(|row| row.name.as_str()).collect();
             Some(RunnerRow {
                 runner: RunnerRef::Named(name.clone()),
                 name: name.clone(),
                 model: self.words_of(entry),
-                fallbacks: Some(match entry.fallback.as_slice() {
+                fallbacks: Some(match names.as_slice() {
                     [] => STOP_THE_RUN.to_owned(),
                     names => names.join(", "),
                 }),
                 inherited: !self.written.contains_key(name),
                 named_by: self.named_by(name),
-                problem: problems.find_map(|row| row.problem),
+                problem: fallbacks.into_iter().find_map(|row| row.problem),
             })
         };
         let new = self.new.as_ref().map(|new| RunnerRow {
@@ -499,19 +556,22 @@ impl RunnerSettings {
                 let picker = self.rule_picker(of, *tab, picker, now)?;
                 Some(OpenView::Rule(Box::new(picker)))
             }
-            Open::Fallbacks(name) => {
-                let entries = self.fallbacks(name, self.named(name)?);
-                let is_there = |other: &&String| entries.iter().any(|entry| entry.name == **other);
+            Open::Fallbacks { of: name, models } => {
+                let entry = self.named(name)?;
+                let entries = self.fallbacks(name, entry);
                 let others = self.names().into_iter();
-                let others = others.filter(|other| *other != name && !is_there(other));
+                let others =
+                    others.filter(|other| *other != name && !has_runner(&entry.fallback, other));
                 let other = |other: &String| FallbackRow {
+                    kind: FallbackKind::Runner,
                     name: other.clone(),
                     model: self.named(other).and_then(|entry| self.words_of(entry)),
                     problem: None,
                 };
                 Some(OpenView::Fallbacks(FallbackList {
                     title: format!("If {name} can't run"),
-                    empty: entries.is_empty().then_some(STOPS_AND_WAITS),
+                    moves: entries.len() > 1,
+                    empty: entries.is_empty().then(|| self.with_nobody(entry)),
                     add: if entries.is_empty() {
                         "Try first"
                     } else {
@@ -519,9 +579,99 @@ impl RunnerSettings {
                     },
                     others: others.map(other).collect(),
                     entries,
+                    models: (models.as_ref()).map(|picker| self.models_to_add(entry, picker, now)),
                 }))
             }
         }
+    }
+
+    /// What a run does when nobody takes over from `entry`, as far as it is known.
+    fn with_nobody(&self, entry: &Entry) -> String {
+        let cli = entry.provider.as_ref().and_then(|id| self.cli_of(id));
+        match cli.filter(|cli| chooses_when_flagged(*cli)) {
+            None => STOPS_AND_WAITS.to_owned(),
+            Some(cli) => format!(
+                "{STOPS_AND_WAITS} On a flagged request, {} goes on with a model it chooses.",
+                cli.profile().name
+            ),
+        }
+    }
+
+    fn models_to_add(&self, entry: &Entry, picker: &OpenPicker, now: Timestamp) -> FallbackModels {
+        let sections = picker.sections(&self.offer_to_add(entry, now));
+        FallbackModels {
+            search: picker.searched().to_owned(),
+            no_match: picker.no_match(&sections),
+            sections,
+        }
+    }
+
+    /// The models the list of `entry` can take: without its own and the ones it has.
+    fn offer_to_add(&self, entry: &Entry, now: Timestamp) -> Offer<'_> {
+        let listed = models_in(&entry.fallback).map(|model| self.choice_in_place_of(entry, model));
+        let taken = self.choice_of(entry).into_iter().chain(listed);
+        Offer {
+            lists: &self.lists,
+            providers: self.known_providers(),
+            others: Vec::new(),
+            picked: None,
+            tagged: None,
+            without: taken.map(|choice| choice.model).collect(),
+            now,
+        }
+    }
+
+    fn act_in_fallback_models(&mut self, action: PickerAction) -> Vec<ConfigEdit> {
+        let Some(Open::Fallbacks {
+            of,
+            models: Some(picker),
+        }) = &mut self.open
+        else {
+            return Vec::new();
+        };
+        match &action {
+            PickerAction::Search(text) => {
+                picker.search(text.clone());
+                return Vec::new();
+            }
+            PickerAction::FoldOlder(provider) => {
+                picker.fold_older(provider);
+                return Vec::new();
+            }
+            _ => {}
+        }
+        let (of, picker) = (of.clone(), picker.clone());
+        let Some(entry) = self.named(&of) else {
+            return Vec::new();
+        };
+        let offer = self.offer_to_add(entry, Timestamp(0));
+        let picked = match action {
+            PickerAction::Pick(model) => Some(model).filter(|model| offer.has(model)),
+            PickerAction::TakeFirstMatch => picker.first_match(&picker.sections(&offer)),
+            // No model is picked while a list is open, so there is none to step from and no level.
+            _ => None,
+        };
+        let allowed = |model: &ModelRef| {
+            let cli = self.cli_of(&model.provider);
+            offer.forbids(model, cli).is_none()
+        };
+        let Some(picked) = picked.filter(allowed) else {
+            return Vec::new();
+        };
+        let provider = self.lists.to_write(&picked.provider);
+        let Some(model) = picked.id else {
+            return Vec::new();
+        };
+        if let Some(Open::Fallbacks { models, .. }) = &mut self.open {
+            *models = None;
+        }
+        self.change_fallbacks(|fallback| {
+            fallback.push(Fallback::Model(FallbackModel {
+                provider,
+                model,
+                effort: None,
+            }));
+        })
     }
 
     fn rule_picker(
@@ -619,6 +769,7 @@ impl RunnerSettings {
             others: Vec::new(),
             picked: fixed.map(|rule| self.choice(rule, None)),
             tagged: None,
+            without: Vec::new(),
             now,
         };
         let providers = offer.providers();
@@ -884,8 +1035,8 @@ impl RunnerSettings {
         (Some(level.as_str()) != in_force).then_some(level)
     }
 
-    fn change_fallbacks(&mut self, change: impl FnOnce(&mut Vec<String>)) -> Vec<ConfigEdit> {
-        let Some(Open::Fallbacks(name)) = &self.open else {
+    fn change_fallbacks(&mut self, change: impl FnOnce(&mut Vec<Fallback>)) -> Vec<ConfigEdit> {
+        let Some(Open::Fallbacks { of: name, .. }) = &self.open else {
             return Vec::new();
         };
         let name = name.clone();
@@ -927,7 +1078,7 @@ impl RunnerSettings {
         }
         let on_it = |open: &mut Open| match open {
             Open::Rule { of, .. } => *of == RunnerRef::Named(name.to_owned()),
-            Open::Fallbacks(of) => of == name,
+            Open::Fallbacks { of, .. } => of == name,
         };
         self.open.take_if(on_it);
         vec![ConfigEdit::Unset {
@@ -997,8 +1148,8 @@ impl RunnerSettings {
 
     fn named_by(&self, name: &str) -> Option<String> {
         let names = self.names().into_iter().filter(|other| {
-            let falls_back = |entry: &Entry| entry.fallback.iter().any(|next| next == name);
-            *other != name && self.named(other).is_some_and(falls_back)
+            *other != name
+                && (self.named(other)).is_some_and(|entry| has_runner(&entry.fallback, name))
         });
         let names: Vec<String> = names.cloned().collect();
         let verb = match names.len() {
@@ -1009,33 +1160,106 @@ impl RunnerSettings {
         Some(format!("{} {verb} back to it.", listed(&names)))
     }
 
-    /// The fallbacks of `entry`, the one of `name`. A provider can be one by its ID, and runs its
-    /// default.
+    /// The fallbacks of `entry`, the one of `name`.
     fn fallbacks(&self, name: &str, entry: &Entry) -> Vec<FallbackRow> {
-        let row = |(at, next): (usize, &String)| {
-            let provider = || {
-                let id: ProviderId = next.parse().ok()?;
-                let (known, listed) = (self.known_providers(), self.lists.listed_as(&id));
-                let is_known = known.iter().any(|provider| provider.id == listed);
-                is_known.then(|| Entry {
-                    provider: Some(id),
-                    ..Entry::default()
-                })
-            };
-            let found = self.named(next).cloned().or_else(provider);
-            let repeated = entry.fallback.iter().take(at).any(|before| before == next);
-            FallbackRow {
-                name: next.clone(),
-                model: found.as_ref().and_then(|entry| self.words_of(entry)),
-                problem: match found {
-                    _ if next == name => Some(format!("{name} can't take over from itself.")),
-                    None => Some(format!("There is no runner called {next}.")),
-                    Some(_) if repeated => Some(format!("{next} is in the list twice.")),
-                    Some(_) => None,
-                },
+        let rows = entry.fallback.iter().enumerate();
+        rows.map(|(at, next)| {
+            let before = entry.fallback.get(..at).unwrap_or_default();
+            match next {
+                Fallback::Runner(next) => self.runner_row(name, next, before),
+                Fallback::Model(next) => self.model_row(name, entry, next, before),
             }
+        })
+        .collect()
+    }
+
+    /// The runner `next` in the list of `name`, after the ones `before` it. A provider can be one
+    /// by its ID, and runs its default.
+    fn runner_row(&self, name: &str, next: &RunnerName, before: &[Fallback]) -> FallbackRow {
+        let next = next.as_str();
+        let provider = || {
+            let id: ProviderId = next.parse().ok()?;
+            self.is_provider(&id).then(|| Entry {
+                provider: Some(id),
+                ..Entry::default()
+            })
         };
-        entry.fallback.iter().enumerate().map(row).collect()
+        let found = self.named(next).cloned().or_else(provider);
+        FallbackRow {
+            kind: FallbackKind::Runner,
+            name: next.to_owned(),
+            model: found.as_ref().and_then(|entry| self.words_of(entry)),
+            problem: match found {
+                _ if next == name => Some(format!("{name} can't take over from itself.")),
+                None => Some(format!("There is no runner called {next}.")),
+                Some(_) if has_runner(before, next) => {
+                    Some(format!("{next} is in the list twice."))
+                }
+                Some(_) => None,
+            },
+        }
+    }
+
+    /// The model `next` in the list of `entry`, the one of `name`, after the ones `before` it.
+    fn model_row(
+        &self,
+        name: &str,
+        entry: &Entry,
+        next: &FallbackModel,
+        before: &[Fallback],
+    ) -> FallbackRow {
+        let (rule, effort) = self.in_place_of(entry, next);
+        let label = rule.rule.label(&self.name_of(&rule.provider));
+        let starts_with = self.choice(&rule, effort.as_deref());
+        let is_repeated = || {
+            let mut before = models_in(before);
+            before.any(|other| self.choice_in_place_of(entry, other) == starts_with)
+        };
+        let problem = if !self.is_provider(&rule.provider) {
+            Some(format!("There is no provider called {}.", rule.provider))
+        } else if self.forbids(&rule).is_some() {
+            Some(format!("Your organization doesn't allow {label}."))
+        } else if self.choice_of(entry).as_ref() == Some(&starts_with) {
+            Some(format!("{name} already runs {label}."))
+        } else if is_repeated() {
+            Some(format!("{label} is in the list twice."))
+        } else {
+            None
+        };
+        FallbackRow {
+            kind: FallbackKind::Model,
+            name: label,
+            model: Some(self.words(&rule, effort.as_deref())),
+            problem,
+        }
+    }
+
+    /// What `model` runs in the place of `entry`, whose list has it: its rule, and the level it
+    /// writes or else the one of `entry` when it has it.
+    fn in_place_of(&self, entry: &Entry, model: &FallbackModel) -> (ProviderRule, Option<String>) {
+        let rule = self.rule(&model.provider, Some(&model.model));
+        let effort = match model.effort.as_deref() {
+            None => self.effort_at(&rule, entry.effort.clone(), true).0,
+            Some(level) => Some(level.to_owned()).filter(|level| level != OWN_EFFORT),
+        };
+        (rule, effort)
+    }
+
+    /// What a session starts with when `model` takes the place of `entry`.
+    fn choice_in_place_of(&self, entry: &Entry, model: &FallbackModel) -> ModelChoice {
+        let (rule, effort) = self.in_place_of(entry, model);
+        self.choice(&rule, effort.as_deref())
+    }
+
+    /// What a session of `entry` starts with. `None` for one without a provider.
+    fn choice_of(&self, entry: &Entry) -> Option<ModelChoice> {
+        let rule = self.rule_of(entry)?;
+        Some(self.choice(&rule, entry.effort.as_deref()))
+    }
+
+    fn is_provider(&self, id: &ProviderId) -> bool {
+        let listed = self.lists.listed_as(id);
+        (self.known_providers().iter()).any(|provider| provider.id == listed)
     }
 
     /// The providers of the form and of its runners, each once by the name of its list.
@@ -1080,11 +1304,16 @@ impl RunnerSettings {
         self.lists.offered(provider, configured)
     }
 
-    /// The rule `entry` has, of its provider by the name of its list.
+    /// The rule `entry` has.
     fn rule_of(&self, entry: &Entry) -> Option<ProviderRule> {
-        let provider = self.lists.listed_as(entry.provider.as_ref()?);
-        let rule = ModelRule::read(entry.model.as_deref(), &self.offered(&provider));
-        Some(ProviderRule { provider, rule })
+        Some(self.rule(entry.provider.as_ref()?, entry.model.as_deref()))
+    }
+
+    /// The rule `model` says for `provider`, which goes by the name of its list.
+    fn rule(&self, provider: &ProviderId, model: Option<&str>) -> ProviderRule {
+        let provider = self.lists.listed_as(provider);
+        let rule = ModelRule::read(model, &self.offered(&provider));
+        ProviderRule { provider, rule }
     }
 
     /// The model `rule` stands for today, when its provider lists it.
@@ -1110,7 +1339,7 @@ impl RunnerSettings {
     fn in_open_rule(&self) -> Option<ProviderRule> {
         match self.open.as_ref()? {
             Open::Rule { of, .. } => self.rule_of(self.entry(of)?),
-            Open::Fallbacks(_) => None,
+            Open::Fallbacks { .. } => None,
         }
     }
 
@@ -1184,6 +1413,7 @@ impl RunnerSettings {
             others: Vec::new(),
             picked: None,
             tagged: None,
+            without: Vec::new(),
             now: Timestamp(0),
         };
         let choice = self.choice(rule, None);
@@ -1203,19 +1433,23 @@ impl RunnerSettings {
     }
 
     fn words_of(&self, entry: &Entry) -> Option<RuleWords> {
-        let rule = self.rule_of(entry)?;
+        Some(self.words(&self.rule_of(entry)?, entry.effort.as_deref()))
+    }
+
+    /// `rule` in words, at `effort` or the level of its model.
+    fn words(&self, rule: &ProviderRule, effort: Option<&str>) -> RuleWords {
         let provider = self.name_of(&rule.provider);
-        let effort = self.choice(&rule, entry.effort.as_deref()).effort;
+        let effort = self.choice(rule, effort).effort;
         let label = at_effort(&rule.rule.label(&provider), effort.as_deref());
-        let newer = self.newer_than(&rule);
+        let newer = self.newer_than(rule);
         let newer = newer.map(|model| RuleState::NewerIsOut(format!("{} is out", model.name)));
-        let today = || self.words_of_today(&rule).map(RuleState::Today);
-        Some(RuleWords {
+        let today = || self.words_of_today(rule).map(RuleState::Today);
+        RuleWords {
             cli: self.cli_of(&rule.provider),
             provider,
             label,
             state: newer.or_else(today),
-        })
+        }
     }
 }
 
@@ -1272,14 +1506,19 @@ impl Entry {
             provider: text("provider").and_then(|id| id.parse().ok()),
             model: text("model"),
             effort: text("effort"),
-            fallback: fallback.map(str::to_owned).collect(),
+            fallback: entries_in(fallback),
         }
     }
 
     /// The keys it has, in the order the configuration writes them.
     fn keys(&self) -> Map<String, Value> {
         let text = |text: &String| Value::String(text.clone());
-        let fallback = || self.fallback.iter().map(text).collect();
+        let fallback = || {
+            let entries = self.fallback.iter();
+            entries
+                .map(|each| Value::String(each.to_string()))
+                .collect()
+        };
         let keys = [
             (
                 "provider",
@@ -1335,8 +1574,35 @@ impl From<&ConfigRunnerChoice> for Entry {
             provider: runner.provider.parse().ok(),
             model: runner.model.clone(),
             effort: runner.effort.clone(),
-            fallback: runner.fallback.clone(),
+            fallback: entries_in(runner.fallback.iter().map(String::as_str)),
         }
+    }
+}
+
+/// The list `texts` write, without what the configuration does not take.
+fn entries_in<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<Fallback> {
+    texts.filter_map(|text| text.parse().ok()).collect()
+}
+
+fn models_in(list: &[Fallback]) -> impl Iterator<Item = &FallbackModel> {
+    list.iter().filter_map(|each| match each {
+        Fallback::Runner(_) => None,
+        Fallback::Model(model) => Some(model),
+    })
+}
+
+fn has_runner(list: &[Fallback], name: &str) -> bool {
+    let is_it =
+        |each: &Fallback| matches!(each, Fallback::Runner(runner) if runner.as_str() == name);
+    list.iter().any(is_it)
+}
+
+/// Whether `cli` goes on with a model it chooses after a flagged request, as far as anybody
+/// knows.
+const fn chooses_when_flagged(cli: KnownCli) -> bool {
+    match cli {
+        KnownCli::Claude | KnownCli::Codex => true,
+        KnownCli::Antigravity => false,
     }
 }
 

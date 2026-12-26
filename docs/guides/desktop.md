@@ -163,7 +163,7 @@ Open **Settings** with **Cmd+,** or **Ctrl+,**. **Project** follows the project 
 Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. A workflow asks for a runner by name, so this is where a project decides its models.
 
 - Open the model of a runner to change it. **Latest version** holds the rules: **Default** leaves the choice to the CLI, and a family such as **Opus** moves to each new version your organization allows. **Fixed version** stays on one version until you change it, and takes an ID you type when the provider does not list it. **Effort** offers the levels of the model the rule stands for. The last line of the panel shows what is written in the file.
-- Open **If it can't run** to choose the runners or providers that take over, in order. Move one with the arrows of its row. With none, the run stops and waits for you. These take over when a provider refuses the account, out of quota for example.
+- Open **If it can't run** to choose the runners or providers that take over, in order. From two on, the arrows of a row move it. These take over when a provider refuses the account, out of quota for example. A [model written in the file](../reference/language.md#fallbacks-and-picks) shows its name and level, and moves and goes as a runner does. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
 - **Add runner** asks for a name and a model. The **×** of a row removes a runner of this layer, and asks first when another runner falls back to it.
 - A row says when a newer version than its fixed one is out.
 

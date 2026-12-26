@@ -58,7 +58,11 @@ impl Driver<'_> {
 
     fn fallbacks(&mut self) -> (Vec<String>, Option<String>) {
         let seen = self.look().fallbacks.expect("the fallbacks are open");
-        let names = seen.shown.entries.into_iter().map(|entry| entry.name);
+        let names = seen
+            .shown
+            .entries
+            .into_iter()
+            .filter_map(|entry| entry.name);
         (names.collect(), seen.on)
     }
 }

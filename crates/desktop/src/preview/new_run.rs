@@ -4,16 +4,16 @@
 //! fields of the workflow's own, options, nothing at all, and a model this machine cannot launch.
 //! A pick or an answer shows in the report as the daemon's does.
 
-use yunta_domain::config::LoadsPolicy;
+use yunta_domain::config::{LoadsPolicy, RunnerConfig};
 use yunta_domain::id::{NodePath, ProjectId, ProviderId, RunnerName, Timestamp};
-use yunta_domain::model::ModelPick;
+use yunta_domain::model::{Fallback, ModelPick};
 use yunta_domain::outline::{
     EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind as Kind, RouteStopMark as Mark, RunOutline,
 };
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
 use yunta_protocol::views::{
-    Distinct, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionSeat, ExecutionStep,
-    PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView, RunTargetView,
+    Distinct, ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionSeat,
+    ExecutionStep, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView, RunTargetView,
     WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
 };
 
@@ -413,6 +413,21 @@ fn execution(run: &RunRequest) -> ExecutionPlan {
             .into_iter()
             .collect()
     };
+    let takes_over = |runner: &RunnerConfig| {
+        let next = |each: &Fallback| match each {
+            Fallback::Runner(name) => ExecutionFallback::Runner { name: name.clone() },
+            Fallback::Model(model) => {
+                let runs = model.in_place_of(runner);
+                ExecutionFallback::Model {
+                    rule: models::rule_of(&runs),
+                    model: models::today(&runs),
+                    provider: runs.provider,
+                    effort: runs.effort,
+                }
+            }
+        };
+        runner.fallback.iter().map(next).collect()
+    };
     let providers = models::lists(Timestamp(0)).into_iter();
     let runners = configured
         .into_iter()
@@ -421,9 +436,9 @@ fn execution(run: &RunRequest) -> ExecutionPlan {
             rule: models::rule_of(&config),
             model: models::today(&config),
             blocked: blocked(&config.provider),
+            fallback: takes_over(&config),
             provider: config.provider,
             effort: config.effort,
-            fallback: config.fallback,
         });
     ExecutionPlan {
         steps,

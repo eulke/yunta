@@ -55,7 +55,7 @@ A quota warning describes a recent refusal in this project. Resolve sign-in prob
 
 1. Read `config_get` with `scope` set to `project` or local `person`. Keep the source and revision. Use the same project on every call.
 2. Call `config_edit` with the scoped source and `edits: []`. In `structuredContent`, check field options, ranges and any `rules.blocked` reasons. Use `catalog` for the draft's providers, runners, commands, environments and permitted secret names. An absent catalog means references remain unverified.
-3. A runner's `model` is a rule: leave it out for the CLI's default, use a family such as `opus` for its newest version, or an exact ID to stay on it. `provider_models` lists them with the effort levels of each model. Order fallbacks by runner name or provider ID. Exclude the runner itself and duplicates. Review unresolved references before launch.
+3. A runner's `model` is a rule: leave it out for the CLI's default, use a family such as `opus` for its newest version, or an exact ID to stay on it. `provider_models` lists them with the effort levels of each model. A `fallback` is an ordered list of runner names, provider IDs or models as `<provider>/<model>[:<effort>]`, such as `codex/gpt-6.3-astra:high`. Exclude the runner itself and duplicates. Review unresolved references before launch.
 4. Pass the scoped source to `config_edit` with typed edits such as `[{"op":"set","path":["limits","parallel_runs"],"value":2}]`. Use `op=unset` without a value to inherit. Inspect the preview privately. Share only the relevant settings and mask secrets.
 5. An Admin calls `config_save` with the preview source and the original `expected` revision. Use `{"kind":"absent"}` for a missing file or `{"kind":"revision","sha256":"…"}` for an existing file.
 

@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::{Config, LoadsPolicy, ProviderLookupError, RunConfig};
+use yunta_domain::config::{
+    validate_runner_effort, Config, LoadsPolicy, ProviderLookupError, RunConfig,
+};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
 use yunta_domain::event::{Event, EventBody, NoteKey};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
@@ -136,6 +138,9 @@ fn resolve_single_runner(
     let decl = ProviderDeclaration::resolve_checked(canonical_id.as_str(), pcfg)
         .map_err(|msg| ProtocolError::invalid("unknown_provider", msg))?;
     let kind = decl.kind;
+    // A model of a list no provider listed takes the level of its runner, which its own CLI may
+    // not know.
+    let known = |level: &String| validate_runner_effort(provider_id.as_str(), pcfg, level).is_ok();
     Ok(ResolvedRunner {
         name: name.to_string(),
         provider_id: canonical_id,
@@ -143,7 +148,7 @@ fn resolve_single_runner(
         declaration: decl,
         model: candidate.model.clone(),
         model_name: candidate.name.clone(),
-        effort: candidate.effort.clone(),
+        effort: candidate.effort.clone().filter(known),
     })
 }
 

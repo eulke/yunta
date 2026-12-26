@@ -21,8 +21,8 @@ use yunta_domain::config::{
 };
 use yunta_domain::id::{NodePath, ProviderId, RunnerName};
 use yunta_domain::model::{
-    effort_name, name_of, says_default, Candidate, ExactModel, Model, ModelPick, ModelRule,
-    PickedModel, ProviderModels, RunModels, OWN_EFFORT,
+    effort_name, name_of, says_default, Candidate, ExactModel, Model, ModelPick, ModelRule, Origin,
+    PickedModel, ProviderModels, RunModels, RunnerVersions, OWN_EFFORT,
 };
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Seat;
@@ -198,12 +198,24 @@ impl<'a> Providers<'a> {
         rule.label(&name.unwrap_or_else(|| provider_name(&runner.provider, cli)))
     }
 
-    /// Every runner of `config` a list resolves, and what people picked.
+    /// What the lists say today of `runner` and of the models in its list.
+    pub(crate) fn versions(&self, runner: &RunnerConfig) -> RunnerVersions {
+        let listed = runner.fallback_models();
+        RunnerVersions {
+            own: self.exact(runner),
+            fallback: listed
+                .filter_map(|(model, runs)| Some((model.clone(), self.exact(&runs)?)))
+                .collect(),
+        }
+    }
+
+    /// What the lists say of every runner of `config`, and what people picked.
     pub(crate) fn fixed(&self, config: &Config, picks: Vec<PickedModel>) -> RunModels {
         let runners = config.run.runners.iter();
         RunModels {
             runners: runners
-                .filter_map(|(name, runner)| Some((name.clone(), self.exact(runner)?)))
+                .map(|(name, runner)| (name.clone(), self.versions(runner)))
+                .filter(|(_, versions)| !versions.is_empty())
                 .collect(),
             picks,
         }
@@ -806,25 +818,34 @@ pub(crate) fn runners_picks_define(
     unknown.into_iter().filter_map(defined).collect()
 }
 
-/// What a person should know of `runners` as `config` defines them, and does not stop a run that
-/// launches with them: an effort the model lacks, a model its provider does not list.
-pub(crate) fn runner_warnings<'n>(
-    runners: impl IntoIterator<Item = &'n RunnerName>,
+/// What a person should know of `line`, the candidates `config` puts there, and does not stop a
+/// run that launches with them: an effort the model lacks, a model its provider does not list.
+/// What a person picked is judged as it is read ([`read`]).
+pub(crate) fn runner_warnings<'c>(
+    line: impl IntoIterator<Item = &'c Candidate>,
     config: &Config,
     providers: &Providers<'_>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-    let mut seen = BTreeSet::new();
-    for name in runners {
-        let Some(runner) = config.run.runners.get(name) else {
+    let mut seen = Vec::new();
+    for candidate in line {
+        // A model takes the level of its runner only when it has it, so only a level of its own
+        // can be one it lacks.
+        let (whose, asked) = match &candidate.origin {
+            Origin::Pick => continue,
+            Origin::Runner => (candidate.runner.to_string(), None),
+            Origin::Fallback(model) => (format!("`{model}`"), Some(model.effort.as_deref())),
+        };
+        let Some(runner) = candidate.definition(&config.run) else {
             continue;
         };
         let Some(provider) = providers.get(&runner.provider) else {
             continue;
         };
-        if !seen.insert(name) || !provider.lists_models() {
+        if seen.contains(&whose) || !provider.lists_models() {
             continue;
         }
+        seen.push(whose.clone());
         let rule = ModelRule::read(runner.model.as_deref(), &provider.offered);
         let Some(model) = provider.offered.today(&rule) else {
             if let ModelRule::Fixed { id, .. } = &rule {
@@ -832,7 +853,7 @@ pub(crate) fn runner_warnings<'n>(
             }
             continue;
         };
-        let Some(asked) = runner.effort.as_deref() else {
+        let Some(asked) = asked.unwrap_or(runner.effort.as_deref()) else {
             continue;
         };
         let runs = model.effort_for(Some(asked));
@@ -841,7 +862,7 @@ pub(crate) fn runner_warnings<'n>(
         }
         let at = runs.map_or_else(|| "its own level".to_owned(), effort_name);
         warnings.push(format!(
-            "{name} asks for {}, which {} does not have. It runs at {at}.",
+            "{whose} asks for {}, which {} does not have. It runs at {at}.",
             effort_name(asked),
             model.name
         ));
@@ -1598,8 +1619,7 @@ runners:
             let models = providers.fixed(&config, Vec::new());
             let (run, loads) = (&config.run, config.run.default_loads);
             let candidates = models.candidates_without_picks(run, loads, &name(runner));
-            let runners = candidates.iter().map(|candidate| &candidate.runner);
-            runner_warnings(runners, &config, &providers)
+            runner_warnings(&candidates, &config, &providers)
         };
         assert_eq!(
             warnings(CONFIG, "triage"),
@@ -1618,6 +1638,25 @@ runners:
                 "small asks for Low, which Haiku 4.5 does not have. It runs at its own level.",
                 "Claude Code does not list `claude-opus-7-0`. Yunta passes it as you wrote it.",
             ]
+        );
+        let models = r#"
+version: 1
+runners:
+  small:
+    provider: claude
+    model: opus
+    effort: max
+    fallback:
+      [claude/claude-haiku-4-5, claude/haiku:max, claude/claude-opus-7-0, claude/opus:hihg]
+"#;
+        assert_eq!(
+            warnings(models, "small"),
+            [
+                "`claude/haiku:max` asks for Max, which Haiku 5.5 does not have. It runs at High.",
+                "Claude Code does not list `claude-opus-7-0`. Yunta passes it as you wrote it.",
+                "Claude Code does not list `opus:hihg`. Yunta passes it as you wrote it.",
+            ],
+            "the level a model takes from its runner is no mistake of the list"
         );
     }
 

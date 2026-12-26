@@ -452,6 +452,8 @@ export class Offer {
   readonly picked: ModelChoice | null;
   /** A model that keeps its row, with its tag, whether a list has it or not. */
   readonly tagged: { readonly choice: ModelChoice; readonly tag: string } | null;
+  /** Models that have no row, because what the picker adds to has them. */
+  private readonly without: ReadonlyArray<ModelRef>;
   private readonly known: ReadonlyArray<Provider>;
   private readonly others: ReadonlyArray<OtherReviewer>;
   private readonly now: number;
@@ -462,6 +464,7 @@ export class Offer {
     readonly others?: ReadonlyArray<OtherReviewer>;
     readonly picked?: ModelChoice | null;
     readonly tagged?: { readonly choice: ModelChoice; readonly tag: string } | null;
+    readonly without?: ReadonlyArray<ModelRef>;
     readonly now: number;
   }) {
     this.lists = over.lists;
@@ -469,6 +472,7 @@ export class Offer {
     this.others = over.others ?? [];
     this.picked = over.picked ?? null;
     this.tagged = over.tagged ?? null;
+    this.without = over.without ?? [];
     this.now = over.now;
   }
 
@@ -543,6 +547,11 @@ export class Offer {
     return null;
   }
 
+  /** Whether `model` has a row here, one that can be picked or one that says why it cannot. */
+  has(model: ModelRef): boolean {
+    return !this.without.some((left) => sameModel(left, model));
+  }
+
   private knownAs(provider: string): Provider | null {
     return this.known.find((known) => known.id === provider) ?? null;
   }
@@ -609,11 +618,15 @@ export class OpenPicker {
     }
     const row = (model: Model) => rowOf(offer, { provider: id, id: model.id }, cli, model.name);
     const models = offer.lists.of(id)?.models ?? [];
-    const replaced = models.filter((model) => !model.latest).map(row);
+    const has = ({ picks }: Row) => offer.has(picks);
+    const replaced = models
+      .filter((model) => !model.latest)
+      .map(row)
+      .filter(has);
     const newest = [
       ...unlistedRows(offer, provider),
       ...models.filter((model) => model.latest).map(row),
-    ];
+    ].filter(has);
     if (needle !== null) {
       const matching = [...newest, ...replaced].filter(({ picks, label }) =>
         `${name} ${label} ${picks.id ?? ""}`.toLowerCase().includes(needle),
@@ -628,7 +641,13 @@ export class OpenPicker {
     const open = this.unfolded.has(id) || older.some((each) => each.picked);
     const label = counted(older.length, "older version", "older versions");
     const fold = older.length === 0 ? null : { label, open, rows: open ? older : [] };
-    return leavingOut({ ...heading, rows, older: fold }, refused);
+    const section = { ...heading, rows, older: fold };
+    const hasLess = models.some((model) => !offer.has({ provider: id, id: model.id }));
+    if (hasLess && rows.length === 0 && fold === null) {
+      // The rest of its models are taken, so the provider itself is not what is refused.
+      return refused === 0 ? null : { ...section, refused: wordsOfRefused(refused) };
+    }
+    return leavingOut(section, refused);
   }
 
   /** What it says when the search leaves no row. */
@@ -745,7 +764,11 @@ export function leavingOut<P>(section: Section<P>, count: number): Section<P> {
   }
   return section.rows.length === 0 && section.older === null
     ? { ...section, status: NOT_ALLOWED }
-    : { ...section, refused: `${count} not allowed by your organization` };
+    : { ...section, refused: wordsOfRefused(count) };
+}
+
+function wordsOfRefused(count: number): string {
+  return `${count} not allowed by your organization`;
 }
 
 /** What the levels do that no other model's default says. */

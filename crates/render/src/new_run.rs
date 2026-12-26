@@ -44,10 +44,10 @@ use yunta_protocol::methods::{
     RunStartParams,
 };
 use yunta_protocol::views::{
-    Distinct, EarlyAnswer, EarlyDecision, ExecutionPlan, ExecutionProvider, ExecutionRunner,
-    ExecutionSeat, ExecutionStep, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView,
-    ProviderModelsView, RemediationAction, RunOutline, RunView, WorkflowInputKind,
-    WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
+    Distinct, EarlyAnswer, EarlyDecision, ExecutionFallback, ExecutionPlan, ExecutionProvider,
+    ExecutionRunner, ExecutionSeat, ExecutionStep, PreflightIssue, PreflightIssueKind,
+    PreflightReport, ProjectView, ProviderModelsView, RemediationAction, RunOutline, RunView,
+    WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
 };
 
 use crate::model_picker::{
@@ -1589,6 +1589,24 @@ impl NewRun {
         })
     }
 
+    /// The provider and the name of the model that goes on when a runner whose list has `next`
+    /// cannot. `None` for a runner nobody declares.
+    fn goes_on<'s>(&'s self, next: &'s ExecutionFallback) -> Option<(&'s ProviderId, &'s str)> {
+        let (provider, model, rule) = match next {
+            ExecutionFallback::Runner { name } => {
+                let runner = self.declared(name)?;
+                (&runner.provider, &runner.model, &runner.rule)
+            }
+            ExecutionFallback::Model {
+                provider,
+                model,
+                rule,
+                ..
+            } => (provider, model, rule),
+        };
+        Some((provider, model.as_ref().map_or(rule, |model| &model.name)))
+    }
+
     fn asked_effort(&self, runner: &RunnerName) -> Option<&str> {
         self.declared(runner)?.effort.as_deref()
     }
@@ -1791,6 +1809,7 @@ impl NewRun {
             others: row.map(|row| self.others(row)).unwrap_or_default(),
             picked: self.picked_in(at),
             tagged: own.map(|own| (own, WORKFLOW_DEFAULT)),
+            without: Vec::new(),
             now,
         }
     }
@@ -2345,23 +2364,22 @@ impl NewRun {
     }
 
     /// The name of the model that takes over from the one of `row` when its account has no quota:
-    /// that of the first fallback of its runner whose own account has. Reviewers that must differ
+    /// the first one in the list of its runner whose own account has. Reviewers that must differ
     /// have none.
     fn takes_over(&self, row: &Row<'_>) -> Option<String> {
         if row.keeps_apart() {
             return None;
         }
         let used = self.model_of(row)?.model.provider;
-        let has_quota = |runner: &&ExecutionRunner| {
-            let provider = self.provider(&runner.provider);
-            runner.provider != used
-                && provider.is_none_or(|provider| provider.out_of_quota_at.is_none())
+        let has_quota = |(id, _): &(&ProviderId, _)| {
+            let provider = self.provider(id);
+            **id != used && provider.is_none_or(|provider| provider.out_of_quota_at.is_none())
         };
         let fallback = self.declared(row.runner)?.fallback.iter();
-        let next = fallback
-            .filter_map(|name| self.declared(name))
+        let (_, name) = fallback
+            .filter_map(|next| self.goes_on(next))
             .find(has_quota)?;
-        Some(self.own_model(&next.name)?.name)
+        Some(name.to_owned())
     }
 
     /// The runs to start again from, newest first, while the person has written nothing.

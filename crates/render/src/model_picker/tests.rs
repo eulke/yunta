@@ -41,6 +41,7 @@ fn sections(lists: &ModelLists, providers: Vec<Provider>) -> Vec<Section> {
         others: Vec::new(),
         picked: None,
         tagged: None,
+        without: Vec::new(),
         now: NOW,
     };
     OpenPicker::default().sections(&offer)

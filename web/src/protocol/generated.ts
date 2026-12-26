@@ -791,8 +791,8 @@ export type EventBody = {
 } | {
   config: RunnerConfig;
   kind: "runner_rebound";
-  model?: ExactModel | null | undefined;
   runner: RunnerName;
+  versions?: RunnerVersions | undefined;
   warnings?: Array<string> | undefined;
 } | {
   asked: ModelPick;
@@ -1186,6 +1186,17 @@ export type ExactModel = {
   provider: ProviderId;
 };
 
+export type ExecutionFallback = {
+  kind: "runner";
+  name: RunnerName;
+} | {
+  effort?: string | null | undefined;
+  kind: "model";
+  model?: ExactModel | null | undefined;
+  provider: ProviderId;
+  rule: string;
+};
+
 export type ExecutionMode = "local" | "remote_only";
 
 export type ExecutionPlan = {
@@ -1212,7 +1223,7 @@ export type ExecutionRunner = {
     run?: LaunchIssueView | undefined;
   };
   effort?: string | null | undefined;
-  fallback: Array<RunnerName>;
+  fallback: Array<ExecutionFallback>;
   model?: ExactModel | null | undefined;
   name: RunnerName;
   provider: ProviderId;
@@ -1309,6 +1320,8 @@ export type Failure = {
 };
 
 export type FailureKind = "criteria" | "guards" | "scope" | "protected" | "silenced" | "document" | "findings" | "notes" | "command" | "merge" | "forge" | "session" | "contested" | "cap" | "checkout" | "interrupted" | "infra" | "launch_refused";
+
+export type Fallback = string;
 
 export type FieldRules = {
   blocked?: Record<string, string> | undefined;
@@ -2966,7 +2979,7 @@ export type RunListParams = {
 
 export type RunModels = {
   picks?: Array<PickedModel> | undefined;
-  runners?: Record<string, ExactModel> | undefined;
+  runners?: Record<string, RunnerVersions> | undefined;
 };
 
 export type RunOutcome = "delivered" | "no_changes";
@@ -3150,7 +3163,7 @@ export type RunnerChangeView = {
 
 export type RunnerConfig = {
   effort?: string | null | undefined;
-  fallback?: Array<RunnerName> | undefined;
+  fallback?: Array<Fallback> | undefined;
   model?: string | null | undefined;
   provider: ProviderId;
 };
@@ -3164,6 +3177,11 @@ export type RunnerModelView = {
 };
 
 export type RunnerName = string;
+
+export type RunnerVersions = {
+  fallback?: Record<string, ExactModel> | undefined;
+  own?: ExactModel | null | undefined;
+};
 
 export type SandboxBackend = "seatbelt" | "bubblewrap" | "external";
 

@@ -8,7 +8,13 @@
 
 import { describe, expect, it } from "vitest";
 import type { ProjectChoice } from "../../components/projectChoices";
-import type { ModelRefresh, PreflightReport, RunRequest, RunView } from "../../protocol/generated";
+import type {
+  ExecutionFallback,
+  ModelRefresh,
+  PreflightReport,
+  RunRequest,
+  RunView,
+} from "../../protocol/generated";
 import { shownRows } from "../models/modelPicker";
 import {
   actionOf,
@@ -1122,15 +1128,31 @@ describe("the models", () => {
     ]);
   });
 
-  // The provider that takes over is the first fallback on another account that has quota.
+  // What takes over is the first of the list, a runner or a model, on another account that has
+  // quota.
   it.each([
     [[], ["claude"], "the run stops and asks you"],
     [["fixer"], ["claude"], "the run stops and asks you"],
     [["fixer", "builder"], ["claude"], "tidy goes on with GPT 6.2 Sol"],
     [["builder"], ["claude", "codex"], "the run stops and asks you"],
     [["builder", "reviewer-alt"], ["claude", "codex"], "tidy goes on with Antigravity default"],
-  ])("name the fallback that still has quota: %s without %s", (fallback, spent, next) => {
+    [["fixer", "a model", "builder"], ["claude"], "tidy goes on with GPT 6.3 Astra"],
+    [["a model nobody listed"], ["claude"], "tidy goes on with Latest GPT Astra"],
+    [["a model"], ["claude", "codex"], "the run stops and asks you"],
+  ])("name the fallback that still has quota: %s without %s", (names, spent, next) => {
+    const listed = { kind: "model", provider: "codex", rule: "Latest GPT Astra" } as const;
+    const model = {
+      provider: "codex",
+      cli: "codex",
+      id: "gpt-6.3-astra",
+      name: "GPT 6.3 Astra",
+    } as const;
+    const models: Record<string, ExecutionFallback> = {
+      "a model": { ...listed, model },
+      "a model nobody listed": listed,
+    };
     const run = new OnWorkflow("tidy", ({ runners }) => {
+      const fallback = names.map((name) => models[name] ?? ({ kind: "runner", name } as const));
       runners[1] = { ...had(runners, 1), fallback };
     });
     run.report({ ran_out_ms_ago: Object.fromEntries(spent.map((id) => [id, 0])) });

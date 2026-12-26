@@ -39,7 +39,7 @@ use crate::ingestion::{
 use crate::merge_queue::{
     MergeQueueConfig, MergeQueueMode, StaleApprovalPolicy, DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
 };
-use crate::model::Candidate;
+use crate::model::{Candidate, Fallback, FallbackModel, NotAFallback, OWN_EFFORT};
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
 /// Default cost-weighted token ceiling per run.
@@ -519,6 +519,18 @@ pub fn validate_runner_effort(
     }
 }
 
+/// [`validate_runner_effort`] for the level `model` asks for in the list of a runner. The level
+/// it takes from the runner is no mistake of the list, and is left out where the model lacks it.
+pub fn validate_fallback_effort(
+    model: &FallbackModel,
+    configured: Option<&ProviderConfig>,
+) -> Result<(), (String, String)> {
+    let asked = model.effort.as_deref().filter(|level| *level != OWN_EFFORT);
+    let valid =
+        asked.map(|level| validate_runner_effort(model.provider.as_str(), configured, level));
+    valid.transpose().map(drop)
+}
+
 impl RunnerConfig {
     /// Resolve named provider profiles before interpreting provider-specific aliases.
     pub fn known_cli(&self, config: &Config) -> Option<KnownCli> {
@@ -538,9 +550,9 @@ pub struct RunnerConfig {
     /// A level of the model it stands for, or `adaptive` for a model that adapts its own.
     #[serde(default)]
     pub effort: Option<String>,
-    /// The runners that take over in order when the account of this one is refused.
+    /// What takes over, in order, when the account of this one is refused.
     #[serde(default)]
-    pub fallback: Vec<RunnerName>,
+    pub fallback: Vec<Fallback>,
 }
 
 /// MCP server definition in `mcp:`.
@@ -2347,10 +2359,16 @@ fn parse_runner_config(
     let mut fallback = Vec::new();
     if let Some((_, fb)) = map.get("fallback") {
         for item in fb.as_seq("runner.fallback")? {
-            fallback.push(
-                RunnerName::parse(item.as_str("fallback runner")?)
-                    .map_err(|e| YamlError::at("invalid-id", item.span, e.to_string(), None))?,
-            );
+            let each: Fallback =
+                (item.as_str("runner.fallback")?.parse()).map_err(|e: NotAFallback| {
+                    YamlError::at("invalid-fallback", item.span, e.to_string(), None)
+                })?;
+            if let Fallback::Model(model) = &each {
+                validate_fallback_effort(model, providers.get(&model.provider)).map_err(
+                    |(msg, fix)| YamlError::at("invalid-effort", item.span, msg, Some(fix)),
+                )?;
+            }
+            fallback.push(each);
         }
     }
     Ok(RunnerConfig {
@@ -4900,10 +4918,15 @@ pub fn validate_effective_config_gateways(
             });
         }
         for (runner_name, runner_cfg) in &config.run.runners {
-            if let Err(err) = config.host.resolve_provider_config(&runner_cfg.provider) {
-                return Err(provider_lookup_error_to_issue(runner_name, err));
+            let listed = runner_cfg
+                .fallback_models()
+                .map(|(_, model)| model.provider);
+            for provider in std::iter::once(runner_cfg.provider.clone()).chain(listed) {
+                if let Err(err) = config.host.resolve_provider_config(&provider) {
+                    return Err(provider_lookup_error_to_issue(runner_name, err));
+                }
             }
-            for fb in &runner_cfg.fallback {
+            for fb in runner_cfg.fallback_runners() {
                 if !config.run.runners.contains_key(fb) {
                     let fb_pid = ProviderId::parse(fb.as_str()).map_err(|e| ConfigGatewayIssue {
                         rule: "unknown_provider",

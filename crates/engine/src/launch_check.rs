@@ -24,7 +24,7 @@ use std::time::Duration;
 use yunta_domain::config::{Config, KnownCli, LoadsPolicy, ProviderLookupError, RunConfig};
 use yunta_domain::id::{CommandName, McpServerName, ProviderId, RunnerName, SecretName};
 use yunta_domain::launch::{LaunchIssue, ProviderIssue, SandboxBackend, TrustStoreIssue};
-use yunta_domain::model::{Candidate, RunModels};
+use yunta_domain::model::{Candidate, Origin, RunModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::scheduler::node_required_environment;
 use yunta_domain::workflow::{NodeCriterion, NodeKind, Workflow};
@@ -384,7 +384,8 @@ fn launchable_providers(config: &Config, candidates: &[Candidate]) -> Vec<Provid
     let mut out = Vec::new();
     for (at, candidate) in candidates.iter().enumerate() {
         let provider = &candidate.provider;
-        let defined = candidate.picked || config.run.runners.contains_key(&candidate.runner);
+        let defined =
+            candidate.origin == Origin::Pick || config.run.runners.contains_key(&candidate.runner);
         let unknown = matches!(
             config.host.resolve_provider_config(provider),
             Err(ProviderLookupError::UnknownProvider(_))

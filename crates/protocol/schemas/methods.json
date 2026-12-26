@@ -2620,6 +2620,67 @@
             ],
             "type": "object"
           },
+          "ExecutionFallback": {
+            "description": "What takes over from an [`ExecutionRunner`].",
+            "oneOf": [
+              {
+                "description": "Another runner, or the provider of that name.",
+                "properties": {
+                  "kind": {
+                    "const": "runner",
+                    "type": "string"
+                  },
+                  "name": {
+                    "$ref": "#/$defs/RunnerName"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "One model in the runner's place. Its fields say what those of an [`ExecutionRunner`] do.",
+                "properties": {
+                  "effort": {
+                    "description": "The level the list asks for, or the runner's when it asks for none.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "const": "model",
+                    "type": "string"
+                  },
+                  "model": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/ExactModel"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "provider": {
+                    "$ref": "#/$defs/ProviderId"
+                  },
+                  "rule": {
+                    "description": "What the list says, in words: `Latest GPT Astra`.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "provider",
+                  "rule"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "ExecutionPlan": {
             "description": "What each session of this request runs with. Paths distinguish calls to the same workflow.",
             "properties": {
@@ -2731,9 +2792,9 @@
                 ]
               },
               "fallback": {
-                "description": "The runners that take over when this one's provider refuses the account, in order.",
+                "description": "What takes over when this one's provider refuses the account, in order.",
                 "items": {
-                  "$ref": "#/$defs/RunnerName"
+                  "$ref": "#/$defs/ExecutionFallback"
                 },
                 "type": "array"
               },
@@ -21484,19 +21545,12 @@
                     "const": "runner_rebound",
                     "type": "string"
                   },
-                  "model": {
-                    "anyOf": [
-                      {
-                        "$ref": "#/$defs/ExactModel"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "description": "The version `config` stood for. Absent when no list said."
-                  },
                   "runner": {
                     "$ref": "#/$defs/RunnerName"
+                  },
+                  "versions": {
+                    "$ref": "#/$defs/RunnerVersions",
+                    "description": "What `config` and the models in its list stood for."
                   },
                   "warnings": {
                     "description": "What the person was told of `config` when they applied it.",
@@ -24089,6 +24143,10 @@
               }
             ]
           },
+          "Fallback": {
+            "description": "What takes over from a runner that cannot run, as the runner's `fallback:` writes it.",
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -26438,7 +26496,7 @@
             "type": "string"
           },
           "RunModels": {
-            "description": "The models of one run: what each runner's rule stood for when the run started, and what people\npicked instead.",
+            "description": "The models of one run: what each runner's definition stood for when the run started, and what\npeople picked instead.",
             "properties": {
               "picks": {
                 "description": "Oldest first. The last one that names a session is the one it runs with.",
@@ -26449,9 +26507,9 @@
               },
               "runners": {
                 "additionalProperties": {
-                  "$ref": "#/$defs/ExactModel"
+                  "$ref": "#/$defs/RunnerVersions"
                 },
-                "description": "By runner, for a session that loads what the run's do by default. One whose rule no list\nresolved is absent, and launches as its rule is written.",
+                "description": "By runner, for a session that loads what the run's do by default. One of which no list\nresolved anything is absent.",
                 "type": "object"
               }
             },
@@ -26582,9 +26640,9 @@
               },
               "fallback": {
                 "default": [],
-                "description": "The runners that take over in order when the account of this one is refused.",
+                "description": "What takes over, in order, when the account of this one is refused.",
                 "items": {
-                  "$ref": "#/$defs/RunnerName"
+                  "$ref": "#/$defs/Fallback"
                 },
                 "type": "array"
               },
@@ -26607,6 +26665,30 @@
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
+          },
+          "RunnerVersions": {
+            "description": "The versions the definition of one runner stands for: a run fixes them together, and another\ndefinition replaces them together.",
+            "properties": {
+              "fallback": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/ExactModel"
+                },
+                "description": "Those of the models in its list, by how the list writes each one, at the level it runs in\nthis runner's place. One no list resolved is absent.",
+                "type": "object"
+              },
+              "own": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ExactModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its own. Absent when no list resolved its rule, which launches as it is written."
+              }
+            },
+            "type": "object"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -30527,7 +30609,7 @@
             "type": "string"
           },
           "RunnerChangeView": {
-            "description": "One runner `rebind` would apply, or applied: the definition the run has, or had, and the one\nit gets, each as its rule reads (`Latest Opus · High`), with the CLI when that changes too\n(`Latest Opus on Claude Code`).",
+            "description": "One runner `rebind` would apply, or applied: the definition the run has, or had, and the one\nit gets, each as its rule reads (`Latest Opus · High`), with the CLI when that changes too\n(`Latest Opus on Claude Code`), and with what takes over from it when its list changes\n(`Latest Opus · High · if it can't run: spare, then Latest GPT Astra · High`).",
             "properties": {
               "from": {
                 "description": "Absent when the run has no definition of the runner.",
@@ -32543,7 +32625,7 @@
             "type": "string"
           },
           "RunnerChangeView": {
-            "description": "One runner `rebind` would apply, or applied: the definition the run has, or had, and the one\nit gets, each as its rule reads (`Latest Opus · High`), with the CLI when that changes too\n(`Latest Opus on Claude Code`).",
+            "description": "One runner `rebind` would apply, or applied: the definition the run has, or had, and the one\nit gets, each as its rule reads (`Latest Opus · High`), with the CLI when that changes too\n(`Latest Opus on Claude Code`), and with what takes over from it when its list changes\n(`Latest Opus · High · if it can't run: spare, then Latest GPT Astra · High`).",
             "properties": {
               "from": {
                 "description": "Absent when the run has no definition of the runner.",
@@ -34619,7 +34701,7 @@
             "type": "object"
           },
           "RunnerChangeView": {
-            "description": "One runner `rebind` would apply, or applied: the definition the run has, or had, and the one\nit gets, each as its rule reads (`Latest Opus · High`), with the CLI when that changes too\n(`Latest Opus on Claude Code`).",
+            "description": "One runner `rebind` would apply, or applied: the definition the run has, or had, and the one\nit gets, each as its rule reads (`Latest Opus · High`), with the CLI when that changes too\n(`Latest Opus on Claude Code`), and with what takes over from it when its list changes\n(`Latest Opus · High · if it can't run: spare, then Latest GPT Astra · High`).",
             "properties": {
               "from": {
                 "description": "Absent when the run has no definition of the runner.",
@@ -38266,6 +38348,10 @@
             ],
             "type": "object"
           },
+          "Fallback": {
+            "description": "What takes over from a runner that cannot run, as the runner's `fallback:` writes it.",
+            "type": "string"
+          },
           "ForgeConfig": {
             "description": "Forge connection settings (token never enters session `secrets`).",
             "properties": {
@@ -39006,9 +39092,9 @@
               },
               "fallback": {
                 "default": [],
-                "description": "The runners that take over in order when the account of this one is refused.",
+                "description": "What takes over, in order, when the account of this one is refused.",
                 "items": {
-                  "$ref": "#/$defs/RunnerName"
+                  "$ref": "#/$defs/Fallback"
                 },
                 "type": "array"
               },
@@ -39027,10 +39113,6 @@
               "provider"
             ],
             "type": "object"
-          },
-          "RunnerName": {
-            "description": "Identifier of a configured runner.",
-            "type": "string"
           },
           "ScopeRequestMode": {
             "description": "Scope request handling mode ordered from loosest (`Rules`) to strictest (`Deny`).",
@@ -53595,19 +53677,12 @@
                     "const": "runner_rebound",
                     "type": "string"
                   },
-                  "model": {
-                    "anyOf": [
-                      {
-                        "$ref": "#/$defs/ExactModel"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "description": "The version `config` stood for. Absent when no list said."
-                  },
                   "runner": {
                     "$ref": "#/$defs/RunnerName"
+                  },
+                  "versions": {
+                    "$ref": "#/$defs/RunnerVersions",
+                    "description": "What `config` and the models in its list stood for."
                   },
                   "warnings": {
                     "description": "What the person was told of `config` when they applied it.",
@@ -56200,6 +56275,10 @@
               }
             ]
           },
+          "Fallback": {
+            "description": "What takes over from a runner that cannot run, as the runner's `fallback:` writes it.",
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -58549,7 +58628,7 @@
             "type": "string"
           },
           "RunModels": {
-            "description": "The models of one run: what each runner's rule stood for when the run started, and what people\npicked instead.",
+            "description": "The models of one run: what each runner's definition stood for when the run started, and what\npeople picked instead.",
             "properties": {
               "picks": {
                 "description": "Oldest first. The last one that names a session is the one it runs with.",
@@ -58560,9 +58639,9 @@
               },
               "runners": {
                 "additionalProperties": {
-                  "$ref": "#/$defs/ExactModel"
+                  "$ref": "#/$defs/RunnerVersions"
                 },
-                "description": "By runner, for a session that loads what the run's do by default. One whose rule no list\nresolved is absent, and launches as its rule is written.",
+                "description": "By runner, for a session that loads what the run's do by default. One of which no list\nresolved anything is absent.",
                 "type": "object"
               }
             },
@@ -58693,9 +58772,9 @@
               },
               "fallback": {
                 "default": [],
-                "description": "The runners that take over in order when the account of this one is refused.",
+                "description": "What takes over, in order, when the account of this one is refused.",
                 "items": {
-                  "$ref": "#/$defs/RunnerName"
+                  "$ref": "#/$defs/Fallback"
                 },
                 "type": "array"
               },
@@ -58718,6 +58797,30 @@
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
+          },
+          "RunnerVersions": {
+            "description": "The versions the definition of one runner stands for: a run fixes them together, and another\ndefinition replaces them together.",
+            "properties": {
+              "fallback": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/ExactModel"
+                },
+                "description": "Those of the models in its list, by how the list writes each one, at the level it runs in\nthis runner's place. One no list resolved is absent.",
+                "type": "object"
+              },
+              "own": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ExactModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its own. Absent when no list resolved its rule, which launches as it is written."
+              }
+            },
+            "type": "object"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",

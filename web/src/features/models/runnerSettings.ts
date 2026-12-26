@@ -39,11 +39,16 @@ import type {
   ProviderStatusView,
 } from "../../protocol/generated";
 import {
+  type Fallback,
+  type FallbackModel,
+  fallbackOf,
+  fallbackText,
   knownCli,
   modelToday,
   modelWords,
   newerThan,
   type Offered,
+  OWN_EFFORT,
   providerName,
   ruleLabel,
   ruleOf,
@@ -57,6 +62,7 @@ import {
   levelBeside,
   type ModelChoice,
   ModelLists,
+  type ModelRef,
   Offer,
   OpenPicker,
   offeredLevels,
@@ -80,8 +86,10 @@ const STOP_THE_RUN = "Stop the run";
 export const FROM_OTHER_LAYERS = "Inherited from other layers";
 /** What the search of the fixed versions reads while it is empty. */
 export const SEARCH_OR_TYPE = "Search or type a model ID";
+/** The row of a `FallbackList` that opens its models: an `another_model`. */
+export const ANOTHER_MODEL = "Another model";
 /** The last line of a `FallbackList`. */
-export const FALLBACKS_IN_ORDER = "In order. The run says which one took over.";
+export const FALLBACKS_IN_ORDER = "In order, also when a request is flagged.";
 const STOPS_AND_WAITS = "The run stops and waits for you.";
 const PICK_ONE = "Pick what this runner should use.";
 const NOT_REPORTED = "not reported";
@@ -139,6 +147,13 @@ export type RunnersAction =
   | { readonly kind: "close" }
   /** Adds a runner to its open list of fallbacks, as the last one. */
   | { readonly kind: "add_fallback"; readonly runner: string }
+  /** Opens the models the open list of fallbacks can take, or closes them. */
+  | { readonly kind: "another_model" }
+  /**
+   * Takes a step in those models. A pick adds the model to the list, as the last one, and closes
+   * them.
+   */
+  | { readonly kind: "fallback_models"; readonly action: PickerAction }
   /** The fallback at this place of the list takes the one before. */
   | { readonly kind: "move_fallback_up"; readonly at: number }
   | { readonly kind: "move_fallback_down"; readonly at: number }
@@ -169,8 +184,8 @@ export interface RunnerRow {
   /** `null` for a runner nobody chose a model for: `CHOOSE_A_MODEL`. */
   readonly model: RuleWords | null;
   /**
-   * `reviewer, builder`, or `STOP_THE_RUN`. `null` for the one being added, whose fallbacks are
-   * chosen once it exists.
+   * `reviewer, GPT 6.3 Astra`, or `STOP_THE_RUN`. `null` for the one being added, whose fallbacks
+   * are chosen once it exists.
    */
   readonly fallbacks: string | null;
   /** Another layer writes it: `FROM_OTHER_LAYERS`. There is nothing here to remove. */
@@ -231,19 +246,40 @@ export interface FallbackList {
   /** `If builder can't run`. */
   readonly title: string;
   readonly entries: ReadonlyArray<FallbackRow>;
+  /** Whether the entries have an order to change. */
+  readonly moves: boolean;
   /** What it says in place of the entries when there is none. */
   readonly empty: string | null;
-  /** `Then try`, or `Try first`, over `others`. */
+  /** `Then try`, or `Try first`, over `others` and `ANOTHER_MODEL`. */
   readonly add: string;
   /** The runners that can be added: none is itself or already there. */
   readonly others: ReadonlyArray<FallbackRow>;
+  /** The models that can be added, under `ANOTHER_MODEL` while it is open. */
+  readonly models: FallbackModels | null;
 }
 
+/** One that takes over from a runner. */
 export interface FallbackRow {
+  /** Another runner, whose model stands beside its name, or a model, which is all it shows. */
+  readonly kind: "runner" | "model";
+  /** `reviewer` or `GPT 6.3 Astra`: what the table calls it, and what is done with it. */
   readonly name: string;
+  /** `GPT 6.3 Astra · High`. `null` for a runner nobody defines. */
   readonly model: RuleWords | null;
   /** Why it takes over from nobody. */
   readonly problem: string | null;
+}
+
+/**
+ * The models a list can take: every one the pickers have, but the runner's own and the ones it has
+ * already.
+ */
+export interface FallbackModels {
+  /** The text of the search, under `SEARCH_MODELS`. */
+  readonly search: string;
+  readonly sections: ReadonlyArray<Section>;
+  /** `No model matches “x”.`, in place of the sections. */
+  readonly noMatch: string | null;
 }
 
 /** One runner as a layer writes it. What is not text there reads as absent. */
@@ -251,8 +287,15 @@ interface Entry {
   readonly provider: string | null;
   readonly model: string | null;
   readonly effort: string | null;
-  readonly fallback: ReadonlyArray<string>;
+  readonly fallback: ReadonlyArray<Fallback>;
 }
+
+/** Whether a CLI goes on with a model it chooses after a flagged request, as far as anybody knows. */
+const CHOOSES_WHEN_FLAGGED: Readonly<Record<KnownCli, boolean>> = {
+  claude: true,
+  codex: true,
+  antigravity: false,
+};
 
 const NO_ENTRY: Entry = { provider: null, model: null, effort: null, fallback: [] };
 
@@ -281,7 +324,12 @@ export class RunnerSettings {
         /** The provider the runner had when it opened. */
         readonly cameWith: string | null;
       }
-    | { readonly kind: "fallbacks"; readonly of: string }
+    | {
+        readonly kind: "fallbacks";
+        readonly of: string;
+        /** The models that can be added, while they are open. */
+        models: OpenPicker | null;
+      }
     | null = null;
   private adding: { name: string; entry: Entry } | null = null;
 
@@ -362,9 +410,17 @@ export class RunnerSettings {
       }
       case "open_fallbacks":
         if (this.named(action.runner)) {
-          this.open = { kind: "fallbacks", of: action.runner };
+          this.open = { kind: "fallbacks", of: action.runner, models: null };
         }
         return NOTHING;
+      case "another_model": {
+        const { open } = this;
+        if (open?.kind !== "fallbacks") {
+          return NOTHING;
+        }
+        open.models = open.models ? null : new OpenPicker(null);
+        return { edits: [], ask: open.models && this.lists.opened() };
+      }
       case "close":
         this.open = null;
         return NOTHING;
@@ -382,14 +438,18 @@ export class RunnerSettings {
         const latest = this.latestOfTheOpenRule();
         return { edits: latest ? this.pick(latest) : [], ask: null };
       }
+      case "fallback_models":
+        return action.action.kind === "look_for_new"
+          ? { edits: [], ask: this.lists.lookForNew() }
+          : this.actInFallbackModels(action.action);
       case "add_fallback":
-        return this.changeFallbacks((names) => [...names, action.runner]);
+        return this.changeFallbacks((list) => [...list, { kind: "runner", name: action.runner }]);
       case "move_fallback_up":
-        return this.changeFallbacks((names) => swapped(names, action.at - 1));
+        return this.changeFallbacks((list) => swapped(list, action.at - 1));
       case "move_fallback_down":
-        return this.changeFallbacks((names) => swapped(names, action.at));
+        return this.changeFallbacks((list) => swapped(list, action.at));
       case "remove_fallback":
-        return this.changeFallbacks((names) => names.filter((_, at) => at !== action.at));
+        return this.changeFallbacks((list) => list.filter((_, at) => at !== action.at));
       case "remove_runner":
         return { edits: this.remove(action.runner), ask: null };
       case "add_runner":
@@ -419,12 +479,13 @@ export class RunnerSettings {
   /** The table: the runners by name, then the one being added. */
   runners(): ReadonlyArray<RunnerRow> {
     const rows = this.inForce().map(([name, entry]): RunnerRow => {
-      const problems = this.fallbacksOf(name, entry).flatMap(({ problem }) => problem ?? []);
+      const fallbacks = this.fallbacksOf(name, entry);
+      const problems = fallbacks.flatMap(({ problem }) => problem ?? []);
       return {
         runner: runnerNamed(name),
         name,
         model: this.wordsOf(entry),
-        fallbacks: entry.fallback.join(", ") || STOP_THE_RUN,
+        fallbacks: fallbacks.map((each) => each.name).join(", ") || STOP_THE_RUN,
         inherited: !this.written.has(name),
         namedBy: this.namedBy(name),
         problem: problems[0] ?? null,
@@ -463,21 +524,86 @@ export class RunnerSettings {
     }
     const entries = this.fallbacksOf(open.of, entry);
     const others = this.inForce().filter(
-      ([name]) => name !== open.of && !entry.fallback.includes(name),
+      ([name]) => name !== open.of && !hasRunner(entry.fallback, name),
     );
     return {
       kind: "fallbacks",
       runner: open.of,
       title: `If ${open.of} can't run`,
       entries,
-      empty: entries.length === 0 ? STOPS_AND_WAITS : null,
+      moves: entries.length > 1,
+      empty: entries.length === 0 ? this.withNobody(entry) : null,
       add: entries.length === 0 ? "Try first" : "Then try",
       others: others.map(([name, other]) => ({
+        kind: "runner",
         name,
         model: this.wordsOf(other),
         problem: null,
       })),
+      models: open.models && this.modelsToAdd(entry, open.models, now),
     };
+  }
+
+  /** What a run does when nobody takes over from `entry`, as far as it is known. */
+  private withNobody(entry: Entry): string {
+    const cli = entry.provider === null ? null : this.cliOf(entry.provider);
+    return cli === null || !CHOOSES_WHEN_FLAGGED[cli]
+      ? STOPS_AND_WAITS
+      : `${STOPS_AND_WAITS} On a flagged request, ${providerName(cli, cli)} goes on with a model it chooses.`;
+  }
+
+  private modelsToAdd(entry: Entry, picker: OpenPicker, now: number): FallbackModels {
+    const sections = picker.sections(this.offerToAdd(entry, now));
+    return { search: picker.searched, sections, noMatch: picker.noMatch(sections) };
+  }
+
+  /** The models the list of `entry` can take: without its own and the ones it has. */
+  private offerToAdd(entry: Entry, now: number): Offer {
+    const listed = modelsIn(entry.fallback).map((model) => this.choiceInPlaceOf(entry, model));
+    const own = this.choiceOf(entry);
+    const taken = own ? [own, ...listed] : listed;
+    return new Offer({
+      lists: this.lists,
+      providers: this.knownProviders(),
+      without: taken.map(({ model }) => model),
+      now,
+    });
+  }
+
+  private actInFallbackModels(action: PickerAction): RunnersReaction {
+    const { open } = this;
+    const entry = open?.kind === "fallbacks" ? this.named(open.of) : null;
+    if (open?.kind !== "fallbacks" || !open.models || !entry) {
+      return NOTHING;
+    }
+    const { models: picker } = open;
+    const offer = this.offerToAdd(entry, 0);
+    let picked: ModelRef | null = null;
+    switch (action.kind) {
+      case "search":
+        picker.searched = action.text;
+        break;
+      case "fold_older":
+        picker.foldOlder(action.provider);
+        break;
+      case "pick":
+        picked = offer.has(action.picks) ? action.picks : null;
+        break;
+      case "take_first_match":
+        picked = picker.firstMatch(picker.sections(offer));
+        break;
+      // No model is picked while a list is open, so there is none to step from and no level.
+      default:
+        break;
+    }
+    const forbids = picked && offer.forbids(picked, this.cliOf(picked.provider));
+    if (picked === null || picked.id === null || forbids !== null) {
+      return NOTHING;
+    }
+    open.models = null;
+    const provider = this.lists.toWrite(picked.provider);
+    const model: Fallback = { kind: "model", provider, model: picked.id, effort: null };
+    return this.changeFallbacks((list) => [...list, model]);
   }
 
   private rulePicker(
@@ -763,7 +889,7 @@ export class RunnerSettings {
   }
 
   private changeFallbacks(
-    change: (names: ReadonlyArray<string>) => ReadonlyArray<string>,
+    change: (list: ReadonlyArray<Fallback>) => ReadonlyArray<Fallback>,
   ): RunnersReaction {
     const name = this.open?.kind === "fallbacks" ? this.open.of : null;
     const entry = name === null ? null : this.named(name);
@@ -860,31 +986,94 @@ export class RunnerSettings {
 
   private namedBy(name: string): string | null {
     const names = this.inForce()
-      .filter(([other, entry]) => other !== name && entry.fallback.includes(name))
+      .filter(([other, entry]) => other !== name && hasRunner(entry.fallback, name))
       .map(([other]) => other);
     const verb = names.length === 1 ? "falls" : "fall";
     return names.length > 0 ? `${listed(names)} ${verb} back to it.` : null;
   }
 
-  /**
-   * The fallbacks of `entry`, the one of `name`. A provider can be one by its ID, and runs its
-   * default.
-   */
+  /** The fallbacks of `entry`, the one of `name`. */
   private fallbacksOf(name: string, entry: Entry): ReadonlyArray<FallbackRow> {
     return entry.fallback.map((next, at) => {
-      const listed = this.lists.listedAs(next);
-      const isProvider = this.knownProviders().some((provider) => provider.id === listed);
-      const found = this.named(next) ?? (isProvider ? { ...NO_ENTRY, provider: next } : null);
-      let problem: string | null = null;
-      if (next === name) {
-        problem = `${name} can't take over from itself.`;
-      } else if (!found) {
-        problem = `There is no runner called ${next}.`;
-      } else if (entry.fallback.indexOf(next) < at) {
-        problem = `${next} is in the list twice.`;
-      }
-      return { name: next, model: found && this.wordsOf(found), problem };
+      const before = entry.fallback.slice(0, at);
+      return next.kind === "runner"
+        ? this.runnerRow(name, next.name, before)
+        : this.modelRow(name, entry, next, before);
     });
+  }
+
+  /**
+   * The runner `next` in the list of `name`, after the ones `before` it. A provider can be one by
+   * its ID, and runs its default.
+   */
+  private runnerRow(name: string, next: string, before: ReadonlyArray<Fallback>): FallbackRow {
+    const found =
+      this.named(next) ?? (this.isProvider(next) ? { ...NO_ENTRY, provider: next } : null);
+    let problem: string | null = null;
+    if (next === name) {
+      problem = `${name} can't take over from itself.`;
+    } else if (!found) {
+      problem = `There is no runner called ${next}.`;
+    } else if (hasRunner(before, next)) {
+      problem = `${next} is in the list twice.`;
+    }
+    return { kind: "runner", name: next, model: found && this.wordsOf(found), problem };
+  }
+
+  /** The model `next` in the list of `entry`, the one of `name`, after the ones `before` it. */
+  private modelRow(
+    name: string,
+    entry: Entry,
+    next: FallbackModel,
+    before: ReadonlyArray<Fallback>,
+  ): FallbackRow {
+    const { rule, effort } = this.inPlaceOf(entry, next);
+    const label = ruleLabel(rule.rule, this.nameOf(rule.provider));
+    const startsWith = this.choice(rule, effort);
+    const isIt = (other: ModelChoice | null) => sameValue(other, startsWith);
+    let problem: string | null = null;
+    if (!this.isProvider(rule.provider)) {
+      problem = `There is no provider called ${rule.provider}.`;
+    } else if (this.forbids(rule) !== null) {
+      problem = `Your organization doesn't allow ${label}.`;
+    } else if (isIt(this.choiceOf(entry))) {
+      problem = `${name} already runs ${label}.`;
+    } else if (modelsIn(before).some((other) => isIt(this.choiceInPlaceOf(entry, other)))) {
+      problem = `${label} is in the list twice.`;
+    }
+    return { kind: "model", name: label, model: this.words(rule, effort), problem };
+  }
+
+  /**
+   * What `model` runs in the place of `entry`, whose list has it: its rule, and the level it writes
+   * or else the one of `entry` when it has it.
+   */
+  private inPlaceOf(
+    entry: Entry,
+    model: FallbackModel,
+  ): { rule: ProviderRule; effort: string | null } {
+    const rule = this.rule(model.provider, model.model);
+    if (model.effort === null) {
+      return { rule, effort: this.effortAt(rule, entry.effort, true).effort };
+    }
+    return { rule, effort: model.effort === OWN_EFFORT ? null : model.effort };
+  }
+
+  /** What a session starts with when `model` takes the place of `entry`. */
+  private choiceInPlaceOf(entry: Entry, model: FallbackModel): ModelChoice {
+    const { rule, effort } = this.inPlaceOf(entry, model);
+    return this.choice(rule, effort);
+  }
+
+  /** What a session of `entry` starts with. `null` for one without a provider. */
+  private choiceOf(entry: Entry): ModelChoice | null {
+    const rule = this.ruleOf(entry);
+    return rule && this.choice(rule, entry.effort);
+  }
+
+  private isProvider(name: string): boolean {
+    const listed = this.lists.listedAs(name);
+    return this.knownProviders().some((provider) => provider.id === listed);
   }
 
   /** The providers of the form and of its runners, each once by the name of its list. */
@@ -938,10 +1127,12 @@ export class RunnerSettings {
   }
 
   /** The rule an entry has, of its provider by the name of its list. */
-  private ruleOf({ provider: written, model }: Entry): ProviderRule | null {
-    if (written === null) {
-      return null;
-    }
+  private ruleOf({ provider, model }: Entry): ProviderRule | null {
+    return provider === null ? null : this.rule(provider, model);
+  }
+
+  /** The rule `model` says for the provider `written`, which goes by the name of its list. */
+  private rule(written: string, model: string | null): ProviderRule {
     const provider = this.lists.listedAs(written);
     return { provider, rule: ruleOf(model, this.offered(provider)) };
   }
@@ -1031,11 +1222,13 @@ export class RunnerSettings {
 
   private wordsOf(entry: Entry): RuleWords | null {
     const rule = this.ruleOf(entry);
-    if (!rule) {
-      return null;
-    }
+    return rule && this.words(rule, entry.effort);
+  }
+
+  /** `rule` in words, at `asked` or the level of its model. */
+  private words(rule: ProviderRule, asked: string | null): RuleWords {
     const provider = this.nameOf(rule.provider);
-    const { effort } = this.choice(rule, entry.effort);
+    const { effort } = this.choice(rule, asked);
     const newer = this.newerThan(rule);
     const today = this.wordsOfToday(rule);
     return {
@@ -1110,12 +1303,30 @@ function entryWritten(value: unknown): Entry {
     provider: text("provider"),
     model: text("model"),
     effort: text("effort"),
-    fallback: fallback.filter((name) => typeof name === "string"),
+    fallback: entriesIn(fallback.filter((each) => typeof each === "string")),
   };
 }
 
+/** The list `texts` write, without what the configuration does not take. */
+function entriesIn(texts: ReadonlyArray<string>): ReadonlyArray<Fallback> {
+  return texts.flatMap((text) => fallbackOf(text) ?? []);
+}
+
+function modelsIn(list: ReadonlyArray<Fallback>): ReadonlyArray<FallbackModel> {
+  return list.filter((each) => each.kind === "model");
+}
+
+function hasRunner(list: ReadonlyArray<Fallback>, name: string): boolean {
+  return list.some((each) => each.kind === "runner" && each.name === name);
+}
+
 function entryChosen({ provider, model, effort, fallback }: ConfigRunnerChoice): Entry {
-  return { provider: provider || null, model: model ?? null, effort: effort ?? null, fallback };
+  return {
+    provider: provider || null,
+    model: model ?? null,
+    effort: effort ?? null,
+    fallback: entriesIn(fallback),
+  };
 }
 
 /** The keys an entry has, in the order the configuration writes them. */
@@ -1124,7 +1335,7 @@ function keysOf({ provider, model, effort, fallback }: Entry): Record<string, un
     ...(provider === null ? {} : { provider }),
     ...(model === null ? {} : { model }),
     ...(effort === null ? {} : { effort }),
-    ...(fallback.length === 0 ? {} : { fallback }),
+    ...(fallback.length === 0 ? {} : { fallback: fallback.map(fallbackText) }),
   };
 }
 
@@ -1155,10 +1366,10 @@ function yamlOf(
   return keys.flatMap(([key, value]) => (value === null ? [] : [[key, value] as const]));
 }
 
-/** `names` with the one at `at` and the next changing places, or as it is when one is missing. */
-function swapped(names: ReadonlyArray<string>, at: number): ReadonlyArray<string> {
-  const [one, other] = [names[at], names[at + 1]];
-  return one === undefined || other === undefined ? names : names.toSpliced(at, 2, other, one);
+/** `list` with the one at `at` and the next changing places, or as it is when one is missing. */
+function swapped(list: ReadonlyArray<Fallback>, at: number): ReadonlyArray<Fallback> {
+  const [one, other] = [list[at], list[at + 1]];
+  return one === undefined || other === undefined ? list : list.toSpliced(at, 2, other, one);
 }
 
 function sameValue(a: unknown, b: unknown): boolean {

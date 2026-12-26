@@ -10,6 +10,9 @@ import type { KnownCli, Model, ModelFamily, ModelRule } from "../../protocol/gen
 /** The effort that chooses a level for each task, which is no level of any model. */
 export const ADAPTIVE = "adaptive";
 
+/** The effort an entry of a list asks for when it wants the model's own. */
+export const OWN_EFFORT = "default";
+
 /** The levels `ADAPTIVE` chooses among: a model that lacks one cannot follow it. */
 const ADAPTIVE_LEVELS = ["low", "medium", "high"];
 
@@ -112,6 +115,59 @@ export function effortFor(
 ): string | null {
   const keeps = wanted !== null && (!efforts || takesLevel(efforts, wanted));
   return keeps ? wanted : (default_effort ?? null);
+}
+
+/** What an entry of a runner's `fallback` says takes over from it. */
+export type Fallback =
+  /** Another runner, with the model it stands for. */
+  { readonly kind: "runner"; readonly name: string } | FallbackModel;
+
+/** One model in the runner's own place: `codex/gpt-6.3-astra:high`. */
+export interface FallbackModel {
+  readonly kind: "model";
+  readonly provider: string;
+  /** As the `model:` of a runner: an ID, a family for its newest version, or `auto`. */
+  readonly model: string;
+  /**
+   * `OWN_EFFORT` for the model's own. `null` for the level of the runner it takes over from, when
+   * the model has it.
+   */
+  readonly effort: string | null;
+}
+
+/**
+ * The entry `text` is, or `null` for a text the configuration does not take. The name of a runner
+ * holds no `/`, so a text with one is a model. An ID can have a `:` of its own, so what follows the
+ * last one is an effort only when it is a level some CLI knows, `ADAPTIVE` or `OWN_EFFORT`.
+ */
+export function fallbackOf(text: string): Fallback | null {
+  const [, provider, rest = ""] = /^([^/]+)(?:\/(.*))?$/.exec(text.trim()) ?? [];
+  if (provider === undefined || !/^[a-z][a-z0-9-]*$/.test(provider)) {
+    return null;
+  }
+  if (!text.includes("/")) {
+    return { kind: "runner", name: provider };
+  }
+  const colon = rest.lastIndexOf(":");
+  const level = colon < 0 ? "" : rest.slice(colon + 1).toLowerCase();
+  const effort = isALevel(level) ? level : null;
+  const model = effort === null ? rest : rest.slice(0, colon);
+  const namesNone = model === "" || model.endsWith(":") || model.includes("=");
+  return namesNone ? null : { kind: "model", provider, model, effort };
+}
+
+/** The text `fallbackOf` reads as `fallback`. */
+export function fallbackText(fallback: Fallback): string {
+  if (fallback.kind === "runner") {
+    return fallback.name;
+  }
+  const { provider, model, effort } = fallback;
+  return `${provider}/${model}${effort === null ? "" : `:${effort}`}`;
+}
+
+function isALevel(level: string): boolean {
+  const ofClis = Object.values(CLIS).flatMap(({ efforts }) => efforts);
+  return [...ofClis, ADAPTIVE, OWN_EFFORT].includes(level);
 }
 
 /** The models one provider offers, as its CLI last listed them. */

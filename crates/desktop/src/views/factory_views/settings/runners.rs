@@ -17,9 +17,9 @@ use yunta_protocol::methods::ModelRefresh;
 use yunta_protocol::views::ProviderModelsView;
 use yunta_render::model_picker::CHOOSE_A_MODEL;
 use yunta_render::runner_settings::{
-    FallbackList, FallbackRow, OpenView, ProviderRule, RulePicker, RuleState, RunnerRef, RunnerRow,
-    RunnerSettings, RunnersAction, ADD_RUNNER, FALLBACKS_IN_ORDER, FROM_OTHER_LAYERS,
-    IF_IT_CANNOT_RUN, SEARCH_OR_TYPE,
+    FallbackKind, FallbackList, FallbackRow, OpenView, ProviderRule, RulePicker, RuleState,
+    RunnerRef, RunnerRow, RunnerSettings, RunnersAction, ADD_RUNNER, FALLBACKS_IN_ORDER,
+    FROM_OTHER_LAYERS, IF_IT_CANNOT_RUN, SEARCH_OR_TYPE,
 };
 
 use super::{layer, Layer};
@@ -362,8 +362,8 @@ impl RunnersView {
         let first = match (list.entries.as_slice(), list.others.first()) {
             ([], Some(other)) => add_id(&other.name),
             ([], None) => FALLBACKS.into(),
-            ([only], _) => remove_id(&only.name),
-            ([first, ..], _) => down_id(&first.name),
+            ([first, ..], _) if list.moves => down_id(&first.name),
+            ([first, ..], _) => remove_id(&first.name),
         };
         self.handle(&first, cx).focus(window, cx);
     }
@@ -719,7 +719,8 @@ impl RunnersView {
         let mut rows: Vec<AnyElement> = Vec::new();
         let last = list.entries.len().saturating_sub(1);
         for (at, entry) in list.entries.iter().enumerate() {
-            rows.push(self.fallback_row(at, last, entry, t, cx));
+            let moves = list.moves.then_some(last);
+            rows.push(self.fallback_row(at, moves, entry, t, cx));
         }
         if let Some(empty) = list.empty {
             rows.push(reads("fallbacks-empty", empty, t));
@@ -773,63 +774,72 @@ impl RunnersView {
         entering(panel, "runner-fallbacks-entry", t)
     }
 
+    /// The entry at `at`, which moves up and down when there is a `last` one to move it to.
     fn fallback_row(
         &mut self,
         at: usize,
-        last: usize,
+        last: Option<usize>,
         entry: &FallbackRow,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
         let name = &entry.name;
-        let buttons = [
-            (
-                up_id(name),
-                format!("Move {name} up"),
-                Icon::Up,
-                at > 0,
-                RunnersAction::MoveFallbackUp(at),
-                Some(up_id(name)),
-            ),
-            (
-                down_id(name),
-                format!("Move {name} down"),
-                Icon::Lower,
-                at < last,
-                RunnersAction::MoveFallbackDown(at),
-                Some(down_id(name)),
-            ),
-            (
-                remove_id(name),
-                format!("Remove {name}"),
-                Icon::Close,
-                true,
-                RunnersAction::RemoveFallback(at),
-                None,
-            ),
-        ];
-        let buttons = buttons.map(|(id, label, icon, on, action, then)| {
-            let handle = self.handle(&id, cx);
-            if on {
-                self.stops.push(handle.clone());
-            }
-            // One that has nowhere to go keeps the focus it got by going there.
-            icon_place(id, label, t)
-                .track_focus(&handle)
-                .child(icon.draw(t, 15., t.ink_muted()))
-                .when(!on, |button| button.opacity(0.35).cursor_default())
-                .when(on, |button| {
-                    button.on_click(cx.listener(move |view, _, window, cx| {
-                        view.change_fallbacks(action.clone(), then.clone(), window, cx);
-                    }))
-                })
+        let moves = last.map(|last| {
+            [
+                (
+                    up_id(name),
+                    format!("Move {name} up"),
+                    Icon::Up,
+                    at > 0,
+                    RunnersAction::MoveFallbackUp(at),
+                    Some(up_id(name)),
+                ),
+                (
+                    down_id(name),
+                    format!("Move {name} down"),
+                    Icon::Lower,
+                    at < last,
+                    RunnersAction::MoveFallbackDown(at),
+                    Some(down_id(name)),
+                ),
+            ]
         });
+        let remove = (
+            remove_id(name),
+            format!("Remove {name}"),
+            Icon::Close,
+            true,
+            RunnersAction::RemoveFallback(at),
+            None,
+        );
+        let buttons = moves.into_iter().flatten().chain([remove]);
+        let buttons: Vec<_> = buttons
+            .map(|(id, label, icon, on, action, then)| {
+                let handle = self.handle(&id, cx);
+                if on {
+                    self.stops.push(handle.clone());
+                }
+                // One that has nowhere to go keeps the focus it got by going there.
+                icon_place(id, label, t)
+                    .track_focus(&handle)
+                    .child(icon.draw(t, 15., t.ink_muted()))
+                    .when(!on, |button| button.opacity(0.35).cursor_default())
+                    .when(on, |button| {
+                        button.on_click(cx.listener(move |view, _, window, cx| {
+                            view.change_fallbacks(action.clone(), then.clone(), window, cx);
+                        }))
+                    })
+            })
+            .collect();
+        // A model is its own name, so its row says it once.
+        let runner = (entry.kind == FallbackKind::Runner).then(|| name.clone());
         let model = entry.model.as_ref();
-        let model = model.map(|model| format!(", {}, {}", model.label, model.provider));
-        let problem = entry.problem.as_ref();
-        let problem = problem.map(|problem| format!(". {problem}"));
-        let said = [Some(name.clone()), model, problem];
-        let said = said.into_iter().flatten().collect::<String>();
+        let model = model.map(|model| format!("{}, {}", model.label, model.provider));
+        let said: Vec<_> = [runner.clone(), model].into_iter().flatten().collect();
+        let mut said = said.join(", ");
+        if let Some(problem) = &entry.problem {
+            said += &format!(". {problem}");
+        }
         div()
             .flex_shrink_0()
             .flex()
@@ -855,17 +865,23 @@ impl RunnersView {
                     .aria_label(said)
                     .flex_1()
                     .min_w_0()
-                    .child(
+                    .children(runner.map(|name| {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_primary())
-                            .child(name.clone()),
-                    )
+                            .child(name)
+                    }))
                     .children(entry.model.as_ref().map(|model| {
-                        marked(model.cli, model.label.clone(), 14., t)
-                            .gap(t.scaled(6.))
-                            .text_size(t.scaled(12.))
-                            .text_color(t.ink_muted())
+                        let words = marked(model.cli, model.label.clone(), 14., t);
+                        let words = words.gap(t.scaled(6.));
+                        match entry.kind {
+                            FallbackKind::Runner => {
+                                words.text_size(t.scaled(12.)).text_color(t.ink_muted())
+                            }
+                            FallbackKind::Model => words
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.ink_primary()),
+                        }
                     }))
                     .children(entry.problem.clone().map(|problem| {
                         div()
@@ -910,7 +926,7 @@ impl Held {
 }
 
 /// Words between the runners of the panel.
-fn reads(id: &'static str, words: &'static str, t: &DesktopTheme) -> AnyElement {
+fn reads(id: &'static str, words: impl Into<SharedString>, t: &DesktopTheme) -> AnyElement {
     group_heading(Text::new(id.into(), words.into()), t).into_any_element()
 }
 

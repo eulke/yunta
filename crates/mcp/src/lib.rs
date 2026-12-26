@@ -285,7 +285,7 @@ fn handoff(method: Method, result: &Value) -> Option<String> {
         Method::WorkflowCheck => "Review the diagnostics and check the corrected source again before saving.",
         Method::WorkflowSave => "Keep the returned revision. Check the launch with `run_preflight`.",
         Method::ConfigGet if result.get("source").is_some() => "Retain the revision. Call `config_edit` with the same source, scope, project and an empty edits array to discover choices. Keep the source private.",
-        Method::ConfigEdit => "Use `fields[].options` minus `rules.blocked`. Check ranges and effective values. Use `provider_models` for model families, IDs and the effort levels of each model, and runner names or provider IDs for ordered fallbacks. Omit self and duplicates. Check references before launch. Review changes privately. Call `config_save` with the draft source and original revision, then wait for approval.",
+        Method::ConfigEdit => "Use `fields[].options` minus `rules.blocked`. Check ranges and effective values. Use `provider_models` for model families, IDs and the effort levels of each model, and runner names, provider IDs or `<provider>/<model>[:<effort>]` for ordered fallbacks. Omit self and duplicates. Check references before launch. Review changes privately. Call `config_save` with the draft source and original revision, then wait for approval.",
         Method::ConfigSave => "Reread `config_get` and check any intended launch with `run_preflight`.",
         Method::ProviderProbe => "Review the verdict. Available credit remains unknown. Recheck the selected runner with `run_preflight`.",
         Method::RunPreflight => {

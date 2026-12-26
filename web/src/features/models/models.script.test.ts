@@ -31,6 +31,7 @@ import {
   statusesOf,
 } from "./pickerScript";
 import {
+  FALLBACKS_IN_ORDER,
   type FallbackRow,
   NEW_RUNNER,
   RULE_TABS,
@@ -182,6 +183,9 @@ class StoppedRun extends Screen<NextModel> {
 }
 
 /** The runners of a layer, with its draft as a screen keeps it. */
+/** The models a list can take have nothing under them. */
+const NO_DOCK: Dock = { about: { kind: "words", text: "" }, effort: { kind: "unsaid" } };
+
 class Settings extends Screen<RunnerSettings> {
   private written: Record<string, unknown>;
   /** The edits no `edits_made` step took yet, oldest first. */
@@ -225,6 +229,16 @@ class Settings extends Screen<RunnerSettings> {
       throw new Error("no list of fallbacks is open");
     }
     return view;
+  }
+
+  /** The models open under a list of fallbacks. */
+  private modelsToAdd() {
+    const view = this.model.openView(now);
+    return view?.kind === "fallbacks" ? view.models : null;
+  }
+
+  private isPicking(): boolean {
+    return this.model.openView(now)?.kind === "rule" || this.modelsToAdd() !== null;
   }
 
   private row(name: string) {
@@ -275,10 +289,13 @@ class Settings extends Screen<RunnerSettings> {
       case "add_fallback":
         expect(this.fallbacks().others.map(({ name }) => name)).toContain(step.runner);
         return this.act({ kind: "add_fallback", runner: step.runner });
+      case "another_model":
+        this.fallbacks();
+        return this.act({ kind: "another_model" });
       case "move_fallback_up":
       case "move_fallback_down":
       case "remove_fallback":
-        return this.act({ kind: step.step, at: this.placeOf(step.runner) });
+        return this.act({ kind: step.step, at: this.placeOf(step.entry) });
       case "remove_runner":
         expect(this.row(step.runner).inherited, "another layer writes it").toBe(false);
         return this.act({ kind: "remove_runner", runner: step.runner });
@@ -290,7 +307,7 @@ class Settings extends Screen<RunnerSettings> {
       case "cancel_runner":
         return this.act({ kind: step.step });
       case "models_open":
-        return expect(this.model.openView(now)?.kind === "rule").toBe(step.open);
+        return expect(this.isPicking()).toBe(step.open);
       case "lead_says":
         return expect(this.model.lead()).toBe(step.words);
       case "runners_show":
@@ -315,13 +332,15 @@ class Settings extends Screen<RunnerSettings> {
         return expect(this.rule().checked).toBe(step.words);
       case "fallbacks_show": {
         const { step: _step, ...stated } = step;
-        const { title, entries, empty, add, others } = this.fallbacks();
+        const { title, entries, moves, empty, add, others } = this.fallbacks();
         const shown = {
           title,
           entries: entries.map(shownFallback),
+          moves,
           empty,
           add,
           others: others.map(shownFallback),
+          foot: FALLBACKS_IN_ORDER,
         };
         return expect(bare(shown)).toEqual(bare(stated));
       }
@@ -333,6 +352,14 @@ class Settings extends Screen<RunnerSettings> {
         return expect(edits).toEqual(step.edits);
       }
       default: {
+        const models = this.modelsToAdd();
+        if (models) {
+          if (shows(step, { ...models, dock: NO_DOCK })) {
+            return;
+          }
+          const action = actionOf(step as PersonStep, models.sections, NO_DOCK);
+          return this.act({ kind: "fallback_models", action });
+        }
         const rule = this.rule();
         if (shows(step, rule)) {
           return;
@@ -369,8 +396,8 @@ function shownRunner(row: ReturnType<RunnerSettings["runners"]>[number]) {
   });
 }
 
-function shownFallback({ name, model, problem }: FallbackRow) {
-  return { name, model: model?.label, problem };
+function shownFallback({ kind, name, model, problem }: FallbackRow) {
+  return { name: kind === "runner" && name, model: model?.label, problem };
 }
 
 describe("the model a stopped run goes on with runs the script", () => {

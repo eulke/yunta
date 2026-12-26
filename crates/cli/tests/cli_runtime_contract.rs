@@ -414,17 +414,17 @@ nodes:
                     EventBody::RunnerRebound {
                         runner,
                         config,
-                        model,
+                        versions,
                         ..
-                    } => Some((runner, config, model, &e.actor)),
+                    } => Some((runner, config, versions, &e.actor)),
                     _ => None,
                 })
                 .expect("the log records the rebound runner");
-            let (runner, config, model, actor) = rebound_by;
+            let (runner, config, versions, actor) = rebound_by;
             assert_eq!(runner.as_str(), "builder");
             assert_eq!(config.provider.as_str(), "codex");
             assert_eq!(config.model.as_deref(), Some("gpt-5.3-codex"));
-            let model = model.as_ref().expect("the version it stands for");
+            let model = versions.own.as_ref().expect("the version it stands for");
             assert_eq!(
                 (&*model.id, &*model.name),
                 ("gpt-5.3-codex", "GPT 5.3 Codex")
