@@ -58,6 +58,9 @@ const ANSWER_WIDTH: f32 = 570.;
 /// About 62 letters of the smaller size of what a relay says.
 const SENTENCE_WIDTH: f32 = 490.;
 
+/// The space between two words of that size.
+const WORD_GAP: f32 = 3.2;
+
 /// How long a relay takes to come in, from its node to the end of its line.
 const COMES_IN: Duration = Duration::from_millis(560);
 
@@ -160,10 +163,11 @@ impl Talk {
             .flex()
             .gap(t.scaled(8.))
             .text_size(t.scaled(13.))
-            .line_height(t.scaled(MARK))
+            .line_height(t.scaled(20.))
             .child(mark)
             .child(
                 div()
+                    .py(t.scaled(2.))
                     .flex_shrink_0()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink_primary())
@@ -171,6 +175,7 @@ impl Talk {
             )
             .child(
                 div()
+                    .py(t.scaled(2.))
                     .min_w_0()
                     .text_color(t.ink_muted())
                     .child(signed.by.clone()),
@@ -375,25 +380,26 @@ impl RenderOnce for RelayRow {
                 }
             });
         let why = is_open.then(|| {
-            div()
-                .pl(t.scaled(INDENT))
-                .pt(t.scaled(4.))
-                .flex()
-                .flex_wrap()
-                .gap_x(t.scaled(6.))
-                .text_size(t.scaled(13.))
-                .line_height(t.scaled(20.))
-                .text_color(t.ink_muted())
-                .child(
-                    div()
-                        .min_w_0()
-                        .max_w(t.scaled(SENTENCE_WIDTH))
-                        .child(Text::new(
-                            SharedString::from(format!("{id}-why")).into(),
-                            relay.sentence.clone().into(),
-                        )),
-                )
-                .children(list.map(|runner| choose(&id, run, runner, connection, &t)))
+            // The link follows the last word wherever the sentence wraps, so each word is a piece
+            // of the line. A screen reader has the sentence whole.
+            let words = relay.sentence.split(' ');
+            let words =
+                words.map(|word| div().min_w_0().child(SharedString::from(word.to_owned())));
+            div().pl(t.scaled(INDENT)).pt(t.scaled(4.)).child(
+                div()
+                    .id(SharedString::from(format!("{id}-why")))
+                    .role(Role::Group)
+                    .aria_label(relay.sentence.clone())
+                    .max_w(t.scaled(SENTENCE_WIDTH))
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(thin(WORD_GAP, &t))
+                    .text_size(t.scaled(13.))
+                    .line_height(t.scaled(20.))
+                    .text_color(t.ink_muted())
+                    .children(words)
+                    .children(list.map(|runner| choose(&id, run, runner, connection, &t))),
+            )
         });
         // With nothing after it, the line has the room of one row to fade in.
         let under = if along == Along::GoesOn {

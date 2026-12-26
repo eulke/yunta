@@ -64,6 +64,9 @@ const ANOTHER: &str = "fallbacks-another";
 /// Room for the heading of a provider and four of its models, whatever the list over them holds.
 const LEAST_MODELS: f32 = 166.;
 
+/// The air left under a control that the page scrolls to.
+const UNDER_CONTROL: f32 = 16.;
+
 /// Edits for the draft of the layer on screen.
 pub(in crate::views::factory_views) struct RunnerEdits(pub(super) Vec<ConfigEdit>);
 
@@ -77,6 +80,8 @@ pub(in crate::views::factory_views) struct RunnersView {
     opened: Option<SharedString>,
     /// The runner whose list of fallbacks opens as soon as the layer is read.
     to_open: Option<String>,
+    /// Whether the control of the open panel can be out of sight, because nobody pressed it.
+    seeks_control: bool,
     fallbacks: ScrollHandle,
     /// The models that list can take.
     to_add: Entity<ModelsToAdd>,
@@ -179,6 +184,7 @@ impl RunnersView {
             place: Place::default(),
             opened: None,
             to_open: None,
+            seeks_control: false,
             fallbacks: ScrollHandle::new(),
             page: ScrollHandle::new(),
             stops: Vec::new(),
@@ -235,6 +241,7 @@ impl RunnersView {
                 self.close(cx);
                 let opens = RunnersAction::OpenFallbacks(runner.clone());
                 self.toggle(fallback_id(&runner), opens, window, cx);
+                self.seeks_control = true;
             }
         }
         // The layer is read after the place shows, and every paint until then gets here.
@@ -558,15 +565,35 @@ impl RunnersView {
         }
         let (view, t) = (cx.entity(), *t);
         let panel = control.panel(1, move |room, window, cx| {
-            view.update(cx, |view, cx| match view.open_view(cx) {
-                Some(OpenView::Rule(rule)) => {
-                    model_panel(view, shown(*rule), &room, &t, window, cx)
+            view.update(cx, |view, cx| {
+                view.bring_into_sight(room.control, window);
+                match view.open_view(cx) {
+                    Some(OpenView::Rule(rule)) => {
+                        model_panel(view, shown(*rule), &room, &t, window, cx)
+                    }
+                    Some(OpenView::Fallbacks(list)) => {
+                        view.fallback_panel(list, &room, &t, window, cx)
+                    }
+                    None => gpui::Empty.into_any_element(),
                 }
-                Some(OpenView::Fallbacks(list)) => view.fallback_panel(list, &room, &t, window, cx),
-                None => gpui::Empty.into_any_element(),
             })
         });
         panel.into_any_element()
+    }
+
+    /// Scrolls the page to the control of a panel that nobody pressed, once.
+    fn bring_into_sight(&mut self, control: gpui::Bounds<gpui::Pixels>, window: &mut Window) {
+        if !std::mem::take(&mut self.seeks_control) {
+            return;
+        }
+        let page = self.page.bounds();
+        let under = (control.bottom() + px(UNDER_CONTROL) - page.bottom()).max(px(0.));
+        let over = (page.top() - control.top()).max(px(0.));
+        if under > px(0.) || over > px(0.) {
+            let at = self.page.offset();
+            self.page.set_offset(gpui::point(at.x, at.y - under + over));
+            window.request_animation_frame();
+        }
     }
 
     fn model_control(

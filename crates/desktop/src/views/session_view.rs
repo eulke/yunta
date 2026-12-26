@@ -26,7 +26,7 @@ use crate::views::talk::MessageBoxView;
 use crate::workspace::{DesktopStore, FocusedPane, Recipient, VoiceEntry, VoiceEntryKind};
 use yunta_render::voice::Group;
 
-/// Agent dock header height in logical pixels (`32px`).
+/// Agent dock header height in logical pixels (`32px`), with the figure of the agent on one line.
 const AGENT_HEADER_PX: f32 = 32.0;
 
 /// Overdraw buffer in logical pixels for virtualized variable-height voice rows (`320px`).
@@ -261,6 +261,7 @@ impl Render for AgentDockView {
             || div().child("No agent selected").into_any_element(),
             |conversation| {
                 model_figure("agent-dock-model", &conversation.head(), 16., &theme)
+                    .debug_selector(|| "agent-dock-model".into())
                     .into_any_element()
             },
         );
@@ -269,23 +270,27 @@ impl Render for AgentDockView {
         let run_for_interrupt = active_run.as_ref().map(|r| r.id.clone());
 
         let header = div()
+            .debug_selector(|| "agent-dock-head".into())
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .h(theme.scaled(AGENT_HEADER_PX))
+            .min_h(theme.scaled(AGENT_HEADER_PX))
             .px(theme.space(surco_tokens::Space::Md))
+            .py(theme.space(surco_tokens::Space::Xs))
             .bg(theme.surface_subtle())
             .border_b_1()
             .border_color(theme.border_subtle())
             .child(
                 div()
+                    .min_w_0()
                     .flex()
-                    .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .gap(theme.space(surco_tokens::Space::Sm))
+                    .gap_x(theme.space(surco_tokens::Space::Sm))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .font_family(mono_font_family())
                             .text_size(theme.scaled(12.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -298,6 +303,7 @@ impl Render for AgentDockView {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child(model),
@@ -306,7 +312,9 @@ impl Render for AgentDockView {
             .child(
                 div()
                     .id("agent-interrupt-btn")
+                    .debug_selector(|| "agent-interrupt-btn".into())
                     .when(can_control, |el| el.cursor_pointer())
+                    .flex_shrink_0()
                     .px(theme.space(surco_tokens::Space::Sm))
                     .py(theme.space(surco_tokens::Space::Xxs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))

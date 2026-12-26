@@ -58,14 +58,14 @@ impl BoxFace {
         } else {
             Recipient::Nobody
         };
-        let to = |step: &str, runner: &str| {
-            (
-                format!("Message {runner}…"),
-                format!("To {step} · {runner}"),
-            )
-        };
+        let to =
+            |step: &str, role: &str| (format!("Message {role}…"), format!("To {step} · {role}"));
         let (placeholder, foot) = match recipient {
-            Recipient::Live(agent) => to(agent.node.as_str(), &agent.runner),
+            Recipient::Live(agent) => {
+                let conversation = conversation_of(&run.sessions, &agent.id);
+                let role = conversation.as_ref().map_or(&*agent.runner, role_of);
+                to(agent.node.as_str(), role)
+            }
             Recipient::Coming(stop) => stop.only_runner().map_or_else(
                 || ("Message agent…".to_string(), format!("To {}", stop.label)),
                 |runner| to(&stop.label, runner.as_str()),
@@ -369,17 +369,17 @@ pub(crate) fn last_said(
 }
 
 /// The last things said of `thread` among the ones of `stream`, with the relays among them. A call
-/// shows while it is at work: one that something was said after is over.
+/// shows while it is at work: one that something was said after is over, and so is the one of a
+/// model that stopped.
 fn last_lines(thread: Thread, stream: &[VoiceEntry]) -> Vec<ThreadLine> {
     let is_call = |said: &Said| {
         let entry = stream.get(said.at);
         entry.is_some_and(|it| matches!(it.kind, VoiceEntryKind::ToolCall { .. }))
     };
-    let mut said = thread.lines.iter().rev().filter_map(|line| match line {
-        ThreadLine::Said(said) => Some(said),
-        ThreadLine::Relay(_) => None,
-    });
-    let at_work = said.next().filter(|said| is_call(said)).map(|said| said.at);
+    let at_work = match thread.lines.last() {
+        Some(ThreadLine::Said(said)) if is_call(said) => Some(said.at),
+        _ => None,
+    };
     let count = LAST_SAID + usize::from(at_work.is_some());
     thread.last(count, |said| !is_call(said) || Some(said.at) == at_work)
 }

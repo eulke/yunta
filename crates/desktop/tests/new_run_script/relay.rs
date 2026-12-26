@@ -1,7 +1,8 @@
 //! A change of model as a person meets it: on the page of a run, in the agent dock and in a window
 //! of its own. What each one reads as is held by the cases of `yunta_render::relay`.
 
-use yunta_protocol::views::Distinct;
+use yunta_domain::session_model::TookOverView;
+use yunta_protocol::views::{Distinct, ToolCallView};
 use yunta_testkit::model_picker::SettingsPlace;
 
 use super::model_picker_script::Layer;
@@ -53,6 +54,28 @@ impl Talk {
     fn says(&mut self, seq: u64, text: &str, by: Option<&StandInView>) {
         let session = self.run.sessions.last().unwrap().id.clone();
         self.desk.push_answer(&self.run, &session, seq, text, by);
+    }
+
+    /// The agent uses `tool`, and nothing came of it yet.
+    fn calls(&mut self, seq: u64, tool: &str) {
+        self.desk.push(SubscriptionEvent::RunVoice {
+            topic: format!("run:{}/voice", self.run.id),
+            run_id: self.run.id.clone(),
+            message: VoiceMessage {
+                run_id: self.run.id.clone(),
+                session_id: self.run.sessions.last().unwrap().id.clone(),
+                seq,
+                turn: Some(1),
+                kind: "tool_started".to_string(),
+                text: tool.to_string(),
+                tool_call: Some(Box::new(ToolCallView {
+                    id: seq,
+                    name: tool.to_string(),
+                    ..ToolCallView::default()
+                })),
+                stand_in: None,
+            },
+        });
     }
 
     /// The CLI of the agent goes on with another model.
@@ -277,6 +300,45 @@ fn the_agent_dock_opens_a_relay_too(cx: &mut TestAppContext) {
     assert!(node.bottom() <= words(&mut talk, 1).top());
 }
 
+/// The work goes on in the same conversation when another runner takes over: a message still goes
+/// to the role, and what the one that stopped was doing is over.
+///
+/// Reached by: `crates/render/src/relay.rs`
+#[gpui::test]
+fn whoever_takes_over_goes_on_as_the_role(cx: &mut TestAppContext) {
+    let mut talk = Talk::open(cx);
+    talk.says(1, "Sol wrote this", None);
+    talk.calls(2, "Grep");
+    let call = |talk: &mut Talk| {
+        let said = talk.desk.talk_of_run();
+        said.iter().any(|words| words.starts_with("Grep"))
+    };
+    assert!(call(&mut talk), "it is at work");
+
+    let before = talk.run.sessions.last_mut().unwrap();
+    before.active = false;
+    let next = SessionView {
+        id: SessionId::from_parts(7, 1),
+        goes_on_from: Some(before.id.clone()),
+        took_over: Some(TookOverView {
+            from: before.model_name.clone(),
+            because: RelayCause::OutOfQuota,
+        }),
+        model: "opus-5-6".to_string(),
+        model_name: "Opus 5.6".to_string(),
+        ..agent("plan", "reviewer", 1)
+    };
+    talk.run.sessions.push(next);
+    talk.push();
+    assert_eq!(
+        talk.relay(PAGE).label,
+        "GPT 6.2 Sol then Opus 5.6, out of quota"
+    );
+    assert!(!call(&mut talk), "the one that called it stopped");
+    let (_, foot) = talk.desk.message_box().expect("the run has a box");
+    assert_eq!(foot, "To plan · builder");
+}
+
 /// Nobody takes over from a reviewer that must differ from the others, so its relay offers no
 /// choice. Neither does the one of a person who cannot change the configuration.
 ///
@@ -302,20 +364,23 @@ fn a_relay_offers_the_choice_to_who_has_it(cx: &mut TestAppContext) {
 }
 
 /// The link of a relay lands on the list of who takes over from the role of its conversation, open
-/// in Settings, from the main window and from one of its own.
+/// in Settings with its row in sight, from the main window and from one of its own.
 ///
 /// Reached by: `crates/render/src/runner_settings.rs`
 #[gpui::test]
 fn the_link_of_a_relay_opens_the_list_of_its_role(cx: &mut TestAppContext) {
     let script = yunta_testkit::model_picker::ModelPickerScript::load();
     let script = script.expect("the model picker script parses");
+    // More rows before the one of the role than a small window shows.
+    let mut runners = serde_json::Map::new();
+    for name in (1..=8).map(|n| format!("assistant-{n}")) {
+        runners.insert(name, json!({ "provider": "claude", "model": "opus" }));
+    }
+    let builder = json!({ "provider": "codex", "model": "gpt-6.2-sol", "effort": "medium" });
+    runners.insert("builder".to_string(), builder);
     let place: SettingsPlace = SettingsPlace {
         project: Some(super::script().project.name),
-        runners: serde_json::from_value(json!({
-            "builder": { "provider": "codex", "model": "gpt-6.2-sol", "effort": "medium" },
-            "reviewer": { "provider": "claude", "model": "opus", "effort": "high" },
-        }))
-        .unwrap(),
+        runners: serde_json::from_value(Value::Object(runners)).unwrap(),
         inherited: serde_json::Map::new(),
         stops: BTreeMap::new(),
     };
@@ -327,6 +392,7 @@ fn the_link_of_a_relay_opens_the_list_of_its_role(cx: &mut TestAppContext) {
         };
         let (desk, run) = Desk::start_a_fix_on(cx, daemon);
         let mut talk = Talk::of(desk, run);
+        talk.desk.cx.simulate_resize(gpui::size(px(728.), px(640.)));
         talk.changes(RelayCause::Flagged);
         let main = talk.desk.window;
         if torn {
@@ -354,7 +420,12 @@ fn the_link_of_a_relay_opens_the_list_of_its_role(cx: &mut TestAppContext) {
         let list = talk.desk.at("runner-fallbacks");
         assert_eq!(list.label, "If builder can't run", "torn off: {torn}");
         let first = talk.desk.focused().id;
-        assert_eq!(first, "fallback-add-reviewer", "torn off: {torn}");
+        assert_eq!(first, "fallback-add-assistant-1", "torn off: {torn}");
+        talk.desk.next_frame(Duration::from_millis(16));
+        let bounds = |talk: &mut Talk, at: &str| talk.desk.bounds(at).expect("it is painted");
+        let row = bounds(&mut talk, "runner-fallback-builder");
+        let under = bounds(&mut talk, "status-row");
+        assert!(row.bottom() <= under.top(), "torn off: {torn}");
         talk.desk.press("escape");
         assert_eq!(talk.desk.find("runner-fallbacks"), None);
     }
@@ -432,6 +503,12 @@ fn a_long_name_stays_inside_a_narrow_window(cx: &mut TestAppContext) {
     talk.opens_the_dock();
     let (row, figure) = place(&mut talk, DOCK);
     assert!(row.right() <= px(728.) && figure.right() <= row.right());
+    let head = |talk: &mut Talk, at: &str| talk.desk.bounds(at).expect("it is in the head");
+    let head = ["agent-dock-model", "agent-interrupt-btn", "agent-dock-head"]
+        .map(|at| head(&mut talk, at));
+    let [figure, interrupt, whole] = head;
+    assert!(figure.right() <= interrupt.left() && interrupt.right() <= px(728.));
+    assert!(whole.top() <= figure.top() && figure.bottom() <= whole.bottom());
 }
 
 /// A notice longer than the status row wraps, up to three lines, and the rest of the row stays on

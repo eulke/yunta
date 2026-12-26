@@ -150,8 +150,8 @@ fn back() -> (RunView, Vec<VoiceEntry>) {
             &agent,
             Some(&other),
             vec![
-                VoiceEntry::tool(2, "Edit", "src/invoice/total.rs +6 -9", "finished", "Rounds the sum."),
-                VoiceEntry::agent(3, "Rounding happens once now. The test of an invoice with three lines at 0.335 covers it."),
+                VoiceEntry::agent(2, "Rounding happens once now. The test of an invoice with three lines at 0.335 covers it."),
+                VoiceEntry::tool(3, "Bash", "cargo test -p invoice", "finished", "test result: ok. 31 passed; 0 failed"),
             ],
         ),
         said(
