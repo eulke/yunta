@@ -12,6 +12,8 @@
 //!   and ASCII/Unicode glyph fallback into Ratatui `Style` values.
 //! - [`intent`]: protocol-only [`Effect`] enum, daemon [`News`], live `SubscriptionEvent`
 //!   decoding via `ClientCore`, grapheme-safe text buffer, and `nucleo-matcher` fuzzy ranking.
+//! - `questions` keeps what the daemon told since each question it has not answered, so a late
+//!   answer takes back nothing.
 //! - [`run_calls`]: what the window of a run asks the daemon for.
 //! - [`settings`]: CLI and TUI choices and readable field values.
 //! - [`state`]: deterministic [`TuiApp`] state machine testable headlessly against
@@ -28,6 +30,7 @@ pub mod editor;
 pub mod geometry;
 mod inbox;
 pub mod intent;
+mod questions;
 pub mod run_calls;
 pub mod runtime;
 pub mod secondary_state;

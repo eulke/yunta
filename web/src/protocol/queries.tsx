@@ -62,6 +62,7 @@ import type {
   Workspace,
   WorkspacePreviewParams,
 } from "./generated";
+import { askAboutRuns, runIsTold } from "./toldRuns";
 import { type WsConnectionState, YuntaWsStream } from "./ws";
 
 export type OrganizationRecord = MethodResult<"organization.list">["items"][number];
@@ -171,27 +172,20 @@ export interface RealtimeContextValue {
 
 const RealtimeContext = createContext<RealtimeContextValue | null>(null);
 
+type RunPage = MethodResult<"run.list">;
+
 function upsertRunInList(
-  old: { items: RunView[]; next_cursor?: string | null } | undefined,
+  old: RunPage,
   run: RunView,
   includeAll: boolean,
   projectFilter?: string | null,
-): { items: RunView[]; next_cursor?: string | null } | undefined {
-  if (!old) {
-    return old;
-  }
+): RunPage {
   const idx = old.items.findIndex((item) => item.id === run.id);
   if (idx >= 0 && (old.items[idx]?.revision ?? 0) > run.revision) return old;
   const matchesProject = !projectFilter || (run.project ?? "default") === projectFilter;
   const isActive = run.status === "waiting" || run.status === "running" || run.status === "stopped";
   if (!matchesProject || (!includeAll && !isActive)) {
-    if (idx === -1) {
-      return old;
-    }
-    return {
-      ...old,
-      items: old.items.filter((item) => item.id !== run.id),
-    };
+    return dropRunFromList(old, run.id);
   }
   if (idx === -1) {
     return {
@@ -205,6 +199,11 @@ function upsertRunInList(
     ...old,
     items: nextItems,
   };
+}
+
+function dropRunFromList(old: RunPage, id: string): RunPage {
+  if (!old.items.some((item) => item.id === id)) return old;
+  return { ...old, items: old.items.filter((item) => item.id !== id) };
 }
 
 function mergeProjectQueueIntoGlobal(
@@ -307,6 +306,7 @@ export function RealtimeProvider({
       switch (event.kind) {
         case "run_changed": {
           const { run_id, snapshot } = event.change;
+          runIsTold(run_id, snapshot);
           const prior = queryClient.getQueryData<RunView>(queryKeys.run(run_id));
           if (prior && prior.revision > snapshot.revision) break;
           queryClient.setQueryData(queryKeys.run(run_id), snapshot);
@@ -316,10 +316,8 @@ export function RealtimeProvider({
               | undefined;
             const includeAll = Boolean(keyParams?.all);
             const projectFilter = keyParams?.project ?? null;
-            const old = query.state.data as
-              | { items: RunView[]; next_cursor?: string | null }
-              | undefined;
-            const next = upsertRunInList(old, snapshot, includeAll, projectFilter);
+            const old = query.state.data as RunPage | undefined;
+            const next = old && upsertRunInList(old, snapshot, includeAll, projectFilter);
             // Skip no-op cache writes so unrelated project queries retain pending invalidations.
             if (next !== old) {
               queryClient.setQueryData(query.queryKey, next);
@@ -372,15 +370,12 @@ export function RealtimeProvider({
           break;
         }
         case "run_deleted": {
+          runIsTold(event.run_id, null);
           for (const query of queryClient.getQueryCache().findAll({ queryKey: ["runs"] })) {
-            const old = query.state.data as
-              | { items: RunView[]; next_cursor?: string | null }
-              | undefined;
-            if (old?.items.some((item) => item.id === event.run_id)) {
-              queryClient.setQueryData(query.queryKey, {
-                ...old,
-                items: old.items.filter((item) => item.id !== event.run_id),
-              });
+            const old = query.state.data as RunPage | undefined;
+            const next = old && dropRunFromList(old, event.run_id);
+            if (next !== old) {
+              queryClient.setQueryData(query.queryKey, next);
             }
           }
           // Evict inactive run caches and force any mounted run/decision observers to reconcile.
@@ -560,7 +555,16 @@ export function useRuns(
 ) {
   return useQuery({
     queryKey: queryKeys.runs(all, project),
-    queryFn: () => yuntaClient.call("run.list", project ? { all, project } : { all }),
+    queryFn: () =>
+      askAboutRuns(
+        () => yuntaClient.call("run.list", project ? { all, project } : { all }),
+        (page, told) =>
+          [...told].reduce(
+            (runs, [id, run]) =>
+              run ? upsertRunInList(runs, run, all, project) : dropRunFromList(runs, id),
+            page,
+          ),
+      ),
     refetchOnReconnect: "always",
     select: (page) =>
       workspace
@@ -574,7 +578,15 @@ export function useRuns(
 export function useRun(runId: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.run(runId),
-    queryFn: () => yuntaClient.call("run.get", { run_id: runId }),
+    queryFn: () =>
+      askAboutRuns(
+        () => yuntaClient.call("run.get", { run_id: runId }),
+        (run, told) => {
+          const since = told.get(runId);
+          // What is told at the same revision says that the run's pull request moved.
+          return since && since.revision >= run.revision ? since : run;
+        },
+      ),
     enabled: enabled && runId.length > 0,
     staleTime: 5_000,
     // Active counters can advance without a durable event or a new revision.

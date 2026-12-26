@@ -1182,6 +1182,11 @@ pub struct DaemonConnection {
     work_diagnose_seq: Arc<AtomicU64>,
     work_review_preflight_seq: Arc<AtomicU64>,
     initiative_check_seq: Arc<AtomicU64>,
+    /// The last question about the merge queue: an answer to an older one goes nowhere, since the
+    /// daemon answers the questions of one connection in any order.
+    merge_queue_seq: Arc<AtomicU64>,
+    /// The last question about the initiatives, for the same reason.
+    initiatives_seq: Arc<AtomicU64>,
     watched_runs: Arc<Mutex<BTreeSet<RunId>>>,
     loading_decisions: Arc<Mutex<BTreeSet<DecisionId>>>,
     loading_workflows: Arc<Mutex<BTreeSet<String>>>,
@@ -1221,6 +1226,8 @@ impl DaemonConnection {
             work_diagnose_seq: Arc::new(AtomicU64::new(0)),
             work_review_preflight_seq: Arc::new(AtomicU64::new(0)),
             initiative_check_seq: Arc::new(AtomicU64::new(0)),
+            merge_queue_seq: Arc::new(AtomicU64::new(0)),
+            initiatives_seq: Arc::new(AtomicU64::new(0)),
             watched_runs: Arc::new(Mutex::new(BTreeSet::new())),
             loading_decisions: Arc::new(Mutex::new(BTreeSet::new())),
             loading_workflows: Arc::new(Mutex::new(BTreeSet::new())),
@@ -4651,6 +4658,8 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let seq_ref = Arc::clone(&self.merge_queue_seq);
+        let req_seq = seq_ref.fetch_add(1, Ordering::AcqRel) + 1;
         let store = self.store.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
@@ -4666,7 +4675,9 @@ impl DaemonConnection {
                     })
                 })
                 .await;
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+            if epoch_ref.load(Ordering::Acquire) != req_epoch
+                || seq_ref.load(Ordering::Acquire) != req_seq
+            {
                 return;
             }
             cx.update(|cx: &mut App| {
@@ -4765,6 +4776,8 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let seq_ref = Arc::clone(&self.initiatives_seq);
+        let req_seq = seq_ref.fetch_add(1, Ordering::AcqRel) + 1;
         let store = self.store.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
@@ -4775,7 +4788,9 @@ impl DaemonConnection {
                     })
                 })
                 .await;
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+            if epoch_ref.load(Ordering::Acquire) != req_epoch
+                || seq_ref.load(Ordering::Acquire) != req_seq
+            {
                 return;
             }
             cx.update(|cx: &mut App| {

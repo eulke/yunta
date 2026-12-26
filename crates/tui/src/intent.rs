@@ -1024,7 +1024,8 @@ pub enum PushOutcome {
 
 /// Decodes a canonical `subscription.event` JSON-RPC push notification via
 /// [`SubscriptionEvent::from_notification`], enforcing revision ordering and
-/// gap recovery via `core`.
+/// gap recovery via `core`. A run comes again at the revision it had when only its pull request
+/// went on.
 #[must_use]
 pub fn decode_push_notification(
     core: &mut ClientCore,
@@ -1042,9 +1043,6 @@ pub fn decode_push_notification(
                         seen,
                         incoming: rev,
                     })));
-                }
-                if rev == seen {
-                    return None;
                 }
             }
             if core.record_revision(run_id.as_str(), rev) {
