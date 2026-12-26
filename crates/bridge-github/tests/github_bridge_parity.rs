@@ -1634,6 +1634,15 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         .unwrap();
     assert_eq!(decide_resp.status().as_u16(), 200);
 
+    let asks_at_the_pull_request =
+        |run: &RunView| run.decisions.iter().any(|d| d.open && d.id != dec_b);
+    until(
+        disp_b.engine(),
+        &run_b.id,
+        "the run waiting for its pull request",
+        asks_at_the_pull_request,
+    )
+    .await;
     forge_b.set_state(1, PullRequestState::Approved).unwrap();
     let pr_url = disp_b
         .engine()
@@ -1691,4 +1700,313 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
     bridge_srv.stop().await;
     srv_a.stop().await;
     srv_b.stop().await;
+}
+
+/// How long a test waits for an answer, a comment or a run before it fails. Each comes in well
+/// under a second, so only one that never comes reaches it on a loaded machine.
+const WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What `wait` gives, failing the test with `what` when it gives nothing within [`WAIT_BOUND`].
+async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT_BOUND, wait)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not happen within {WAIT_BOUND:?}"))
+}
+
+/// Waits until `run` is as `wanted` says.
+async fn until(
+    engine: &Engine,
+    run: &yunta_domain::id::RunId,
+    what: &str,
+    wanted: impl Fn(&RunView) -> bool,
+) {
+    within(what, async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
+        while !wanted(&engine.get_run(run).unwrap()) {
+            tick.tick().await;
+        }
+    })
+    .await;
+}
+
+/// A run whose first step waits for an answer because its account is out of quota, and the bridge
+/// of the issue it belongs to, `acme/app#42`. From here on every session works only once a person
+/// interrupts it. The provider of Claude Code lists Haiku 5.5 alone.
+struct RunOnGitHub {
+    _tmp: TempDir,
+    engine: Arc<Engine>,
+    run: yunta_domain::id::RunId,
+    server: RemoteServer,
+    bridge: GitHubBridgeServer,
+}
+
+impl RunOnGitHub {
+    const SECRET: &'static str = "gh-run-secret";
+
+    /// The bridge posts its comments to the route `comments`.
+    async fn with(comments: axum::routing::MethodRouter) -> Self {
+        use yunta_domain::config::{HostConfig, KnownCli};
+        use yunta_domain::event::{Actor, RunStatus};
+        use yunta_domain::id::ProviderId;
+        use yunta_domain::model::{models, ListedModel, ProviderModels};
+        use yunta_forge::github::{GitHubForge, GitHubForgeConfig};
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+
+        let (tmp, _forge, disp) = setup_repo();
+        let engine = Arc::clone(disp.engine());
+        let from_here_on = |mode| {
+            engine.set_provider_factory(ProtocolTestProvider::factory(
+                mode,
+                TestProviderTrace::new(),
+            ));
+        };
+        from_here_on(ProtocolTestMode::AlwaysQuotaExhausted);
+        let haiku = ListedModel {
+            id: "claude-haiku-5-5".into(),
+            ..ListedModel::default()
+        };
+        let claude = ProviderModels {
+            cli: Some(KnownCli::Claude),
+            default_model: None,
+            models: models(Some(KnownCli::Claude), vec![haiku]),
+        };
+        let provider = ProviderId::parse("claude").unwrap();
+        engine.record_models(&HostConfig::default(), &provider, claude);
+
+        let trusts = yunta_domain::policy::OrgPolicy {
+            trusted_identity_mapping: true,
+            ..Default::default()
+        };
+        // The server signs a policy with the real clock, and refuses the ones that expired by it.
+        let signed_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+        let signed_at = i64::try_from(signed_at).unwrap();
+        disp.policy()
+            .save_policy(trusts, signed_at, None, false)
+            .unwrap();
+        engine.set_active_policy(disp.policy().active_policy());
+        engine
+            .set_identity_mapping("github", "alice", "alice")
+            .unwrap();
+        let request = RunRequest {
+            workflow: "ship".into(),
+            ..RunRequest::default()
+        };
+        let alice = Actor::person("alice", Surface::Cli);
+        let run = engine.start_run(&request, alice).await.unwrap();
+        assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+        from_here_on(ProtocolTestMode::WaitForSteerOrInterrupt);
+
+        let server = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&disp))
+            .await
+            .unwrap();
+        let relay = disp.tokens().create(&TokenCreateParams {
+            name: "relay".into(),
+            role: Role::BridgeRelay,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        });
+        let relay = relay.unwrap().token;
+        let address = server.local_addr().to_string();
+        let relay = HttpClient::connect(&address, &relay, "github", "0.1.0", Surface::Bridge);
+
+        let github =
+            axum::Router::new().route("/repos/acme/app/issues/{number}/comments", comments);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let github_at = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, github).await });
+        let forge = GitHubForge::new(
+            GitHubForgeConfig::new("acme", "app", "ghs_token").with_api_base_url(github_at),
+            reqwest::Client::builder(),
+        );
+        let bridge = GitHubBridgeServer::bind(
+            GitHubBridgeConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                webhook_secret: Self::SECRET.into(),
+                poll_interval: std::time::Duration::from_secs(60),
+                ..Default::default()
+            },
+            relay.await.unwrap(),
+            Arc::new(forge.unwrap()),
+        )
+        .await
+        .unwrap();
+        bridge.associate_issue("acme/app", 42, run.id.clone()).await;
+        Self {
+            _tmp: tmp,
+            engine,
+            run: run.id,
+            server,
+            bridge,
+        }
+    }
+
+    /// The status the bridge answers GitHub with once the person comments `text` on the issue.
+    /// The same `comment` is the same delivery.
+    async fn comments(&self, comment: u64, text: &str) -> u16 {
+        let alice = serde_json::json!({ "id": 10, "login": "alice", "type": "User" });
+        let body = serde_json::json!({
+            "action": "created",
+            "repository": { "full_name": "acme/app" },
+            "sender": alice,
+            "issue": { "number": 42, "title": "Add feature" },
+            "comment": {
+                "id": comment,
+                "body": text,
+                "author_association": "MEMBER",
+                "user": alice,
+            },
+        });
+        let body = body.to_string();
+        let signature = sign_github_webhook(Self::SECRET, body.as_bytes());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let sent = http
+            .post(format!("http://{}/webhook", self.bridge.local_addr()))
+            .header("x-github-event", "issue_comment")
+            .header("x-github-delivery", format!("delivery-{comment}"))
+            .header("x-hub-signature-256", signature)
+            .body(body)
+            .send();
+        let answer = within("the bridge answering", sent).await.unwrap();
+        answer.status().as_u16()
+    }
+
+    /// Waits until a session works on the run's step, which it does until a person interrupts it.
+    async fn works(&self) {
+        let works = |run: &RunView| run.sessions.iter().any(|session| session.active);
+        until(&self.engine, &self.run, "a session working", works).await;
+    }
+
+    async fn stop(self) {
+        self.bridge.stop().await;
+        self.server.stop().await;
+    }
+}
+
+/// What `body` says as an answer to a command, `None` for a comment about an event of the run.
+fn answer_to_a_command(body: &serde_json::Value) -> Option<String> {
+    let text = body["body"].as_str().unwrap();
+    let about_an_event = text.starts_with("### Yunta ") || text.starts_with("Yunta run ");
+    (!about_an_event).then(|| text.to_owned())
+}
+
+/// A person who gives a command in a comment reads on the same issue, in one comment, what the
+/// engine applied and what it warns about. A model's name calls nobody there and starts no
+/// command. A command that applies nothing leaves no comment, and neither does the same delivery
+/// again. No answer waits for the run, because GitHub gives ten seconds: its step works the whole
+/// time, until a person interrupts it.
+///
+/// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-github/src/lib.rs`, `crates/bridge-github/src/server.rs`, `crates/render/src/plan.rs`
+#[tokio::test]
+async fn a_command_on_github_leaves_one_comment_with_what_it_applied() {
+    use yunta_domain::event::RunStatus;
+
+    let (sent, mut said) = tokio::sync::mpsc::unbounded_channel();
+    let github = RunOnGitHub::with(axum::routing::post(
+        move |axum::extract::Path(number): axum::extract::Path<u64>,
+              axum::Json(body): axum::Json<serde_json::Value>| async move {
+            if let Some(answer) = answer_to_a_command(&body) {
+                sent.send((number, answer)).unwrap();
+            }
+            let made = axum::Json(serde_json::json!({ "id": 1 }));
+            (axum::http::StatusCode::CREATED, made)
+        },
+    ))
+    .await;
+
+    let retry = "/yunta decide retry --model claude/claude-haiku-9-9";
+    assert_eq!(github.comments(1, retry).await, 200);
+    let comment = "- `goes on with Haiku 9.9`\n\
+                   - `warning: Claude Code does not list 'claude-haiku-9-9'. Yunta passes it as you \
+                   wrote it.`\n\n<!-- yunta:bridge-github -->";
+    assert_eq!(
+        within("GitHub getting what the retry applied", said.recv()).await,
+        Some((42, comment.to_owned()))
+    );
+    github.works().await;
+    assert_eq!(github.comments(1, retry).await, 409);
+
+    assert_eq!(github.comments(2, "/yunta stop").await, 200);
+    let resume = "/yunta resume --model claude/@acme/haiku";
+    assert_eq!(github.comments(3, resume).await, 200);
+    let comment = "- `goes on with @acme/haiku`\n\
+                   - `warning: Claude Code does not list '@acme/haiku'. Yunta passes it as you wrote \
+                   it.`\n\n<!-- yunta:bridge-github -->";
+    assert_eq!(
+        within("GitHub getting what the resume applied", said.recv()).await,
+        Some((42, comment.to_owned()))
+    );
+    github.works().await;
+    assert_eq!(github.comments(3, resume).await, 409);
+
+    let goes_on = "/yunta say --interrupt go on";
+    assert_eq!(github.comments(4, goes_on).await, 200);
+    let waits = |run: &RunView| run.status == RunStatus::Waiting;
+    until(
+        &github.engine,
+        &github.run,
+        "the run asking at its gate",
+        waits,
+    )
+    .await;
+    let note = "/yunta note plan Tighter scope.";
+    assert_eq!(github.comments(5, note).await, 200);
+    let grant = "/yunta grant 5 --cap visits";
+    assert_eq!(github.comments(6, grant).await, 200);
+    let comment = "- `granted the run 5 more node visits`\n\n<!-- yunta:bridge-github -->";
+    assert_eq!(
+        within("GitHub getting what the grant applied", said.recv()).await,
+        Some((42, comment.to_owned()))
+    );
+    assert!(said.try_recv().is_err(), "nothing else is said");
+    github.stop().await;
+}
+
+/// GitHub that is slow to take the comment on what a command applied, and then refuses it,
+/// changes nothing: the bridge answers the delivery at once, and the same delivery again neither
+/// runs the command nor comments a second time.
+///
+/// Reached by: `crates/bridge-github/src/server.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_comment_github_refuses_changes_nothing_of_its_command() {
+    let (sent, mut tried) = tokio::sync::mpsc::unbounded_channel();
+    let refuses = Arc::new(tokio::sync::Notify::new());
+    let refused = Arc::clone(&refuses);
+    let github = RunOnGitHub::with(axum::routing::post(
+        move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+            if let Some(answer) = answer_to_a_command(&body) {
+                sent.send(answer).unwrap();
+                refused.notified().await;
+            }
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        },
+    ))
+    .await;
+
+    let grant = "/yunta grant 5 --cap visits";
+    assert_eq!(github.comments(1, grant).await, 200);
+    let said = within("the bridge saying what the grant applied", tried.recv()).await;
+    let comment = "- `granted the run 5 more node visits`\n\n<!-- yunta:bridge-github -->";
+    assert_eq!(said.as_deref(), Some(comment));
+    assert_eq!(github.comments(1, grant).await, 409);
+    refuses.notify_one();
+    assert_eq!(github.comments(1, grant).await, 409);
+    let events = github.engine.events_for_run(&github.run).unwrap();
+    let granted = events
+        .iter()
+        .filter(|event| matches!(event.body, EventBody::GrantRecorded { .. }));
+    assert_eq!(granted.count(), 1);
+
+    let another = "/yunta grant 7 --cap visits";
+    assert_eq!(github.comments(2, another).await, 200);
+    let said = within(
+        "the bridge saying what the second grant applied",
+        tried.recv(),
+    )
+    .await;
+    let comment = "- `granted the run 7 more node visits`\n\n<!-- yunta:bridge-github -->";
+    assert_eq!(said.as_deref(), Some(comment));
+    github.stop().await;
 }

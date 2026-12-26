@@ -446,183 +446,407 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
     srv_b.stop().await;
 }
 
-/// A retry from Slack goes on with the model its command names: the dialog says which one before
-/// the person confirms, and the run gets it. A resume from Slack answers with the model the run
-/// goes on with and what the person should know of it, and does not wait for the run: Slack gives
-/// a command three seconds.
-///
-/// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-slack/src/blocks.rs`, `crates/bridge-slack/src/lib.rs`
-#[tokio::test]
-async fn a_run_goes_on_from_slack_with_the_model_a_command_names() {
-    use std::sync::atomic::{AtomicI64, Ordering};
-    use yunta_bridge_slack::SLACK_CONFIRM_LOCK_MS;
-    use yunta_domain::config::{HostConfig, KnownCli};
-    use yunta_domain::event::{Actor, RunStatus};
-    use yunta_domain::id::ProviderId;
-    use yunta_domain::model::{models, ListedModel, ProviderModels};
-    use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+/// How long a test waits for an answer, a private message or a run before it fails. Each comes in
+/// well under a second, so only one that never comes reaches it on a loaded machine.
+const WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
-    let (_tmp, disp) = setup_repo();
-    disp.attach_self(&disp);
-    let engine = disp.engine();
-    let spent = ProtocolTestMode::QuotaExhaustedFirst { fail_count: 2 };
-    engine.set_provider_factory(ProtocolTestProvider::factory(
-        spent,
-        TestProviderTrace::new(),
-    ));
-    let haiku = ListedModel {
-        id: "claude-haiku-5-5".into(),
-        ..ListedModel::default()
-    };
-    let claude = ProviderModels {
-        cli: Some(KnownCli::Claude),
-        default_model: None,
-        models: models(Some(KnownCli::Claude), vec![haiku]),
-    };
-    let provider = ProviderId::parse("claude").unwrap();
-    engine.record_models(&HostConfig::default(), &provider, claude);
+/// The thread of `C_PAR` the run belongs to.
+const RUN_THREAD: &str = "1700000000.000100";
 
-    let trusts = yunta_domain::policy::OrgPolicy {
-        trusted_identity_mapping: true,
-        ..Default::default()
-    };
-    // The server signs a policy with the real clock, and refuses the ones that expired by it.
-    let signed_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
-    let signed_at = i64::try_from(signed_at).unwrap();
-    disp.policy()
-        .save_policy(trusts, signed_at, None, false)
-        .unwrap();
-    engine.set_active_policy(disp.policy().active_policy());
-    engine
-        .set_identity_mapping("slack", "U_ALICE", "alice")
-        .unwrap();
-    let request = RunRequest {
-        workflow: "review".into(),
-        ..RunRequest::default()
-    };
-    let alice = Actor::person("alice", Surface::Cli);
-    let run = engine.start_run(&request, alice).await.unwrap();
-    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
-
-    let server = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&disp))
+/// What `wait` gives, failing the test with `what` when it gives nothing within [`WAIT_BOUND`].
+async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT_BOUND, wait)
         .await
-        .unwrap();
-    let mut tokens = Vec::new();
-    for (name, role) in [("alice", Role::Admin), ("relay", Role::BridgeRelay)] {
-        let token = disp.tokens().create(&TokenCreateParams {
-            name: name.into(),
-            role,
+        .unwrap_or_else(|_| panic!("{what} did not happen within {WAIT_BOUND:?}"))
+}
+
+/// Waits until `run` is as `wanted` says.
+async fn until(
+    engine: &Engine,
+    run: &yunta_domain::id::RunId,
+    what: &str,
+    wanted: impl Fn(&RunView) -> bool,
+) {
+    within(what, async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
+        while !wanted(&engine.get_run(run).unwrap()) {
+            tick.tick().await;
+        }
+    })
+    .await;
+}
+
+/// A run whose first step waits for an answer because its account is out of quota, and the bridge
+/// of the thread it belongs to. From here on every session works only once a person interrupts
+/// it. The provider of Claude Code lists Haiku 5.5 alone.
+struct RunInSlack {
+    _tmp: TempDir,
+    engine: Arc<Engine>,
+    run: yunta_domain::id::RunId,
+    server: RemoteServer,
+    bridge: SlackBridgeServer,
+    clock_ms: Arc<std::sync::atomic::AtomicI64>,
+}
+
+impl RunInSlack {
+    /// The bridge talks to `slack`, which takes everything the route of `private` does not.
+    async fn with(private: axum::routing::MethodRouter) -> Self {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        use yunta_domain::config::{HostConfig, KnownCli};
+        use yunta_domain::event::{Actor, RunStatus};
+        use yunta_domain::id::ProviderId;
+        use yunta_domain::model::{models, ListedModel, ProviderModels};
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+
+        let (tmp, disp) = setup_repo();
+        let engine = Arc::clone(disp.engine());
+        let from_here_on = |mode| {
+            engine.set_provider_factory(ProtocolTestProvider::factory(
+                mode,
+                TestProviderTrace::new(),
+            ));
+        };
+        from_here_on(ProtocolTestMode::AlwaysQuotaExhausted);
+        let haiku = ListedModel {
+            id: "claude-haiku-5-5".into(),
+            ..ListedModel::default()
+        };
+        let claude = ProviderModels {
+            cli: Some(KnownCli::Claude),
+            default_model: None,
+            models: models(Some(KnownCli::Claude), vec![haiku]),
+        };
+        let provider = ProviderId::parse("claude").unwrap();
+        engine.record_models(&HostConfig::default(), &provider, claude);
+
+        let trusts = yunta_domain::policy::OrgPolicy {
+            trusted_identity_mapping: true,
+            ..Default::default()
+        };
+        // The server signs a policy with the real clock, and refuses the ones that expired by it.
+        let signed_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+        let signed_at = i64::try_from(signed_at).unwrap();
+        disp.policy()
+            .save_policy(trusts, signed_at, None, false)
+            .unwrap();
+        engine.set_active_policy(disp.policy().active_policy());
+        engine
+            .set_identity_mapping("slack", "U_ALICE", "alice")
+            .unwrap();
+        let request = RunRequest {
+            workflow: "review".into(),
+            ..RunRequest::default()
+        };
+        let alice = Actor::person("alice", Surface::Cli);
+        let run = engine.start_run(&request, alice).await.unwrap();
+        assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+        from_here_on(ProtocolTestMode::WaitForSteerOrInterrupt);
+
+        let server = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&disp))
+            .await
+            .unwrap();
+        let relay = disp.tokens().create(&TokenCreateParams {
+            name: "relay".into(),
+            role: Role::BridgeRelay,
             project: None,
             purpose: TokenPurpose::Service,
             expires_at_ms: None,
         });
-        tokens.push(token.unwrap().token);
-    }
-    let address = server.local_addr().to_string();
-    let relay = HttpClient::connect(&address, &tokens[1], "slack", "0.1.0", Surface::Bridge);
-    let secret = "slack-retry-signing-secret";
-    let clock_ms = Arc::new(AtomicI64::new(1_700_000_000_000));
-    let now_ms = Arc::clone(&clock_ms);
-    let bridge = SlackBridgeServer::bind_with_clock(
-        SlackBridgeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            signing_secret: secret.into(),
-            allowed_users: std::collections::BTreeSet::from(["U_ALICE".to_string()]),
-            poll_interval: std::time::Duration::from_secs(60),
-            ..Default::default()
-        },
-        relay.await.unwrap(),
-        None,
-        Arc::new(move || now_ms.load(Ordering::SeqCst)),
-    )
-    .await
-    .unwrap();
+        let relay = relay.unwrap().token;
+        let address = server.local_addr().to_string();
+        let relay = HttpClient::connect(&address, &relay, "slack", "0.1.0", Surface::Bridge);
 
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let post = |path: &str, form: &[(&str, &str)]| {
-        let form = serde_urlencoded::to_string(form).unwrap();
-        let at = clock_ms.load(Ordering::SeqCst) / 1_000;
-        let signature = sign_slack_request(secret, at, form.as_bytes());
-        http.post(format!("http://{}{path}", bridge.local_addr()))
-            .header("content-type", "application/x-www-form-urlencoded")
+        let slack = axum::Router::new()
+            .route("/api/chat.postEphemeral", private)
+            .fallback(|| async { axum::Json(serde_json::json!({ "ok": true, "ts": "1.1" })) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slack_at = format!("http://{}/api", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, slack).await });
+        let api = yunta_bridge_slack::SlackApiClient::new(
+            &slack_at,
+            "xoxb-token",
+            &yunta_client::http::ClientCaBundle::default(),
+        );
+
+        let threads = tmp.path().join("threads.json");
+        let thread = serde_json::json!([
+            { "channel": "C_PAR", "thread_ts": RUN_THREAD, "run_id": run.id }
+        ]);
+        std::fs::write(&threads, thread.to_string()).unwrap();
+        let clock_ms = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let now_ms = Arc::clone(&clock_ms);
+        let bridge = SlackBridgeServer::bind_with_clock(
+            SlackBridgeConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                signing_secret: Self::SECRET.into(),
+                allowed_users: std::collections::BTreeSet::from(["U_ALICE".to_string()]),
+                poll_interval: std::time::Duration::from_secs(60),
+                thread_store_path: Some(threads),
+                ..Default::default()
+            },
+            relay.await.unwrap(),
+            Some(api.unwrap()),
+            Arc::new(move || now_ms.load(Ordering::SeqCst)),
+        )
+        .await
+        .unwrap();
+        Self {
+            _tmp: tmp,
+            engine,
+            run: run.id,
+            server,
+            bridge,
+            clock_ms,
+        }
+    }
+
+    const SECRET: &'static str = "slack-run-signing-secret";
+
+    /// What the bridge answers to `body`, signed as Slack signs it.
+    async fn post(&self, path: &str, kind: &str, body: String) -> (u16, serde_json::Value) {
+        let at = self.clock_ms.load(std::sync::atomic::Ordering::SeqCst) / 1_000;
+        let signature = sign_slack_request(Self::SECRET, at, body.as_bytes());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let sent = http
+            .post(format!("http://{}{path}", self.bridge.local_addr()))
+            .header("content-type", kind)
             .header("x-slack-request-timestamp", at.to_string())
             .header("x-slack-signature", signature)
-            .body(form)
-            .send()
-    };
-    let retry = format!(
-        "--run {} decide retry --model claude/claude-haiku-5-5",
-        run.id
-    );
-    let asked = post(
-        "/slack/commands",
-        &[
-            ("text", &retry),
+            .body(body)
+            .send();
+        let answer = within("the bridge answering", sent).await.unwrap();
+        (answer.status().as_u16(), answer.json().await.unwrap())
+    }
+
+    async fn form(&self, path: &str, form: &[(&str, &str)]) -> serde_json::Value {
+        let form = serde_urlencoded::to_string(form).unwrap();
+        let kind = "application/x-www-form-urlencoded";
+        self.post(path, kind, form).await.1
+    }
+
+    /// `/yunta --run <the run> <text>`, as Slack sends a command written in the channel.
+    async fn slash(&self, trigger: &str, text: &str) -> serde_json::Value {
+        let text = format!("--run {} {text}", self.run);
+        let form = [
+            ("text", text.as_str()),
             ("user_id", "U_ALICE"),
             ("channel_id", "C_PAR"),
-            ("trigger_id", "trig-retry"),
-        ],
-    );
-    let asked: serde_json::Value = asked.await.unwrap().json().await.unwrap();
-    let dialog = &asked["modal"];
+            ("trigger_id", trigger),
+        ];
+        self.form("/slack/commands", &form).await
+    }
+
+    /// The dialog that `/yunta decide <answer>` opens.
+    async fn dialog(&self, answer: &str) -> serde_json::Value {
+        let opened = self.slash("trig-decide", &format!("decide {answer}")).await;
+        assert_eq!(opened["modal_opened"], true, "{opened}");
+        opened["modal"].clone()
+    }
+
+    /// What the dialog answers once the person confirms it, after its lock.
+    async fn confirm(&self, dialog: &serde_json::Value) -> serde_json::Value {
+        let lock_ms = yunta_bridge_slack::SLACK_CONFIRM_LOCK_MS + 1_000;
+        self.clock_ms
+            .fetch_add(lock_ms, std::sync::atomic::Ordering::SeqCst);
+        let confirms = serde_json::json!({
+            "type": "view_submission",
+            "user": { "id": "U_ALICE" },
+            "view": {
+                "callback_id": dialog["callback_id"],
+                "private_metadata": dialog["private_metadata"],
+            },
+        });
+        let form = [("payload", confirms.to_string())];
+        let form = form.each_ref().map(|(name, value)| (*name, value.as_str()));
+        self.form("/slack/interactions", &form).await
+    }
+
+    /// The status the bridge answers Slack with once the person writes `text` in the run's
+    /// thread. The same `event` is the same delivery.
+    async fn writes(&self, event: &str, text: &str) -> u16 {
+        let event = serde_json::json!({
+            "type": "event_callback",
+            "event_id": event,
+            "event": {
+                "type": "message",
+                "user": "U_ALICE",
+                "channel": "C_PAR",
+                "thread_ts": RUN_THREAD,
+                "text": text,
+            },
+        });
+        let kind = "application/json";
+        self.post("/slack/events", kind, event.to_string()).await.0
+    }
+
+    /// Waits until a session works on the run's step, which it does until a person interrupts it.
+    async fn works(&self) {
+        let works = |run: &RunView| run.sessions.iter().any(|session| session.active);
+        until(&self.engine, &self.run, "a session working", works).await;
+    }
+
+    async fn stop(self) {
+        self.bridge.stop().await;
+        self.server.stop().await;
+    }
+}
+
+/// The private message of `text` to the person, in the run's thread.
+fn told_in_thread(text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "channel": "C_PAR",
+        "user": "U_ALICE",
+        "thread_ts": RUN_THREAD,
+        "text": text,
+    })
+}
+
+/// A person who gives a command from Slack reads there what the engine applied and what it warns
+/// about, once and where they gave it: the dialog of an answer says it after they confirm, a
+/// command in the run's thread in a private message, a command in the channel in its reply. A
+/// command that applies nothing says nothing, and its dialog closes. No answer waits for the run,
+/// because Slack gives three seconds: its step works the whole time, until a person interrupts it.
+///
+/// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-slack/src/blocks.rs`, `crates/bridge-slack/src/lib.rs`, `crates/render/src/plan.rs`
+#[tokio::test]
+async fn a_run_goes_on_from_slack_with_the_model_a_command_names() {
+    use yunta_domain::event::RunStatus;
+
+    let (sent, mut told) = tokio::sync::mpsc::unbounded_channel();
+    let slack = RunInSlack::with(axum::routing::post(
+        move |axum::Json(message): axum::Json<serde_json::Value>| async move {
+            sent.send(message).unwrap();
+            axum::Json(serde_json::json!({ "ok": true, "message_ts": "1.2" }))
+        },
+    ))
+    .await;
+
+    let dialog = slack.dialog("retry --model claude/claude-haiku-9-9").await;
     assert!(
         dialog["blocks"]
             .to_string()
-            .contains("Goes on with the model `claude/claude-haiku-5-5`."),
-        "{asked}"
+            .contains("Goes on with the model `claude/claude-haiku-9-9`."),
+        "{dialog}"
     );
-    assert_eq!(engine.get_run(&run.id).unwrap().status, RunStatus::Waiting);
-
-    clock_ms.fetch_add(SLACK_CONFIRM_LOCK_MS + 1_000, Ordering::SeqCst);
-    let confirms = serde_json::json!({
-        "type": "view_submission",
-        "user": { "id": "U_ALICE" },
-        "view": {
-            "callback_id": dialog["callback_id"],
-            "private_metadata": dialog["private_metadata"],
-        },
-    });
-    let confirmed = post("/slack/interactions", &[("payload", &confirms.to_string())]);
-    let confirmed: serde_json::Value = confirmed.await.unwrap().json().await.unwrap();
-    assert_eq!(confirmed["response_action"], "clear", "{confirmed}");
-    let run = engine.get_run(&run.id).unwrap();
-    let ran: Vec<_> = (run.sessions.iter())
-        .map(|session| session.model_name.as_str())
-        .collect();
-    assert_eq!(ran.last(), Some(&"Haiku 5.5"), "{run:#?}");
-
-    let stop = yunta_protocol::methods::DecisionResolveParams {
-        run_id: run.id.clone(),
-        decision_id: run.decisions.last().unwrap().id.clone(),
-        option: yunta_domain::id::OptionId::parse("stop").unwrap(),
-        text: None,
-        answers: std::collections::BTreeMap::new(),
-        model: None,
-        delegated_actor: None,
-        expected_revision: None,
-    };
-    let alice = Actor::person("alice", Surface::Cli);
-    engine.resolve_decision(&stop, alice).await.unwrap();
-    let resume = format!("--run {} resume --model claude/claude-haiku-9-9", run.id);
-    let resumed = post(
-        "/slack/commands",
-        &[
-            ("text", &resume),
-            ("user_id", "U_ALICE"),
-            ("channel_id", "C_PAR"),
-            ("trigger_id", "trig-resume"),
-        ],
+    let run = slack.engine.get_run(&slack.run).unwrap();
+    assert_eq!(run.status, RunStatus::Waiting);
+    let section = |text: &str| serde_json::json!({ "type": "section", "text": { "type": "mrkdwn", "text": text } });
+    assert_eq!(
+        slack.confirm(&dialog).await,
+        serde_json::json!({
+            "response_action": "update",
+            "view": {
+                "type": "modal",
+                "title": { "type": "plain_text", "text": "Decision recorded" },
+                "close": { "type": "plain_text", "text": "Close" },
+                "blocks": [
+                    section("goes on with Haiku 9.9"),
+                    section(
+                        "warning: Claude Code does not list `claude-haiku-9-9`. Yunta passes it as \
+                         you wrote it."
+                    ),
+                ],
+            },
+        })
     );
-    let resumed: serde_json::Value = resumed.await.unwrap().json().await.unwrap();
+    slack.works().await;
+    let run = slack.engine.get_run(&slack.run).unwrap();
+    let ran = run.sessions.last().map(|ran| ran.model_name.as_str());
+    assert_eq!(ran, Some("Haiku 9.9"), "{run:#?}");
+
+    assert_eq!(slack.writes("Ev-stop-1", "/yunta stop").await, 200);
+    let resumed = slack
+        .slash("trig-resume", "resume --model claude/claude-haiku-9-9")
+        .await;
     let reply = format!(
         "Relayed command for run `{}`.\ngoes on with Haiku 9.9\nwarning: Claude Code does not \
          list `claude-haiku-9-9`. Yunta passes it as you wrote it.",
-        run.id
+        slack.run
     );
     assert_eq!(resumed["text"].as_str(), Some(reply.as_str()), "{resumed}");
+    slack.works().await;
 
-    bridge.stop().await;
-    server.stop().await;
+    assert_eq!(slack.writes("Ev-stop-2", "/yunta stop").await, 200);
+    let resume = "/yunta resume --model 'claude/<!here>&co'";
+    assert_eq!(slack.writes("Ev-resume", resume).await, 200);
+    assert_eq!(
+        within("Slack getting what the resume applied", told.recv()).await,
+        Some(told_in_thread(
+            "goes on with &lt;!here&gt;&amp;co\nwarning: Claude Code does not list \
+             `&lt;!here&gt;&amp;co`. Yunta passes it as you wrote it."
+        ))
+    );
+    slack.works().await;
+    assert_eq!(slack.writes("Ev-resume", resume).await, 409);
+    let grant = "/yunta grant 5 --cap visits";
+    assert_eq!(slack.writes("Ev-grant", grant).await, 200);
+    assert_eq!(
+        within("Slack getting what the grant applied", told.recv()).await,
+        Some(told_in_thread("granted the run 5 more node visits"))
+    );
+
+    let goes_on = "/yunta say --interrupt go on";
+    assert_eq!(slack.writes("Ev-say", goes_on).await, 200);
+    let waits = |run: &RunView| run.status == RunStatus::Waiting;
+    until(
+        &slack.engine,
+        &slack.run,
+        "the run asking at its gate",
+        waits,
+    )
+    .await;
+    let dialog = slack.dialog("approve").await;
+    assert_eq!(
+        slack.confirm(&dialog).await,
+        serde_json::json!({ "response_action": "clear" })
+    );
+    assert!(told.try_recv().is_err(), "nothing else is said");
+    slack.stop().await;
+}
+
+/// Slack that is slow to take the message of what a command applied, and then refuses it, changes
+/// nothing: the bridge answers the delivery at once, and the same delivery again neither runs the
+/// command nor says it a second time.
+///
+/// Reached by: `crates/bridge-slack/src/lib.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_message_slack_refuses_changes_nothing_of_its_command() {
+    let (sent, mut tried) = tokio::sync::mpsc::unbounded_channel();
+    let refuses = Arc::new(tokio::sync::Notify::new());
+    let refused = Arc::clone(&refuses);
+    let slack = RunInSlack::with(axum::routing::post(
+        move |axum::Json(message): axum::Json<serde_json::Value>| async move {
+            sent.send(message["text"].clone()).unwrap();
+            refused.notified().await;
+            axum::Json(serde_json::json!({ "ok": false, "error": "not_in_channel" }))
+        },
+    ))
+    .await;
+
+    let grant = "/yunta grant 5 --cap visits";
+    assert_eq!(slack.writes("Ev-grant", grant).await, 200);
+    let said = within("the bridge saying what the grant applied", tried.recv()).await;
+    assert_eq!(said, Some("granted the run 5 more node visits".into()));
+    assert_eq!(slack.writes("Ev-grant", grant).await, 409);
+    refuses.notify_one();
+    assert_eq!(slack.writes("Ev-grant", grant).await, 409);
+    let events = slack.engine.events_for_run(&slack.run).unwrap();
+    let granted = events
+        .iter()
+        .filter(|event| matches!(event.body, EventBody::GrantRecorded { .. }));
+    assert_eq!(granted.count(), 1);
+
+    let another = "/yunta grant 7 --cap visits";
+    assert_eq!(slack.writes("Ev-again", another).await, 200);
+    let said = within(
+        "the bridge saying what the second grant applied",
+        tried.recv(),
+    )
+    .await;
+    assert_eq!(said, Some("granted the run 7 more node visits".into()));
+    slack.stop().await;
 }
 
 #[tokio::test]
@@ -1419,8 +1643,10 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         "replayed Slack view_submission must return invalid_or_replayed_confirmation: {replay_json}"
     );
 
-    let finished = disp.engine().get_run(&run_id).unwrap();
-    assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
+    until(disp.engine(), &run_id, "the run finishing", |run| {
+        run.status == yunta_domain::event::RunStatus::Finished
+    })
+    .await;
     let events = disp.engine().events_for_run(&run_id).unwrap();
     let created = events
         .iter()
@@ -2360,6 +2586,10 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         sub_resp.text().await.unwrap_or_default()
     );
 
+    until(disp_b.engine(), &run_b.id, "the run finishing", |run| {
+        run.status == yunta_domain::event::RunStatus::Finished
+    })
+    .await;
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
     let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();
     let slack_noted = evs_b

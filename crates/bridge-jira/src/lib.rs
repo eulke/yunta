@@ -39,8 +39,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
-    build_decision_link, build_run_link, execute_bridge_command, http_status_for_error,
-    parse_bridge_command, primary_decision_anchor, run_event_poller, BridgeCommand,
+    build_decision_link, build_run_link, code_items, execute_bridge_command, http_status_for_error,
+    parse_bridge_command, primary_decision_anchor, run_event_poller, Applied, BridgeCommand,
     MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
@@ -57,10 +57,13 @@ use yunta_protocol::methods::{
     PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, RunView};
+use yunta_render::plan::lines_of_applied;
 use yunta_render::views::{failure_summary, stop_reason_label};
 
 pub use adf::markdown_to_adf;
-pub use api::{validate_issue_key, JiraApiClient, JiraApiConfig, JIRA_BRIDGE_PROPERTY_KEY};
+pub use api::{
+    validate_issue_key, CommentCause, JiraApiClient, JiraApiConfig, JIRA_BRIDGE_PROPERTY_KEY,
+};
 pub use auth::{
     compute_jira_qsh, sign_jira_jwt, sign_jira_webhook, verify_jira_jwt, verify_jira_signature,
     JiraJwtClaims,
@@ -259,14 +262,10 @@ fn jira_review(
         "\n**Review** `{}`\n\n",
         brief.question.replace('`', "'")
     ));
-    for line in &brief.attention {
-        md.push_str(&format!("- `{}`\n", line.replace('`', "'")));
-    }
+    md.push_str(&code_items(&brief.attention));
     if !brief.choices.is_empty() {
         md.push_str("\n**What happens next**\n\n");
-        for choice in &brief.choices {
-            md.push_str(&format!("- `{}`\n", choice.replace('`', "'")));
-        }
+        md.push_str(&code_items(&brief.choices));
     }
     if brief.needs_answers || brief.choices.is_empty() {
         md.push_str("\nA mapped reviewer can check the current choices and answer in Yunta.\n");
@@ -1052,8 +1051,38 @@ fn record_outbound_recovered_mapping(
     Some(issue_key)
 }
 
+/// Comments what the command of `ev` applied, once, on the issue the person wrote it on. The
+/// webhook does not wait for it, because a rate limit can hold a comment for a minute. The command
+/// already ran, so a comment Jira does not take is only logged.
+fn comment_applied(api: &JiraApiClient, ev: &JiraWebhookEvent, run_id: &RunId, applied: &Applied) {
+    let lines = lines_of_applied(
+        &applied.rebound,
+        applied.granted.as_deref(),
+        applied.picked.as_ref(),
+        &applied.warnings,
+    );
+    if lines.is_empty() {
+        return;
+    }
+    let comment = markdown_to_adf(&code_items(&lines));
+    let api = api.clone();
+    let issue_key = ev.issue_key.clone();
+    let delivery = ev.webhook_event_id.clone();
+    let run_id = run_id.clone();
+    tokio::spawn(async move {
+        let cause = CommentCause::Command(&delivery);
+        if let Err(err) = api
+            .post_comment(&issue_key, &comment, run_id.as_str(), cause)
+            .await
+        {
+            tracing::warn!(%issue_key, %run_id, error = %err, "failed to comment what a command applied");
+        }
+    });
+}
+
 async fn dispatch_jira_event(
     client: &HttpClient,
+    api: Option<&JiraApiClient>,
     config: &JiraBridgeConfig,
     ev: JiraWebhookEvent,
     issue_to_run: &Mutex<BTreeMap<String, RunId>>,
@@ -1180,7 +1209,7 @@ async fn dispatch_jira_event(
                     external_account_id: ev.actor_account_id.clone(),
                     webhook_event_id: ev.webhook_event_id.clone(),
                 };
-                execute_bridge_command(
+                let applied = execute_bridge_command(
                     client,
                     &run_id,
                     live_cmd,
@@ -1188,6 +1217,9 @@ async fn dispatch_jira_event(
                     ev.decision_id.clone(),
                 )
                 .await?;
+                if let Some(api) = api {
+                    comment_applied(api, &ev, &run_id, &applied);
+                }
                 return Ok(JiraWebhookOutcome::CommandRelayed { verb });
             }
         }
@@ -1461,7 +1493,7 @@ async fn deliver_jira_action(
             .has_delivery_comment(
                 &action.issue_key,
                 action.run_id.as_str(),
-                action.event_position,
+                CommentCause::Event(action.event_position),
             )
             .await?
     {
@@ -1471,7 +1503,7 @@ async fn deliver_jira_action(
         &action.issue_key,
         &action.adf,
         action.run_id.as_str(),
-        Some(action.event_position),
+        CommentCause::Event(action.event_position),
     )
     .await?;
     {
@@ -1657,6 +1689,7 @@ fn flush_jira_replay_store_blocking(path: &Path, entries: &[String]) -> Result<(
 struct JiraServerState {
     config: JiraBridgeConfig,
     client: Arc<HttpClient>,
+    api: Option<JiraApiClient>,
     now_ms: JiraClock,
     issue_to_run: Arc<Mutex<BTreeMap<String, RunId>>>,
     run_to_issue: Arc<Mutex<BTreeMap<RunId, String>>>,
@@ -1762,6 +1795,7 @@ impl JiraBridgeServer {
         let state = Arc::new(JiraServerState {
             config: config.clone(),
             client: Arc::clone(&client_arc),
+            api: api.clone(),
             now_ms,
             issue_to_run,
             run_to_issue: Arc::clone(&run_to_issue),
@@ -2018,6 +2052,7 @@ async fn handle_jira_http_webhook(
 
     let outcome = dispatch_jira_event(
         &state.client,
+        state.api.as_ref(),
         &state.config,
         ev,
         &state.issue_to_run,
@@ -2757,7 +2792,7 @@ mod tests {
         // 1. Cache miss -> recovers active run without deadlocking.
         let i2r = Mutex::new(BTreeMap::new());
         let r2i = Mutex::new(BTreeMap::new());
-        dispatch_jira_event(&client, &cfg, make_stop_ev("ev-miss"), &i2r, &r2i)
+        dispatch_jira_event(&client, None, &cfg, make_stop_ev("ev-miss"), &i2r, &r2i)
             .await
             .unwrap();
         assert_eq!(i2r.lock().await.get("PAY-20"), Some(&active_id));
@@ -2766,14 +2801,14 @@ mod tests {
         i2r.lock()
             .await
             .insert("PAY-20".into(), finished_id.clone());
-        dispatch_jira_event(&client, &cfg, make_stop_ev("ev-inactive"), &i2r, &r2i)
+        dispatch_jira_event(&client, None, &cfg, make_stop_ev("ev-inactive"), &i2r, &r2i)
             .await
             .unwrap();
         assert_eq!(i2r.lock().await.get("PAY-20"), Some(&active_id));
 
         // 3. NotFound cached run (missing_id) -> removes stale entry, recovers active_id, dispatches to active_id.
         i2r.lock().await.insert("PAY-20".into(), missing_id.clone());
-        dispatch_jira_event(&client, &cfg, make_stop_ev("ev-notfound"), &i2r, &r2i)
+        dispatch_jira_event(&client, None, &cfg, make_stop_ev("ev-notfound"), &i2r, &r2i)
             .await
             .unwrap();
         assert_eq!(i2r.lock().await.get("PAY-20"), Some(&active_id));

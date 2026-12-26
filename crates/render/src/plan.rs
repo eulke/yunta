@@ -1244,11 +1244,22 @@ pub fn applied_lines(resolved: &DecisionResolveResult) -> Vec<String> {
         warnings,
         ..
     } = resolved;
+    lines_of_applied(rebound, granted.as_deref(), picked.as_ref(), warnings)
+}
+
+/// The [`applied_lines`] of a caller that holds the parts of a result without its run.
+#[must_use]
+pub fn lines_of_applied(
+    rebound: &[RunnerChangeView],
+    granted: Option<&str>,
+    picked: Option<&ExactModel>,
+    warnings: &[String],
+) -> Vec<String> {
     let changes = rebound.iter().map(runner_change_line);
     changes
         .map(|change| format!("applied {change}"))
-        .chain(granted.clone())
-        .chain(goes_on_lines(picked.as_ref(), warnings))
+        .chain(granted.map(str::to_owned))
+        .chain(goes_on_lines(picked, warnings))
         .collect()
 }
 

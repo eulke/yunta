@@ -30,6 +30,10 @@ use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 
 const JIRA_CFG: &str = r#"version: 1
+runners:
+  builder:
+    provider: codex
+    model: gpt-5.3-codex
 commands:
   ok:
     cmd: "true"
@@ -1224,6 +1228,11 @@ async fn jira_bridge_recovers_issue_mappings_including_finished_runs_across_rest
     assert_eq!(relay_resp.status().as_u16(), 200);
     let relay_json: serde_json::Value = relay_resp.json().await.unwrap();
     assert_eq!(relay_json["relayed"], serde_json::json!("decide"));
+    let run_id = dispatcher.engine().list_runs().unwrap()[0].id.clone();
+    until(dispatcher.engine(), &run_id, "the run finishing", |run| {
+        run.status == yunta_domain::event::RunStatus::Finished
+    })
+    .await;
     bridge2.stop().await;
 
     // Bridge instance 3 starts AFTER the run is already `Finished` with a fresh reader cursor and
@@ -1575,6 +1584,10 @@ nodes:
         .await
         .unwrap();
     assert_eq!(decide_resp["relayed"], serde_json::json!("decide"));
+    until(disp_b.engine(), &run_b.id, "the run finishing", |run| {
+        run.status == yunta_domain::event::RunStatus::Finished
+    })
+    .await;
     bridge.stop().await;
 
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
@@ -1615,4 +1628,361 @@ nodes:
 
     srv_a.stop().await;
     srv_b.stop().await;
+}
+
+/// How long a test waits for an answer, a comment or a run before it fails. Each comes in well
+/// under a second, so only one that never comes reaches it on a loaded machine.
+const WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What `wait` gives, failing the test with `what` when it gives nothing within [`WAIT_BOUND`].
+async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT_BOUND, wait)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not happen within {WAIT_BOUND:?}"))
+}
+
+/// Waits until `run` is as `wanted` says.
+async fn until(
+    engine: &Engine,
+    run: &RunId,
+    what: &str,
+    wanted: impl Fn(&yunta_protocol::views::RunView) -> bool,
+) {
+    within(what, async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
+        while !wanted(&engine.get_run(run).unwrap()) {
+            tick.tick().await;
+        }
+    })
+    .await;
+}
+
+/// A run whose first step waits for an answer because its account is out of quota, and the bridge
+/// of the issue it belongs to, `PAY-7`. From here on every session works only once a person
+/// interrupts it. The provider of Claude Code lists Haiku 5.5 alone.
+struct RunInJira {
+    _tmp: TempDir,
+    engine: Arc<Engine>,
+    run: RunId,
+    server: RemoteServer,
+    bridge: JiraBridgeServer,
+}
+
+impl RunInJira {
+    const SECRET: &'static str = "jira-run-secret";
+
+    const WORKFLOW: &'static str = r#"version: 1
+description: Plan and its gate
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    prompt: Draft implementation plan.
+    outputs: { tasks: tasks }
+  approve:
+    kind: gate
+    after: [plan]
+    shows: [nodes.plan.tasks]
+    ask: always
+    options:
+      - { id: approve, label: Approve }
+"#;
+
+    /// The bridge posts its comments to the route `comments`.
+    async fn with(comments: axum::routing::MethodRouter) -> Self {
+        use yunta_domain::config::{HostConfig, KnownCli};
+        use yunta_domain::event::{Actor, RunStatus};
+        use yunta_domain::id::ProviderId;
+        use yunta_domain::model::{models, ListedModel, ProviderModels};
+        use yunta_protocol::methods::RunRequest;
+        use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+
+        let (tmp, dispatcher, server, endpoint, relay) = setup_jira_server().await;
+        let engine = Arc::clone(dispatcher.engine());
+        let from_here_on = |mode| {
+            engine.set_provider_factory(ProtocolTestProvider::factory(
+                mode,
+                TestProviderTrace::new(),
+            ));
+        };
+        from_here_on(ProtocolTestMode::AlwaysQuotaExhausted);
+        let haiku = ListedModel {
+            id: "claude-haiku-5-5".into(),
+            ..ListedModel::default()
+        };
+        let claude = ProviderModels {
+            cli: Some(KnownCli::Claude),
+            default_model: None,
+            models: models(Some(KnownCli::Claude), vec![haiku]),
+        };
+        let provider = ProviderId::parse("claude").unwrap();
+        engine.record_models(&HostConfig::default(), &provider, claude);
+        engine
+            .workflows()
+            .save(
+                "plan",
+                &WorkflowPlace::Project,
+                Self::WORKFLOW,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let request = RunRequest {
+            workflow: "plan".into(),
+            ..RunRequest::default()
+        };
+        let alice = Actor::person("oidc:alice@acme.test", Surface::Cli);
+        let run = engine.start_run(&request, alice).await.unwrap();
+        assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+        from_here_on(ProtocolTestMode::WaitForSteerOrInterrupt);
+
+        let jira = axum::Router::new().route("/rest/api/3/issue/{key}/comment", comments);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jira_at = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, jira).await });
+        let api = JiraApiClient::new(
+            JiraApiConfig {
+                base_url: jira_at,
+                email: None,
+                api_token: "jira-token".into(),
+            },
+            &yunta_client::http::ClientCaBundle::default(),
+        );
+        let relay = HttpClient::connect(&endpoint, &relay, "jira", "0.1.0", Surface::Bridge);
+        let bridge = JiraBridgeServer::bind(
+            JiraBridgeConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                webhook_secret: Self::SECRET.into(),
+                poll_interval: std::time::Duration::from_secs(60),
+                ..Default::default()
+            },
+            relay.await.unwrap(),
+            Some(api.unwrap()),
+        )
+        .await
+        .unwrap();
+        Self {
+            _tmp: tmp,
+            engine,
+            run: run.id,
+            server,
+            bridge,
+        }
+    }
+
+    /// The status the bridge answers Jira with once the person comments `text` on the issue. The
+    /// same `event` is the same delivery.
+    async fn comments(&self, event: &str, text: &str) -> u16 {
+        let event = JiraWebhookEvent {
+            webhook_event_id: event.into(),
+            issue_key: "PAY-7".into(),
+            summary: "Add feature".into(),
+            description_markdown: String::new(),
+            issue_type: None,
+            labels: Vec::new(),
+            status_name: None,
+            actor_account_id: "acct-bob".into(),
+            actor_account_type: "atlassian".into(),
+            actor_groups: Vec::new(),
+            reporter_account_type: None,
+            reporter_groups: Vec::new(),
+            creator_account_type: None,
+            creator_groups: Vec::new(),
+            comment_body: Some(text.into()),
+            has_bridge_property: false,
+            run_id: Some(self.run.clone()),
+            decision_id: None,
+            event_timestamp_ms: None,
+        };
+        let body = serde_json::to_vec(&event).unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let sent = http
+            .post(format!("http://{}/webhook", self.bridge.local_addr()))
+            .header("x-hub-signature", sign_jira_webhook(Self::SECRET, &body))
+            .body(body)
+            .send();
+        let answer = within("the bridge answering", sent).await.unwrap();
+        answer.status().as_u16()
+    }
+
+    /// The comment that tells `lines` as the answer to the command of `event`, each line as code,
+    /// with the mark that keeps the bridge from reading its own comment.
+    fn comment(&self, event: &str, lines: &[&str]) -> serde_json::Value {
+        let items = lines.iter().map(|line| {
+            let line = serde_json::json!({
+                "type": "text",
+                "text": line,
+                "marks": [{ "type": "code" }],
+            });
+            serde_json::json!({
+                "type": "listItem",
+                "content": [{ "type": "paragraph", "content": [line] }],
+            })
+        });
+        let items: Vec<_> = items.collect();
+        serde_json::json!({
+            "body": {
+                "version": 1,
+                "type": "doc",
+                "content": [{ "type": "bulletList", "content": items }],
+            },
+            "properties": [{
+                "key": JIRA_BRIDGE_PROPERTY_KEY,
+                "value": {
+                    "origin": "bridge-jira",
+                    "run_id": self.run,
+                    "webhook_event_id": event,
+                },
+            }],
+        })
+    }
+
+    /// Waits until a session works on the run's step, which it does until a person interrupts it.
+    async fn works(&self) {
+        until(&self.engine, &self.run, "a session working", |run| {
+            run.sessions.iter().any(|session| session.active)
+        })
+        .await;
+    }
+
+    async fn stop(self) {
+        self.bridge.stop().await;
+        self.server.stop().await;
+    }
+}
+
+/// Whether `comment` tells an event of the run, which the bridge posts by itself.
+fn tells_an_event(comment: &serde_json::Value) -> bool {
+    comment["properties"][0]["value"]["event_position"].is_u64()
+}
+
+/// A person who gives a command in a comment reads on the same issue, in one comment, what the
+/// engine applied and what it warns about. A command that applies nothing leaves no comment, and
+/// neither does the same delivery again. No answer waits for the run: its step works the whole
+/// time, until a person interrupts it.
+///
+/// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-jira/src/lib.rs`, `crates/bridge-jira/src/api.rs`, `crates/render/src/plan.rs`
+#[tokio::test]
+async fn a_command_in_jira_leaves_one_comment_with_what_it_applied() {
+    use yunta_domain::event::RunStatus;
+
+    let (sent, mut said) = tokio::sync::mpsc::unbounded_channel();
+    let jira = RunInJira::with(axum::routing::post(
+        move |axum::extract::Path(issue): axum::extract::Path<String>,
+              axum::Json(comment): axum::Json<serde_json::Value>| async move {
+            if !tells_an_event(&comment) {
+                sent.send((issue, comment)).unwrap();
+            }
+            axum::http::StatusCode::CREATED
+        },
+    ))
+    .await;
+    let on_the_issue = |comment| Some(("PAY-7".to_owned(), comment));
+
+    let retry = "/yunta decide retry --model claude/claude-haiku-9-9";
+    assert_eq!(jira.comments("ev-retry", retry).await, 200);
+    let comment = jira.comment(
+        "ev-retry",
+        &[
+            "goes on with Haiku 9.9",
+            "warning: Claude Code does not list 'claude-haiku-9-9'. Yunta passes it as you wrote \
+             it.",
+        ],
+    );
+    assert_eq!(
+        within("Jira getting what the retry applied", said.recv()).await,
+        on_the_issue(comment)
+    );
+    jira.works().await;
+    assert_eq!(jira.comments("ev-retry", retry).await, 409);
+
+    assert_eq!(jira.comments("ev-stop", "/yunta stop").await, 200);
+    let resume = "/yunta resume --model claude/claude-haiku-9-9";
+    assert_eq!(jira.comments("ev-resume", resume).await, 200);
+    let comment = jira.comment(
+        "ev-resume",
+        &[
+            "goes on with Haiku 9.9",
+            "warning: Claude Code does not list 'claude-haiku-9-9'. Yunta passes it as you wrote \
+             it.",
+        ],
+    );
+    assert_eq!(
+        within("Jira getting what the resume applied", said.recv()).await,
+        on_the_issue(comment)
+    );
+    jira.works().await;
+    assert_eq!(jira.comments("ev-resume", resume).await, 409);
+
+    let goes_on = "/yunta say --interrupt go on";
+    assert_eq!(jira.comments("ev-say", goes_on).await, 200);
+    until(
+        &jira.engine,
+        &jira.run,
+        "the run asking at its gate",
+        |run| run.status == RunStatus::Waiting,
+    )
+    .await;
+    let note = "/yunta note plan Tighter scope.";
+    assert_eq!(jira.comments("ev-note", note).await, 200);
+    let grant = "/yunta grant 5 --cap visits";
+    assert_eq!(jira.comments("ev-grant", grant).await, 200);
+    let comment = jira.comment("ev-grant", &["granted the run 5 more node visits"]);
+    assert_eq!(
+        within("Jira getting what the grant applied", said.recv()).await,
+        on_the_issue(comment)
+    );
+    assert!(said.try_recv().is_err(), "nothing else is said");
+    jira.stop().await;
+}
+
+/// Jira that is slow to take the comment on what a command applied, and then refuses it, changes
+/// nothing: the bridge answers the delivery at once, and the same delivery again neither runs the
+/// command nor comments a second time.
+///
+/// Reached by: `crates/bridge-jira/src/lib.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_comment_jira_refuses_changes_nothing_of_its_command() {
+    let (sent, mut tried) = tokio::sync::mpsc::unbounded_channel();
+    let refuses = Arc::new(tokio::sync::Notify::new());
+    let refused = Arc::clone(&refuses);
+    let jira = RunInJira::with(axum::routing::post(
+        move |axum::Json(comment): axum::Json<serde_json::Value>| async move {
+            if !tells_an_event(&comment) {
+                sent.send(comment).unwrap();
+                refused.notified().await;
+            }
+            axum::http::StatusCode::FORBIDDEN
+        },
+    ))
+    .await;
+
+    let grant = "/yunta grant 5 --cap visits";
+    assert_eq!(jira.comments("ev-grant", grant).await, 200);
+    let said = within("the bridge saying what the grant applied", tried.recv()).await;
+    let comment = jira.comment("ev-grant", &["granted the run 5 more node visits"]);
+    assert_eq!(said, Some(comment));
+    assert_eq!(jira.comments("ev-grant", grant).await, 409);
+    refuses.notify_one();
+    assert_eq!(jira.comments("ev-grant", grant).await, 409);
+    let events = jira.engine.events_for_run(&jira.run).unwrap();
+    let granted = events
+        .iter()
+        .filter(|event| matches!(event.body, EventBody::GrantRecorded { .. }));
+    assert_eq!(granted.count(), 1);
+
+    let another = "/yunta grant 7 --cap visits";
+    assert_eq!(jira.comments("ev-again", another).await, 200);
+    let said = within(
+        "the bridge saying what the second grant applied",
+        tried.recv(),
+    )
+    .await;
+    let comment = jira.comment("ev-again", &["granted the run 7 more node visits"]);
+    assert_eq!(said, Some(comment));
+    jira.stop().await;
 }

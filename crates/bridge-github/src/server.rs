@@ -17,8 +17,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
-    execute_bridge_command, http_status_for_error, parse_bridge_command, run_event_poller,
-    BridgeCommand, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+    code_items, execute_bridge_command, http_status_for_error, parse_bridge_command,
+    run_event_poller, Applied, BridgeCommand, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::event::RunStatus;
@@ -33,6 +33,7 @@ use yunta_protocol::methods::{
     DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, RunIdParams, RunListParams,
 };
 use yunta_protocol::views::{Page, RunView};
+use yunta_render::plan::lines_of_applied;
 
 use crate::{
     classify_github_trust, insert_bounded, parse_github_fingerprint, post_comment_async,
@@ -1032,8 +1033,34 @@ async fn pr_is_from_fork(forge: &Arc<dyn ForgePort>, pr_number: u64) -> bool {
     }
 }
 
+/// Comments what the command of the comment `source` applied, once, on the issue or pull request
+/// the person wrote it on. The webhook does not wait for it: GitHub gives a webhook ten seconds,
+/// and a rate limit can hold a comment for a minute. The command already ran, so a comment GitHub
+/// does not take is only logged.
+fn comment_applied(state: &Arc<BridgeState>, number: u64, source: &str, applied: &Applied) {
+    let lines = lines_of_applied(
+        &applied.rebound,
+        applied.granted.as_deref(),
+        applied.picked.as_ref(),
+        &applied.warnings,
+    );
+    if lines.is_empty() {
+        return;
+    }
+    let items = code_items(&lines);
+    let comment =
+        crate::decorate_github_comment(items.trim_end(), None, crate::GITHUB_COMMENT_LIMIT);
+    let identity = format!("applied/{number}/{source}");
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        if let Err(err) = state.post_once(identity, number, comment).await {
+            tracing::warn!(number, error = %err, "failed to comment what a command applied");
+        }
+    });
+}
+
 async fn dispatch_github_webhook(
-    state: &BridgeState,
+    state: &Arc<BridgeState>,
     event_type: &str,
     delivery_id: Option<&str>,
     body: &[u8],
@@ -1106,7 +1133,7 @@ async fn dispatch_github_webhook(
 }
 
 async fn dispatch_github_event_inner(
-    state: &BridgeState,
+    state: &Arc<BridgeState>,
     event_type: &str,
     delivery_id: Option<&str>,
     owner: &str,
@@ -1329,10 +1356,12 @@ async fn dispatch_github_event_inner(
                         "GitHub comment webhook requires X-GitHub-Delivery header or comment.id",
                     )
                 })?;
+            let source = comment
+                .id
+                .map_or_else(|| event_id.clone(), |id| id.to_string());
             if matches!(cmd, BridgeCommand::Note { .. })
                 && comment.body.trim().contains(['\r', '\n'])
             {
-                let source = comment.id.map_or(event_id, |id| id.to_string());
                 let hint = crate::decorate_github_comment(
                     "**Note not added.** Your full comment stays here. Copy the text into **Add note** in the linked review, or post a new comment with `/yunta note <anchor> <text>` on one line.",
                     None,
@@ -1352,7 +1381,9 @@ async fn dispatch_github_event_inner(
                 external_account_id: actor,
                 webhook_event_id: event_id,
             };
-            execute_bridge_command(&state.client, &run_id, cmd, Some(delegated), None).await?;
+            let applied =
+                execute_bridge_command(&state.client, &run_id, cmd, Some(delegated), None).await?;
+            comment_applied(state, issue.number, &source, &applied);
             Ok(json!({ "ok": true, "relayed": true, "run_id": run_id }))
         }
         "pull_request_review" | "pull_request" => {
