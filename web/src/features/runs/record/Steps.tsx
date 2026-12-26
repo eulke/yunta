@@ -118,7 +118,7 @@ function OneStep({
       </p>
       <small>{stepSays(run, step)}</small>
       {stepAgents(run.sessions, step).map(({ role, figure }) => (
-        <small key={role}>
+        <small key={role} className="run-step-agent">
           {role === null ? null : <span>{role} </span>}
           <ExplainedFigure of={figure} />
         </small>

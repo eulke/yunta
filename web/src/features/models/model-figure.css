@@ -7,14 +7,18 @@
   max-width: 100%;
   color: var(--s-ink-muted);
 }
+/* A name that breaks keeps its signs beside its first line. */
 .model-part {
   display: inline-flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   min-width: 0;
 }
 .model-part > :not(.model-name) {
   flex: none;
+}
+.model-part > svg {
+  height: 1lh;
 }
 .model-name {
   min-width: 0;
@@ -28,10 +32,22 @@
   font-weight: 500;
   color: var(--s-ink-body);
 }
+.explained-figure {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 10px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--s-ink-muted);
+}
 /* What a screen reader alone is told stays with its sign: loose, it would make a list that scrolls
    longer than what it shows. */
 .model-joint {
   position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 1lh;
   color: var(--s-border-strong);
 }
 .model-joint > svg {

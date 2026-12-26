@@ -41,7 +41,12 @@ export function ExplainedFigure({ of: figure }: { of: Figure }) {
   return (
     <span className="explained-figure">
       <ModelFigure of={figure} />
-      {figure.label === null ? null : <> {figure.label}</>}
+      {figure.label === null ? null : (
+        <>
+          {" "}
+          <span>{figure.label}</span>
+        </>
+      )}
     </span>
   );
 }

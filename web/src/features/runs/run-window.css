@@ -646,15 +646,17 @@
   position: relative;
   min-width: 0;
 }
-/* The dashes repeat whole times over each part of the line, so two parts read as one. */
+/* The dashes repeat whole times over each part of the line, so two parts read as one. Its width is
+   a border, which each screen rounds as it does the one of the sign. */
 .run-said[data-along]::before {
   position: absolute;
   top: 0;
   bottom: 0;
   left: calc(var(--axis) - 0.75px);
-  width: 1.5px;
+  border-left: 1.5px solid transparent;
   background:
-    linear-gradient(var(--s-border-strong) 58%, transparent 0) 0 0 / 100% var(--dash) round;
+    linear-gradient(var(--s-border-strong) 58%, transparent 0) 0 0 / 100% var(--dash) round
+    border-box;
   content: "";
 }
 .run-said[data-along="through"]::before {
@@ -1830,6 +1832,15 @@
   display: block;
   font-size: 12.5px;
   color: var(--s-ink-muted);
+}
+.run-steps .run-step-agent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 8px;
+}
+.run-steps .explained-figure {
+  display: contents;
 }
 .run-steps .run-link {
   margin-left: -4px;
