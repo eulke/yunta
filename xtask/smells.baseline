@@ -7,6 +7,7 @@ http_client_outside_owner 0
 let_underscore_in_prod 0
 numeric_const_without_reason 0
 parenthesized_plural_in_prod_strings 0
+real_home_in_tests 0
 sleep_in_tests 0
 space_runs_in_prod_strings 0
 spanish_prose_lines 0
