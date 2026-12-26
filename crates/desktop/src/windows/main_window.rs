@@ -2799,12 +2799,13 @@ impl Render for MainWindow {
                     .overflow_hidden()
                     .children(left_dock)
                     .children(left_splitter)
-                    .child(center),
+                    .child(center)
+                    // The bar of the title and the line under the page stay in sight and in reach.
+                    .children(mask)
+                    .children(left_drawer),
             )
             .child(status_bar)
             .children(notice)
-            .children(mask)
-            .children(left_drawer)
             .children(popover)
             .child(self.palette.clone())
             .child(self.confirmation.clone());

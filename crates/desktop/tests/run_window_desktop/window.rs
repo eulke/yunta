@@ -1040,7 +1040,7 @@ fn the_list_at_the_side_covers_the_page_alone() -> Outcome {
         });
         seen.desk.settle()?;
         let starts = |seen: &mut Seen| {
-            let first = seen.desk.bounds("nav-new-run");
+            let first = seen.desk.bounds("nav-inbox");
             first.map(|at| at.top()).ok_or("the list is not there")
         };
         let beside = starts(&mut seen)?;
