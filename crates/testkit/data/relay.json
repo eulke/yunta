@@ -380,6 +380,39 @@
       ]
     },
     {
+      "case": "nobody takes over from a reviewer that must differ from the others, so no choice is offered",
+      "sessions": [
+        {
+          "id": 1,
+          "node": "review",
+          "review_role": "critic",
+          "distinct": "model",
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "entries": [],
+      "reads": [
+        {
+          "name": "critic · review · visit 1",
+          "sessions": [1],
+          "plain": "Opus 5.6 → Opus 4.8 (flagged request)",
+          "spoken": "Opus 5.6 then Opus 4.8",
+          "parts": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
+          "head": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "Opus 5.6 → Opus 4.8 (flagged request)",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "offers_choice": false
+            }
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
       "case": "the CLI of a session that took over goes on with another one, and that session is back",
       "sessions": [
         { "id": 1, "model_name": "Opus 5.6", "is_over": true },

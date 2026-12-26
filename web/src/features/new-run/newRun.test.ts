@@ -209,6 +209,7 @@ class Screen {
         return this.react(this.model.startFailed(refusalOf(this.takeStart(), step)));
       case "run_started":
         this.takeStart();
+        expect(this.model.notShown(step.warnings ?? [])).toEqual(step.says ?? []);
         return this.model.started();
       case "preflight_sent":
       case "start_sent": {

@@ -1065,6 +1065,15 @@ export class NewRun {
   }
 
   /**
+   * What of `warnings`, which the answer to a start carries, the screen has not said. The page of
+   * the run says those.
+   */
+  notShown(warnings: readonly string[]): string[] {
+    const shown = this.report()?.warnings ?? [];
+    return warnings.filter((warning) => !shown.includes(warning));
+  }
+
+  /**
    * The run exists: the screen gives way to it and forgets what the run took. The other workflows
    * keep their setup.
    */

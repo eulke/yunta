@@ -209,6 +209,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             model: "claude-opus-5-6".to_string(),
             model_name: "Opus 5.6".to_string(),
             effort: Some("high".to_string()),
+            distinct: None,
             goes_on_from: None,
             took_over: None,
             stand_in: None,
@@ -307,6 +308,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             model: "gpt-6.3-astra".to_string(),
             model_name: "GPT 6.3 Astra".to_string(),
             effort: Some("medium".to_string()),
+            distinct: None,
             goes_on_from: None,
             took_over: Some(TookOverView {
                 from: "Opus 5.6".to_string(),

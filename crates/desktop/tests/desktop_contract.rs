@@ -5662,6 +5662,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         model: "test".into(),
         model_name: "test".into(),
         effort: None,
+        distinct: None,
         goes_on_from: None,
         took_over: None,
         stand_in: None,
@@ -9794,6 +9795,7 @@ mod new_run_script {
             model: "gpt-6.2-sol".to_string(),
             model_name: "GPT 6.2 Sol".to_string(),
             effort: Some("medium".to_string()),
+            distinct: None,
             goes_on_from: None,
             took_over: None,
             stand_in: None,
@@ -10563,7 +10565,7 @@ mod new_run_script {
                         Err(refusal.expect("a refusal holds an issue"))
                     });
                 }
-                Step::RunStarted {} => {
+                Step::RunStarted { .. } => {
                     self.answer_start(|run| {
                         Ok(json!(started(&run.workflow, run.request.as_deref())))
                     });
@@ -12030,6 +12032,7 @@ mod new_run_script {
         });
         run.sessions.push(SessionView {
             id: SessionId::from_parts(7, 1),
+            distinct: None,
             goes_on_from: Some(SessionId::example()),
             took_over: Some(TookOverView {
                 from: "Opus 5.6".to_string(),
@@ -12122,6 +12125,7 @@ mod new_run_script {
         });
         run.sessions.push(SessionView {
             id: two.clone(),
+            distinct: None,
             goes_on_from: Some(one.clone()),
             took_over: Some(TookOverView {
                 from: "Opus 5.6".to_string(),

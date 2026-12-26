@@ -636,6 +636,10 @@ pub struct SessionView {
     /// The effort it runs at. Absent when nobody asked for one and its CLI does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// What it must not share with the other reviewers of its step. Nobody takes over from such a
+    /// reviewer, because the next one could be what another reviewer runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct: Option<Distinct>,
     /// The session whose work this one goes on with, without a person starting it again. People
     /// read both as one conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]

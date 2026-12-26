@@ -163,6 +163,7 @@ impl Driver<'_> {
 
 fn agent_at(step: &str, visit: u32) -> SessionView {
     SessionView {
+        distinct: None,
         goes_on_from: None,
         accounting: None,
         id: SessionId::from_parts(1_800_000_000_000, visit.into()),

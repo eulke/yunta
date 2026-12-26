@@ -6809,6 +6809,7 @@ mod voice_tests {
         run.status = RunStatus::Running;
         run.sessions = (0..2)
             .map(|i| yunta_protocol::views::SessionView {
+                distinct: None,
                 goes_on_from: None,
                 id: yunta_domain::id::SessionId::from_parts(17, i as u128),
                 node: run.route.nodes[i].path.clone(),
@@ -6980,6 +6981,7 @@ mod voice_tests {
     /// The session `id` of `builder`, which was asked to run `model_name`.
     fn session(id: u128, model_name: &str) -> yunta_protocol::views::SessionView {
         yunta_protocol::views::SessionView {
+            distinct: None,
             goes_on_from: None,
             id: yunta_domain::id::SessionId::from_parts(17, id),
             node: seeded_app().runs[1].route.nodes[0].path.clone(),
@@ -7006,6 +7008,7 @@ mod voice_tests {
         from: &str,
     ) -> yunta_protocol::views::SessionView {
         yunta_protocol::views::SessionView {
+            distinct: None,
             goes_on_from: Some(yunta_domain::id::SessionId::from_parts(17, 0)),
             took_over: Some(yunta_domain::session_model::TookOverView {
                 from: from.into(),

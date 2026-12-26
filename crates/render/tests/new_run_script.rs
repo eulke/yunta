@@ -246,8 +246,9 @@ impl<'a> Screen<'a> {
                     .start_failed(refusal.ok_or("nothing refuses it")?);
                 self.react(refused);
             }
-            Step::RunStarted {} => {
+            Step::RunStarted { warnings, says } => {
                 self.starting.take().ok_or("no start is in flight")?;
+                same(&self.model.not_shown(warnings.clone()), says)?;
                 self.model.started();
             }
             Step::ModelsListed { changes } => {

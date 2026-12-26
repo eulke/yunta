@@ -3450,6 +3450,33 @@
       ]
     },
     {
+      "name": "the_page_of_a_run_warns_of_what_its_screen_had_not",
+      "rule": "A start is judged again, so its answer can warn of more than the screen did. The page of the run says what is new, and nothing twice.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "warnings": ["Fixed pins in .yunta/config.yaml match a starter template: reviewer."]
+        },
+        { "step": "type", "field": "request", "text": "Tidy the docs" },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "tidy", "request": "Tidy the docs" },
+        {
+          "step": "run_started",
+          "warnings": [
+            "Fixed pins in .yunta/config.yaml match a starter template: reviewer.",
+            "Claude Code does not list `claude-opus-6-0`. Yunta passes it as you wrote it."
+          ],
+          "says": [
+            "Claude Code does not list `claude-opus-6-0`. Yunta passes it as you wrote it."
+          ]
+        }
+      ]
+    },
+    {
       "name": "a_spent_quota_says_what_goes_on_and_what_stops",
       "rule": "The warning of a provider without quota names the steps that go on with a fallback and the model that takes over, and the ones that stop: reviewers that must differ take no fallback.",
       "steps": [

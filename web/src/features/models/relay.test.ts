@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import casesJson from "../../../../crates/testkit/data/relay.json";
 import type {
+  Distinct,
   KnownCli,
   RelayCause,
   SeatView,
@@ -31,6 +32,7 @@ interface SaidOfSession {
   runner?: string;
   task?: string;
   review_role?: string;
+  distinct?: Distinct;
   provider?: string;
   cli?: KnownCli | null;
   model?: string;

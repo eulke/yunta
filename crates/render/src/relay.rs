@@ -87,7 +87,8 @@ pub struct Relay {
     pub sentence: String,
     /// Whether a person can choose who takes over the next time. Only for a flagged request that
     /// the CLI gave to a model of its own: no list of Yunta comes before a chain that the person
-    /// wrote in the CLI.
+    /// wrote in the CLI. Never for a reviewer that must differ from the others, which nobody takes
+    /// over from.
     pub offers_choice: bool,
 }
 
@@ -98,8 +99,17 @@ pub struct Said {
     pub at: usize,
     /// Who wrote it, when it is an answer.
     pub author: Option<Author>,
+    /// The place in its thread of the relay that its stretch began with. `None` where the model a
+    /// person picked answers.
+    pub relay: Option<usize>,
+}
+
+impl Said {
     /// Whether it is of a stretch where another model than the pick answers.
-    pub along: bool,
+    #[must_use]
+    pub const fn along(&self) -> bool {
+        self.relay.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,12 +161,15 @@ impl Thread {
         let role = role_of(conversation);
         let steps = steps_of(conversation, entries);
         let mut lines = Vec::new();
+        // The place of each relay, with the stretch it began. The one of the pick has none.
+        let mut begun: Vec<(Stretch<'_>, usize)> = Vec::new();
         let mut now = Stretch::PICK;
         for (place, step) in steps.iter().enumerate() {
             let (turn, at, answers) = match step {
                 Step::TakesOver { before, turn } => {
-                    lines.push(ThreadLine::Relay(takeover(role, before, turn.session)));
                     now = Stretch::Own(turn.model_since);
+                    begun.push((now, lines.len()));
+                    lines.push(ThreadLine::Relay(takeover(role, before, turn.session)));
                     continue;
                 }
                 Step::Moment { turn, at, answers } => (turn, *at, *answers),
@@ -165,14 +178,17 @@ impl Thread {
             if let Some(Writer::StandIn(stand_in)) = answers.filter(|_| next != now) {
                 let after = steps.iter().skip(place + 1);
                 let is_back = gives_back(after, next);
+                begun.push((next, lines.len()));
                 lines.push(ThreadLine::Relay(swap(turn.session, stand_in, is_back)));
             }
             now = next;
             lines.extend(at.map(|at| {
+                let mut begun = begun.iter().rev();
+                let relay = begun.find(|(stretch, _)| *stretch == now);
                 ThreadLine::Said(Said {
                     at,
                     author: answers.map(|writer| author(turn, writer)),
-                    along: now != Stretch::PICK,
+                    relay: relay.map(|(_, place)| *place),
                 })
             }));
         }
@@ -186,23 +202,19 @@ impl Thread {
     /// of them is of a stretch that began before, the relay of that stretch comes first.
     #[must_use]
     pub fn last(self, count: usize, shows: impl Fn(&Said) -> bool) -> Vec<ThreadLine> {
-        let mut last = Vec::new();
-        let mut left = count;
-        // Whether the first entry so far still lacks the relay of its stretch.
-        let mut lacks_relay = false;
-        for line in self.lines.into_iter().rev() {
-            match &line {
-                ThreadLine::Relay(_) if left > 0 || lacks_relay => lacks_relay = false,
-                ThreadLine::Said(said) if left > 0 && shows(said) => {
-                    left -= 1;
-                    lacks_relay = said.along;
-                }
-                ThreadLine::Relay(_) | ThreadLine::Said(_) => continue,
-            }
-            last.push(line);
-        }
-        last.reverse();
-        last
+        let shown = self.lines.iter().enumerate().rev();
+        let mut shown = shown.filter_map(|(place, line)| match line {
+            ThreadLine::Said(said) if shows(said) => Some((place, said.relay)),
+            ThreadLine::Said(_) | ThreadLine::Relay(_) => None,
+        });
+        // With fewer than `count`, everything since the beginning is among them.
+        let (from, relay) = shown.nth(count.saturating_sub(1)).unwrap_or((0, None));
+        let lines = self.lines.into_iter().enumerate();
+        let last = lines.filter(|(place, line)| match line {
+            ThreadLine::Relay(_) => *place >= from || Some(*place) == relay,
+            ThreadLine::Said(said) => *place >= from && shows(said),
+        });
+        last.map(|(_, line)| line).collect()
     }
 }
 
@@ -351,7 +363,7 @@ fn swap(session: &SessionView, stand_in: &StandInView, is_back: bool) -> Relay {
         session: session.id.clone(),
         figure: Figure::relay(from, to, stand_in.because),
         sentence: stand_in.sentence(&cli_name(session), is_back),
-        offers_choice: stand_in.because == Some(RelayCause::Flagged),
+        offers_choice: stand_in.because == Some(RelayCause::Flagged) && session.distinct.is_none(),
     }
 }
 
@@ -567,7 +579,13 @@ mod tests {
                 "repair_turns": 0,
             },
         });
-        for key in ["effort", "took_over", "stand_in", "earlier_stand_ins"] {
+        for key in [
+            "effort",
+            "distinct",
+            "took_over",
+            "stand_in",
+            "earlier_stand_ins",
+        ] {
             if let Some(said) = of.get(key) {
                 session[key] = said.clone();
             }
@@ -596,7 +614,7 @@ mod tests {
                 "offers_choice": relay.offers_choice,
             }),
             ThreadLine::Said(said) => {
-                let along = if said.along { " ┆" } else { "" };
+                let along = if said.along() { " ┆" } else { "" };
                 let author = said.author.as_ref().map(|author| {
                     let pick = if author.is_pick { " (pick)" } else { "" };
                     format!(" {}{pick}", author.name)
@@ -673,6 +691,45 @@ mod tests {
         assert_eq!(last(1), ["relay", "2"]);
         assert_eq!(last(2), ["relay", "1", "2"]);
         assert_eq!(last(3), ["0", "relay", "1", "2"]);
+    }
+
+    /// Where the CLI of a session that took over goes on with another model for one answer, what
+    /// that session says after it is still of the stretch that the takeover began.
+    ///
+    /// Reached by: `crates/desktop/src/views/talk.rs`
+    #[test]
+    fn an_answer_after_a_swap_keeps_the_relay_of_its_own_session() {
+        let sol =
+            json!({ "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" });
+        let sessions = [
+            session(&json!({ "id": 1, "is_over": true })),
+            session(&json!({
+                "id": 2,
+                "goes_on_from": 1,
+                "provider": "codex",
+                "model_name": "GPT 6.3 Astra",
+                "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+                "earlier_stand_ins": [sol],
+            })),
+        ];
+        let entries = [sessions[1].earlier_stand_ins.first(), None];
+        let entries = entries.into_iter().enumerate().map(|(at, by)| Entry {
+            at,
+            session: &sessions[1].id,
+            seq: at as u64,
+            writer: Some(Writer::of_answer(by)),
+        });
+        let entries: Vec<_> = entries.collect();
+        let conversations = conversations(&sessions);
+        let last = Thread::of(&conversations[0], &entries).last(1, |_| true);
+        let figure = |line: &ThreadLine| match line {
+            ThreadLine::Relay(relay) => relay.figure.names(),
+            ThreadLine::Said(said) => said.at.to_string(),
+        };
+        assert_eq!(
+            last.iter().map(figure).collect::<Vec<_>>(),
+            ["Opus 5.6 → GPT 6.3 Astra", "1"]
+        );
     }
 
     /// A worker sends its own events, so a link can say anything.

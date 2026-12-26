@@ -195,8 +195,14 @@ pub enum Step {
     LateReport(Verdict),
     /// Refuses the newest `run.start` with [`NewRunScript::refusal`].
     RefuseStart(Verdict),
-    /// Answers the newest `run.start` with the run it started.
-    RunStarted {},
+    /// Answers the newest `run.start` with the run it started and what that start warns of.
+    RunStarted {
+        #[serde(default)]
+        warnings: Vec<String>,
+        /// What the page of the run says of them: the ones the screen had not.
+        #[serde(default)]
+        says: Vec<String>,
+    },
     /// Answers the newest `provider.models` with [`NewRunScript::lists`], as the case changes them
     /// and then as `changes` does.
     ModelsListed {
@@ -655,7 +661,7 @@ mod tests {
                         assert!(on.is_some(), "{at}");
                     }
                     Step::StartSent(_) => start_in_flight = true,
-                    Step::RunStarted {} => start_in_flight = false,
+                    Step::RunStarted { .. } => start_in_flight = false,
                     Step::RefuseStart(verdict) => {
                         start_in_flight = false;
                         assert!(known(verdict), "{at}");

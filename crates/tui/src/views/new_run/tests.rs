@@ -633,7 +633,7 @@ impl<'a> Driver<'a> {
                 let error = error.ok_or("nothing refuses it")?;
                 self.tell(News::StartRunFailed { screen, error });
             }
-            Step::RunStarted {} => {
+            Step::RunStarted { .. } => {
                 let (screen, run) = self.starting.take().ok_or("no start is in flight")?;
                 let run = self.started(&run);
                 self.tell(News::RunStarted { screen, run });

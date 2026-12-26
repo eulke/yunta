@@ -34,9 +34,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{IdError, ProviderId, RunnerName, Timestamp};
-use yunta_domain::model::{
-    at_effort, Fallback, FallbackModel, Model, ModelRule, ProviderModels, OWN_EFFORT,
-};
+use yunta_domain::model::{at_effort, Fallback, FallbackModel, Model, ModelRule, ProviderModels};
 use yunta_domain::settings::{ConfigEdit, ConfigForm, ConfigRunnerChoice};
 use yunta_protocol::methods::ModelRefresh;
 use yunta_protocol::views::{ProviderModelsView, ProviderStatusView};

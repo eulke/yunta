@@ -371,7 +371,7 @@ export interface Relay {
   /**
    * Whether a person can choose who takes over the next time. Only for a flagged request that the
    * CLI gave to a model of its own: no list of Yunta comes before a chain that the person wrote in
-   * the CLI.
+   * the CLI. Never for a reviewer that must differ from the others, which nobody takes over from.
    */
   readonly offersChoice: boolean;
 }
@@ -530,7 +530,7 @@ function swap(session: SessionView, standIn: StandInView, isBack: boolean): Rela
     sentence: because
       ? `${from} ${wordsOf(because)}. ${chose} chose ${to}${isBack ? " for this one" : ""}.`
       : `${chose} answered with ${to} in place of ${from} and gave no reason.`,
-    offersChoice: because === "flagged",
+    offersChoice: because === "flagged" && !session.distinct,
   };
 }
 

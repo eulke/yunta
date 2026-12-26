@@ -31,8 +31,8 @@ use yunta_protocol::methods::{
     WorkerAppendEventsParams, WorkerClaimParams,
 };
 use yunta_protocol::views::{
-    DecisionView, ExecutionFallback, PreflightIssueKind, PreflightReport, RunView, SeatView,
-    SessionView, StoppedSessionView,
+    DecisionView, Distinct, ExecutionFallback, PreflightIssueKind, PreflightReport, RunView,
+    SeatView, SessionView, StoppedSessionView,
 };
 use yunta_providers::declaration::ProviderKind;
 use yunta_providers::port::{ModelReport, SessionEnd, SessionEvent, SessionFailureCause};
@@ -645,6 +645,39 @@ runners:
     );
     let run = start(&engine, "review", &[]).await;
     assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+}
+
+/// A session says that its reviewer must differ from the others, inside a called workflow too, so
+/// no screen offers a list that is not used.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/projection.rs`, `crates/render/src/relay.rs`, `web/src/features/models/relay.ts`
+#[tokio::test]
+async fn a_session_says_that_its_reviewer_must_differ() {
+    let calls = "version: 1\nnodes:\n  first: { kind: call, workflow: differ }\n";
+    let alike = REVIEWED.replace("    independence: model\n", "");
+    let project = Project::new(&[("differ", REVIEWED), ("alike", &alike), ("calls", calls)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    apart(
+        &engine,
+        saying("claude", vec![answers(OPUS)]),
+        saying("codex", vec![answers("gpt-6.3-astra")]),
+    );
+    let must_differ = Some(Distinct::Model);
+    for (workflow, step, differs) in [
+        ("differ", "review", must_differ),
+        ("calls", "first/review", must_differ),
+        ("alike", "review", None),
+    ] {
+        let run = start(&engine, workflow, &[]).await;
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        let said = run.sessions.iter();
+        let said = said.map(|session| (session.node.as_str() == step, session.distinct));
+        assert_eq!(
+            said.collect::<Vec<_>>(),
+            [(false, None), (true, differs), (true, differs)],
+            "{workflow}"
+        );
+    }
 }
 
 /// The sessions of Claude Code run in `claude` from here on, and those of the others in `others`.

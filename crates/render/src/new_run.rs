@@ -1213,6 +1213,15 @@ impl NewRun {
         }
     }
 
+    /// What of `warnings`, which the answer to a start carries, the screen has not said. The page
+    /// of the run says those.
+    #[must_use]
+    pub fn not_shown(&self, mut warnings: Vec<String>) -> Vec<String> {
+        let shown = self.report().map_or(&[][..], |report| &report.warnings);
+        warnings.retain(|warning| !shown.contains(warning));
+        warnings
+    }
+
     /// The run exists: the screen gives way to it and forgets what the run took. The other
     /// workflows keep their setup.
     pub fn started(&mut self) {
