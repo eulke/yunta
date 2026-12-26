@@ -160,10 +160,10 @@ A named profile under `providers:` follows the CLI it runs: `cli: claude` takes 
 | A model, `<provider>/<model>[:<effort>]`, as `codex/gpt-6.3-astra:high` | That model in the place of the runner. The model is an ID, a family for its newest version, or `auto` |
 
 - **The level** of a model without one is the level of the runner whose list it is in, when the model has it, and the model's own when it does not. `:default` asks for the model's own.
-- **The version** is fixed when the run starts, as a runner's is, and under the same conditions: `codex/auto` in a step with another `loads:` follows that step. `rebind` fixes the versions of the list it applies.
+- **The version** is fixed when the run starts, as a runner's is, and under the same conditions: `codex/auto` in a step with another `loads:` follows that step. `rebind` fixes the versions of the list it applies, and a resume with a runner the ones [the run lacks](../guides/recovery.md#resume-close-delete-and-prune-runs).
 - **The order:** the whole list of a runner goes before the lists of the runners in it. A model has no list of its own. An entry that would launch what an earlier one does is left out.
 - **A level that only a custom `acp:` agent knows** cannot be written in an entry, because an ID may hold a `:`. Put a runner with that `effort` in the list.
-- **Checks:** a start checks an entry as it checks a runner. An unknown provider, a level the provider does not know or a model your organization does not allow refuses it, and a model its provider does not list is a warning.
+- **Checks:** a start checks an entry as it checks a runner. An unknown provider, a level the provider does not know or a model your organization does not allow refuses it, and a model its provider does not list is a warning. What follows the last `:` of a listed model was meant as its level, so `claude/opus:hgih` is refused (`effort_not_offered`) and not sent as an ID. `yunta check --config`, `yunta config set` and MCP say it too, once the provider has listed its models.
 - **Reviewers that must differ** never fall back, because what takes over from one could be what another one runs. The list of their runner counts only in other steps.
 
 What a person picks, and what an organization allows:

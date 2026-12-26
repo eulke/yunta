@@ -2681,6 +2681,41 @@ fn offer(fx: &Fixture, provider: &str, ids: &[&str]) {
         .record_models(&HostConfig::default(), &provider, offered);
 }
 
+/// `config.check` reads every list of the configuration, whoever uses it: an entry with a level
+/// written wrong is refused in the words of the start, once its provider has listed the model.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/model_picks.rs`
+#[tokio::test]
+async fn config_check_says_the_level_written_wrong_in_a_list() {
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!(
+            "{PROJECT_CONFIG}  unused:\n    provider: claude\n    \
+             fallback: [\"claude/opus:hgih\", claude/claude-opus-5-6]\n"
+        ),
+    );
+    let check = || async {
+        let check = call_rpc(&fx.disp, "config.check", json!({})).await;
+        let check: WorkflowCheckView = serde_json::from_value(check).unwrap();
+        let said = check.diagnostics.into_iter();
+        said.map(|it| (it.rule, it.message, it.fix))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(check().await, [], "nobody listed a model yet");
+
+    offer(&fx, "claude", &["claude-sonnet-5", "claude-opus-5-6"]);
+    assert_eq!(
+        check().await,
+        [(
+            "effort_not_offered".to_owned(),
+            "unused falls back to `claude/opus:hgih`, and Opus 5.6 has no Hgih.".to_owned(),
+            "Use Low or High.".to_owned()
+        )]
+    );
+}
+
 /// `ship` with its inputs and `picks` for its sessions, each as a person writes one.
 fn ship_with(picks: &[&str]) -> RunRequest {
     RunRequest {

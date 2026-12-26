@@ -146,6 +146,7 @@ impl Role {
                     | Method::SessionInterrupt
                     | Method::TokenCreate
                     | Method::IngestionSubmit
+                    | Method::DelegationClaim
             ),
             Self::Worker => matches!(
                 method,
@@ -362,6 +363,11 @@ method_table! {
     InitiativeAbort => "initiative.abort",
     DeploymentStatus => "deployment.status",
 
+    // Internal: claims the delivery of a person a bridge speaks for, so that the bridge answers it
+    // once. Refused for a person the server does not know, and for a delivery a command spent or a
+    // bridge claimed before. Not a check of a role or of a run.
+    DelegationClaim => "delegation.claim",
+
     // Internal worker pool & presigned blob RPCs (never exposed as CLI/MCP tools)
     WorkerRegister => "worker.register",
     WorkerClaim => "worker.claim",
@@ -393,6 +399,7 @@ impl Method {
             Self::Initialize
                 | Self::Subscribe
                 | Self::Unsubscribe
+                | Self::DelegationClaim
                 | Self::WorkerRegister
                 | Self::WorkerClaim
                 | Self::WorkerHeartbeat
@@ -540,6 +547,7 @@ impl Method {
             | Self::LearningPurgeRun
             | Self::LearningPurgeActor
             | Self::DeploymentStatus
+            | Self::DelegationClaim
             | Self::WorkerRegister
             | Self::WorkerClaim
             | Self::WorkerHeartbeat
@@ -691,6 +699,7 @@ impl Method {
             | Self::InitiativeResume
             | Self::InitiativeAbort
             | Self::DeploymentStatus
+            | Self::DelegationClaim
             | Self::WorkerRegister
             | Self::WorkerClaim
             | Self::WorkerHeartbeat
@@ -1258,6 +1267,21 @@ pub struct DecisionResolveResult {
     /// What a launch report would warn about in the model `retry` goes on with or in what `rebind`
     /// applied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// What a command a bridge relayed applied to its run. Empty when there is nothing to tell, as
+/// after a note or a stop. Not whether the command ran: one that did not is an error. Not a wire
+/// type: a bridge reads it off the results of the methods it calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The runner definitions `rebind` applied, each beside the one the run had.
+    pub rebound: Vec<RunnerChangeView>,
+    /// What a grant raised, in the words the engine wrote for it.
+    pub granted: Option<String>,
+    /// The model the person picked for the run to go on with.
+    pub picked: Option<ExactModel>,
+    /// What the person should know of what they gave the run.
     pub warnings: Vec<String>,
 }
 
@@ -2289,6 +2313,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<WorkerClaimParams>(),
             schema_val::<WorkerClaimResult>(),
         ),
+        Method::DelegationClaim => (schema_val::<DelegatedActor>(), schema_val::<AckResult>()),
         Method::WorkerHeartbeat => (
             schema_val::<WorkerHeartbeatParams>(),
             schema_val::<WorkerHeartbeatResult>(),

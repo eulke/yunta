@@ -417,9 +417,9 @@ impl ProviderRuntime for ProtocolTestProvider {
                         ProtocolTestMode::AutoFulfillWithResolvedModel { model }
                             if turn_num == 1 && spec.model.is_none() =>
                         {
-                            // best-effort: report concrete handshake/init model for auto-model runs.
                             let said =
                                 SessionEvent::model(spec.policy.as_ref(), ModelReport::of(model));
+                            // best-effort: report concrete handshake/init model for auto-model runs.
                             let _ = events_tx.send(said).await;
                         }
                         ProtocolTestMode::PrematureCleanExit => {

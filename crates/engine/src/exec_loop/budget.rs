@@ -111,14 +111,6 @@ pub(super) struct ActiveTurn {
     pub(super) limit: watch::Receiver<Option<(u64, u64)>>,
 }
 
-/// Why a turn does not begin.
-pub(super) enum NotBegun {
-    /// It is a reviewer's, and the run waits for the person: what they answer to one reviewer is
-    /// part of what every other one of the step reads.
-    Waits,
-    Failed(Failure),
-}
-
 impl Budgets {
     fn ledger(&self, run: &RunId) -> Arc<Mutex<Ledger>> {
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,16 +173,13 @@ impl Budgets {
         step: StepId,
         carried_messages: Vec<Digest>,
         mut request: TurnAllocation,
-    ) -> Result<Result<ActiveTurn, NotBegun>, ProtocolError> {
+    ) -> Result<Result<ActiveTurn, Failure>, ProtocolError> {
         let ledger = self.ledger(run);
         let mut live = ledger.lock().unwrap_or_else(|e| e.into_inner());
         let task = request.implementation;
         let desired = request.tokens;
         let start = loop {
             let state = engine.fold_run_state(run)?;
-            if request.role.is_some() && state.status == RunStatus::Waiting {
-                return Ok(Err(NotBegun::Waits));
-            }
             if !matches!(state.status, RunStatus::Running | RunStatus::Waiting)
                 || state.active_sessions.get(id) != Some(&request.node)
                 || !state
@@ -205,11 +194,11 @@ impl Budgets {
                         && state.active_sessions.contains_key(holder)
                 })
             {
-                return Ok(Err(NotBegun::Failed(Failure::Infra {
+                return Ok(Err(Failure::Infra {
                     detail: "The turn has no current owner or another attempt is still unsettled"
                         .into(),
                     retries: 0,
-                })));
+                }));
             }
             request.tokens = match live.claim(
                 &state,
@@ -218,7 +207,7 @@ impl Budgets {
                 request.role.is_some(),
             ) {
                 Ok(tokens) => tokens,
-                Err(failure) => return Ok(Err(NotBegun::Failed(failure))),
+                Err(failure) => return Ok(Err(failure)),
             };
             let body = EventBody::TurnStarted {
                 session: id.clone(),
@@ -577,6 +566,7 @@ mod tests {
                 body: EventBody::RunResumed {
                     runner_override: None,
                     step: None,
+                    versions: BTreeMap::new(),
                 },
             },
         );

@@ -50,7 +50,6 @@ use yunta_sandbox::proxy::EgressProxy;
 use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
-use crate::exec_loop::budget::NotBegun;
 use crate::exec_loop::closing::{
     collect_findings_json, effective_session_scope, eval_criterion_command,
     evaluate_closing_judgment, run_live_check, ClosingVerdict,
@@ -1370,10 +1369,7 @@ impl OpenTaskSession {
                 allocation,
             )? {
                 Ok(active) => active,
-                Err(NotBegun::Waits) => return Ok(SessionExit::Visit(VisitOutcome::Parked)),
-                Err(NotBegun::Failed(failure)) => {
-                    return Ok(SessionExit::Visit(VisitOutcome::Failed(failure)));
-                }
+                Err(failure) => return Ok(SessionExit::Visit(VisitOutcome::Failed(failure))),
             };
             let mut metrics = yunta_domain::event::TurnMetrics {
                 start: Some(active.start),
@@ -2874,13 +2870,6 @@ fn conversation_origin<'a>(
     })
 }
 
-/// Whether the run waits for the person. While it does, no reviewer of a step opens another
-/// session: what they answer to one of them is part of what every one reads.
-fn waits_for_the_person(engine: &Engine, run: &RunId) -> Result<bool, ProtocolError> {
-    let state = engine.fold_run_state(run)?;
-    Ok(state.status == yunta_domain::event::RunStatus::Waiting)
-}
-
 async fn run_assigned_session(
     engine: &Engine,
     inv: SessionInvocation,
@@ -4316,8 +4305,7 @@ async fn run_assigned_session(
                         &open.last_red_criteria,
                         &open.last_response_text,
                     ));
-                    let waits = open.asked_the_person()
-                        || (review.is_some() && waits_for_the_person(engine, &inv.run_id)?);
+                    let asked_the_person = open.asked_the_person();
                     if let Some(change) = open
                         .close_lost(engine, detail, Some(cause))
                         .await?
@@ -4325,7 +4313,7 @@ async fn run_assigned_session(
                     {
                         return Ok(VisitOutcome::Failed(change.into_failure()));
                     }
-                    if waits {
+                    if asked_the_person {
                         // The visit after the answer goes on with the next one of the line.
                         return Ok(VisitOutcome::Parked);
                     }

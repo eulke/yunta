@@ -852,6 +852,7 @@ export type EventBody = {
   kind: "run_resumed";
   runner_override?: RunnerName | null | undefined;
   step?: NodePath | null | undefined;
+  versions?: Record<string, RunnerVersions> | undefined;
 } | {
   kind: "run_finished";
   outcome: RunOutcome;
@@ -867,7 +868,7 @@ export type EventBody = {
   config: RunnerConfig;
   kind: "runner_rebound";
   runner: RunnerName;
-  versions?: RunnerVersions | undefined;
+  versions?: Record<string, RunnerVersions> | undefined;
   warnings?: Array<string> | undefined;
 } | {
   asked: ModelPick;
@@ -4708,6 +4709,7 @@ export const PROTOCOL_METHODS = [
   "initiative.resume",
   "initiative.abort",
   "deployment.status",
+  "delegation.claim",
   "worker.register",
   "worker.claim",
   "worker.heartbeat",
@@ -5532,6 +5534,12 @@ export interface MethodMap {
   "deployment.status": {
     params: DeploymentStatusParams;
     result: DeploymentStatusResult;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "delegation.claim": {
+    params: DelegatedActor;
+    result: AckResult;
     minRole: "admin";
     errors: ProtocolErrorCode;
   };

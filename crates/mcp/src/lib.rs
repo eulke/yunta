@@ -2277,7 +2277,7 @@ mod tests {
         for method in [Method::RunResume, Method::DecisionResolve] {
             let page = render_result_markdown(method, &answer);
             for said in [
-                "goes on with Haiku 9.9 · High",
+                "Goes on with Haiku 9.9 · High",
                 "warning: Claude Code does not list",
                 "claude-haiku-9-9",
                 &format!("Follow `run_get` with run_id `{}`", run.id),

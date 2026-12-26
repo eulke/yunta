@@ -212,6 +212,7 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
             EventBody::RunResumed {
                 runner_override,
                 step,
+                ..
             } if event.actor.kind != ActorKind::Engine => {
                 if open.asks.is_empty() && !open.answered {
                     last = None;
@@ -349,6 +350,7 @@ mod tests {
         EventBody::RunResumed {
             runner_override: named.map(runner),
             step: named.map(|_| step()),
+            versions: BTreeMap::new(),
         }
     }
 

@@ -16,20 +16,22 @@ use yunta_domain::document::{
 };
 use yunta_domain::model::ExactModel;
 use yunta_domain::outline::BaseStatus;
-use yunta_protocol::methods::DecisionResolveResult;
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::{Applied, DecisionResolveResult};
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
     BaseCriterionView, ConfigDriftView, DecisionMenuEntry, DecisionView, DocumentDelivererView,
     FindingView, LaunchIssueView, NoteDestination, NoteState, NoteView, PartDiffState,
-    RecommendationView, RoundComparisonView, RunnerChangeView,
+    PreflightReport, RecommendationView, RoundComparisonView, RunnerChangeView,
 };
 
 use crate::blocks::{
-    kv, kv_block, list_block, note, prose, section, section_toned, subsection, titled_doc,
+    fix_line, kv, kv_block, list_block, note, prose, section, section_toned, subsection, titled_doc,
 };
+use crate::method_views::truncate_preview;
 use crate::model_picker::ModelChoice;
 use crate::run_window::evidence::finding_is_about;
-use crate::views::decision_kind_label;
+use crate::views::{decision_kind_label, error_title};
 use crate::words::counted;
 
 /// The lines of a change its task shows, less the ones a note needs past them.
@@ -458,9 +460,53 @@ pub fn applied_lines(resolved: &DecisionResolveResult) -> Vec<String> {
     lines_of_applied(rebound, granted.as_deref(), picked.as_ref(), warnings)
 }
 
-/// The [`applied_lines`] of a caller that holds the parts of a result without its run.
+/// The most characters of a command that its refusal repeats: room for every option of one, and
+/// not for a message somebody pasted after it.
+const NAMED_COMMAND_CHARS: usize = 120;
+
+/// What a bridge says to the person who wrote `command`, one line each: what it applied, as
+/// [`applied_lines`] says it, or that it is refused and why. Empty when it applied nothing there
+/// is to tell.
+///
+/// Only a refusal names the command. What a command applied says by itself which one it answers,
+/// and a refusal says what is wrong, which can be true of several.
 #[must_use]
-pub fn lines_of_applied(
+pub fn lines_after_command(
+    command: &str,
+    outcome: Result<&Applied, &ProtocolError>,
+) -> Vec<String> {
+    match outcome {
+        Ok(applied) => lines_of_applied(
+            &applied.rebound,
+            applied.granted.as_deref(),
+            applied.picked.as_ref(),
+            &applied.warnings,
+        ),
+        Err(refused) => refused_lines(command, refused),
+    }
+}
+
+/// `refused [parallel_runs]: /yunta resume`, then `fix: wait for an active run ...`: the words of
+/// [`render_error`](crate::views::render_error), and for a start its issues, each with its fix.
+fn refused_lines(command: &str, refused: &ProtocolError) -> Vec<String> {
+    let named = truncate_preview(command, NAMED_COMMAND_CHARS);
+    let title = format!("{}: {named}", error_title(refused));
+    let why: Vec<String> = match PreflightReport::of_refusal(refused) {
+        Some(report) => {
+            let issues = report.issues.into_iter();
+            issues
+                .flat_map(|issue| [Some(issue.message), fix_line(&issue.fix)])
+                .flatten()
+                .collect()
+        }
+        None => fix_line(&refused.fix).into_iter().collect(),
+    };
+    let lines = why.iter().flat_map(|said| said.lines()).map(str::trim);
+    let lines = lines.filter(|line| !line.is_empty()).map(str::to_owned);
+    std::iter::once(title).chain(lines).collect()
+}
+
+fn lines_of_applied(
     rebound: &[RunnerChangeView],
     granted: Option<&str>,
     picked: Option<&ExactModel>,
@@ -1219,6 +1265,94 @@ pub const fn finding_severity_label(sev: FindingSeverity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yunta_protocol::error::ErrorCode;
+    use yunta_protocol::methods::PreflightMode;
+    use yunta_protocol::views::{ExecutionPlan, PreflightIssue, PreflightIssueKind, RunOutline};
+
+    fn told(command: &str, refused: &ProtocolError) -> Vec<String> {
+        lines_after_command(command, Err(refused))
+    }
+
+    #[test]
+    fn a_refusal_names_its_command_and_says_each_line_of_its_fix() {
+        let busy = ProtocolError::refused("parallel_runs", "wait for an active run to finish");
+        assert_eq!(
+            told("/yunta resume", &busy),
+            [
+                "refused [parallel_runs]: /yunta resume",
+                "fix: wait for an active run to finish",
+            ]
+        );
+
+        let usage = "unexpected argument '--now' found\n\n  Usage: /yunta stop\n";
+        let unread = ProtocolError::new(ErrorCode::Invalid, Some("command_parse"), usage);
+        assert_eq!(
+            told("/yunta stop --now", &unread),
+            [
+                "invalid [command_parse]: /yunta stop --now",
+                "fix: unexpected argument '--now' found",
+                "Usage: /yunta stop",
+            ]
+        );
+
+        let bare = ProtocolError::new(ErrorCode::Conflict, None, "");
+        assert_eq!(told("/yunta stop", &bare), ["conflict: /yunta stop"]);
+    }
+
+    #[test]
+    fn a_refusal_repeats_the_start_of_a_long_command() {
+        let refused = ProtocolError::refused("parallel_runs", "");
+        let fits = format!("/yunta say {}", "a".repeat(109));
+        assert_eq!(
+            told(&fits, &refused),
+            [format!("refused [parallel_runs]: {fits}")]
+        );
+        assert_eq!(
+            told(&format!("{fits}b"), &refused),
+            [format!("refused [parallel_runs]: {fits}...")]
+        );
+    }
+
+    #[test]
+    fn a_refused_start_says_every_issue_with_its_fix() {
+        let issue = |message: &str, fix: &str| PreflightIssue {
+            kind: PreflightIssueKind::BaseRefInvalid,
+            message: message.into(),
+            fix: fix.into(),
+            remediation: None,
+        };
+        let report = PreflightReport {
+            outline: RunOutline::default(),
+            execution: ExecutionPlan::default(),
+            mode: PreflightMode::Launch,
+            target: None,
+            workflow: "fix".into(),
+            base_sha: None,
+            follows: None,
+            warnings: Vec::new(),
+            issues: vec![
+                issue("no commit is named `nope`", "name a branch"),
+                issue("the workflow asks for `request`", ""),
+            ],
+            project_initialized: true,
+            inputs: Vec::new(),
+        };
+        assert_eq!(
+            told("/yunta run fix", &report.refusal().unwrap()),
+            [
+                "refused [preflight_blocked]: /yunta run fix",
+                "no commit is named `nope`",
+                "fix: name a branch",
+                "the workflow asks for `request`",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_that_applied_nothing_to_tell_says_nothing() {
+        let nothing = Applied::default();
+        assert!(lines_after_command("/yunta stop", Ok(&nothing)).is_empty());
+    }
 
     #[test]
     fn brief_distinguishes_forwarded_notes_and_skips_withheld_choices() {

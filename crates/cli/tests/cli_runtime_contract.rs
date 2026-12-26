@@ -426,7 +426,8 @@ nodes:
             assert_eq!(runner.as_str(), "builder");
             assert_eq!(config.provider.as_str(), "codex");
             assert_eq!(config.model.as_deref(), Some("gpt-5.3-codex"));
-            let model = versions.own.as_ref().expect("the version it stands for");
+            let own = versions[runner].own.as_ref();
+            let model = own.expect("the version it stands for");
             assert_eq!(
                 (&*model.id, &*model.name),
                 ("gpt-5.3-codex", "GPT 5.3 Codex")
@@ -980,8 +981,8 @@ nodes:
             let said = one_line(&held.while_held);
             assert!(said.contains(&format!("warning: {warning}")), "{said:?}");
             assert_eq!(one_line(&held.after).matches(warning).count(), 1);
-            assert!(!held.while_held.contains("goes on with"), "{said:?}");
-            assert!(held.after.contains("goes on with Haiku 9.9"));
+            assert!(!held.while_held.contains("Goes on with"), "{said:?}");
+            assert!(held.after.contains("Goes on with Haiku 9.9"));
         };
 
         let started = ["run", "rebind", "Draft it"];

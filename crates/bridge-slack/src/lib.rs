@@ -42,9 +42,9 @@ use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
     build_decision_link, build_run_link, compute_hmac_sha256_hex, execute_bridge_command,
-    http_status_for_error, parse_bridge_command, parse_bridge_command_args_with_run,
-    primary_decision_anchor, resolve_open_decision, run_event_poller, verify_prefixed_hmac_sha256,
-    Applied, BridgeCommand, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+    http_status_for_error, parse_bridge_command_args_with_run, parse_written_command,
+    primary_decision_anchor, refusal_to_tell, resolve_open_decision, run_event_poller,
+    verify_prefixed_hmac_sha256, written_command, BridgeCommand, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
@@ -57,11 +57,11 @@ use yunta_domain::ingestion::{
 use yunta_domain::model::ModelPick;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    DecisionGetParams, DecisionResolveParams, DecisionResolveResult, DecisionSubmission,
+    Applied, DecisionGetParams, DecisionResolveParams, DecisionResolveResult, DecisionSubmission,
     DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, Page, RunView};
-use yunta_render::plan::{applied_lines, lines_of_applied};
+use yunta_render::plan::{applied_lines, lines_after_command};
 
 pub use api::{SlackApiClient, DEFAULT_SLACK_API_URL};
 pub use blocks::{
@@ -2450,95 +2450,123 @@ async fn handle_slack_events(
     if let Some(reply) = workspaces::ignore_live_event(&state.client).await {
         return reply;
     }
-    let maybe_run = match resolve_slack_thread_run(&state, &channel, &thread_ts).await {
-        Ok(rid) => rid,
+    let run = match resolve_slack_thread_run(&state, &channel, &thread_ts).await {
+        Ok(run) => run,
         Err(err) => return map_err_response(err),
     };
-    let Some(run_id) = maybe_run else {
-        return (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "ignored": "untracked_thread" })),
-        )
-            .into_response();
+    let command = written_command(&ev.text);
+    let untracked = || {
+        let answer = json!({ "ok": true, "ignored": "untracked_thread" });
+        (StatusCode::OK, Json(answer)).into_response()
     };
-
+    if run.is_none() && command.is_none() {
+        return untracked();
+    }
     if let Err(err) = check_allowed_slack_user(&state.config, &user) {
-        return map_err_response(err);
+        return if run.is_none() {
+            untracked()
+        } else {
+            map_err_response(err)
+        };
     }
 
     let event_id = env
         .event_id
         .or(ev.ts)
         .unwrap_or_else(|| format!("slack-{channel}-{thread_ts}"));
-    let delegated = DelegatedActor {
+    let person = DelegatedActor {
         provider: "slack".to_string(),
         external_account_id: user.clone(),
         webhook_event_id: format!("slack:{event_id}"),
     };
 
-    let cmd = match parse_bridge_command(&ev.text) {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            // Plain reply in a run's thread translates to `say`, preserving multi-session disambiguation.
-            let trimmed = ev.text.trim();
-            if trimmed.is_empty() {
-                return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
-            }
-            return match execute_bridge_command(
-                &state.client,
-                &run_id,
-                BridgeCommand::Say {
-                    message: Some(trimmed.to_string()),
-                    interrupt: false,
-                    session: None,
-                },
-                Some(delegated),
-                None,
-            )
-            .await
-            {
-                Ok(_) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": true, "steered": true, "run_id": run_id })),
-                )
-                    .into_response(),
-                Err(err) => map_err_response(err),
-            };
-        }
-        Err(err) => return map_err_response(err),
+    let Some(command) = command else {
+        return relay_plain_reply(&state, run, ev.text.trim(), person).await;
     };
-
-    if matches!(cmd, BridgeCommand::Decide { .. }) {
-        return map_err_response(ProtocolError::refused(
-            "confirmation_modal_required",
-            "Slack decisions require the 2-step confirmation modal; click the decision card button or run `/yunta decide`",
-        ));
-    }
-
-    match execute_bridge_command(&state.client, &run_id, cmd, Some(delegated), None).await {
-        Ok(applied) => {
-            tell_in_thread(&state, channel, thread_ts, user, &applied);
+    let tell = |outcome| {
+        let lines = slack_lines(command, outcome);
+        tell_in_thread(&state, channel, thread_ts, user, lines);
+    };
+    match relay_thread_command(&state, run.as_ref(), command, &person).await {
+        Ok((run_id, applied)) => {
+            tell(Ok(&applied));
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "relayed": true, "run_id": run_id })),
             )
                 .into_response()
         }
+        Err(refused) => match refusal_to_tell(&state.client, &person, refused).await {
+            Ok(refused) => {
+                tell(Err(&refused));
+                (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "relayed": false, "refused": refused })),
+                )
+                    .into_response()
+            }
+            Err(_) if run.is_none() => untracked(),
+            Err(err) => map_err_response(err),
+        },
+    }
+}
+
+/// Relays a reply that gives no command as a message to the agent of `run`, preserving
+/// multi-session disambiguation.
+async fn relay_plain_reply(
+    state: &SlackServerState,
+    run: Option<RunId>,
+    text: &str,
+    person: DelegatedActor,
+) -> Response {
+    let Some(run_id) = run.filter(|_| !text.is_empty()) else {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    };
+    let say = BridgeCommand::Say {
+        message: Some(text.to_string()),
+        interrupt: false,
+        session: None,
+    };
+    match execute_bridge_command(&state.client, &run_id, say, Some(person), None).await {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "steered": true, "run_id": run_id })),
+        )
+            .into_response(),
         Err(err) => map_err_response(err),
     }
 }
 
-/// Tells `user` in private, in the thread of the command they wrote, what it applied. The event
+/// Runs the `command` a person wrote in a thread on `run`, the run of the thread.
+async fn relay_thread_command(
+    state: &SlackServerState,
+    run: Option<&RunId>,
+    command: &str,
+    person: &DelegatedActor,
+) -> Result<(RunId, Applied), ProtocolError> {
+    let cmd = parse_written_command(command)?;
+    let run_id = run.ok_or_else(|| run_not_found(NO_RUN_IN_THREAD))?;
+    if matches!(cmd, BridgeCommand::Decide { .. }) {
+        return Err(ProtocolError::refused(
+            "confirmation_modal_required",
+            "Slack decisions require the 2-step confirmation modal; click the decision card button or run `/yunta decide`",
+        ));
+    }
+    let person = Some(person.clone());
+    let applied = execute_bridge_command(&state.client, run_id, cmd, person, None).await?;
+    Ok((run_id.clone(), applied))
+}
+
+/// Tells `user` in private, in the thread of the command they wrote, what became of it. The event
 /// does not wait for it: Slack gives an event three seconds, and a rate limit can hold a message
-/// for a minute. The command already ran, so a message Slack does not take is only logged.
+/// for a minute. The command is settled by then, so a message Slack does not take is only logged.
 fn tell_in_thread(
     state: &SlackServerState,
     channel: String,
     thread_ts: String,
     user: String,
-    applied: &Applied,
+    lines: Vec<String>,
 ) {
-    let lines = slack_lines(applied);
     let Some(api) = state.api.clone().filter(|_| !lines.is_empty()) else {
         return;
     };
@@ -2546,23 +2574,24 @@ fn tell_in_thread(
         let text = lines.join("\n");
         let told = api.post_ephemeral(&channel, &user, Some(&thread_ts), &text);
         if let Err(err) = told.await {
-            tracing::warn!(error = %err, "failed to tell what a command applied");
+            tracing::warn!(error = %err, "failed to tell what became of a command");
         }
     });
 }
 
-/// The lines a person reads of what their command applied, as Slack text.
-fn slack_lines(applied: &Applied) -> Vec<String> {
-    let lines = lines_of_applied(
-        &applied.rebound,
-        applied.granted.as_deref(),
-        applied.picked.as_ref(),
-        &applied.warnings,
-    );
-    lines
+/// The lines a person reads of what became of their `command`, as Slack text.
+fn slack_lines(command: &str, outcome: Result<&Applied, &ProtocolError>) -> Vec<String> {
+    lines_after_command(command, outcome)
         .iter()
         .map(|line| blocks::escape_slack_text(line))
         .collect()
+}
+
+/// Why a command, or a shortcut, in a thread no run belongs to is refused.
+const NO_RUN_IN_THREAD: &str = "no active Yunta run associated with this Slack message thread";
+
+fn run_not_found(why: &str) -> ProtocolError {
+    ProtocolError::new(ErrorCode::NotFound, Some("run_not_found"), why)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2604,20 +2633,54 @@ async fn handle_slack_commands(
     if let Some(reply) = workspaces::handle_command(&state, &form).await {
         return reply;
     }
+    let req_ts = headers
+        .get("x-slack-request-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("0");
+    let event_suffix = if form.trigger_id.trim().is_empty() {
+        format!("{}-{}-{}", req_ts.trim(), form.channel_id, form.user_id)
+    } else {
+        form.trigger_id.clone()
+    };
+    let person = DelegatedActor {
+        provider: "slack".to_string(),
+        external_account_id: form.user_id.clone(),
+        webhook_event_id: format!("slack:cmd:{event_suffix}"),
+    };
+    let refused = match run_slash_command(&state, &form, &person).await {
+        Ok(reply) => return reply,
+        Err(refused) => refused,
+    };
+    match refusal_to_tell(&state.client, &person, refused).await {
+        Ok(refused) => {
+            let command = format!("/yunta {}", form.text.trim());
+            ephemeral_reply(&slack_lines(command.trim_end(), Err(&refused)))
+        }
+        Err(err) => map_err_response(err),
+    }
+}
+
+/// The reply of a slash command, which only the person who gave it sees.
+fn ephemeral_reply(lines: &[String]) -> Response {
+    let reply = json!({ "response_type": "ephemeral", "text": lines.join("\n") });
+    (StatusCode::OK, Json(reply)).into_response()
+}
+
+/// Runs the slash command of `form` and answers it. An error is why it is refused.
+async fn run_slash_command(
+    state: &SlackServerState,
+    form: &SlackSlashForm,
+    person: &DelegatedActor,
+) -> Result<Response, ProtocolError> {
     let has_thread_ts = form
         .thread_ts
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
     let (explicit_run, cmd) = if has_thread_ts {
-        match yunta_client::bridge::parse_bridge_command_args(&form.text) {
-            Ok(cmd) => (None, cmd),
-            Err(err) => return map_err_response(err),
-        }
+        let cmd = yunta_client::bridge::parse_bridge_command_args(&form.text)?;
+        (None, cmd)
     } else {
-        match parse_bridge_command_args_with_run(&form.text) {
-            Ok(parsed) => parsed,
-            Err(err) => return map_err_response(err),
-        }
+        parse_bridge_command_args_with_run(&form.text)?
     };
 
     match cmd {
@@ -2680,7 +2743,7 @@ async fn handle_slack_commands(
                     thread_ref: target_channel.clone(),
                 }),
             };
-            let res: Result<IngestionSubmitResult, ProtocolError> = state
+            let ingested: IngestionSubmitResult = state
                 .client
                 .call(
                     "ingestion.submit",
@@ -2689,71 +2752,55 @@ async fn handle_slack_commands(
                         cooldown_ms: None,
                     },
                 )
-                .await;
-            match res {
-                Ok(ingested) => {
-                    if let Some(rid) = ingested.run_id.as_ref().filter(|_| ingested.accepted) {
-                        let initial_ts = form
-                            .thread_ts
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        state
-                            .record_submitted_run(
-                                target_channel.clone(),
-                                initial_ts.clone(),
-                                rid.clone(),
-                            )
-                            .await;
-                        let posted_ts = if let Some(ref api) = state.api {
-                            if !target_channel.is_empty() {
-                                let intro = format!(
-                                    "Started Yunta run `{}` (`{wf}`): {title}",
-                                    rid.as_str()
-                                );
-                                let blocks = vec![markdown_section_block(intro.clone())];
-                                api.post_message(
-                                    &target_channel,
-                                    initial_ts.as_deref(),
-                                    &intro,
-                                    &blocks,
-                                )
-                                .await
-                                .ok()
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        if initial_ts.is_none() {
-                            state
-                                .attach_posted_thread_root(
-                                    target_channel,
-                                    posted_ts.filter(|s| !s.is_empty()),
-                                    rid.clone(),
-                                )
-                                .await;
-                        }
+                .await?;
+            if let Some(rid) = ingested.run_id.as_ref().filter(|_| ingested.accepted) {
+                let initial_ts = form
+                    .thread_ts
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                state
+                    .record_submitted_run(target_channel.clone(), initial_ts.clone(), rid.clone())
+                    .await;
+                let posted_ts = if let Some(ref api) = state.api {
+                    if !target_channel.is_empty() {
+                        let intro =
+                            format!("Started Yunta run `{}` (`{wf}`): {title}", rid.as_str());
+                        let blocks = vec![markdown_section_block(intro.clone())];
+                        api.post_message(&target_channel, initial_ts.as_deref(), &intro, &blocks)
+                            .await
+                            .ok()
+                    } else {
+                        None
                     }
-                    (
-                        StatusCode::OK,
-                        Json(json!({
-                            "response_type": "ephemeral",
-                            "text": format!(
-                                "Run submitted ({}).",
-                                ingested
-                                    .run_id
-                                    .as_ref()
-                                    .map_or("queued", RunId::as_str)
-                            ),
-                            "run_id": ingested.run_id
-                        })),
-                    )
-                        .into_response()
+                } else {
+                    None
+                };
+                if initial_ts.is_none() {
+                    state
+                        .attach_posted_thread_root(
+                            target_channel,
+                            posted_ts.filter(|s| !s.is_empty()),
+                            rid.clone(),
+                        )
+                        .await;
                 }
-                Err(err) => map_err_response(err),
             }
+            Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "response_type": "ephemeral",
+                    "text": format!(
+                        "Run submitted ({}).",
+                        ingested
+                            .run_id
+                            .as_ref()
+                            .map_or("queued", RunId::as_str)
+                    ),
+                    "run_id": ingested.run_id
+                })),
+            )
+                .into_response())
         }
         BridgeCommand::Decide {
             option,
@@ -2761,37 +2808,18 @@ async fn handle_slack_commands(
             decision,
             model,
         } => {
-            let run_id = match resolve_slack_target_run(
-                &state,
-                explicit_run.as_deref(),
-                &form.channel_id,
-                form.thread_ts.as_deref(),
-            )
-            .await
-            {
-                Ok(Some(id)) => id,
-                Ok(None) => {
-                    return map_err_response(ProtocolError::not_found(
-                        "run_not_found",
-                        "no active Yunta run found for this Slack channel or thread; pass `--run <id>` or reply inside a run thread",
-                    ));
-                }
-                Err(err) => return map_err_response(err),
-            };
+            let run_id = run_of_slash_command(state, form, explicit_run.as_deref()).await?;
             let trigger_id = form.trigger_id.trim();
             if trigger_id.is_empty() {
-                return map_err_response(ProtocolError::refused(
+                return Err(ProtocolError::refused(
                     "confirmation_modal_required",
                     "Slack `/yunta decide` requires a `trigger_id` to open the 2-step confirmation modal; click a decision button instead",
                 ));
             }
-            let decision_id = match resolve_open_decision(&state.client, &run_id, decision).await {
-                Ok(did) => did,
-                Err(err) => return map_err_response(err),
-            };
+            let decision_id = resolve_open_decision(&state.client, &run_id, decision).await?;
             open_slack_confirmation_modal(
-                &state,
-                form.user_id,
+                state,
+                form.user_id.clone(),
                 run_id,
                 decision_id,
                 Answer {
@@ -2805,53 +2833,30 @@ async fn handle_slack_commands(
             .await
         }
         live_cmd => {
-            let run_id = match resolve_slack_target_run(
-                &state,
-                explicit_run.as_deref(),
-                &form.channel_id,
-                form.thread_ts.as_deref(),
-            )
-            .await
-            {
-                Ok(Some(id)) => id,
-                Ok(None) => {
-                    return map_err_response(ProtocolError::not_found(
-                        "run_not_found",
-                        "no active Yunta run found for this Slack channel or thread; pass `--run <id>` or reply inside a run thread",
-                    ));
-                }
-                Err(err) => return map_err_response(err),
-            };
-            let req_ts = headers
-                .get("x-slack-request-timestamp")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("0");
-            let event_suffix = if !form.trigger_id.trim().is_empty() {
-                form.trigger_id.clone()
-            } else {
-                format!("{}-{}-{}", req_ts.trim(), form.channel_id, form.user_id)
-            };
-            let delegated = DelegatedActor {
-                provider: "slack".to_string(),
-                external_account_id: form.user_id,
-                webhook_event_id: format!("slack:cmd:{event_suffix}"),
-            };
-            match execute_bridge_command(&state.client, &run_id, live_cmd, Some(delegated), None)
-                .await
-            {
-                Ok(applied) => {
-                    let relayed = format!("Relayed command for run `{run_id}`.");
-                    let reply = [vec![relayed], slack_lines(&applied)].concat().join("\n");
-                    (
-                        StatusCode::OK,
-                        Json(json!({ "response_type": "ephemeral", "text": reply })),
-                    )
-                        .into_response()
-                }
-                Err(err) => map_err_response(err),
-            }
+            let run_id = run_of_slash_command(state, form, explicit_run.as_deref()).await?;
+            let person = Some(person.clone());
+            let applied =
+                execute_bridge_command(&state.client, &run_id, live_cmd, person, None).await?;
+            let mut lines = vec![format!("Relayed command for run `{run_id}`.")];
+            lines.extend(slack_lines(&form.text, Ok(&applied)));
+            Ok(ephemeral_reply(&lines))
         }
     }
+}
+
+/// The run a slash command is for: the one it names, or the one of its thread or channel.
+async fn run_of_slash_command(
+    state: &SlackServerState,
+    form: &SlackSlashForm,
+    explicit_run: Option<&str>,
+) -> Result<RunId, ProtocolError> {
+    let thread_ts = form.thread_ts.as_deref();
+    let run = resolve_slack_target_run(state, explicit_run, &form.channel_id, thread_ts);
+    run.await?.ok_or_else(|| {
+        run_not_found(
+            "no active Yunta run found for this Slack channel or thread; pass `--run <id>` or reply inside a run thread",
+        )
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -2972,10 +2977,7 @@ async fn handle_slack_message_shortcut(
     let run_id = match resolve_slack_target_run(state, None, channel_id, thread_ts).await {
         Ok(Some(id)) => id,
         Ok(None) => {
-            return map_err_response(ProtocolError::not_found(
-                "run_not_found",
-                "no active Yunta run associated with this Slack message thread",
-            ));
+            return map_err_response(run_not_found(NO_RUN_IN_THREAD));
         }
         Err(err) => return map_err_response(err),
     };
@@ -3044,6 +3046,7 @@ async fn handle_slack_message_shortcut(
         "shortcut",
     )
     .await
+    .unwrap_or_else(map_err_response)
 }
 
 async fn handle_slack_block_action(
@@ -3137,6 +3140,7 @@ async fn handle_slack_block_action(
         action_suffix,
     )
     .await
+    .unwrap_or_else(map_err_response)
 }
 
 async fn open_slack_confirmation_modal(
@@ -3147,14 +3151,14 @@ async fn open_slack_confirmation_modal(
     answer: Answer,
     trigger_id: Option<String>,
     action_suffix: &str,
-) -> Response {
+) -> Result<Response, ProtocolError> {
     let option = &answer.option;
     let click_ms = (state.now_ms)();
     let debounce_key = (user_id.clone(), decision_id.clone(), option.clone());
     {
         let mut in_flight = state.in_flight_opens.lock().await;
         if in_flight.contains(&debounce_key) {
-            return map_err_response(ProtocolError::new(
+            return Err(ProtocolError::new(
                 ErrorCode::Conflict,
                 Some("duplicate_slack_action"),
                 "duplicate Slack click suppressed while confirmation modal is opening",
@@ -3163,7 +3167,7 @@ async fn open_slack_confirmation_modal(
         let clicks = state.last_action_ms.lock().await;
         if let Some(&prev_ms) = clicks.get(&debounce_key) {
             if click_ms.saturating_sub(prev_ms) < SLACK_CONFIRM_LOCK_MS {
-                return map_err_response(ProtocolError::new(
+                return Err(ProtocolError::new(
                     ErrorCode::Conflict,
                     Some("duplicate_slack_action"),
                     format!(
@@ -3188,7 +3192,7 @@ async fn open_slack_confirmation_modal(
         Ok(r) => r,
         Err(err) => {
             state.in_flight_opens.lock().await.remove(&debounce_key);
-            return map_err_response(err);
+            return Err(err);
         }
     };
     let decision: DecisionView = match state
@@ -3207,7 +3211,7 @@ async fn open_slack_confirmation_modal(
         Ok(d) => d,
         Err(err) => {
             state.in_flight_opens.lock().await.remove(&debounce_key);
-            return map_err_response(err);
+            return Err(err);
         }
     };
     let daemon_opened = state
@@ -3220,13 +3224,13 @@ async fn open_slack_confirmation_modal(
             Ok(status) => status,
             Err(err) => {
                 state.in_flight_opens.lock().await.remove(&debounce_key);
-                return map_err_response(err);
+                return Err(err);
             }
         };
 
     if !decision.open {
         state.in_flight_opens.lock().await.remove(&debounce_key);
-        return map_err_response(ProtocolError::new(
+        return Err(ProtocolError::new(
             ErrorCode::Conflict,
             Some("decision_already_resolved"),
             format!("decision `{decision_id}` is already closed"),
@@ -3238,7 +3242,7 @@ async fn open_slack_confirmation_modal(
         .any(|entry| entry.offered && entry.option == *option)
     {
         state.in_flight_opens.lock().await.remove(&debounce_key);
-        return map_err_response(ProtocolError::invalid(
+        return Err(ProtocolError::invalid(
             "option_not_offered",
             format!("option `{option}` is not offered for decision `{decision_id}`"),
         ));
@@ -3274,7 +3278,7 @@ async fn open_slack_confirmation_modal(
         Ok(s) => s,
         Err(err) => {
             state.in_flight_opens.lock().await.remove(&debounce_key);
-            return map_err_response(ProtocolError::internal(format!(
+            return Err(ProtocolError::internal(format!(
                 "failed to encode Slack modal metadata: {err}"
             )));
         }
@@ -3294,7 +3298,7 @@ async fn open_slack_confirmation_modal(
     ) {
         if let Err(err) = api.open_view(trig, &modal).await {
             state.in_flight_opens.lock().await.remove(&debounce_key);
-            return map_err_response(err);
+            return Err(err);
         }
     }
 
@@ -3333,7 +3337,7 @@ async fn open_slack_confirmation_modal(
         );
     }
 
-    (
+    Ok((
         StatusCode::OK,
         Json(json!({
             "ok": true,
@@ -3344,7 +3348,7 @@ async fn open_slack_confirmation_modal(
             "modal": modal,
         })),
     )
-        .into_response()
+        .into_response())
 }
 
 fn extract_modal_note_text(view: &SlackInteractionView) -> Option<String> {

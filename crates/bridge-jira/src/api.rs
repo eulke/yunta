@@ -59,23 +59,35 @@ pub struct JiraApiConfig {
     pub api_token: String,
 }
 
-/// What a comment is about, which tells it from the other comments of its run when Jira takes one
-/// and its answer gets lost.
+/// What a comment is about, which tells it from the other comments of its issue when Jira takes
+/// one and its answer gets lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommentCause<'a> {
-    /// An event of the run, by its position.
-    Event(u64),
-    /// A command a person gave on the issue, by the delivery that brought it.
-    Command(&'a str),
+    /// An event of a run, by its position.
+    Event { run_id: &'a str, position: u64 },
+    /// A command a person gave on the issue, by the delivery that brought it. It names no run,
+    /// because a command can be refused for there being none.
+    Command { delivery: &'a str },
 }
 
 impl CommentCause<'_> {
-    /// The member of the comment's hidden property that names it.
-    fn member(self) -> (&'static str, Value) {
+    /// The members of the comment's hidden property that name it.
+    fn members(self) -> Vec<(&'static str, Value)> {
         match self {
-            Self::Event(position) => ("event_position", json!(position)),
-            Self::Command(delivery) => ("webhook_event_id", json!(delivery)),
+            Self::Event { run_id, position } => vec![
+                ("run_id", json!(run_id)),
+                ("event_position", json!(position)),
+            ],
+            Self::Command { delivery } => vec![("webhook_event_id", json!(delivery))],
         }
+    }
+
+    /// Whether `property`, the hidden one of a comment, names it.
+    fn is_of(self, property: &Value) -> bool {
+        let members = self.members();
+        members
+            .iter()
+            .all(|(member, named)| property.get(member) == Some(named))
     }
 }
 
@@ -122,16 +134,14 @@ impl JiraApiClient {
         })
     }
 
-    /// Checks whether a comment carrying `yunta.bridge` metadata for `(run_id, cause)`
+    /// Checks whether a comment carrying `yunta.bridge` metadata for `cause`
     /// already exists on `issue_key` across all comment pages (newest-first, up to `100,000`
     /// comments) so retries after ambiguous POST failures or restarts do not duplicate comments.
     pub async fn has_delivery_comment(
         &self,
         issue_key: &str,
-        run_id: &str,
         cause: CommentCause<'_>,
     ) -> Result<bool, ProtocolError> {
-        let (member, named) = cause.member();
         let mut start_at = 0usize;
         for _ in 0..MAX_JIRA_COMMENT_RECONCILE_PAGES {
             let mut url = self.issue_endpoint(issue_key, "comment")?;
@@ -186,12 +196,7 @@ impl JiraApiClient {
                         props.iter().any(|prop| {
                             prop.get("key").and_then(Value::as_str)
                                 == Some(JIRA_BRIDGE_PROPERTY_KEY)
-                                && prop
-                                    .get("value")
-                                    .and_then(|v| v.get("run_id"))
-                                    .and_then(Value::as_str)
-                                    == Some(run_id)
-                                && prop.get("value").and_then(|v| v.get(member)) == Some(&named)
+                                && prop.get("value").is_some_and(|value| cause.is_of(value))
                         })
                     })
             }) {
@@ -242,25 +247,19 @@ impl JiraApiClient {
         &self,
         issue_key: &str,
         adf: &Value,
-        run_id: &str,
         cause: CommentCause<'_>,
     ) -> Result<(), ProtocolError> {
         let url = self.issue_endpoint(issue_key, "comment")?;
-        let (member, named) = cause.member();
+        let origin = ("origin", json!("bridge-jira"));
+        let members = std::iter::once(origin).chain(cause.members());
+        let property: serde_json::Map<String, Value> = members
+            .map(|(member, named)| (member.to_owned(), named))
+            .collect();
         let payload = json!({
             "body": adf,
-            "properties": [
-                {
-                    "key": JIRA_BRIDGE_PROPERTY_KEY,
-                    "value": {
-                        "origin": "bridge-jira",
-                        "run_id": run_id,
-                        member: named,
-                    }
-                }
-            ]
+            "properties": [{ "key": JIRA_BRIDGE_PROPERTY_KEY, "value": property }],
         });
-        self.post_json(&url, &payload, Some((issue_key, run_id, cause)))
+        self.post_json(&url, &payload, Some((issue_key, cause)))
             .await
     }
 
@@ -314,7 +313,7 @@ impl JiraApiClient {
         &self,
         url: &Url,
         payload: &Value,
-        reconcile_comment: Option<(&str, &str, CommentCause<'_>)>,
+        reconcile_comment: Option<(&str, CommentCause<'_>)>,
     ) -> Result<(), ProtocolError> {
         let mut backoff = ExponentialBuilder::default()
             .with_min_delay(Duration::from_millis(JIRA_API_RETRY_MIN_MS))
@@ -339,8 +338,8 @@ impl JiraApiClient {
                 {
                     let status = resp.status();
                     if status.is_server_error() {
-                        if let Some((issue_key, run_id, cause)) = reconcile_comment {
-                            match self.has_delivery_comment(issue_key, run_id, cause).await {
+                        if let Some((issue_key, cause)) = reconcile_comment {
+                            match self.has_delivery_comment(issue_key, cause).await {
                                 Ok(true) => return Ok(()),
                                 Ok(false) => {}
                                 Err(lookup_err) => return Err(lookup_err),
@@ -386,8 +385,8 @@ impl JiraApiClient {
                     ));
                 }
                 Err(err) => {
-                    if let Some((issue_key, run_id, cause)) = reconcile_comment {
-                        match self.has_delivery_comment(issue_key, run_id, cause).await {
+                    if let Some((issue_key, cause)) = reconcile_comment {
+                        match self.has_delivery_comment(issue_key, cause).await {
                             Ok(true) => return Ok(()),
                             Ok(false) => {}
                             Err(lookup_err) => return Err(lookup_err),
@@ -497,9 +496,13 @@ mod tests {
             &ClientCaBundle::default(),
         )
         .unwrap();
-        for cause in [CommentCause::Event(7), CommentCause::Command("ev-7")] {
+        let event = CommentCause::Event {
+            run_id: "run-123",
+            position: 7,
+        };
+        for cause in [event, CommentCause::Command { delivery: "ev-7" }] {
             client
-                .post_comment("PAY-42", &json!({ "type": "doc" }), "run-123", cause)
+                .post_comment("PAY-42", &json!({ "type": "doc" }), cause)
                 .await
                 .expect("ambiguous 500 should reconcile via GET /comment and succeed");
         }
@@ -552,8 +555,10 @@ mod tests {
             .post_comment(
                 "PAY-42",
                 &json!({ "type": "doc" }),
-                "run-123",
-                CommentCause::Event(9),
+                CommentCause::Event {
+                    run_id: "run-123",
+                    position: 9,
+                },
             )
             .await
             .expect_err("failed reconciliation lookup must abort retry rather than double-posting");
@@ -645,8 +650,10 @@ mod tests {
             .post_comment(
                 "PAY-550",
                 &json!({ "type": "doc" }),
-                "run-550",
-                CommentCause::Event(42),
+                CommentCause::Event {
+                    run_id: "run-550",
+                    position: 42,
+                },
             )
             .await
             .expect("marker at comment #540 must be found across paginated GET responses");

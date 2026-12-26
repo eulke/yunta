@@ -18920,6 +18920,13 @@
                       }
                     ],
                     "description": "The step whose seat that runner takes, which is the one the run goes back to. Absent\nwithout a runner, and for a run that goes back to no session."
+                  },
+                  "versions": {
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerVersions"
+                    },
+                    "description": "The versions the run lacked of that runner and of everyone in its line.",
+                    "type": "object"
                   }
                 },
                 "required": [
@@ -19006,8 +19013,11 @@
                     "$ref": "#/$defs/RunnerName"
                   },
                   "versions": {
-                    "$ref": "#/$defs/RunnerVersions",
-                    "description": "What `config` and the models in its list stood for."
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerVersions"
+                    },
+                    "description": "What `config` and the models in its list stood for, and the versions the run lacked of\neveryone else in its line.",
+                    "type": "object"
                   },
                   "warnings": {
                     "description": "What the person was told of `config` when they applied it.",
@@ -54572,6 +54582,65 @@
       }
     },
     {
+      "method": "delegation.claim",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+        "properties": {
+          "external_account_id": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "webhook_event_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "external_account_id",
+          "webhook_event_id"
+        ],
+        "title": "DelegatedActor",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
       "method": "worker.register",
       "mcp_tool": null,
       "internal": true,
@@ -55832,6 +55901,13 @@
                       }
                     ],
                     "description": "The step whose seat that runner takes, which is the one the run goes back to. Absent\nwithout a runner, and for a run that goes back to no session."
+                  },
+                  "versions": {
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerVersions"
+                    },
+                    "description": "The versions the run lacked of that runner and of everyone in its line.",
+                    "type": "object"
                   }
                 },
                 "required": [
@@ -55918,8 +55994,11 @@
                     "$ref": "#/$defs/RunnerName"
                   },
                   "versions": {
-                    "$ref": "#/$defs/RunnerVersions",
-                    "description": "What `config` and the models in its list stood for."
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerVersions"
+                    },
+                    "description": "What `config` and the models in its list stood for, and the versions the run lacked of\neveryone else in its line.",
+                    "type": "object"
                   },
                   "warnings": {
                     "description": "What the person was told of `config` when they applied it.",

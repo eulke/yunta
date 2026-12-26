@@ -17,9 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::config::{Config, HostConfig};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{NodePath, ProviderId, RunId, RunnerName, WorkflowName};
-use yunta_domain::model::{Candidate, PickedModel, RunModels};
-use yunta_domain::workflow::Seat;
+use yunta_domain::id::{NodePath, ProviderId, RunId, RunnerName};
+use yunta_domain::model::{Candidate, RunModels};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{RunRequest, RunResumeParams};
 
@@ -90,7 +89,7 @@ impl Engine {
         let state = self.load_existing_run_state(&params.run_id)?;
         let given = self.picks_of_a_resume(params, &state)?;
         let config = self.run_launch_config(&state)?;
-        let launches = self.launches_resumed(params, &state, &given, &config)?;
+        let launches = self.launches_resumed(&params.run_id, &state, &given, &config)?;
         Ok((config, launches))
     }
 
@@ -98,25 +97,15 @@ impl Engine {
     /// `given` it to go on with, else what the run still has to open.
     pub(crate) fn launches_resumed(
         &self,
-        params: &RunResumeParams,
+        run_id: &RunId,
         state: &RunState,
         given: &ToGoOn,
         config: &Config,
     ) -> Result<Vec<Candidate>, ProtocolError> {
-        let models = &state.models;
-        if let Some(runner) = &params.runner_override {
-            let Some(step) = &given.step else {
-                return Ok(models.line_of_a_runner(config, config.run.default_loads, runner));
-            };
-            let events = self.events_for_run(&params.run_id)?;
-            let loads = self.loads_of_step(&params.run_id, &events, state, step);
-            return Ok(models.line(config, loads, step, &Seat::alone(runner.clone())));
+        if given.launches.is_empty() {
+            return self.launches_to_come(run_id, state, config);
         }
-        if !given.picks.is_empty() {
-            let picks = given.picks.iter();
-            return Ok(picks.map(PickedModel::candidate).collect());
-        }
-        self.launches_to_come(&params.run_id, state, config)
+        Ok(given.launches.clone())
     }
 
     /// Every model a session the run of `state` still has to open can launch with, under
@@ -128,11 +117,8 @@ impl Engine {
         config: &Config,
     ) -> Result<Vec<Candidate>, ProtocolError> {
         let events = self.events_for_run(run_id)?;
-        let recorded = self.recorded_calls(&events)?;
-        let root = self.recorded_root(run_id, state, &events)?;
-        let name = state.workflow.as_ref().map(WorkflowName::as_str);
-        let reach = self.reach_of_a_run(state, &recorded, !self.is_remote_mode());
-        let sessions = reach.from(root, name, None).sessions(config, &state.models);
+        let reached = self.reached_by_a_run(run_id, &events, state, None)?;
+        let sessions = reached.sessions(config, &state.models);
         let to_come = (sessions.into_iter()).filter(|session| !is_done(state, &session.step));
         Ok(to_come.flat_map(|session| session.candidates).collect())
     }
@@ -187,14 +173,15 @@ impl Engine {
                 .ask_for_models_to_go_on(&params.run_id, provider, is_remote)
                 .await;
         }
-        if params.runner_override.is_none() {
+        let Some(runner) = &params.runner_override else {
             return Ok(());
-        }
+        };
         let state = self.load_existing_run_state(&params.run_id)?;
-        let given = self.picks_of_a_resume(params, &state)?;
         let config = self.run_launch_config(&state)?;
-        let launches = self.launches_resumed(params, &state, &given, &config)?;
-        let providers = launches.into_iter().map(|each| each.provider).collect();
+        let listed = self.providers(&config);
+        let given = self.runner_to_go_on(&params.run_id, &state, runner, &config, &listed)?;
+        let launches = given.launches.into_iter();
+        let providers = launches.map(|each| each.provider).collect();
         self.ask_for_missing_models(&config, &providers, is_remote)
             .await;
         Ok(())
@@ -203,7 +190,7 @@ impl Engine {
 
 /// Whether the run of `state` is done with the step at `path`: its last visit finished, and
 /// nothing asks for another of it or of a call it runs in.
-fn is_done(state: &RunState, path: &NodePath) -> bool {
+pub(crate) fn is_done(state: &RunState, path: &NodePath) -> bool {
     let finished = |path: &NodePath| {
         state.nodes.get(path).is_some_and(|node| {
             node.last_finished_visit == Some(node.visits)

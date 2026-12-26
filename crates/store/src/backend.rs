@@ -275,19 +275,29 @@ impl ControlStore {
     }
 
     /// Serializes admission with starts, resumes and each accepted incident.
-    /// A failed resume leaves its optional token grant unapplied.
+    /// A failed resume leaves its optional token grant unapplied and the delivery of
+    /// `relay_key` unspent.
     pub fn append_admitted_batch(
         &self,
         run: &RunId,
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
         parallel_runs: u32,
+        relay_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         let expected =
             matches!(items.first(), Some((_, EventBody::RunCreated { .. }))).then_some(0);
         dispatch_store!(
             self,
-            append_batch_internal(run, expected, at, items, None, Some(parallel_runs), None)
+            append_batch_internal(
+                run,
+                expected,
+                at,
+                items,
+                None,
+                Some(parallel_runs),
+                relay_key
+            )
         )
     }
 

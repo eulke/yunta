@@ -2070,7 +2070,6 @@ async fn a_resumed_run_launches_with_the_trusted_layers_it_finds_and_keeps_its_r
         "version: 1\ncommands: [",
     )
     .unwrap();
-    engine.validate_resume_run(&resume_params(&run.id)).unwrap();
     engine
         .resume_run(
             &resume_params(&run.id),

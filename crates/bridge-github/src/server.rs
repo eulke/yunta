@@ -17,8 +17,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
-    code_items, execute_bridge_command, http_status_for_error, parse_bridge_command,
-    run_event_poller, Applied, BridgeCommand, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+    code_items, execute_bridge_command, http_status_for_error, parse_written_command,
+    refusal_to_tell, run_event_poller, written_command, BridgeCommand,
+    MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::event::RunStatus;
@@ -30,10 +31,11 @@ use yunta_domain::ingestion::{
 use yunta_forge::port::ForgePort;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, RunIdParams, RunListParams,
+    Applied, DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, RunIdParams,
+    RunListParams,
 };
 use yunta_protocol::views::{Page, RunView};
-use yunta_render::plan::lines_of_applied;
+use yunta_render::plan::lines_after_command;
 
 use crate::{
     classify_github_trust, insert_bounded, parse_github_fingerprint, post_comment_async,
@@ -1033,30 +1035,186 @@ async fn pr_is_from_fork(forge: &Arc<dyn ForgePort>, pr_number: u64) -> bool {
     }
 }
 
-/// Comments what the command of the comment `source` applied, once, on the issue or pull request
-/// the person wrote it on. The webhook does not wait for it: GitHub gives a webhook ten seconds,
-/// and a rate limit can hold a comment for a minute. The command already ran, so a comment GitHub
-/// does not take is only logged.
-fn comment_applied(state: &Arc<BridgeState>, number: u64, source: &str, applied: &Applied) {
-    let lines = lines_of_applied(
-        &applied.rebound,
-        applied.granted.as_deref(),
-        applied.picked.as_ref(),
-        &applied.warnings,
-    );
+/// Comments what became of the `command` of the comment `source`, once, on the issue or pull
+/// request the person wrote it on. The webhook does not wait for it: GitHub gives a webhook ten
+/// seconds, and a rate limit can hold a comment for a minute. The command is settled by then, so
+/// a comment GitHub does not take is only logged.
+fn comment_outcome(
+    state: &Arc<BridgeState>,
+    number: u64,
+    source: &str,
+    command: &str,
+    outcome: Result<&Applied, &ProtocolError>,
+) {
+    let lines = lines_after_command(command, outcome);
     if lines.is_empty() {
         return;
     }
     let items = code_items(&lines);
     let comment =
         crate::decorate_github_comment(items.trim_end(), None, crate::GITHUB_COMMENT_LIMIT);
-    let identity = format!("applied/{number}/{source}");
+    let identity = format!("answer/{number}/{source}");
     let state = Arc::clone(state);
     tokio::spawn(async move {
         if let Err(err) = state.post_once(identity, number, comment).await {
-            tracing::warn!(number, error = %err, "failed to comment what a command applied");
+            tracing::warn!(number, error = %err, "failed to comment what became of a command");
         }
     });
+}
+
+/// A command a person wrote in a comment on an issue or a pull request.
+struct CommentCommand<'a> {
+    owner: &'a str,
+    repo: &'a str,
+    issue: &'a GhIssue,
+    comment: &'a GhComment,
+    /// The line of the comment that gives it.
+    written: &'a str,
+    delivery_id: Option<&'a str>,
+    person: &'a DelegatedActor,
+}
+
+/// What a [`CommentCommand`] that is not refused came to.
+enum Relayed {
+    /// `/yunta run` asked for a run.
+    Submitted(IngestionSubmitResult),
+    /// A note goes on after its line, so nothing was added: the rest would be lost.
+    NoteOfSeveralLines,
+    /// The run took the command.
+    Ran { run_id: RunId, applied: Applied },
+}
+
+async fn relay_command(
+    state: &Arc<BridgeState>,
+    command: &CommentCommand<'_>,
+) -> Result<Relayed, ProtocolError> {
+    let CommentCommand {
+        owner,
+        repo,
+        issue,
+        comment,
+        written,
+        person,
+        ..
+    } = *command;
+    let cmd = parse_written_command(written)?;
+    if let BridgeCommand::Run { workflow, prompt } = cmd {
+        let submitted = submit_run(state, command, workflow, prompt).await?;
+        return Ok(Relayed::Submitted(submitted));
+    }
+    let run = resolve_run_for_issue_or_pr(
+        state,
+        owner,
+        repo,
+        issue.number,
+        issue.body.as_deref(),
+        LookupMatchMode::IssueOrPr,
+    );
+    let run_id = run.await?.ok_or_else(|| {
+        let number = issue.number;
+        ProtocolError::new(
+            ErrorCode::NotFound,
+            Some("run_not_found"),
+            format!("no Yunta run belongs to `{owner}/{repo}#{number}`"),
+        )
+    })?;
+    if matches!(cmd, BridgeCommand::Note { .. }) && comment.body.trim().contains(['\r', '\n']) {
+        return Ok(Relayed::NoteOfSeveralLines);
+    }
+    let person = Some(person.clone());
+    let applied = execute_bridge_command(&state.client, &run_id, cmd, person, None).await?;
+    Ok(Relayed::Ran { run_id, applied })
+}
+
+async fn submit_run(
+    state: &Arc<BridgeState>,
+    command: &CommentCommand<'_>,
+    workflow: Option<String>,
+    prompt: Option<String>,
+) -> Result<IngestionSubmitResult, ProtocolError> {
+    let CommentCommand {
+        owner,
+        repo,
+        issue,
+        comment,
+        delivery_id,
+        person,
+        ..
+    } = *command;
+    let from_fork = if issue.pull_request.is_some() {
+        pr_is_from_fork(&state.forge, issue.number).await
+    } else {
+        false
+    };
+    let issue_trust = classify_github_trust(&issue.author_association, from_fork);
+    let comment_trust = classify_github_trust(&comment.author_association, from_fork);
+    let content_trust =
+        if issue_trust == ContentTrust::Internal && comment_trust == ContentTrust::Internal {
+            ContentTrust::Internal
+        } else {
+            ContentTrust::ExternalUntrusted
+        };
+    let wf = workflow.unwrap_or_else(|| state.config.default_workflow.clone());
+    let body_md = prompt.unwrap_or_else(|| issue.body.clone().unwrap_or_default());
+    let labels: Vec<String> = issue.labels.iter().map(|l| l.name.clone()).collect();
+    let external_id = format!("{owner}/{repo}#{}", issue.number);
+    let event_suffix = comment
+        .id
+        .map(|id| format!("comment-{id}"))
+        .or_else(|| delivery_id.map(ToString::to_string))
+        .unwrap_or_else(|| "comment".to_string());
+    let envelope = WorkItemEnvelope {
+        source: WorkItemSource::Github,
+        external_id: external_id.clone(),
+        fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
+        idempotency_key: format!("github:{external_id}:{event_suffix}"),
+        target: WorkItemTarget {
+            workspace: None,
+            work_item: None,
+            project_id: state.config.default_project_id.clone(),
+            workflow: wf,
+            priority: WorkItemPriority::default(),
+        },
+        trigger_actor: WorkItemTriggerActor {
+            external_account_id: person.external_account_id.clone(),
+        },
+        content_trust,
+        payload: WorkItemPayload {
+            title: issue.title.clone(),
+            body_markdown: body_md,
+            issue_type: Some(
+                if issue.pull_request.is_some() {
+                    "PullRequest"
+                } else {
+                    "Issue"
+                }
+                .to_string(),
+            ),
+            labels,
+            acceptance_criteria: Vec::new(),
+            artifacts: Vec::new(),
+        },
+        callback: Some(WorkItemCallback {
+            bridge: state.config.reader_name.clone(),
+            thread_ref: external_id,
+        }),
+    };
+    let res: IngestionSubmitResult = state
+        .client
+        .call(
+            "ingestion.submit",
+            &IngestionSubmitParams {
+                envelope,
+                cooldown_ms: None,
+            },
+        )
+        .await?;
+    if let Some(ref run_id) = res.run_id {
+        state
+            .record_correlation(repo_key(owner, repo), issue.number, run_id.clone())
+            .await;
+    }
+    Ok(res)
 }
 
 async fn dispatch_github_webhook(
@@ -1245,108 +1403,15 @@ async fn dispatch_github_event_inner(
             {
                 return Ok(json!({ "ok": true, "ignored": "bot_commenter" }));
             }
-            let Some(cmd) = parse_bridge_command(&comment.body)? else {
+            let Some(written) = written_command(&comment.body) else {
                 return Ok(json!({ "ok": true, "ignored": "no_command" }));
             };
 
-            let actor = comment
+            let account = comment
                 .user
                 .as_ref()
                 .or(payload.sender.as_ref())
                 .map_or_else(|| "unknown".to_string(), GhActor::account_id);
-            if let BridgeCommand::Run { workflow, prompt } = cmd {
-                let from_fork = if issue.pull_request.is_some() {
-                    pr_is_from_fork(&state.forge, issue.number).await
-                } else {
-                    false
-                };
-                let issue_trust = classify_github_trust(&issue.author_association, from_fork);
-                let comment_trust = classify_github_trust(&comment.author_association, from_fork);
-                let content_trust = if issue_trust == ContentTrust::Internal
-                    && comment_trust == ContentTrust::Internal
-                {
-                    ContentTrust::Internal
-                } else {
-                    ContentTrust::ExternalUntrusted
-                };
-                let wf = workflow.unwrap_or_else(|| state.config.default_workflow.clone());
-                let body_md = prompt.unwrap_or_else(|| issue.body.clone().unwrap_or_default());
-                let labels: Vec<String> = issue.labels.iter().map(|l| l.name.clone()).collect();
-                let external_id = format!("{owner}/{repo}#{}", issue.number);
-                let event_suffix = comment
-                    .id
-                    .map(|id| format!("comment-{id}"))
-                    .or_else(|| delivery_id.map(ToString::to_string))
-                    .unwrap_or_else(|| "comment".to_string());
-                let envelope = WorkItemEnvelope {
-                    source: WorkItemSource::Github,
-                    external_id: external_id.clone(),
-                    fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
-                    idempotency_key: format!("github:{external_id}:{event_suffix}"),
-                    target: WorkItemTarget {
-                        workspace: None,
-                        work_item: None,
-                        project_id: state.config.default_project_id.clone(),
-                        workflow: wf,
-                        priority: WorkItemPriority::default(),
-                    },
-                    trigger_actor: WorkItemTriggerActor {
-                        external_account_id: actor,
-                    },
-                    content_trust,
-                    payload: WorkItemPayload {
-                        title: issue.title,
-                        body_markdown: body_md,
-                        issue_type: Some(
-                            if issue.pull_request.is_some() {
-                                "PullRequest"
-                            } else {
-                                "Issue"
-                            }
-                            .to_string(),
-                        ),
-                        labels,
-                        acceptance_criteria: Vec::new(),
-                        artifacts: Vec::new(),
-                    },
-                    callback: Some(WorkItemCallback {
-                        bridge: state.config.reader_name.clone(),
-                        thread_ref: external_id,
-                    }),
-                };
-                let res: IngestionSubmitResult = state
-                    .client
-                    .call(
-                        "ingestion.submit",
-                        &IngestionSubmitParams {
-                            envelope,
-                            cooldown_ms: None,
-                        },
-                    )
-                    .await?;
-                if let Some(ref run_id) = res.run_id {
-                    state
-                        .record_correlation(repo_key(owner, repo), issue.number, run_id.clone())
-                        .await;
-                }
-                return Ok(json!({ "ok": true, "ingested": res }));
-            }
-
-            let Some(run_id) = resolve_run_for_issue_or_pr(
-                state,
-                owner,
-                repo,
-                issue.number,
-                issue.body.as_deref(),
-                LookupMatchMode::IssueOrPr,
-            )
-            .await?
-            else {
-                return Err(ProtocolError::not_found(
-                    "run",
-                    &format!("{owner}/{repo}#{}", issue.number),
-                ));
-            };
             let event_id = delivery_id
                 .map(|d| format!("github:{d}"))
                 .or_else(|| comment.id.map(|id| format!("github:comment-{id}")))
@@ -1359,32 +1424,48 @@ async fn dispatch_github_event_inner(
             let source = comment
                 .id
                 .map_or_else(|| event_id.clone(), |id| id.to_string());
-            if matches!(cmd, BridgeCommand::Note { .. })
-                && comment.body.trim().contains(['\r', '\n'])
-            {
-                let hint = crate::decorate_github_comment(
-                    "**Note not added.** Your full comment stays here. Copy the text into **Add note** in the linked review, or post a new comment with `/yunta note <anchor> <text>` on one line.",
-                    None,
-                    crate::GITHUB_COMMENT_LIMIT,
-                );
-                state
-                    .post_once(
-                        format!("note/{}/{source}", issue.number),
-                        issue.number,
-                        hint,
-                    )
-                    .await?;
-                return Ok(json!({ "ok": true, "relayed": false, "reason": "multiline_note" }));
-            }
-            let delegated = DelegatedActor {
+            let person = DelegatedActor {
                 provider: "github".to_string(),
-                external_account_id: actor,
+                external_account_id: account,
                 webhook_event_id: event_id,
             };
-            let applied =
-                execute_bridge_command(&state.client, &run_id, cmd, Some(delegated), None).await?;
-            comment_applied(state, issue.number, &source, &applied);
-            Ok(json!({ "ok": true, "relayed": true, "run_id": run_id }))
+            let command = CommentCommand {
+                owner,
+                repo,
+                issue: &issue,
+                comment: &comment,
+                written,
+                delivery_id,
+                person: &person,
+            };
+            let tell = |outcome| comment_outcome(state, issue.number, &source, written, outcome);
+            match relay_command(state, &command).await {
+                Ok(Relayed::Submitted(res)) => Ok(json!({ "ok": true, "ingested": res })),
+                Ok(Relayed::NoteOfSeveralLines) => {
+                    let hint = crate::decorate_github_comment(
+                        "**Note not added.** Your full comment stays here. Copy the text into **Add note** in the linked review, or post a new comment with `/yunta note <anchor> <text>` on one line.",
+                        None,
+                        crate::GITHUB_COMMENT_LIMIT,
+                    );
+                    state
+                        .post_once(
+                            format!("note/{}/{source}", issue.number),
+                            issue.number,
+                            hint,
+                        )
+                        .await?;
+                    Ok(json!({ "ok": true, "relayed": false, "reason": "multiline_note" }))
+                }
+                Ok(Relayed::Ran { run_id, applied }) => {
+                    tell(Ok(&applied));
+                    Ok(json!({ "ok": true, "relayed": true, "run_id": run_id }))
+                }
+                Err(refused) => {
+                    let refused = refusal_to_tell(&state.client, &person, refused).await?;
+                    tell(Err(&refused));
+                    Ok(json!({ "ok": true, "relayed": false, "refused": refused }))
+                }
+            }
         }
         "pull_request_review" | "pull_request" => {
             let Some(pr) = payload.pull_request else {

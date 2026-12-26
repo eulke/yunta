@@ -1678,7 +1678,7 @@ impl<'a> Teller<'a> {
                 ..
             } => {
                 let cli = KnownCli::lookup(config.provider.as_str());
-                let version = versions.own.as_ref();
+                let version = versions.get(runner).and_then(|its| its.own.as_ref());
                 let model = version.map_or_else(|| rule_in_words(config, cli), ToString::to_string);
                 let changed = format!("{runner} goes on with {model}");
                 if self.came_of_an_answer(&changed) {

@@ -112,6 +112,7 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::Initialize
         | Method::Subscribe
         | Method::Unsubscribe
+        | Method::DelegationClaim
         | Method::WorkerRegister
         | Method::WorkerClaim
         | Method::WorkerHeartbeat
@@ -510,7 +511,7 @@ fn compact_scalar(val: &Value) -> String {
     }
 }
 
-pub(super) fn truncate_preview(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_preview(text: &str, max_chars: usize) -> String {
     let single_line = text.replace(['\n', '\r'], " ");
     let mut chars = single_line.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();

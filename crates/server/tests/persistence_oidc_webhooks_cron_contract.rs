@@ -2875,6 +2875,82 @@ async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_ma
     .await;
 }
 
+/// A bridge claims a delivery before it tells a person that their command is refused. The server
+/// grants it once, to a relay, for a person it knows, and runs no command from it afterwards, also
+/// once it starts again.
+///
+/// Reached by: `crates/client/src/bridge.rs`
+#[tokio::test]
+async fn a_delivery_is_claimed_once_for_a_person_the_server_knows() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    let sock = tmp.path().join("yunta.sock");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    init_project_dir(&project, &[]);
+    let trusts = OrgPolicy {
+        trusted_identity_mapping: true,
+        ..Default::default()
+    };
+    let open = || {
+        let disp = open_dispatcher(&project, &person, &data, &sock, "admin");
+        let policy = disp.policy();
+        policy
+            .save_policy(trusts.clone(), now_ms(), None, false)
+            .unwrap();
+        disp.engine().set_active_policy(policy.active_policy());
+        disp
+    };
+    let disp = open();
+    disp.engine()
+        .set_identity_mapping("github", "octocat", "oidc:bob@acme.test")
+        .unwrap();
+    let approver = AuthContext::remote_principal("oidc:ana@acme.test".into(), Role::Approver, None);
+    let relay = AuthContext::remote_principal("bridge-relay".into(), Role::BridgeRelay, None);
+    let from = |account: &str| {
+        json!({
+            "provider": "github",
+            "external_account_id": account,
+            "webhook_event_id": "delivery-1",
+        })
+    };
+    let request = json!({ "workflow": "gate-flow" });
+    let run: RunView = rpc_ok(&disp, &approver, "run.start", request).await;
+    let decision = run.decisions.iter().find(|decision| decision.open).unwrap();
+    let answer = json!({
+        "run_id": run.id,
+        "decision_id": decision.id,
+        "option": "go",
+        "delegated_actor": from("octocat"),
+    });
+
+    let forged = rpc_err(&disp, &approver, "delegation.claim", from("octocat")).await;
+    assert_eq!(forged.code, ErrorCode::Forbidden);
+    let stranger = rpc_err(&disp, &relay, "delegation.claim", from("ghost")).await;
+    assert_eq!(stranger.rule.as_deref(), Some("unmapped_bridge_actor"));
+
+    let claimed: AckResult = rpc_ok(&disp, &relay, "delegation.claim", from("octocat")).await;
+    assert!(claimed.ok, "neither of them spent it");
+    let logged = disp.engine().events_for_run(&run.id).unwrap().len();
+
+    let spent = Some("delegated_approval_replay");
+    let again = rpc_err(&disp, &relay, "delegation.claim", from("octocat")).await;
+    assert_eq!(again.rule.as_deref(), spent);
+    let answered = rpc_err(&disp, &relay, "decision.resolve", answer.clone()).await;
+    assert_eq!(answered.rule.as_deref(), spent);
+
+    drop(disp);
+    let disp = open();
+    let restarted = rpc_err(&disp, &relay, "delegation.claim", from("octocat")).await;
+    assert_eq!(restarted.rule.as_deref(), spent);
+    let answered = rpc_err(&disp, &relay, "decision.resolve", answer).await;
+    assert_eq!(answered.rule.as_deref(), spent);
+    let events = disp.engine().events_for_run(&run.id).unwrap();
+    assert_eq!(events.len(), logged, "no command ran from it");
+}
+
 #[test]
 fn persisted_policy_bundle_rehydrates_across_schema_evolution_formats() {
     fn to_canonical_json_bytes(v: &serde_json::Value) -> Vec<u8> {

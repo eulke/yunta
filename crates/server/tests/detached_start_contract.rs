@@ -33,7 +33,7 @@ use yunta_domain::id::{RunId, Timestamp};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
+use yunta_protocol::methods::{PreflightMode, Role, RunPreflightParams, RunRequest};
 use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
 use yunta_protocol::views::{PreflightIssueKind, PreflightReport, RunView, SubscriptionEvent};
 use yunta_providers::declaration::ProviderKind;
@@ -204,11 +204,20 @@ fn fixture_whose_sessions(mode: ProtocolTestMode) -> Fixture {
 
 async fn rpc(disp: &Dispatcher, method: &str, params: Value) -> Result<Value, ProtocolError> {
     let auth = AuthContext::local_admin("local-admin".to_string());
+    rpc_as(&auth, disp, method, params).await
+}
+
+async fn rpc_as(
+    auth: &AuthContext,
+    disp: &Dispatcher,
+    method: &str,
+    params: Value,
+) -> Result<Value, ProtocolError> {
     let resp = disp
         .handle_with_auth(
             RpcRequest::new(RpcId::Number(1), method, params),
             Surface::Cli,
-            &auth,
+            auth,
         )
         .await;
     match resp.error {
@@ -645,4 +654,53 @@ async fn a_run_goes_on_when_the_page_that_waits_for_it_hangs_up() {
     let run = fx.engine.list_runs().unwrap().remove(0);
     let finished = settled(&mut told, &run.id).await;
     assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+}
+
+/// A resume a bridge relays, and the limit of active runs refuses, leaves the delivery that
+/// brought it unspent, so the bridge can claim it to tell the person and no resume is lost. The
+/// same delivery resumes the run once there is room, and is refused as spent after that.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/store/src/backend.rs`
+#[tokio::test]
+async fn a_relayed_resume_with_no_room_to_run_spends_no_delivery() {
+    let (fx, stopped) = stopped_on_its_first_session().await;
+    let trusts = yunta_domain::policy::OrgPolicy {
+        trusted_identity_mapping: true,
+        ..Default::default()
+    };
+    // The server signs a policy with the real clock, and refuses the ones that expired by it.
+    let signed_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    let signed_at = i64::try_from(signed_at).unwrap();
+    let policy = fx.disp.policy();
+    policy.save_policy(trusts, signed_at, None, false).unwrap();
+    fx.engine.set_active_policy(policy.active_policy());
+    fx.engine
+        .set_identity_mapping("slack", "U_ALICE", "alice")
+        .unwrap();
+    let relay = AuthContext::remote_principal("relay".into(), Role::BridgeRelay, None);
+    let resume = json!({
+        "run_id": stopped,
+        "return_after_commit": true,
+        "delegated_actor": {
+            "provider": "slack",
+            "external_account_id": "U_ALICE",
+            "webhook_event_id": "slack:Ev-1",
+        },
+    });
+    let relayed = || rpc_as(&relay, &fx.disp, "run.resume", resume.clone());
+
+    let mut told = fx.disp.subscribe_notifications();
+    let held = json!({"workflow": "held", "request": "the notes", "return_after_commit": true});
+    let active = start(&fx.disp, held).await.unwrap();
+    opened(&fx.hold).await;
+    let refused = relayed().await.expect_err("another run holds the place");
+    assert_eq!(refused.rule.as_deref(), Some("parallel_runs"));
+    fx.hold.release.notify_one();
+    let finished = settled(&mut told, &active.id).await;
+    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+
+    let resumed = relayed().await.unwrap();
+    assert_eq!(resumed["run"]["status"], "running", "{resumed:#}");
+    let again = relayed().await.expect_err("the delivery is spent");
+    assert_eq!(again.rule.as_deref(), Some("delegated_approval_replay"));
 }

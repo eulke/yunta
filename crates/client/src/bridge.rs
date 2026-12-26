@@ -19,16 +19,16 @@ use url::Url;
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, RunnerName, SessionId};
-use yunta_domain::model::{ExactModel, ModelPick, NotAPick};
+use yunta_domain::model::{ModelPick, NotAPick};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult,
+    AckResult, Applied, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult,
     DecisionSubmission, DelegatedActor, EventsAckParams, EventsSincePage, EventsSinceParams,
     PublicEventRecord, ResumeSubmission, Role, RunActionParams, RunGrantParams, RunGrantResult,
     RunIdParams, RunResumeParams, RunResumeResult, SessionMessageParams, TokenCreateParams,
     TokenCreatedView, TokenPurpose,
 };
-use yunta_protocol::views::{DecisionView, RunView, RunnerChangeView};
+use yunta_protocol::views::{DecisionView, RunView};
 
 use crate::http::HttpClient;
 
@@ -193,6 +193,7 @@ pub enum BridgeCommand {
 
 #[derive(Debug, Parser)]
 #[command(
+    bin_name = "/yunta",
     no_binary_name = true,
     disable_help_flag = true,
     disable_help_subcommand = true,
@@ -255,35 +256,32 @@ enum RawBridgeSubcommand {
     },
 }
 
-/// Scans `body` for the first non-fenced `/yunta` command line and parses it
-/// via `shlex` + `clap` (`no_binary_name = true`).
+/// The command `body` gives, as the person wrote it: the first line outside a code fence that is
+/// `/yunta` or starts with it. `None` when there is none. Not whether anybody can read it, which
+/// [`parse_bridge_command`] says.
+#[must_use]
+pub fn written_command(body: &str) -> Option<&str> {
+    let mut in_fence = false;
+    body.lines().map(str::trim).find(|line| {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_fence = !in_fence;
+            return false;
+        }
+        let rest = line.strip_prefix("/yunta");
+        !in_fence && rest.is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+    })
+}
+
+/// Parses the [`written_command`] of `body` via `shlex` + `clap` (`no_binary_name = true`).
 ///
 /// Returns `Ok(None)` when no `/yunta` command line is present.
 pub fn parse_bridge_command(body: &str) -> Result<Option<BridgeCommand>, ProtocolError> {
-    let mut in_fence = false;
-    for raw_line in body.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("/yunta ")
-            .or_else(|| trimmed.strip_prefix("/yunta\t"))
-        {
-            return parse_bridge_command_args(rest).map(Some);
-        }
-        if trimmed == "/yunta" {
-            return Err(ProtocolError::invalid(
-                "invalid_bridge_command",
-                "missing subcommand after `/yunta` (expected run, say, decide, note, stop, resume, close, or grant)",
-            ));
-        }
-    }
-    Ok(None)
+    written_command(body).map(parse_written_command).transpose()
+}
+
+/// Parses a line that [`written_command`] found.
+pub fn parse_written_command(written: &str) -> Result<BridgeCommand, ProtocolError> {
+    parse_bridge_command_args(written.strip_prefix("/yunta").unwrap_or(written))
 }
 
 /// Parses the argument string following `/yunta` for surfaces already bound to a
@@ -497,21 +495,6 @@ pub fn parse_bridge_command_args_with_run(
         }
     }?;
     Ok((explicit_run, cmd))
-}
-
-/// What a live-run [`BridgeCommand`] applied to its run, which a bridge tells the person who gave
-/// it. Empty when there is nothing to tell, as after a note or a stop. Not whether the command
-/// ran: one that did not is an error.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Applied {
-    /// The runner definitions `rebind` applied, each beside the one the run had.
-    pub rebound: Vec<RunnerChangeView>,
-    /// What a grant raised, in the words the engine wrote for it.
-    pub granted: Option<String>,
-    /// The model the person picked for the run to go on with.
-    pub picked: Option<ExactModel>,
-    /// What the person should know of what they gave the run.
-    pub warnings: Vec<String>,
 }
 
 /// `lines` as a Markdown list of code, for a comment. Code keeps a name in them from calling a
@@ -814,6 +797,55 @@ pub async fn execute_bridge_command(
                 ..Applied::default()
             })
         }
+    }
+}
+
+/// Whether the person who gave a command is told that it is refused, and with what the bridge
+/// answers the service: `Ok` with the refusal to tell, which makes the delivery a handled one, or
+/// the error to answer with when nobody is told.
+///
+/// A bridge reads a command, and looks for its run, its decision and its session, before the
+/// server judges who wrote it. So the server is asked here, with `delegation.claim`: it refuses a
+/// person it does not know, who is told nothing, and a delivery it has seen, which was answered.
+/// A claimed delivery runs no command from then on. A person who may not give the command is told
+/// nothing either, and what fails in Yunta itself stays an error, for a service to send it again.
+///
+/// Trap: a command that spends its delivery and is refused afterwards reads here as one sent
+/// again. So the server spends a delivery with what the command records, or after its last check.
+pub async fn refusal_to_tell(
+    client: &HttpClient,
+    person: &DelegatedActor,
+    refused: ProtocolError,
+) -> Result<ProtocolError, ProtocolError> {
+    if !is_about_the_command(&refused) {
+        return Err(refused);
+    }
+    match client
+        .call::<_, AckResult>("delegation.claim", person)
+        .await
+    {
+        Ok(_) => Ok(refused),
+        Err(unknown) if unknown.code == ErrorCode::Forbidden => Err(refused),
+        Err(unclaimed) => Err(unclaimed),
+    }
+}
+
+/// Whether `refused` says what is wrong with the command or its run. Not a refusal of the person,
+/// nor a failure of Yunta itself.
+///
+/// `forbidden` is the code of a person who may not, and also of the two rules an organization has
+/// for the packs a run comes from, which refuse the run whoever continues it.
+fn is_about_the_command(refused: &ProtocolError) -> bool {
+    match refused.code {
+        ErrorCode::Invalid | ErrorCode::NotFound | ErrorCode::Conflict | ErrorCode::Refused => true,
+        ErrorCode::Forbidden => matches!(
+            refused.rule.as_deref(),
+            Some("packs_publisher_denied" | "packs_require_signature")
+        ),
+        ErrorCode::Unauthenticated
+        | ErrorCode::Unavailable
+        | ErrorCode::Incompatible
+        | ErrorCode::Internal => false,
     }
 }
 
@@ -1207,6 +1239,32 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_command_or_of_its_run_is_told() {
+        let told = |code, rule| is_about_the_command(&ProtocolError::new(code, Some(rule), ""));
+        for (code, rule) in [
+            (ErrorCode::Invalid, "unknown_provider"),
+            (ErrorCode::NotFound, "run_not_found"),
+            (ErrorCode::Conflict, "decision_already_resolved"),
+            (ErrorCode::Refused, "parallel_runs"),
+            (ErrorCode::Forbidden, "packs_publisher_denied"),
+            (ErrorCode::Forbidden, "packs_require_signature"),
+        ] {
+            assert!(told(code, rule), "{rule} says what is wrong with the run");
+        }
+        for (code, rule) in [
+            (ErrorCode::Forbidden, "role_denied"),
+            (ErrorCode::Forbidden, "gate_approver_denied"),
+            (ErrorCode::Forbidden, "unmapped_bridge_actor"),
+            (ErrorCode::Unauthenticated, "token_expired"),
+            (ErrorCode::Unavailable, "store_busy"),
+            (ErrorCode::Incompatible, "store_version"),
+            (ErrorCode::Internal, "store"),
+        ] {
+            assert!(!told(code, rule), "{rule} is not about the command");
+        }
     }
 
     #[test]

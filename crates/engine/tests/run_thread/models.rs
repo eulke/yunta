@@ -4,6 +4,7 @@
 use serde_json::json;
 use yunta_domain::id::RunnerName;
 use yunta_domain::model::ModelPick;
+use yunta_domain::session_model::RelayCause;
 use yunta_protocol::methods::RunResumeParams;
 use yunta_providers::port::SessionFailureCause;
 
@@ -116,12 +117,15 @@ async fn a_step_says_why_another_model_took_over() {
     at.builder_falls_back();
     let run = at.runs("say", Some(SMALL_REQUEST)).await;
     let told = lines(&at.thread(&run));
-    let took_over = "Sonnet 5.6 · High, because Opus 5.6 is not available on this account";
     assert_eq!(
         told[1],
-        format!("answer (reviewer-alt · {took_over}) done: {DONE}"),
+        format!("answer (builder · Opus 5.6 → Sonnet 5.6) done: {DONE}"),
         "{told:#?}"
     );
+    let sessions = at.view(&run).sessions;
+    let took_over = sessions[1].took_over.as_ref().unwrap();
+    assert_eq!(took_over.from, "Opus 5.6");
+    assert_eq!(took_over.because, RelayCause::Unavailable);
 }
 
 /// The configuration changes while the question waits, and the answer applies it.

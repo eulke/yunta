@@ -74,7 +74,7 @@ yunta config set runners.builder.model claude-opus-5-5 --dry-run
 yunta config unset runners.builder.model --dry-run
 ```
 
-`yunta config options runners.builder.effort` lists the levels of the model that rule stands for, and `config set` refuses a level the model lacks. Replace `builder` with a runner in the selected layer. For `runners.builder.fallback`, list in order what takes over: runners, provider IDs, or models as `<provider>/<model>[:<effort>]`. `config options` offers all three. Preview the array with `yunta config set runners.builder.fallback '["codex/gpt-6.3-astra","review"]' --dry-run`. [What each entry runs](../reference/language.md#fallbacks-and-picks). Check unresolved names before launch.
+`yunta config options runners.builder.effort` lists the levels of the model that rule stands for, and `config set` refuses a level the model lacks, here and in a list. Replace `builder` with a runner in the selected layer. For `runners.builder.fallback`, list in order what takes over: runners, provider IDs, or models as `<provider>/<model>[:<effort>]`. `config options` offers all three, and marks a provider whose default your organization refuses. Preview the array with `yunta config set runners.builder.fallback '["codex/gpt-6.3-astra","review"]' --dry-run`. [What each entry runs](../reference/language.md#fallbacks-and-picks). Check unresolved names before launch.
 
 With `config options`, `--tsv` prints one candidate per line. `--json` includes the field rules, blocked reasons and whether choices are closed. An unavailable catalog leaves manual entry open. For a count, pass a whole number. Use units for durations such as `'1h 30m'`. A size accepts bytes or a value such as `16MiB`. Supply secret names only.
 
