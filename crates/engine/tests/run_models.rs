@@ -40,7 +40,7 @@ use yunta_protocol::views::{
 };
 use yunta_providers::declaration::ProviderKind;
 use yunta_providers::port::{
-    ModelReport, SessionEnd, SessionEvent, SessionFailureCause, ToolPhase,
+    ModelReport, SessionEnd, SessionEvent, SessionFailureCause, ToolPhase, Usage,
 };
 use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::{
@@ -2103,6 +2103,31 @@ async fn nothing_of_a_model_that_was_turned_down_is_taken() {
             [Some("session-over".to_owned()), None],
             "{because:?}: {answers:#?}"
         );
+    }
+}
+
+/// What stops a turn first decides. One that is over its limit when its request is flagged asks for
+/// a greater one, because the next model would start on a limit of its own. One whose request was
+/// flagged before goes to the next.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn a_turn_that_went_over_its_limit_first_is_not_handed_over() {
+    let limited = "prompt: Build it, max_weighted_tokens: 5000";
+    let limited = build_on("backed").replace("prompt: Build it", limited);
+    let project = Project::new(&[("build", &limited)]);
+    let used = || SessionEvent::Usage(Usage::from_counters(6_000, 0, 0, 0, None));
+    let flagged = || moves(OPUS, HAIKU, Some(RelayCause::Flagged));
+    let next = "build spare: GPT 6.3 Astra medium";
+    for (said, went_on, asks) in [
+        (vec![used(), flagged()], None, Some(DecisionKind::Cap)),
+        (vec![flagged(), used()], Some(next), None),
+    ] {
+        let engine = project.engine(saying("claude", said));
+        let run = start(&engine, "build", &[]).await;
+        assert_eq!(ran(&run).get(1).map(String::as_str), went_on, "{run:#?}");
+        let open = run.decisions.iter().find(|decision| decision.open);
+        assert_eq!(open.map(|decision| decision.kind), asks);
     }
 }
 
