@@ -3353,6 +3353,7 @@ export type SessionView = {
   active: boolean;
   backend: SandboxBackend;
   cli?: KnownCli | null | undefined;
+  distinct?: Distinct | null | undefined;
   earlier_stand_ins?: Array<StandInView> | undefined;
   effort?: string | null | undefined;
   goes_on_from?: SessionId | null | undefined;

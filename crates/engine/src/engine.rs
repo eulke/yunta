@@ -103,7 +103,7 @@ use crate::projection::{
     project_decision_view, project_run_view, verify_run_receipt,
 };
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
-use crate::reach::{Reach, ReachedSession, ReachedWorkflows, RecordedCalls};
+use crate::reach::{distinct, Reach, ReachedSession, ReachedWorkflows, RecordedCalls};
 use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// What an answer to a decision applied to its run, in the words of a screen.
@@ -12342,7 +12342,16 @@ impl Engine {
             let state = events.iter().fold(RunState::default(), fold);
             view.stopped_on = self.session_run_stopped_on(run_id, &events, &state);
         }
+        let mut must_differ = BTreeMap::new();
         for session in &mut view.sessions {
+            let accounting = session.accounting.as_ref();
+            if accounting.is_some_and(|it| it.review_role.is_some()) {
+                let of_step = must_differ.entry(session.node.clone());
+                session.distinct = *of_step.or_insert_with(|| {
+                    let workflow = self.workflow_for_node_path(run_id, &events, &session.node)?;
+                    distinct(&workflow.nodes.get(&session.node.leaf())?.kind)
+                });
+            }
             if let Some(a) = &mut session.accounting {
                 if let Some(reported) = live.get(&session.id) {
                     let held = a.reserved_weighted.saturating_add(a.in_flight_weighted);

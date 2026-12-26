@@ -5374,6 +5374,17 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "distinct": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Distinct"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What it must not share with the other reviewers of its step. Nobody takes over from such a\nreviewer, because the next one could be what another reviewer runs."
+              },
               "earlier_stand_ins": {
                 "description": "The others that its CLI put there and that answered part of it.",
                 "items": {
@@ -7388,6 +7399,17 @@
                   }
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "distinct": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Distinct"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What it must not share with the other reviewers of its step. Nobody takes over from such a\nreviewer, because the next one could be what another reviewer runs."
               },
               "earlier_stand_ins": {
                 "description": "The others that its CLI put there and that answered part of it.",
@@ -9609,6 +9631,17 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "distinct": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Distinct"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What it must not share with the other reviewers of its step. Nobody takes over from such a\nreviewer, because the next one could be what another reviewer runs."
+              },
               "earlier_stand_ins": {
                 "description": "The others that its CLI put there and that answered part of it.",
                 "items": {
@@ -11469,6 +11502,17 @@
                   }
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "distinct": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Distinct"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What it must not share with the other reviewers of its step. Nobody takes over from such a\nreviewer, because the next one could be what another reviewer runs."
               },
               "earlier_stand_ins": {
                 "description": "The others that its CLI put there and that answered part of it.",
@@ -13807,6 +13851,17 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "distinct": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Distinct"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What it must not share with the other reviewers of its step. Nobody takes over from such a\nreviewer, because the next one could be what another reviewer runs."
+              },
               "earlier_stand_ins": {
                 "description": "The others that its CLI put there and that answered part of it.",
                 "items": {
@@ -15676,6 +15731,17 @@
                   }
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "distinct": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Distinct"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What it must not share with the other reviewers of its step. Nobody takes over from such a\nreviewer, because the next one could be what another reviewer runs."
               },
               "earlier_stand_ins": {
                 "description": "The others that its CLI put there and that answered part of it.",
@@ -18156,6 +18222,17 @@
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
               },
+              "distinct": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Distinct"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What it must not share with the other reviewers of its step. Nobody takes over from such a\nreviewer, because the next one could be what another reviewer runs."
+              },
               "earlier_stand_ins": {
                 "description": "The others that its CLI put there and that answered part of it.",
                 "items": {
@@ -19982,6 +20059,17 @@
                   }
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "distinct": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Distinct"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What it must not share with the other reviewers of its step. Nobody takes over from such a\nreviewer, because the next one could be what another reviewer runs."
               },
               "earlier_stand_ins": {
                 "description": "The others that its CLI put there and that answered part of it.",
@@ -34983,6 +35071,17 @@
                   }
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "distinct": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Distinct"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What it must not share with the other reviewers of its step. Nobody takes over from such a\nreviewer, because the next one could be what another reviewer runs."
               },
               "earlier_stand_ins": {
                 "description": "The others that its CLI put there and that answered part of it.",
@@ -62235,6 +62334,17 @@
                   }
                 ],
                 "description": "The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "distinct": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Distinct"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What it must not share with the other reviewers of its step. Nobody takes over from such a\nreviewer, because the next one could be what another reviewer runs."
               },
               "earlier_stand_ins": {
                 "description": "The others that its CLI put there and that answered part of it.",
