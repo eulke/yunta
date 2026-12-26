@@ -47,7 +47,9 @@ use yunta_protocol::thread::{
 use yunta_protocol::views::{DeliveryView, FindingView, PullRequestView};
 
 use crate::follow::NextStart;
-use crate::model_views::{nobody_left, reviews_done, rule_in_words, workers, NobodyLeft, Worker};
+use crate::model_views::{
+    nobody_left, reviews_done, rule_in_words, seat_views, workers, NobodyLeft, Worker,
+};
 use crate::notes::DecisionNotes;
 use crate::projection::{
     contest_asks, delivery_of, promised, scope_asks, Findings, ReadBlob, CONTEST_WAIVES,
@@ -533,6 +535,13 @@ impl<'a> Teller<'a> {
 
     fn node(&self, path: &NodePath) -> Option<&Node> {
         self.workflow_of(path)?.workflow.nodes.get(&path.leaf())
+    }
+
+    /// The model the first session of `step` starts on from here.
+    fn starts_on(&self, step: &NodePath) -> Option<String> {
+        let defaults = &self.workflow_of(step)?.workflow.defaults;
+        let seats = seat_views(step, self.node(step)?, defaults, &self.state);
+        Some(seats.into_iter().next()?.model)
     }
 
     fn hear(&mut self, event: &Event) {
@@ -1690,13 +1699,17 @@ impl<'a> Teller<'a> {
                 ),
             },
             EventBody::RunResumed {
-                runner_override, ..
+                runner_override,
+                step,
+                ..
             } => {
                 let mut how = String::new();
                 if let Some(runner) = runner_override {
                     how.push_str(&format!(" on {runner}"));
                 }
-                if let Some(model) = self.picked.take() {
+                let model = self.picked.take();
+                let starts_on = || self.starts_on(step.as_ref()?);
+                if let Some(model) = model.or_else(starts_on) {
                     how.push_str(&format!(" with {model}"));
                 }
                 if by_person {

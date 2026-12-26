@@ -293,9 +293,9 @@ pub enum Step {
     /// `run.resume` leaves the run at `to`.
     Resumed {
         to: String,
-        /// The model it goes on with, when the person picked one.
+        /// The model it goes on with, when the person gave it one or a runner.
         #[serde(default)]
-        picked: Option<ExactModel>,
+        model: Option<ExactModel>,
         #[serde(default)]
         warnings: Vec<String>,
     },

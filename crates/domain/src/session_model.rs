@@ -134,6 +134,13 @@ pub struct StandInView {
 }
 
 impl StandInView {
+    /// Whether both are one model in the place of the same other one. A CLI can say why, or at
+    /// what level, after the first words of it, so neither tells them apart.
+    #[must_use]
+    pub fn is_same_model(&self, other: &Self) -> bool {
+        (&self.model_name, &self.from) == (&other.model_name, &other.from)
+    }
+
     /// What happened, in whole sentences. `cli` is what people call the CLI that chose this model,
     /// and `is_back` says that the session's own model answers again.
     #[must_use]
@@ -296,6 +303,20 @@ impl SessionModel {
         &self.earlier
     }
 
+    /// The models another one took the place of, the session's own first, each with why as far as its
+    /// CLI said it that time.
+    pub fn replaced(&self) -> impl Iterator<Item = (&ExactModel, Option<RelayCause>)> {
+        let own = self.stand_in.is_some().then_some(&self.own);
+        let earlier = self.earlier.iter().map(|it| &it.model);
+        let stopped = own.into_iter().chain(earlier);
+        stopped.map(|model| (model, self.why_replaced(model)))
+    }
+
+    fn why_replaced(&self, model: &ExactModel) -> Option<RelayCause> {
+        let mut last_first = self.stand_in.iter().chain(self.earlier.iter().rev());
+        last_first.find(|it| it.from == model.name)?.because
+    }
+
     /// The stand-in that runs, as people read it. In a session that ended, the one that ran last.
     #[must_use]
     pub fn stand_in_view(&self) -> Option<StandInView> {
@@ -335,12 +356,15 @@ impl SessionModel {
             .retain(|it| same_model(cli, &it.model.id, &now) != Some(true));
     }
 
-    /// What people call the model `id` that the CLI says it replaced.
+    /// What people call the model `id` that the CLI says it replaced: the name it ran by, when it
+    /// is one of this session.
     fn name_for(&self, id: &str) -> String {
-        if same_model(self.own.cli, &self.own.id, id) == Some(true) {
-            return self.own.name.clone();
-        }
-        name_of(self.own.cli, id)
+        let cli = self.own.cli;
+        let stand_ins = self.stand_in.iter().chain(&self.earlier);
+        let mut ran = std::iter::once(&self.own).chain(stand_ins.map(|it| &it.model));
+        let is_it = |one: &&ExactModel| same_model(cli, &one.id, id) == Some(true);
+        ran.find(is_it)
+            .map_or_else(|| name_of(cli, id), |one| one.name.clone())
     }
 }
 
@@ -631,6 +655,41 @@ mod tests {
         ] {
             let view = after(OPUS, std::slice::from_ref(&said)).stand_in_view();
             assert_eq!(view.unwrap().effort.as_deref(), shown, "{said:?}");
+        }
+    }
+
+    /// Why a model stopped is what the one that took its place says, the last time that it did.
+    /// One that stopped because the model before it came back gives no reason of its own.
+    #[test]
+    fn a_model_that_another_one_replaced_says_why() {
+        use RelayCause::{Flagged, Overloaded, Unavailable};
+        const SONNET: &str = "claude-sonnet-5-6";
+        let little = ModelSaid {
+            model_name: "The little one".to_owned(),
+            ..swapped(HAIKU, OPUS, Some(Unavailable))
+        };
+        let flagged = swapped(HAIKU, OPUS, Some(Flagged));
+        for (heard, expected) in [
+            (vec![said(OPUS)], vec![]),
+            (vec![flagged.clone()], vec![("Opus 5.6", Some(Flagged))]),
+            (
+                vec![little, swapped(SONNET, HAIKU, Some(Overloaded))],
+                vec![
+                    ("Opus 5.6", Some(Unavailable)),
+                    ("The little one", Some(Overloaded)),
+                ],
+            ),
+            // Its own model answered again after it.
+            (vec![flagged.clone(), said(OPUS)], vec![("Haiku 5.5", None)]),
+            (
+                vec![flagged, said(OPUS), said(SONNET)],
+                vec![("Opus 5.6", None), ("Haiku 5.5", None)],
+            ),
+        ] {
+            let session = after(OPUS, &heard);
+            let replaced = session.replaced();
+            let replaced: Vec<_> = replaced.map(|(it, why)| (it.name.as_str(), why)).collect();
+            assert_eq!(replaced, expected, "{heard:?}");
         }
     }
 

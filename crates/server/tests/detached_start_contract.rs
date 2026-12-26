@@ -593,7 +593,7 @@ async fn a_detached_resume_answers_while_its_agent_works() {
     .unwrap();
     let running = json!(RunStatus::Running);
     assert_eq!(resumed["run"]["status"], running, "{resumed:#}");
-    assert_eq!(resumed["picked"]["name"], "Haiku 9.9", "{resumed:#}");
+    assert_eq!(resumed["model"]["name"], "Haiku 9.9", "{resumed:#}");
     opened(&fx.hold).await;
     let mut told = fx.disp.subscribe_notifications();
     fx.hold.release.notify_one();

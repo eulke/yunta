@@ -398,8 +398,8 @@ class Screen {
         this.next("resume");
         this.at = momentCalled(step.to);
         const run = structuredClone(this.at.run);
-        const { picked, warnings } = step;
-        return this.react(model.resumed({ run, picked, warnings }, this.now));
+        const { model: goesOnWith, warnings } = step;
+        return this.react(model.resumed({ run, model: goesOnWith, warnings }, this.now));
       }
       case "granted": {
         this.next("grant");

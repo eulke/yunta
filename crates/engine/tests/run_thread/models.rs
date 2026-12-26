@@ -82,34 +82,54 @@ async fn an_answer_with_another_model_says_which_one_the_run_goes_on_with() {
     );
 }
 
+/// A run that stopped in the middle of its step goes on with what the person gives it, and says
+/// the model of it: they pick a model, or name a runner, which says nothing by its name.
+///
+/// Reached by: `crates/engine/src/thread.rs`, `crates/engine/src/model_views.rs`
 #[tokio::test]
-async fn a_run_resumed_with_another_model_says_who_picked_it() {
-    let mut at = Project::with(&[("say", SAY)], |_| answers());
-    at.cast.hold("answer");
-    let run = at.starts("say", Some(SMALL_REQUEST)).await;
-    at.is_there("answer").await;
-    at.engine.stop_run(&run, ana()).await.unwrap();
-    at.settles().await;
-    at.cast.let_go("answer");
-    let resume = RunResumeParams {
-        run_id: run.clone(),
-        grant_tokens: None,
-        runner_override: None,
-        model: Some(sonnet()),
-        delegated_actor: None,
-    };
-    at.engine.resume_run(&resume, ana()).await.unwrap();
-    at.goes_on(&run);
-    at.settles().await;
-    let told = lines(&at.thread(&run));
-    assert_eq!(
-        told[3..5],
-        [
-            "good: You resumed the run with Sonnet 5.6 · High for builder".to_owned(),
-            format!("answer (builder · Sonnet 5.6 · High) done: {DONE}"),
-        ],
-        "{told:#?}"
-    );
+async fn a_run_that_a_person_resumes_says_the_model_it_goes_on_with() {
+    let alt = RunnerName::parse("reviewer-alt").unwrap();
+    for (model, runner_override, how, by) in [
+        (
+            Some(sonnet()),
+            None,
+            "with Sonnet 5.6 · High for builder",
+            "builder",
+        ),
+        (
+            None,
+            Some(alt),
+            "on reviewer-alt with Sonnet 5.6 · High",
+            "reviewer-alt",
+        ),
+        (None, None, "", "builder"),
+    ] {
+        let mut at = Project::with(&[("say", SAY)], |_| answers());
+        at.cast.hold("answer");
+        let run = at.starts("say", Some(SMALL_REQUEST)).await;
+        at.is_there("answer").await;
+        at.engine.stop_run(&run, ana()).await.unwrap();
+        at.settles().await;
+        at.cast.let_go("answer");
+        let resume = RunResumeParams {
+            run_id: run.clone(),
+            grant_tokens: None,
+            runner_override,
+            model,
+            delegated_actor: None,
+        };
+        at.engine.resume_run(&resume, ana()).await.unwrap();
+        at.goes_on(&run);
+        at.settles().await;
+        let told = lines(&at.thread(&run));
+        let resumed = format!("good: You resumed the run {how}");
+        assert_eq!(told[3], resumed.trim_end(), "{told:#?}");
+        assert!(
+            told[4].starts_with(&format!("answer ({by} · ")),
+            "{told:#?}"
+        );
+        assert!(told[4].ends_with(&format!(") done: {DONE}")), "{told:#?}");
+    }
 }
 
 #[tokio::test]

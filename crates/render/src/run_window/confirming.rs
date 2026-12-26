@@ -921,7 +921,7 @@ impl RunWindow {
     }
 
     pub fn resumed(&mut self, result: RunResumeResult, now: Timestamp) -> Reaction {
-        let goes_on = goes_on_lines(result.picked.as_ref(), &[]).into_iter();
+        let goes_on = goes_on_lines(result.model.as_ref(), &[]).into_iter();
         let goes_on = goes_on.map(TonedLine::good);
         self.done = goes_on.chain(warned(&result.warnings)).collect();
         self.run_acted(result.run, now)

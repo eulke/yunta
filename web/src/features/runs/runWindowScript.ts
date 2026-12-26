@@ -274,7 +274,7 @@ export type Step =
     }
   /** The answer to a stop, a close or a sync. */
   | { step: "acted"; to: string }
-  | { step: "resumed"; to: string; picked?: ExactModel; warnings?: string[] }
+  | { step: "resumed"; to: string; model?: ExactModel; warnings?: string[] }
   | { step: "granted"; to: string; granted: string }
   | { step: "interrupted" }
   | { step: "deleted" }

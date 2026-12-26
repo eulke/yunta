@@ -68,16 +68,16 @@ pub fn render_run_voice(
     sections.fold(doc, |doc, (_, title, said)| doc.with(section(title, said)))
 }
 
-/// What the reader sees of `messages` in a conversation, with a line wherever somebody else writes
+/// What the reader sees of `messages` in a conversation, with a line wherever somebody else works
 /// from there on: the relay another model comes in by, or the name of the one that is back. The
 /// title says `figure`, and a relay right under it does not say it again.
 fn told(messages: &[VoiceMessage], shown: Vec<Shown>, figure: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
-    let mut writes: Option<String> = None;
+    let mut works: Option<String> = None;
     for line in shown {
         match line {
             Shown::Relay(relay, _) => {
-                writes = relay
+                works = relay
                     .figure
                     .parts()
                     .last()
@@ -88,11 +88,10 @@ fn told(messages: &[VoiceMessage], shown: Vec<Shown>, figure: &str) -> Vec<Block
                 }
             }
             Shown::Said(said, _) => {
-                if let Some(author) = said.author {
-                    let before = writes.replace(author.name.clone());
-                    if before.is_some_and(|before| before != author.name) {
-                        blocks.push(note(author.name));
-                    }
+                let name = said.author.name;
+                let before = works.replace(name.clone());
+                if before.is_some_and(|before| before != name) {
+                    blocks.push(note(name));
                 }
                 blocks.extend(messages.get(said.at).into_iter().flat_map(spoken_blocks));
             }
@@ -101,31 +100,27 @@ fn told(messages: &[VoiceMessage], shown: Vec<Shown>, figure: &str) -> Vec<Block
     blocks
 }
 
-/// The same for the messages of a session nobody described: they say who wrote each answer, when
-/// it was not the model of the session.
+/// The same for the messages of a session nobody described: each says which model it is of, when
+/// it is not the one of the session.
 fn told_alone(messages: &[&VoiceMessage]) -> Vec<Block> {
-    let is_same = |one: &StandInView, other: &StandInView| {
-        (&one.model_name, &one.from) == (&other.model_name, &other.from)
-    };
     let mut blocks = Vec::new();
-    let mut writes: Option<&StandInView> = None;
+    let mut works: Option<&StandInView> = None;
     for (at, message) in messages.iter().enumerate() {
-        if message.kind == "voice" && message.tool_call.is_none() {
-            let by = message.stand_in.as_deref();
-            match (writes, by) {
-                (Some(before), Some(by)) if is_same(before, by) => {}
-                (_, Some(by)) => {
-                    // The CLI can say why after the first words.
-                    let later = messages.iter().skip(at).map(|it| it.stand_in.as_deref());
-                    let mut later = later.flatten().take_while(|it| is_same(it, by));
-                    let by = later.find(|it| it.because.is_some()).unwrap_or(by);
-                    blocks.push(note(Figure::of_stand_in(by, None).to_string()));
-                }
-                (Some(before), None) => blocks.push(note(before.from.clone())),
-                (None, None) => {}
+        let by = message.stand_in.as_deref();
+        match (works, by) {
+            (Some(before), Some(by)) if before.is_same_model(by) => {}
+            (_, Some(by)) => {
+                // The CLI can say why after the first of it.
+                let same = |it: &&StandInView| it.is_same_model(by);
+                let stretch = messages.iter().skip(at);
+                let mut stretch = stretch.map_while(|it| it.stand_in.as_deref().filter(same));
+                let by = stretch.find(|it| it.because.is_some()).unwrap_or(by);
+                blocks.push(note(Figure::of_stand_in(by, None).to_string()));
             }
-            writes = by;
+            (Some(before), None) => blocks.push(note(before.from.clone())),
+            (None, None) => {}
         }
+        works = by;
         blocks.extend(spoken_blocks(message));
     }
     blocks

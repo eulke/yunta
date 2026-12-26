@@ -482,14 +482,14 @@ impl<'a> Screen<'a> {
             }
             Step::Resumed {
                 to,
-                picked,
+                model,
                 warnings,
             } => {
                 self.next(|call| matches!(call, Call::Resume(_)))?;
                 self.at = self.script.moment(to)?;
                 let result = RunResumeResult {
                     run: self.at.run.clone(),
-                    picked: picked.clone(),
+                    model: model.clone(),
                     warnings: warnings.clone(),
                 };
                 self.model.resumed(result, self.now)

@@ -11487,7 +11487,7 @@ impl Engine {
     ) -> Result<RunResumeResult, ProtocolError> {
         let cfg = self.load_config();
         let given = self.checked_resume(params)?;
-        let picked = given.picks.first().map(|pick| pick.model.clone());
+        let model = given.model.clone();
         let warnings = given.warnings.clone();
         let step = given.place.as_ref().map(|place| place.path.clone());
         let versions = given.versions.clone();
@@ -11527,7 +11527,7 @@ impl Engine {
         self.emit_run_event(&params.run_id);
         Ok(RunResumeResult {
             run: self.get_run(&params.run_id)?,
-            picked,
+            model,
             warnings,
         })
     }

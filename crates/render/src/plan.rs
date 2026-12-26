@@ -479,7 +479,7 @@ pub fn lines_after_command(
         Ok(applied) => lines_of_applied(
             &applied.rebound,
             applied.granted.as_deref(),
-            applied.picked.as_ref(),
+            applied.model.as_ref(),
             &applied.warnings,
         ),
         Err(refused) => refused_lines(command, refused),
@@ -509,23 +509,24 @@ fn refused_lines(command: &str, refused: &ProtocolError) -> Vec<String> {
 fn lines_of_applied(
     rebound: &[RunnerChangeView],
     granted: Option<&str>,
-    picked: Option<&ExactModel>,
+    model: Option<&ExactModel>,
     warnings: &[String],
 ) -> Vec<String> {
     let changes = rebound.iter().map(runner_change_line);
     changes
         .map(|change| format!("Applied {change}"))
         .chain(granted.map(str::to_owned))
-        .chain(goes_on_lines(picked, warnings))
+        .chain(goes_on_lines(model, warnings))
         .collect()
 }
 
 /// The lines every surface says of a run that goes on: `Goes on with GPT 6.3 Astra · Low` for the
-/// model a person picked, then each warning of what they gave it. Empty when it goes on as it was.
+/// model a person gave it, by itself or through a runner, then each warning of what they gave.
+/// Empty when it goes on as it was.
 #[must_use]
-pub fn goes_on_lines(picked: Option<&ExactModel>, warnings: &[String]) -> Vec<String> {
-    let picked = picked.map(ModelChoice::from);
-    let goes_on = picked.map(|model| format!("Goes on with {model}"));
+pub fn goes_on_lines(model: Option<&ExactModel>, warnings: &[String]) -> Vec<String> {
+    let model = model.map(ModelChoice::from);
+    let goes_on = model.map(|model| format!("Goes on with {model}"));
     let warnings = warnings.iter().map(|warning| warning_line(warning));
     goes_on.into_iter().chain(warnings).collect()
 }

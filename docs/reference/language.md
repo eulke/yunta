@@ -152,7 +152,7 @@ A named profile under `providers:` follows the CLI it runs: `cli: claude` takes 
 
 ### Fallbacks and picks
 
-`fallback` lists what takes over, in order, when a runner cannot go on: its account is out of quota or has no access to the model, or the model does not take a [request flagged as unsafe](#when-a-cli-changes-the-model). Each entry is one of these:
+`fallback` lists what takes over, in order, when a runner cannot go on: its account is out of quota, its login is refused or it has no access to the model, or the model does not take a [request flagged as unsafe](#when-a-cli-changes-the-model). Each entry is one of these:
 
 | Entry | What goes on |
 | --- | --- |
@@ -184,8 +184,8 @@ What holds for every change:
 - **The model you picked stays.** Screens and receipts keep naming it, and say beside it which one answers, with the reason when the CLI gives one: `Fable 5.2 → Opus 4.8 (flagged request)`. Each answer has the name of the model that wrote it.
 - **A retry or a resume** starts on the model you picked, not on the one that took over.
 - **Spending and permission** follow the model that answers. Each turn counts for the model that ended it, and [`models_allow`](../guides/organizations.md#allow-models) judges a model the CLI moves to.
-- **Reviewers under `independence: model`** must not share a model. Every model that wrote part of a review counts, not only the one it ends on. When two reviews have one in common, the step fails and says which: `review failed: both logic and compatibility ran on Haiku 5.5, and this step asks for different models.` It fails too when Yunta cannot tell which model a reviewer ran on, as with a name only a gateway knows. A retry runs one of them again, the one whose CLI moved when only one did, and can take another model for it. `on_failure.independence` routes this failure. A `"*"` route leaves it alone, and with no route of its own the step asks you.
-- **Behind a gateway,** Yunta neither tells nor stops a change to a name it cannot place, such as `corp-large`, unless the CLI says that it moved to it. Codex gives no reason there that Yunta can trust, so a request it flags does not go to the fallbacks.
+- **Reviewers under `independence: model`** must not share a model. Every model that wrote part of a review counts, not only the one it ends on. A review that a restart cuts is made again from its start, and counts for the model that makes it again. A finding of the cut one stays open until somebody settles it. When two reviews have one in common, the step fails and says which: `review failed: both logic and compatibility ran on Haiku 5.5, and this step asks for different models.` It fails too when Yunta cannot tell which model a reviewer ran on, as with a name only a gateway knows. A retry runs one of them again, the one whose CLI moved when only one did, and can take another model for it. `on_failure.independence` routes this failure. A `"*"` route leaves it alone, and with no route of its own the step asks you.
+- **Behind a gateway,** Yunta neither tells nor stops a change to a name it cannot place, such as `corp-large`, unless the CLI says that it moved to it. Codex gives no reason there that Yunta can trust, so the model it moves to goes on. A request that the provider refuses outright as unsafe goes to the fallbacks there too.
 
 Run `yunta provider status` to see what each runner stands for, and `yunta check --config` to check the file. `yunta migrate --apply --id config.project.auto_models` takes out the versions an earlier starter configuration wrote.
 

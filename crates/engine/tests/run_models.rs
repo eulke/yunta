@@ -44,8 +44,8 @@ use yunta_protocol::views::{
 };
 use yunta_providers::declaration::ProviderKind;
 use yunta_providers::port::{
-    ModelReport, PermissionDecision, SessionEnd, SessionEvent, SessionFailureCause, ToolPhase,
-    Usage,
+    ModelReport, PermissionDecision, SessionEnd, SessionEvent, SessionFailureCause, ToolDetails,
+    ToolPhase, Usage,
 };
 use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::{
@@ -1065,6 +1065,53 @@ async fn an_answer_keeps_the_model_that_wrote_it() {
     );
 }
 
+/// A call is of the model that made it. What runs right after a swap is the new one's, before that
+/// one says a word, and a command that ends once its CLI moved stays with the one that ran it.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`,
+/// `crates/engine/src/exec_loop/tool_calls.rs`, `crates/protocol/src/views.rs`
+#[tokio::test]
+async fn a_call_keeps_the_model_that_made_it() {
+    let ends = || ToolPhase::Finished { is_error: false };
+    let project = Project::new(&[("build", BUILD)]);
+    let engine = project.engine(saying(
+        "claude",
+        vec![
+            calls("cargo check", ToolPhase::Started),
+            moves(OPUS, HAIKU, Some(RelayCause::Down)),
+            calls("cargo test", ToolPhase::Started),
+            calls("cargo check", ends()),
+            answers(OPUS),
+            calls("cargo fmt", ToolPhase::Started),
+            calls("cargo fmt", ends()),
+            calls("cargo test", ends()),
+        ],
+    ));
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let keeps = Arc::clone(&heard);
+    engine.set_voice_sink(Arc::new(move |voice| {
+        let command = voice.tool_call.and_then(|call| call.command);
+        let by = voice.stand_in.map(|it| it.model_name);
+        keeps.lock().unwrap().extend(command.map(|command| {
+            let by = by.unwrap_or_else(|| "its own".to_owned());
+            format!("{command}, {}: {by}", voice.kind)
+        }));
+    }));
+    start(&engine, "build", &[]).await;
+    let heard = heard.lock().unwrap();
+    assert_eq!(
+        heard[..6],
+        [
+            "cargo check, tool_started: its own",
+            "cargo test, tool_started: Haiku 5.5",
+            "cargo check, tool_finished: its own",
+            "cargo fmt, tool_started: its own",
+            "cargo fmt, tool_finished: its own",
+            "cargo test, tool_finished: Haiku 5.5",
+        ]
+    );
+}
+
 /// An agent says its model again with every change of its other options, and Claude Code can name a
 /// fallback by one ID in its notice and by another in the answers of every turn. The log keeps
 /// each once, and again when another model answered in between.
@@ -1132,6 +1179,19 @@ async fn a_model_said_at_the_end_of_a_turn_is_not_lost() {
         assert!(asks.contains("answered with Haiku 5.5"), "{said:?}: {asks}");
         assert_eq!(*spent.lock().unwrap(), [HAIKU], "{said:?}");
     }
+}
+
+/// Waits until `is_due` says so of the events of the run that `engine` drives, and says which run it
+/// is.
+async fn once(engine: &Engine, is_due: impl Fn(&[Event]) -> bool) -> RunId {
+    let (says, mut changed) = tokio::sync::mpsc::unbounded_channel();
+    engine.set_run_event_sink(Arc::new(move |run| drop(says.send(run.clone()))));
+    while let Some(run) = changed.recv().await {
+        if is_due(&engine.events_for_run(&run).unwrap()) {
+            return run;
+        }
+    }
+    panic!("the engine is gone");
 }
 
 /// The organization allows `models` alone.
@@ -1212,6 +1272,54 @@ async fn a_model_the_organization_does_not_allow_stops_the_session_that_moved_to
             (took.from.as_str(), took.because),
             (took_from, took_because)
         );
+    }
+}
+
+/// An organization can change what it allows while a step works. The model of a runner and the one
+/// that would take over are judged as each session opens and before each turn, so a model
+/// forbidden meanwhile gets nothing more of the work. The step stops there and says why, as it does
+/// when it cannot open its first session.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/session_policy.rs`, `crates/domain/src/policy.rs`
+#[tokio::test]
+async fn a_model_forbidden_while_a_step_works_gets_nothing_more() {
+    let spare_is_forbidden = "provider `codex` is not allowed by organization policy";
+    let own_is_forbidden = "model `claude-opus-5-6` is not allowed by organization policy";
+    for (runner, work, allowed, why) in [
+        ("backed", TurnWork::Refused, "claude/*", spare_is_forbidden),
+        ("builder", TurnWork::Nothing, HAIKU, own_is_forbidden),
+        (
+            "backed",
+            TurnWork::Nothing,
+            "codex/*",
+            "provider `claude` is not allowed",
+        ),
+    ] {
+        let case = format!("{runner} under {allowed}");
+        let project = Project::new(&[("build", &build_on(runner))]);
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        let trace = TestProviderTrace::new();
+        let has_changed = Arc::new(Notify::new());
+        let mode = ProtocolTestMode::Saying {
+            provider: "claude".to_owned(),
+            turns: vec![SaidInTurn {
+                once: Some(Arc::clone(&has_changed)),
+                work,
+                ..SaidInTurn::default()
+            }],
+        };
+        engine.set_provider_factory(ProtocolTestProvider::factory(mode, Arc::clone(&trace)));
+        let works = |event: &Event| matches!(event.body, EventBody::TurnStarted { .. });
+        let (run, ()) = tokio::join!(start(&engine, "build", &[]), async {
+            once(&engine, |events| events.iter().any(works)).await;
+            only(&engine, &[allowed]);
+            has_changed.notify_one();
+        });
+        assert_eq!(run.status, RunStatus::Waiting, "{case}: {run:#?}");
+        assert_eq!(run.sessions.len(), 1, "{case}: {:?}", ran(&run));
+        assert_eq!(trace.received_prompts.lock().unwrap().len(), 1, "{case}");
+        let asked = failure(&engine, &run).question;
+        assert!(asked.contains(why), "{case}: {asked}");
     }
 }
 
@@ -2164,6 +2272,67 @@ async fn two_reviews_that_ended_on_one_model_do_not_count_as_two() {
     }
 }
 
+/// A review that a restart cut is made again from its start, so it counts for the model that makes
+/// it again, and not for the one its CLI had put there before.
+///
+/// Reached by: `crates/engine/src/model_views.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/cut.rs`
+#[tokio::test]
+async fn a_review_made_again_is_of_the_model_that_makes_it_again() {
+    let build = "  build: { kind: agent, prompt: Build it, outputs: { summary: text } }\n";
+    let alone = REVIEWED
+        .replace(build, "")
+        .replace("    after: [build]\n", "");
+    let project = Project::new(&[("reviewed", &alone)]);
+    project.configure(&RUNNERS.replace(
+        "reviewer-alt: { provider: codex, model: gpt-astra }",
+        "reviewer-alt: { provider: antigravity, model: claude-haiku-5-5 }",
+    ));
+    let cut = ProtocolTestMode::Saying {
+        provider: "claude".to_owned(),
+        turns: vec![SaidInTurn {
+            before_its_work: vec![moves(OPUS, HAIKU, Some(RelayCause::Down))],
+            work: TurnWork::WaitForInterrupt,
+            ..SaidInTurn::default()
+        }],
+    };
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    offer(&engine, "antigravity", &[HAIKU]);
+    apart(&engine, cut, saying("antigravity", vec![answers(HAIKU)]));
+    let is_due = |events: &[Event]| {
+        let has = |it: fn(&EventBody) -> bool| events.iter().any(|event| it(&event.body));
+        has(|body| matches!(body, EventBody::ReviewCompleted { .. }))
+            && has(
+                |body| matches!(body, EventBody::SessionModelResolved { said, .. } if said.instead_of.is_some()),
+            )
+    };
+    let work = request("reviewed", &[]);
+    let (_, run) = tokio::join!(engine.start_run(&work, alice()), async {
+        let run = once(&engine, is_due).await;
+        engine.shutdown_async().await;
+        run
+    });
+    drop(engine);
+
+    let engine = project.engine(saying("claude", vec![answers(OPUS)]));
+    let run = goes_on_by_itself(&engine, &run).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    let mut reviews: Vec<_> = run.sessions.iter().map(others_of).zip(ran(&run)).collect();
+    reviews.sort();
+    let mut expected = [
+        (
+            vec!["runs Haiku 5.5 for Opus 5.6, no answer".to_owned()],
+            "review reviewer: Opus 5.6 medium".to_owned(),
+        ),
+        (vec![], "review reviewer: Opus 5.6 medium".to_owned()),
+        (
+            vec![],
+            "review reviewer-alt: Claude Haiku 5.5 medium".to_owned(),
+        ),
+    ];
+    expected.sort();
+    assert_eq!(reviews, expected);
+}
+
 /// Of two reviews by one model, the one to make again is that of the reviewer whose CLI moved to
 /// it: the other one ran the model it was asked for, and would run it again.
 ///
@@ -2304,6 +2473,89 @@ async fn a_stop_says_which_models_a_provider_refused() {
         ["Opus 5.6"],
         "its account is out of quota now"
     );
+}
+
+/// A CLI can put another model in the place of the one it was asked for, and then that one can be
+/// refused too. A stop says every model that would meet the same end again, so no screen proposes
+/// one: whoever ran as the session ended, and the ones before it that the provider does not have or
+/// that did not take a request of this step. One that was only overloaded can go on. Each has the
+/// ID of its provider's list, whatever its CLI calls it.
+///
+/// Reached by: `crates/engine/src/model_views.rs`, `crates/domain/src/session_model.rs`, `crates/render/src/next_model.rs`, `web/src/features/models/nextModel.ts`
+#[tokio::test]
+async fn a_stop_says_every_model_that_did_not_take_the_work() {
+    use RelayCause::{Flagged, Overloaded, Unavailable};
+    use TurnWork::{Fulfill, NoSuchModel, Refused};
+    const SONNET: &str = "claude-sonnet-5-6";
+    let dated = "claude-haiku-5-5-20260929";
+    let [all, opus_alone] = ["claude/*", OPUS];
+    for (moved, work, allowed, refused) in [
+        (
+            vec![moves(OPUS, HAIKU, Some(Overloaded))],
+            Refused,
+            all,
+            vec![HAIKU],
+        ),
+        (
+            vec![moves(OPUS, dated, Some(Overloaded))],
+            NoSuchModel,
+            all,
+            vec![HAIKU],
+        ),
+        (
+            vec![moves(OPUS, HAIKU, Some(Flagged))],
+            Refused,
+            all,
+            vec![OPUS, HAIKU],
+        ),
+        // The organization stopped the session, and Opus 5.6 is not on the account all the same.
+        (
+            vec![moves(OPUS, HAIKU, Some(Unavailable))],
+            Fulfill,
+            opus_alone,
+            vec![OPUS],
+        ),
+        (
+            vec![moves(OPUS, HAIKU, Some(Overloaded))],
+            Fulfill,
+            opus_alone,
+            vec![],
+        ),
+        // Opus 5.6 answered again after it.
+        (
+            vec![moves(OPUS, HAIKU, Some(Flagged)), answers(OPUS)],
+            NoSuchModel,
+            all,
+            vec![OPUS],
+        ),
+        // The last time, its CLI put another one in its place for no reason it gave.
+        (
+            vec![
+                moves(OPUS, HAIKU, Some(Unavailable)),
+                answers(OPUS),
+                answers(SONNET),
+            ],
+            Refused,
+            all,
+            vec![SONNET],
+        ),
+    ] {
+        let case = format!("{moved:?}, then {work:?}, under {allowed}");
+        let project = Project::new(&[("build", BUILD)]);
+        let engine = project.engine(ProtocolTestMode::Saying {
+            provider: "claude".to_owned(),
+            turns: vec![SaidInTurn {
+                before_its_work: moved,
+                work,
+                ..SaidInTurn::default()
+            }],
+        });
+        only(&engine, &[allowed]);
+        let run = start(&engine, "build", &[]).await;
+        let stopped = failure(&engine, &run).stopped_on.unwrap();
+        let ids: Vec<_> = stopped.refused.iter().map(|it| it.id.as_str()).collect();
+        assert_eq!(ids, refused, "{case}");
+    }
 }
 
 /// A model for a run that stopped on one of several reviewers of a runner is for every session of
@@ -2949,6 +3201,19 @@ fn says(text: &str) -> SessionEvent {
     }
 }
 
+/// The agent runs `command`, which names its call.
+fn calls(command: &str, phase: ToolPhase) -> SessionEvent {
+    SessionEvent::ToolActivity {
+        call_id: command.to_owned(),
+        tool: "Bash".to_owned(),
+        phase,
+        details: Box::new(ToolDetails {
+            command: Some(command.to_owned()),
+            ..ToolDetails::default()
+        }),
+    }
+}
+
 /// Which session of `run` each one goes on from, by its place in it.
 fn links(run: &RunView) -> Vec<Option<usize>> {
     let place = |id: &SessionId| run.sessions.iter().position(|session| session.id == *id);
@@ -3190,6 +3455,12 @@ async fn the_step_after_a_flagged_request_starts_on_its_own_model() {
 #[tokio::test]
 async fn a_flagged_request_nobody_takes_asks_the_person() {
     let quota = ProtocolTestMode::AlwaysQuotaExhausted;
+    let message = || "refused by the account".to_owned();
+    let [no_login, no_model] = [
+        SessionFailureCause::RefusedAuthentication { message: message() },
+        SessionFailureCause::RefusedModel { message: message() },
+    ]
+    .map(|cause| refused_by("codex", cause));
     let [opus, astra] = ["Opus 5.6", "GPT 6.3 Astra"];
     for (runner, claude, codex, refused, question) in [
         (
@@ -3223,6 +3494,24 @@ async fn a_flagged_request_nobody_takes_asks_the_person() {
             vec![opus],
             "Codex ran out of quota\nThe build step went on with GPT 6.3 Astra because Opus 5.6 \
              does not take requests flagged as unsafe. Wait and retry, or go on with another model.",
+        ),
+        (
+            "backed",
+            flags("claude", None),
+            no_login,
+            vec![opus],
+            "Codex could not sign in\nThe build step went on with GPT 6.3 Astra because Opus 5.6 \
+             does not take requests flagged as unsafe. Check the login of Codex and retry, or go \
+             on with another model.",
+        ),
+        (
+            "backed",
+            flags("claude", None),
+            no_model,
+            vec![opus, astra],
+            "GPT 6.3 Astra is not available on this account\nThe build step went on with GPT 6.3 \
+             Astra because Opus 5.6 does not take requests flagged as unsafe. Go on with another \
+             model.",
         ),
     ] {
         let retried = build_on(runner).replace(

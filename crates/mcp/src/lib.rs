@@ -2266,15 +2266,18 @@ mod tests {
     #[test]
     fn a_run_that_goes_on_says_its_model_and_its_warnings_as_markdown() {
         let run = a_running_run();
-        let answer = json!({
-            "run": run,
-            "picked": {
-                "provider": "claude", "cli": "claude", "id": "claude-haiku-9-9",
-                "name": "Haiku 9.9", "effort": "high",
-            },
-            "warnings": ["Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it."],
-        });
-        for method in [Method::RunResume, Method::DecisionResolve] {
+        for (method, says_it_in) in [
+            (Method::RunResume, "model"),
+            (Method::DecisionResolve, "picked"),
+        ] {
+            let answer = json!({
+                "run": run,
+                says_it_in: {
+                    "provider": "claude", "cli": "claude", "id": "claude-haiku-9-9",
+                    "name": "Haiku 9.9", "effort": "high",
+                },
+                "warnings": ["Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it."],
+            });
             let page = render_result_markdown(method, &answer);
             for said in [
                 "Goes on with Haiku 9.9 · High",

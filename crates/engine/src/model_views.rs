@@ -14,17 +14,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use yunta_domain::config::{provider_name, HostConfig, KnownCli, LoadsPolicy, RunnerConfig};
+use yunta_domain::config::{
+    provider_name, HostConfig, KnownCli, LoadsPolicy, RunConfig, RunnerConfig,
+};
 use yunta_domain::event::{DecisionKind, Event, EventBody, SessionFailureCause, StopReason};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{Digest, NodePath, OutputName, ProviderId, RunnerName, SessionId, TaskId};
-use yunta_domain::model::{name_of, same_model, ExactModel, ModelRule, ProviderModels};
+use yunta_domain::model::{name_of, same_model, ExactModel, ModelRule, ProviderModels, RunModels};
 use yunta_domain::relay::{conversations, Figure, SessionFacts, SessionRecord};
 use yunta_domain::session_model::{RelayCause, SessionModel, StandInView, TookOverView};
 use yunta_domain::workflow::{Node, Seat, WorkflowDefaults};
 use yunta_protocol::views::{Distinct, DistinctFrom, SeatView, StoppedSessionView};
 
-use crate::execution::by_its_list;
+use crate::model_lists::OfferedModels;
 use crate::reach::{distinct, loads, seats};
 use crate::session_links::{SessionLinks, Work};
 
@@ -303,7 +305,7 @@ pub(crate) fn seat_views(
     let seats = seats(step, node, defaults, &state.config, &state.taken_seats);
     let loads = loads(node, defaults, &state.config);
     let view = |seat: Seat| {
-        let (model, picked) = start_of(step, loads, &seat, state)?;
+        let (model, picked) = start_of(step, loads, &seat, &state.models, &state.config)?;
         Some(SeatView {
             cli: model.cli,
             model: model.to_string(),
@@ -315,15 +317,15 @@ pub(crate) fn seat_views(
     seats.into_iter().filter_map(view).collect()
 }
 
-/// What `seat` of `step`, whose sessions load `loads`, starts with in the run of `state`, called
-/// by its rule when nothing says the version, and whether a person picked it.
-fn start_of(
+/// What `seat` of `step`, whose sessions load `loads`, starts with in a run of `config` with
+/// `models`, called by its rule when nothing says the version, and whether a person picked it.
+pub(crate) fn start_of(
     step: &NodePath,
     loads: LoadsPolicy,
     seat: &Seat,
-    state: &RunState,
+    models: &RunModels,
+    config: &RunConfig,
 ) -> Option<(ExactModel, bool)> {
-    let (models, config) = (&state.models, &state.config);
     let picked = models.picked_for(step, seat);
     if let Some(exact) = picked.or_else(|| models.fixed(config, loads, &seat.runner)) {
         return Some((exact.clone(), picked.is_some()));
@@ -610,8 +612,7 @@ fn failure_answered_by_stopping(events: &[Event]) -> Option<&NodePath> {
 
 /// What `node`, at `step`, failed on in the run of `state`, and what a plain retry of it starts
 /// on: the first model of its line, whoever ran last. `None` for a step that opens no session.
-/// Each provider has the name its list has under `host`, to be found among the models to pick
-/// from.
+/// Each model is as `offered` has it under `host`, to be found among the ones to pick from.
 pub(crate) fn stopped_on(
     step: &NodePath,
     node: &Node,
@@ -619,6 +620,7 @@ pub(crate) fn stopped_on(
     events: &[Event],
     state: &RunState,
     host: &HostConfig,
+    offered: &OfferedModels,
 ) -> Option<StoppedSessionView> {
     let seats = seats(step, node, defaults, &state.config, &state.taken_seats);
     let loads = loads(node, defaults, &state.config);
@@ -635,7 +637,11 @@ pub(crate) fn stopped_on(
         .iter()
         .find(|seat| role.map_or_else(|| is_owed(&seat.role), |role| seat.role == *role))
         .or(seats.first())?;
-    let start = |seat: &Seat| Some(by_its_list(host, &start_of(step, loads, seat, state)?.0));
+    let listed = |model: ExactModel| offered.as_listed(host, model);
+    let start = |seat: &Seat| {
+        let (model, _) = start_of(step, loads, seat, &state.models, &state.config)?;
+        Some(model)
+    };
     let first = state.models.start(&state.config, loads, step, seat)?;
     let provider = host.launches_as(&first.provider);
     // Its CLI said what it is when it ran, which the run may not know in any other way.
@@ -660,11 +666,14 @@ pub(crate) fn stopped_on(
         runner: seat.runner.clone(),
         role: is_one_of_several.then(|| seat.role.clone()),
         provider,
-        model,
-        refused: refused_models(events, step),
+        model: model.map(listed),
+        refused: refused_models(events, step)
+            .into_iter()
+            .map(listed)
+            .collect(),
         distinct: distinct.map(|by| DistinctFrom {
             by,
-            others: others.collect(),
+            others: others.map(listed).collect(),
         }),
     })
 }
@@ -690,9 +699,10 @@ fn last_visit<'r, 'e>(ran: &'r [Ran<'e>], events: &[Event], step: &NodePath) -> 
     of_visit.collect()
 }
 
-/// The models whose last session in `events` says that one more would end as it did: its provider
-/// does not have them for the account, or they did not take a flagged request of `step`. Another
-/// step makes requests of its own.
+/// The models whose last session in `events` says that they would stop again: their provider does
+/// not have them for the account, or they did not take a flagged request of `step`. Another step
+/// makes requests of its own. A session that went on with another model says so too of the one that
+/// stopped.
 fn refused_models(events: &[Event], step: &NodePath) -> Vec<ExactModel> {
     let refusals = events.iter().filter_map(|event| match &event.body {
         EventBody::SessionLost {
@@ -705,20 +715,39 @@ fn refused_models(events: &[Event], step: &NodePath) -> Vec<ExactModel> {
     let refusals: BTreeMap<&SessionId, _> = refusals.collect();
     let mut refused: Vec<ExactModel> = Vec::new();
     for ran in sessions(events) {
-        let Some(model) = ran.known() else {
-            continue;
-        };
-        refused.retain(|it| (&it.provider, &it.id) != (&model.provider, &model.id));
-        let is_refused = match refusals.get(ran.session) {
-            Some(SessionFailureCause::RefusedModel) => true,
-            Some(SessionFailureCause::FlaggedRequest) => ran.work.step == step,
-            _ => false,
-        };
-        if is_refused {
-            refused.push(model);
+        let last = ran.model.now();
+        let refusal = refusals.get(ran.session).copied();
+        let stopped = refusal.and_then(|cause| why_it_stopped(last, cause));
+        let models = ran.model.replaced().chain([(last, stopped)]);
+        for (model, because) in models.filter(|(model, _)| model.id != UNSAID) {
+            let is_it = |it: &ExactModel| {
+                it.provider == model.provider && same_model(it.cli, &it.id, &model.id) == Some(true)
+            };
+            refused.retain(|it| !is_it(it));
+            let would_stop_again = match because {
+                Some(RelayCause::Unavailable) => true,
+                Some(RelayCause::Flagged) => ran.work.step == step,
+                _ => false,
+            };
+            if would_stop_again {
+                refused.push(model.clone());
+            }
         }
     }
     refused
+}
+
+/// Why `last`, the model that ran as `cause` ended its session, stopped, when that is something of
+/// the model. A refused login is of the account, whatever it runs.
+fn why_it_stopped(last: &ExactModel, cause: &SessionFailureCause) -> Option<RelayCause> {
+    match cause {
+        SessionFailureCause::RefusedModel => Some(RelayCause::Unavailable),
+        SessionFailureCause::FlaggedRequest => Some(RelayCause::Flagged),
+        SessionFailureCause::DisallowedModel { stand_in, .. } => {
+            stand_in.because.filter(|_| stand_in.from == last.name)
+        }
+        _ => None,
+    }
 }
 
 /// What a person reads when a step failed and nobody was left to go on with it.
@@ -737,18 +766,17 @@ impl fmt::Display for NobodyLeft {
 }
 
 /// Why `step` failed last in `events` on `cause` with nobody left to go on. For a fallback, why
-/// the step was on it comes first. `None` when no session says so, and for a cause that says all
-/// there is by itself.
+/// the step was on it comes first. `None` when no session says so, for a cause that hands no work
+/// over, and for one that says all there is by itself.
 pub(crate) fn nobody_left(
     events: &[Event],
     step: &NodePath,
     cause: &SessionFailureCause,
 ) -> Option<NobodyLeft> {
-    let way_on = match cause {
-        SessionFailureCause::QuotaExhausted => "Wait and retry, or go on with another model.",
-        SessionFailureCause::FlaggedRequest => "Go on with another model.",
-        _ => return None,
-    };
+    let says_it_all = matches!(cause, SessionFailureCause::DisallowedModel { .. });
+    if says_it_all || !cause.hands_over() {
+        return None;
+    }
     let state = events.iter().fold(RunState::default(), fold);
     let (ran, handed_over) = (sessions(events), handed_over(events));
     let links = SessionLinks::of(events);
@@ -772,8 +800,16 @@ pub(crate) fn nobody_left(
         &ran_out.name
     };
     let words = RelayCause::from(cause).words();
+    let way_on = match cause {
+        SessionFailureCause::QuotaExhausted => "Wait and retry, or go on with another model.",
+        SessionFailureCause::RefusedAuthentication => {
+            &format!("Check the login of {account} and retry, or go on with another model.")
+        }
+        _ => "Go on with another model.",
+    };
     let what = match cause {
         SessionFailureCause::QuotaExhausted => format!("{account} {words}"),
+        SessionFailureCause::RefusedAuthentication => format!("{account} could not sign in"),
         _ if is_unsaid => format!("The default model of {account} {words}"),
         _ => format!("{model} {words}"),
     };

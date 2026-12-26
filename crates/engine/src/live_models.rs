@@ -28,7 +28,9 @@ use yunta_domain::config::Config;
 use yunta_domain::event::{DecisionKind, Event, EventBody};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{NodePath, OptionId, RunId, RunnerName, WorkflowName};
-use yunta_domain::model::{Candidate, ModelPick, Origin, PickedModel, RunModels, RunnerVersions};
+use yunta_domain::model::{
+    Candidate, ExactModel, ModelPick, Origin, PickedModel, RunModels, RunnerVersions,
+};
 use yunta_domain::workflow::{Seat, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunResumeParams;
@@ -38,10 +40,11 @@ use crate::engine::{
     apply_call_overrides_raw, gateway_issue_to_protocol_error, validate_launches_against_policy,
     Engine,
 };
+use crate::execution::by_its_list;
 use crate::launch_check::LaunchCheck;
 use crate::model_picks::{launches_judged, read, runner_warnings, what_stops, Asked, Providers};
 use crate::model_views::{
-    failures_that_wait, reviews_done, step_to_go_back_to, stopped_on, stopped_step,
+    failures_that_wait, reviews_done, start_of, step_to_go_back_to, stopped_on, stopped_step,
 };
 use crate::reach::{place, Place, ReachedWorkflows, RecordedCalls};
 use crate::refusal::launch_refusal;
@@ -55,6 +58,8 @@ pub(crate) struct ToGoOn {
     pub(crate) place: Option<Place>,
     /// The versions the run lacks of that runner and of everyone in its line.
     pub(crate) versions: BTreeMap<RunnerName, RunnerVersions>,
+    /// The model they picked, or the one the runner they resume with starts on.
+    pub(crate) model: Option<ExactModel>,
     /// What the model or the runner they gave can launch, in order. Empty when they gave neither.
     pub(crate) launches: Vec<Candidate>,
     /// What a launch report would say of the model or the runner they gave.
@@ -91,7 +96,11 @@ impl Engine {
         let node = workflow.nodes.get(&path.leaf())?;
         // A configuration that does not resolve stops the launch with its own reason.
         let host = self.run_host_config(state).unwrap_or_default();
-        stopped_on(path, node, &workflow.defaults, events, state, &host)
+        let run = state.config.clone();
+        let config = Config { run, host };
+        let offered = self.offered_models(&config);
+        let (host, defaults) = (&config.host, &workflow.defaults);
+        stopped_on(path, node, defaults, events, state, host, &offered)
     }
 
     /// The workflow the step at `path` is of, as the run of `state` runs it there, with the
@@ -184,9 +193,12 @@ impl Engine {
         let place = self.seat_to_take(run_id, &events, state, runner)?;
         let mut models = state.models.clone();
         let versions = models.fix(providers.versions_of_a_line(&config.run, runner));
-        let launches = place.line(config, &models, &Seat::alone(runner.clone()));
+        let seat = Seat::alone(runner.clone());
+        let launches = place.line(config, &models, &seat);
+        let start = start_of(&place.path, place.loads, &seat, &models, &config.run);
         Ok(ToGoOn {
             warnings: runner_warnings(&launches, config, providers),
+            model: start.map(|(model, _)| by_its_list(&config.host, &model)),
             place: Some(place),
             versions,
             launches,
@@ -406,6 +418,7 @@ impl Engine {
         }
         self.check_to_go_on(&config, &providers, &models, &starts, &changed)?;
         Ok(ToGoOn {
+            model: picked.picks.first().map(|pick| pick.model.clone()),
             launches: picked.picks.iter().map(PickedModel::candidate).collect(),
             picks: picked.picks,
             warnings: read.warnings,

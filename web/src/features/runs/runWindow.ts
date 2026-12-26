@@ -92,8 +92,10 @@ import {
   type Entry,
   figureOfStandIn,
   inARow,
+  isSameModel,
   plainFigure,
   type Relay,
+  type Writer,
 } from "../models/relay";
 import { counted, grouped } from "../models/words";
 
@@ -662,7 +664,7 @@ export type Said =
        */
       readonly standIn: StandInView | null;
     }
-  /** The calls of one turn with nothing said between them. */
+  /** The calls that one model made in a turn with nothing said between them. */
   | { readonly kind: "tools"; readonly calls: readonly ToolRow[] }
   /** What a command of a remote worker prints. */
   | { readonly kind: "output"; readonly seq: number; readonly text: string };
@@ -827,9 +829,9 @@ function caution(text: string): TonedLine {
   return { tone: "caution", text };
 }
 
-/** The model that a person picked and the run took: `Goes on with Haiku 5.5`. */
-function goesOnWith(picked: ExactModel | null | undefined): string[] {
-  return picked ? [`Goes on with ${modelWords(picked)}`] : [];
+/** The model that the run took from what a person gave it: `Goes on with Haiku 5.5`. */
+function goesOnWith(model: ExactModel | null | undefined): string[] {
+  return model ? [`Goes on with ${modelWords(model)}`] : [];
 }
 
 function bad(text: string): TonedLine {
@@ -1409,8 +1411,9 @@ class Listening {
   }
 
   /**
-   * The conversation: prose joined where nothing interrupts it, and the calls of a turn that follow
-   * each other in one group. A call shows once, in its latest state, where it started.
+   * The conversation: prose joined where nothing interrupts it, and the calls that one model made
+   * in a turn, one after another, in one group. A call shows once, in its latest state, where it
+   * started.
    */
   said(): Said[] {
     const said: (
@@ -1430,7 +1433,7 @@ class Listening {
         );
         if (held?.kind === "tools") {
           held.calls = held.calls.map((call) => (sameCall(call, row) ? row : call));
-        } else if (block?.kind === "tools" && block.calls[0]?.frame.turn === frame.turn) {
+        } else if (block?.kind === "tools" && goesWith(block.calls.at(-1), row)) {
           block.calls.push(row);
         } else {
           said.push({ kind: "tools", calls: [row] });
@@ -1470,13 +1473,32 @@ interface SaidThere extends Entry {
 }
 
 function saidThere(session: string, seq: number, said: Said): SaidThere {
-  const writer = said.kind === "prose" ? (said.standIn ?? "own") : null;
-  return { session, seq, writer, said };
+  return { session, seq, writer: writerOf(said), said };
+}
+
+/** Which model of its session wrote it or ran it. */
+function writerOf(said: Said): Writer {
+  switch (said.kind) {
+    case "prose":
+      return said.standIn ?? "own";
+    case "tools":
+      // The reason can come after the first call.
+      return said.calls.at(-1)?.frame.stand_in ?? "own";
+    case "output":
+      // A remote worker runs that command itself.
+      return "own";
+  }
+}
+
+/** Whether it says who wrote it. The line along a stretch tells its tools. */
+function isSigned({ kind }: Said): boolean {
+  return kind === "prose";
 }
 
 /** Something of a session that the run on screen does not have yet. */
 function beforeItsRun(said: Said): TalkLine {
-  const by = said.kind === "prose" ? (said.standIn?.model_name ?? null) : null;
+  const writer = writerOf(said);
+  const by = isSigned(said) && writer !== "own" ? writer.model_name : null;
   return { kind: "said", said, by, along: null };
 }
 
@@ -1493,6 +1515,13 @@ function rowOf(frame: VoiceMessage, call: ToolCallView): ToolRow {
 /** Two frames are of the same call only within one turn. */
 function sameCall(a: ToolRow, b: ToolRow): boolean {
   return a.frame.turn === b.frame.turn && a.call.id === b.call.id;
+}
+
+/** Only consecutive calls of one model in the same turn share a group. */
+function goesWith(last: ToolRow | undefined, { frame }: ToolRow): boolean {
+  if (!last || last.frame.turn !== frame.turn) return false;
+  const [one, other] = [last.frame.stand_in ?? null, frame.stand_in ?? null];
+  return one && other ? isSameModel(one, other) : one === other;
 }
 
 // ---- Decisions.
@@ -4264,8 +4293,8 @@ export class RunWindow {
     return this.runActed(result.run, now);
   }
 
-  resumed({ run, picked, warnings = [] }: RunResumeResult, now: number): Reaction {
-    this.done = [...goesOnWith(picked).map(good), ...warnings.map(caution)];
+  resumed({ run, model, warnings = [] }: RunResumeResult, now: number): Reaction {
+    this.done = [...goesOnWith(model).map(good), ...warnings.map(caution)];
     return this.runActed(run, now);
   }
 
@@ -4711,7 +4740,7 @@ export class RunWindow {
       }
       const { entry, author, along } = line;
       if (entry.session !== session) return [];
-      const by = author && !author.isPick ? author.name : null;
+      const by = isSigned(entry.said) && !author.isPick ? author.name : null;
       return [{ kind: "said", said: entry.said, by, along }];
     });
   }

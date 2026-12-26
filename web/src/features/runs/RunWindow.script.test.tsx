@@ -715,8 +715,8 @@ class Driver {
       case "resumed": {
         const asked = next("run.resume");
         daemon.at = momentCalled(step.to);
-        const { picked, warnings } = step;
-        return says(() => asked.answer({ run: daemon.at.run, picked, warnings }));
+        const { model, warnings } = step;
+        return says(() => asked.answer({ run: daemon.at.run, model, warnings }));
       }
       case "granted": {
         const asked = next("run.grant");

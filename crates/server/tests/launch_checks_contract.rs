@@ -2901,7 +2901,7 @@ async fn a_run_that_goes_on_says_the_warnings_of_a_start() {
     assert!(stopped.get("warnings").is_none(), "{stopped:#}");
     let with_a_model = json!({ "run_id": run_id, "model": haiku });
     let resumed = call_rpc(&fx.disp, "run.resume", with_a_model).await;
-    assert_eq!(resumed["picked"]["name"], "Haiku 9.9");
+    assert_eq!(resumed["model"]["name"], "Haiku 9.9");
     assert_eq!(resumed["warnings"], unlisted("claude-haiku-9-9"));
 
     let mut run = resumed["run"].clone();
@@ -2926,7 +2926,7 @@ async fn a_run_that_goes_on_says_the_warnings_of_a_start() {
     let with_a_runner = json!({ "run_id": run_id, "runner_override": "spare" });
     let resumed = call_rpc(&fx.disp, "run.resume", with_a_runner).await;
     assert_eq!(resumed["run"]["status"], "finished", "{resumed:#}");
-    assert!(resumed.get("picked").is_none(), "{resumed:#}");
+    assert_eq!(resumed["model"]["name"], "Haiku 9.7", "{resumed:#}");
     assert_eq!(resumed["warnings"], unlisted("claude-haiku-9-7"));
 }
 

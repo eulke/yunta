@@ -98,8 +98,9 @@ impl Listening {
         first.is_some_and(|frame| frame.seq > self.last_kept() + 1)
     }
 
-    /// The conversation: prose joined where nothing interrupts it, and the calls of a turn that
-    /// follow each other in one group. A call shows once, in its latest state, where it started.
+    /// The conversation: prose joined where nothing interrupts it, and the calls that one model made
+    /// in a turn, one after another, in one group. A call shows once, in its latest state, where it
+    /// started.
     fn said(&self) -> Vec<Said> {
         let mut said: Vec<Said> = Vec::new();
         let mut last: Option<yunta_protocol::views::VoiceCursor> = None;
@@ -172,12 +173,20 @@ pub enum Said {
 }
 
 impl Said {
-    /// Who wrote it, when it is an answer.
-    fn writer(&self) -> Option<Writer<'_>> {
-        match self {
-            Self::Prose { stand_in, .. } => Some(Writer::of_answer(stand_in.as_ref())),
-            Self::Tools(_) | Self::Output { .. } => None,
-        }
+    /// Which model of its session wrote it or ran it.
+    fn writer(&self) -> Writer<'_> {
+        let stand_in = match self {
+            Self::Prose { stand_in, .. } => stand_in.as_ref(),
+            Self::Tools(group) => group.stand_in(),
+            // A remote worker runs that command itself.
+            Self::Output { .. } => None,
+        };
+        stand_in.into()
+    }
+
+    /// Whether it says who wrote it. The line along a stretch tells its tools.
+    const fn is_signed(&self) -> bool {
+        matches!(self, Self::Prose { .. })
     }
 }
 
@@ -209,19 +218,19 @@ impl TalkLine {
 
     /// Something of a session that the run on screen does not have yet.
     fn before_its_run(said: Said) -> Self {
-        let by = match &said {
-            Said::Prose { stand_in, .. } => stand_in.as_ref(),
-            Said::Tools(_) | Said::Output { .. } => None,
+        let by = match said.writer() {
+            Writer::StandIn(stand_in) if said.is_signed() => Some(stand_in.model_name.clone()),
+            Writer::StandIn(_) | Writer::OwnModel => None,
         };
         Self::Said {
-            by: by.map(|it| it.model_name.clone()),
             said,
+            by,
             along: None,
         }
     }
 }
 
-/// The calls of one turn with nothing said between them.
+/// The calls that one model made in a turn with nothing said between them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolGroup {
     pub calls: Vec<ToolRow>,
@@ -293,6 +302,12 @@ impl ToolRow {
 }
 
 impl ToolGroup {
+    /// The model that its CLI put there to run it, as the last call says it: the reason can come
+    /// after the first one.
+    fn stand_in(&self) -> Option<&StandInView> {
+        self.calls.last()?.cursor.stand_in()
+    }
+
     /// `7 tools · 1 failed · 6 finished`, or `None` for a call alone.
     #[must_use]
     pub fn summary(&self) -> Option<String> {
@@ -519,10 +534,10 @@ impl RunWindow {
             }
             Shown::Said(relay::Said { at, author, .. }, along) => {
                 let (of, said) = said.get_mut(at)?.take()?;
-                let by = author.filter(|author| !author.is_pick);
+                let is_marked = said.is_signed() && !author.is_pick;
                 (of == session).then(|| TalkLine::Said {
                     said,
-                    by: by.map(|author| author.name),
+                    by: is_marked.then_some(author.name),
                     along,
                 })
             }

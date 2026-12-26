@@ -116,8 +116,7 @@ fn goes_on_after_a_flag(run: &mut RecordedRun) {
     let Some(first) = said.first().cloned() else {
         return;
     };
-    *said =
-        vec![
+    *said = vec![
         first.clone(),
         after(
             &first,
@@ -125,7 +124,13 @@ fn goes_on_after_a_flag(run: &mut RecordedRun) {
             "The product saturates now, and the cap comes after it.",
             Some(&other),
         ),
-        runs(&first, 2, "sh tests/attempt_64_stays_bounded.sh", Some(1_400)),
+        runs(
+            &first,
+            2,
+            "sh tests/attempt_64_stays_bounded.sh",
+            Some(1_400),
+            &other,
+        ),
         after(
             &first,
             3,
@@ -133,7 +138,7 @@ fn goes_on_after_a_flag(run: &mut RecordedRun) {
              test once more, because the short waits share that function.",
             Some(&other),
         ),
-        runs(&first, 4, "cargo test retry", None),
+        runs(&first, 4, "cargo test retry", None, &other),
     ];
 }
 
@@ -226,9 +231,15 @@ fn after(message: &VoiceMessage, later: u64, text: &str, by: Option<&StandInView
     }
 }
 
-/// The command that the agent of `message` runs `later` than that, which ends in `took`
+/// The command that `by` runs in the session of `message`, `later` than that, which ends in `took`
 /// milliseconds or goes on.
-fn runs(message: &VoiceMessage, later: u64, command: &str, took: Option<u64>) -> VoiceMessage {
+fn runs(
+    message: &VoiceMessage,
+    later: u64,
+    command: &str,
+    took: Option<u64>,
+    by: &StandInView,
+) -> VoiceMessage {
     let kind = if took.is_some() {
         "tool_finished"
     } else {
@@ -245,6 +256,6 @@ fn runs(message: &VoiceMessage, later: u64, command: &str, took: Option<u64>) ->
             exit_code: took.map(|_| 0),
             duration_ms: took,
         })),
-        ..after(message, later, "", None)
+        ..after(message, later, "", Some(by))
     }
 }

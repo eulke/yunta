@@ -1,13 +1,16 @@
-//! What a screen draws of a run where its model changes: who wrote each answer of a conversation,
-//! the relay that goes before it, and who runs each step.
+//! What a screen draws of a run where its model changes: who did each thing of a conversation, the
+//! relay that goes before it, and who runs each step.
 //!
 //! `yunta_domain::relay` joins the sessions of a run into conversations and says who answers in
-//! each. Here [`Thread`] puts what was said in order, with a [`Relay`] wherever another model
-//! comes in, and [`step_agents`] gives the figure of whoever works in a step. A screen shows a
-//! conversation in rows, one for each visit of its step: [`Shown::in_a_row`] gives what one of them
-//! has, with how far the line along a stretch goes beside each thing.
+//! each. Here [`Thread`] puts what was said and done in order, with a [`Relay`] wherever another
+//! model comes in, and [`step_agents`] gives the figure of whoever works in a step. A screen shows
+//! a conversation in rows, one for each visit of its step: [`Shown::in_a_row`] gives what one of
+//! them has, with how far the line along a stretch goes beside each thing.
 //!
-//! No screen looks for the author of an answer by its number: two sessions of one conversation
+//! A model that takes over often runs a command or writes a file before it says a word, so a
+//! stretch begins at the first thing of it, a tool or an answer.
+//!
+//! No screen looks for the author of something by its number: two sessions of one conversation
 //! repeat a `seq`, so a [`Said`] names its entry by its place in what the screen gave.
 //!
 //! The web reads the same in `web/src/features/models/relay.ts`. The cases of
@@ -28,11 +31,10 @@ pub struct Entry<'a> {
     pub at: usize,
     pub session: &'a SessionId,
     pub seq: u64,
-    /// Absent for a tool call, a message of the person or a notice, which no model signs.
-    pub writer: Option<Writer<'a>>,
+    pub writer: Writer<'a>,
 }
 
-/// Who wrote an answer.
+/// Which model of a session wrote an answer, or called a tool.
 #[derive(Debug, Clone, Copy)]
 pub enum Writer<'a> {
     /// The model its session was asked to run.
@@ -41,10 +43,9 @@ pub enum Writer<'a> {
     StandIn(&'a StandInView),
 }
 
-impl<'a> Writer<'a> {
-    /// The writer of an answer that says it is by `stand_in`.
-    #[must_use]
-    pub fn of_answer(stand_in: Option<&'a StandInView>) -> Self {
+impl<'a> From<Option<&'a StandInView>> for Writer<'a> {
+    /// The writer of what says that it is of `stand_in`.
+    fn from(stand_in: Option<&'a StandInView>) -> Self {
         stand_in.map_or(Self::OwnModel, Self::StandIn)
     }
 }
@@ -53,12 +54,11 @@ impl<'a> Entry<'a> {
     /// `message` at its place `at` in what the screen has.
     #[must_use]
     pub fn of_message(at: usize, message: &'a VoiceMessage) -> Self {
-        let is_answer = message.kind == "voice" && message.tool_call.is_none();
         Self {
             at,
             session: &message.session_id,
             seq: message.seq,
-            writer: is_answer.then(|| Writer::of_answer(message.stand_in.as_deref())),
+            writer: message.stand_in.as_deref().into(),
         }
     }
 }
@@ -67,8 +67,8 @@ impl<'a> Entry<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thread {
     pub lines: Vec<ThreadLine>,
-    /// Whether another model than the one a person picked is at work, so the line along its
-    /// answers has no end yet.
+    /// Whether another model than the one a person picked is at work, so the line along what it
+    /// does has no end yet.
     pub goes_on: bool,
 }
 
@@ -102,15 +102,16 @@ pub struct Relay {
 pub struct Said {
     /// The place the screen gave it.
     pub at: usize,
-    /// Who wrote it, when it is an answer.
-    pub author: Option<Author>,
+    /// Who wrote the answer or called the tool. A screen puts the name on answers alone: the line
+    /// along a stretch tells its tools.
+    pub author: Author,
     /// The place in its thread of the relay that its stretch began with. `None` where the model a
-    /// person picked answers.
+    /// person picked is at work.
     pub relay: Option<usize>,
 }
 
 impl Said {
-    /// Whether it is of a stretch where another model than the pick answers.
+    /// Whether it is of a stretch where another model than the pick is at work.
     #[must_use]
     pub const fn along(&self) -> bool {
         self.relay.is_some()
@@ -201,7 +202,7 @@ pub struct Author {
     pub is_pick: bool,
 }
 
-/// Who answers for a while. Two answers in a row of one of these are one stretch.
+/// Who works for a while. Two things in a row of one of these are one stretch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stretch<'a> {
     /// The model of a session, by the place in the conversation where it came in.
@@ -233,12 +234,11 @@ enum Step<'a> {
         before: &'a SessionView,
         turn: Turn<'a, SessionView>,
     },
-    /// The entry `at`, or the end of what the session of `turn` has. `answers` says who answers
-    /// there, when that says it.
+    /// The entry `at`, or the end of what the session of `turn` has, with who is at work there.
     Moment {
         turn: Turn<'a, SessionView>,
         at: Option<usize>,
-        answers: Option<Writer<'a>>,
+        writer: Writer<'a>,
     },
 }
 
@@ -255,38 +255,31 @@ impl Thread {
             since: 0,
             is_pick: true,
         };
-        // The session of the last thing that says who answers.
-        let mut heard: Option<&SessionId> = None;
         for (place, step) in steps.iter().enumerate() {
-            let (turn, at, answers) = match step {
+            let (turn, at, writer) = match step {
                 Step::TakesOver { before, turn } => {
                     now = Stretch::of_own(turn);
                     began_at.push((now, lines.len()));
                     lines.push(ThreadLine::Relay(takeover(role, before, turn.session)));
                     continue;
                 }
-                Step::Moment { turn, at, answers } => (turn, *at, *answers),
+                Step::Moment { turn, at, writer } => (turn, *at, *writer),
             };
-            let next = match answers {
-                Some(writer) => {
-                    heard = Some(&turn.session.id);
-                    stretch_of(turn, writer)
+            let next = stretch_of(turn, writer);
+            match writer {
+                Writer::StandIn(stand_in) if next != now => {
+                    let after = steps.iter().skip(place + 1);
+                    let is_back = gives_back(after, next);
+                    let runner = leads(conversation, turn);
+                    began_at.push((next, lines.len()));
+                    lines.push(ThreadLine::Relay(swap(
+                        turn.session,
+                        runner,
+                        stand_in,
+                        is_back,
+                    )));
                 }
-                None if heard == Some(&turn.session.id) => now,
-                // A session begins on its own model, whoever answered last in the one before.
-                None => Stretch::of_own(turn),
-            };
-            if let Some(Writer::StandIn(stand_in)) = answers.filter(|_| next != now) {
-                let after = steps.iter().skip(place + 1);
-                let is_back = gives_back(after, next);
-                let runner = leads(conversation, turn);
-                began_at.push((next, lines.len()));
-                lines.push(ThreadLine::Relay(swap(
-                    turn.session,
-                    runner,
-                    stand_in,
-                    is_back,
-                )));
+                Writer::StandIn(_) | Writer::OwnModel => {}
             }
             now = next;
             lines.extend(at.map(|at| {
@@ -294,7 +287,7 @@ impl Thread {
                 let relay = latest.find(|(stretch, _)| *stretch == now && !now.is_pick());
                 ThreadLine::Said(Said {
                     at,
-                    author: answers.map(|writer| author(turn, writer)),
+                    author: author(turn, writer),
                     relay: relay.map(|(_, place)| *place),
                 })
             }));
@@ -326,17 +319,17 @@ fn steps_of<'a>(
         let own = entries.iter().filter(|it| it.session == &turn.session.id);
         let mut own: Vec<_> = own.collect();
         own.sort_by_key(|entry| entry.seq);
-        let last_answer = own.iter().rev().find_map(|entry| entry.writer);
+        let last = own.last().map(|entry| entry.writer);
         steps.extend(own.into_iter().map(|entry| Step::Moment {
             turn,
             at: Some(entry.at),
-            answers: entry.writer,
+            writer: entry.writer,
         }));
-        // The model it runs now may have answered nothing yet.
+        // The model it runs now may have done nothing yet.
         steps.push(Step::Moment {
             turn,
             at: None,
-            answers: Some(runs_now(turn.session, last_answer)),
+            writer: runs_now(turn.session, last),
         });
     }
     // A reason stands for the whole stretch, wherever in it the CLI said it.
@@ -345,31 +338,25 @@ fn steps_of<'a>(
     steps
 }
 
-/// Gives each answer with no reason the one that came before it in its stretch.
+/// Gives each thing with no reason the one that came before it in its stretch.
 fn fill_reasons<'a: 's, 's>(steps: impl Iterator<Item = &'s mut Step<'a>>) {
     let mut last: Option<&'a StandInView> = None;
     for step in steps {
-        let Step::Moment { answers, .. } = step else {
+        let Step::Moment { writer, .. } = step else {
             last = None;
             continue;
         };
-        match answers {
-            None => {}
-            Some(Writer::OwnModel) => last = None,
-            Some(Writer::StandIn(it)) => {
-                let same = |last: &&StandInView| {
-                    (&last.model_name, &last.from) == (&it.model_name, &it.from)
-                };
-                match last.filter(same) {
-                    Some(last) if it.because.is_none() => *it = last,
-                    _ => last = Some(it),
-                }
-            }
+        match writer {
+            Writer::OwnModel => last = None,
+            Writer::StandIn(it) => match last.filter(|last| last.is_same_model(it)) {
+                Some(last) if it.because.is_none() => *it = last,
+                _ => last = Some(it),
+            },
         }
     }
 }
 
-/// The model that `session` runs, where `last` wrote its last answer.
+/// The model that `session` runs, where `last` did the last thing.
 fn runs_now<'a>(session: &'a SessionView, last: Option<Writer<'a>>) -> Writer<'a> {
     let stopped = |name: &str| {
         let mut earlier = session.earlier_stand_ins.iter();
@@ -377,7 +364,7 @@ fn runs_now<'a>(session: &'a SessionView, last: Option<Writer<'a>>) -> Writer<'a
     };
     match (&session.stand_in, last) {
         (Some(stand_in), _) => Writer::StandIn(stand_in),
-        // An answer reaches a screen before the session that says who came in.
+        // What it does reaches a screen before the session that says who came in.
         (None, Some(Writer::StandIn(last))) if !stopped(&last.model_name) => Writer::StandIn(last),
         (None, _) => Writer::OwnModel,
     }
@@ -394,18 +381,17 @@ const fn stretch_of<'a>(turn: &Turn<'a, SessionView>, writer: Writer<'a>) -> Str
     }
 }
 
-/// Whether `stretch`, which the steps `after` go on with, ends where the model it came in for
-/// answers again.
+/// Whether `stretch`, which the steps `after` go on with, ends where the model it came in for is
+/// back.
 fn gives_back<'a, 's>(after: impl Iterator<Item = &'s Step<'a>>, stretch: Stretch<'a>) -> bool
 where
     'a: 's,
 {
     let mut after = after.filter_map(|step| match step {
         Step::TakesOver { .. } => Some(None),
-        Step::Moment { turn, answers, .. } => {
-            let answers = (*answers)?;
-            let ends = stretch_of(turn, answers) != stretch;
-            ends.then_some(Some(answers))
+        Step::Moment { turn, writer, .. } => {
+            let ends = stretch_of(turn, *writer) != stretch;
+            ends.then_some(Some(*writer))
         }
     });
     matches!(after.next(), Some(Some(Writer::OwnModel)))
@@ -507,19 +493,6 @@ pub fn role_of<'a>(conversation: &Conversation<'a, SessionView>) -> &'a str {
     reviewer.unwrap_or(&first.runner)
 }
 
-/// The visit that `conversation` is of, as an answer says it: `implement`, and from the second one
-/// on `implement · visit 2`. A session that goes on after an answer or a restart opens a visit of
-/// its own, and is still of the one where its conversation began.
-#[must_use]
-pub fn visit_of(conversation: &Conversation<'_, SessionView>) -> String {
-    let SessionView { node, visit, .. } = conversation.first();
-    if *visit > 1 {
-        format!("{node} · visit {visit}")
-    } else {
-        node.to_string()
-    }
-}
-
 /// The conversation of `sessions` that the session `id` is of.
 #[must_use]
 pub fn conversation_of<'a>(
@@ -617,20 +590,16 @@ mod tests {
     struct Heard {
         session: u8,
         seq: u64,
-        #[serde(default)]
-        is_tool: bool,
         stand_in: Option<StandInView>,
     }
 
     /// What one conversation reads as.
     #[derive(Debug, PartialEq, Deserialize)]
     struct Reads {
-        name: String,
         sessions: Vec<u8>,
         plain: String,
         spoken: String,
         parts: Vec<String>,
-        head: Vec<String>,
         thread: Vec<Value>,
         goes_on: bool,
     }
@@ -683,20 +652,9 @@ mod tests {
             at,
             session,
             seq: entry.seq,
-            writer: (!entry.is_tool).then(|| Writer::of_answer(entry.stand_in.as_ref())),
+            writer: entry.stand_in.as_ref().into(),
         });
         entries.collect()
-    }
-
-    /// `builder · build · visit 1`, where an answer leaves out the first visit.
-    fn name(conversation: &Conversation<'_, SessionView>) -> String {
-        let visit = visit_of(conversation);
-        let first = if visit.contains(" · visit ") {
-            ""
-        } else {
-            " · visit 1"
-        };
-        format!("{} · {visit}{first}", role_of(conversation))
     }
 
     /// The number a case gives the session `id`.
@@ -773,17 +731,15 @@ mod tests {
             }),
             ThreadLine::Said(said) => {
                 let along = if said.along() { " ┆" } else { "" };
-                let author = said.author.as_ref().map(|author| {
-                    let pick = if author.is_pick { " (pick)" } else { "" };
-                    format!(" {}{pick}", author.name)
-                });
-                format!("{}{along}{}", said.at, author.unwrap_or_default()).into()
+                let Author { name, is_pick, .. } = &said.author;
+                let pick = if *is_pick { " (pick)" } else { "" };
+                format!("{}{along} {name}{pick}", said.at).into()
             }
         }
     }
 
     /// Every surface says who answers in a conversation the same way: its figure, its plain text,
-    /// who wrote each answer, and what a relay says.
+    /// who did each thing, and what a relay says.
     ///
     /// Reached by: `crates/domain/src/relay.rs`, `crates/domain/src/session_model.rs`,
     /// `crates/testkit/data/relay.json`, `web/src/features/models/relay.ts`
@@ -797,12 +753,10 @@ mod tests {
                 let figure = conversation.figure();
                 let thread = Thread::of(&conversation, &entries);
                 Reads {
-                    name: name(&conversation),
                     sessions: conversation.sessions().map(|it| number(&it.id)).collect(),
                     plain: figure.to_string(),
                     spoken: figure.spoken(),
                     parts: parts(&figure),
-                    head: parts(&conversation.head()),
                     thread: thread.lines.iter().map(line).collect(),
                     goes_on: thread.goes_on,
                 }

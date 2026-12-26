@@ -134,7 +134,7 @@ pub fn render_run_start(res: &RunStartResult) -> Document {
 /// Renders `run.resume` result (`yunta resume`): the run, and what it goes on with.
 #[must_use]
 pub fn render_run_resume(res: &RunResumeResult) -> Document {
-    run_with_lines(&res.run, goes_on_lines(res.picked.as_ref(), &res.warnings))
+    run_with_lines(&res.run, goes_on_lines(res.model.as_ref(), &res.warnings))
 }
 
 /// `run` with `lines` right under its header and before its details.

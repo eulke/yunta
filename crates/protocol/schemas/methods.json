@@ -5350,7 +5350,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -7036,7 +7036,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -8927,7 +8927,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -10459,7 +10459,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -12467,7 +12467,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -12662,7 +12662,7 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Result of `run.resume`: the run, and what the person gave it to go on with as the engine read\nit.",
         "properties": {
-          "picked": {
+          "model": {
             "anyOf": [
               {
                 "$ref": "#/$defs/ExactModel"
@@ -12671,7 +12671,7 @@
                 "type": "null"
               }
             ],
-            "description": "The model the run goes on with, when the person picked one."
+            "description": "The model the run goes on with: the one the person picked, or the one the runner they named\nstarts on. Absent when they gave neither."
           },
           "run": {
             "$ref": "#/$defs/RunView"
@@ -14008,7 +14008,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -16158,7 +16158,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -17656,7 +17656,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -28530,7 +28530,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model that wrote this answer. Absent when the session's own did, and on what is no\nanswer."
+                "description": "The model that wrote this answer or made this call. Absent when the session's own did. A\ncall keeps the one that made it, whoever runs when it ends."
               },
               "text": {
                 "type": "string"
@@ -30955,7 +30955,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -33084,7 +33084,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -35594,7 +35594,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -62433,7 +62433,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model that wrote this answer. Absent when the session's own did, and on what is no\nanswer."
+                "description": "The model that wrote this answer or made this call. Absent when the session's own did. A\ncall keeps the one that made it, whoever runs when it ends."
               },
               "text": {
                 "type": "string"
@@ -64572,7 +64572,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, whether Yunta launched them or a CLI put them in\nthe place of another, so no screen proposes one. A person can still pick it.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -64829,7 +64829,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model that wrote this answer. Absent when the session's own did, and on what is no\nanswer."
+                "description": "The model that wrote this answer or made this call. Absent when the session's own did. A\ncall keeps the one that made it, whoever runs when it ends."
               },
               "text": {
                 "type": "string"

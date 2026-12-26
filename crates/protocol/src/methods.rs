@@ -1030,9 +1030,10 @@ pub struct ResumeSubmission {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunResumeResult {
     pub run: RunView,
-    /// The model the run goes on with, when the person picked one.
+    /// The model the run goes on with: the one the person picked, or the one the runner they named
+    /// starts on. Absent when they gave neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub picked: Option<ExactModel>,
+    pub model: Option<ExactModel>,
     /// What a launch report would warn about in the model or the runner the person gave.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -1279,8 +1280,8 @@ pub struct Applied {
     pub rebound: Vec<RunnerChangeView>,
     /// What a grant raised, in the words the engine wrote for it.
     pub granted: Option<String>,
-    /// The model the person picked for the run to go on with.
-    pub picked: Option<ExactModel>,
+    /// The model the run goes on with, when the person gave it one or a runner.
+    pub model: Option<ExactModel>,
     /// What the person should know of what they gave the run.
     pub warnings: Vec<String>,
 }

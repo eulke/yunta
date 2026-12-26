@@ -143,7 +143,7 @@ pub(super) fn terminal_summary(
         Method::DecisionResolve => applied_lines(&serde_json::from_value(value.clone()).ok()?),
         Method::RunResume => {
             let resumed: RunResumeResult = serde_json::from_value(value.clone()).ok()?;
-            goes_on_lines(resumed.picked.as_ref(), &resumed.warnings)
+            goes_on_lines(resumed.model.as_ref(), &resumed.warnings)
         }
         _ => Vec::new(),
     };

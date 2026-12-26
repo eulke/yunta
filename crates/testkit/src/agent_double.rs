@@ -161,6 +161,8 @@ pub enum TurnWork {
     Nothing,
     /// Nothing: its model does not take the request, because it was flagged as unsafe.
     Refused,
+    /// Nothing: the provider does not have its model.
+    NoSuchModel,
     /// The questions of [`ProtocolTestMode::AskQuestions`], and then a request that ends as
     /// [`Self::Refused`].
     AskThenRefused,
@@ -384,6 +386,11 @@ impl ProviderRuntime for ProtocolTestProvider {
                             Some(StopReason::Interrupted)
                         }
                         TurnWork::Nothing => Some(StopReason::EndTurn),
+                        TurnWork::NoSuchModel => {
+                            let message = "no such model".to_owned();
+                            let cause = SessionFailureCause::RefusedModel { message };
+                            Some(StopReason::Failed(cause))
+                        }
                         TurnWork::Refused | TurnWork::AskThenRefused => {
                             if said.work == TurnWork::AskThenRefused {
                                 ask_the_person(&spec, &events_tx).await;

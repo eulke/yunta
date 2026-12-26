@@ -15,10 +15,8 @@ import {
   type Figure,
   figureNames,
   figureOf,
-  headOf,
   inARow,
   labelOf,
-  nameOf,
   plainFigure,
   spokenFigure,
   stepAgents,
@@ -45,7 +43,6 @@ interface SaidOfSession {
 interface Heard {
   session: number;
   seq: number;
-  is_tool?: boolean;
   stand_in?: StandInView;
 }
 interface Cases {
@@ -96,11 +93,11 @@ function sessionOf({ id, goes_on_from, is_over, task, review_role, ...said }: Sa
 }
 
 function entriesOf(heard: readonly Heard[]) {
-  return heard.map(({ session, seq, is_tool, stand_in = "own" as const }, at) => ({
+  return heard.map(({ session, seq, stand_in: writer = "own" as const }, at) => ({
     at,
     session: String(session),
     seq,
-    writer: is_tool ? null : stand_in,
+    writer,
   }));
 }
 
@@ -123,12 +120,10 @@ describe("who answers in a run", () => {
       const figure = figureOf(conversation);
       const { lines, goesOn } = threadOf(conversation, entries);
       return {
-        name: nameOf(conversation),
         sessions: conversation.map(({ session }) => Number(session.id)),
         plain: plainFigure(figure),
         spoken: spokenFigure(figure),
         parts: partsOf(figure),
-        head: partsOf(headOf(conversation)),
         thread: lines.map((line) => {
           if (line.kind === "relay") {
             return {
@@ -139,8 +134,8 @@ describe("who answers in a run", () => {
             };
           }
           const { entry, author, relay } = line;
-          const wrote = author ? ` ${author.name}${author.isPick ? " (pick)" : ""}` : "";
-          return `${entry.at}${relay === null ? "" : " ┆"}${wrote}`;
+          const along = relay === null ? "" : " ┆";
+          return `${entry.at}${along} ${author.name}${author.isPick ? " (pick)" : ""}`;
         }),
         goes_on: goesOn,
       };

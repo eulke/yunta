@@ -1116,9 +1116,15 @@ enum SessionExit {
 }
 
 impl SessionExit {
-    /// The same runner would meet that model again, so only another one can go on.
+    /// The runner would meet again a model that its CLI moved to, so only the next one of the line
+    /// can go on. Its own is what the step asks for, so the visit fails when that one is forbidden,
+    /// as it does when it cannot open its first session.
     fn turned_down(TurnedDown { cause, detail, .. }: TurnedDown) -> Self {
-        Self::Handover { cause, detail }
+        if cause.hands_over() {
+            Self::Handover { cause, detail }
+        } else {
+            Self::Visit(VisitOutcome::Failed(Failure::Session { cause }))
+        }
     }
 }
 
@@ -1536,6 +1542,7 @@ impl OpenTaskSession {
                             &tool,
                             phase,
                             *details,
+                            self.model.stand_in_view(),
                             &self.redactor,
                             &mut metrics,
                             tokio::time::Instant::now(),
@@ -2937,7 +2944,6 @@ async fn run_assigned_session(
             Err(failure) => return Ok(VisitOutcome::Failed(failure)),
         }
     };
-    let active_policy = engine.active_policy();
     let rag_attributes: BTreeMap<String, Value> = inv
         .node_attributes
         .iter()
@@ -2949,12 +2955,14 @@ async fn run_assigned_session(
         .is_ok_and(|sources| !sources.is_empty())
         || (!inv.knowledge_rag.is_empty() && engine.rag().sources().is_ok_and(|s| !s.is_empty()));
 
-    let redaction_patterns = active_policy
-        .as_ref()
-        .map_or(&[][..], |p| p.redaction_patterns.as_slice());
     for (runner_idx, runner) in inv.runners.iter().enumerate().skip(start) {
         // Authoritative fail-closed organization policy enforcement right before opening
         // every provider session (primary, fallback hops, and `run.resume --runner` overrides).
+        // Read for each one: an organization can change it while the one before works.
+        let active_policy = engine.active_policy();
+        let redaction_patterns = active_policy
+            .as_ref()
+            .map_or(&[][..], |p| p.redaction_patterns.as_slice());
         if let Some(pol) = active_policy.as_ref() {
             if let Err((rule, msg)) = pol.check_provider_and_model(
                 runner.provider_id.as_str(),
@@ -4329,13 +4337,7 @@ async fn run_assigned_session(
             // If native resume failed immediately on turn 1 before any progress (for example,
             // a CLI rejected `--resume <handle>`), degrade cleanly and retry as a fresh session
             // over the intact worktree with all resolved decision answers intact.
-            if attempted_native_resume
-                && open.turn_ordinal == 1
-                && open.attempt == 0
-                && matches!(
-                    session_result,
-                    VisitOutcome::Failed(Failure::Session { .. })
-                )
+            if attempted_native_resume && unexplained && open.turn_ordinal == 1 && open.attempt == 0
             {
                 let err_detail = match &session_result {
                     VisitOutcome::Failed(Failure::Session { cause }) => cause.message(),

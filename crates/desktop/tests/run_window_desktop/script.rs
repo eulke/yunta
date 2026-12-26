@@ -682,12 +682,12 @@ impl<'a> Driver<'a> {
             }
             Step::Resumed {
                 to,
-                picked,
+                model,
                 warnings,
             } => {
                 let run = daemon.goes_to(to)?;
                 daemon.answer(&[Method::RunResume], |_| {
-                    Ok(json!({ "run": run, "picked": picked, "warnings": warnings }))
+                    Ok(json!({ "run": run, "model": model, "warnings": warnings }))
                 })?;
             }
             Step::Acted { to } => {

@@ -662,7 +662,7 @@ pub async fn execute_bridge_command(
             let DecisionResolveResult {
                 rebound,
                 granted,
-                picked,
+                picked: model,
                 warnings,
                 ..
             } = client
@@ -678,7 +678,7 @@ pub async fn execute_bridge_command(
             Ok(Applied {
                 rebound,
                 granted,
-                picked,
+                model,
                 warnings,
             })
         }
@@ -744,7 +744,7 @@ pub async fn execute_bridge_command(
         }
         BridgeCommand::Resume { runner, model } => {
             let RunResumeResult {
-                picked, warnings, ..
+                model, warnings, ..
             } = client
                 .call(
                     "run.resume",
@@ -762,7 +762,7 @@ pub async fn execute_bridge_command(
                 )
                 .await?;
             Ok(Applied {
-                picked,
+                model,
                 warnings,
                 ..Applied::default()
             })

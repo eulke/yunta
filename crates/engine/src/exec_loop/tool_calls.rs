@@ -1,11 +1,15 @@
 //! One turn owns the provider IDs. Each update carries a complete preview
 //! keyed by the first voice sequence, even when identical calls interleave.
+//!
+//! A call is of the model that made it, whoever answers when it ends: a CLI can
+//! move to another model while a command runs.
 
 use std::collections::BTreeMap;
 
 use tokio::time::Instant;
 use yunta_domain::event::TurnMetrics;
 use yunta_domain::id::{RunId, SessionId, Timestamp};
+use yunta_domain::session_model::StandInView;
 use yunta_protocol::views::{ToolCallView, VoiceMessage};
 use yunta_providers::port::{ToolDetails, ToolPhase};
 use yunta_sandbox::env::SecretRedactor;
@@ -21,17 +25,23 @@ pub(super) struct LiveTools {
     open: BTreeMap<String, Pending>,
 }
 
+#[derive(Clone)]
 struct Pending {
     started: Option<Instant>,
     view: ToolCallView,
+    /// The model that made the call, when the CLI put it in the place of the session's own.
+    stand_in: Option<StandInView>,
 }
 
 pub(super) struct Update {
     phase: &'static str,
     view: ToolCallView,
+    stand_in: Option<StandInView>,
 }
 
 impl LiveTools {
+    /// Takes what a CLI said of one call. `stand_in` is the model that runs now, when it is not
+    /// the session's own.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn observe(
         &mut self,
@@ -40,12 +50,14 @@ impl LiveTools {
         tool: &str,
         phase: ToolPhase,
         details: ToolDetails,
+        stand_in: Option<StandInView>,
         redactor: &SecretRedactor,
         metrics: &mut TurnMetrics,
         now: Instant,
     ) -> Update {
         let mut pending = self.open.remove(&call_id).unwrap_or_else(|| Pending {
             started: None,
+            stand_in,
             view: ToolCallView {
                 id: seq,
                 name: "Tool".into(),
@@ -74,17 +86,11 @@ impl LiveTools {
                 }
                 if call_id.is_empty() || call_id.len() > MAX_ID_BYTES || self.open.len() >= MAX_OPEN
                 {
-                    return Update {
-                        phase: "incomplete",
-                        view: pending.view,
-                    };
+                    return pending.update("incomplete");
                 }
-                let view = pending.view.clone();
+                let update = pending.clone().update("started");
                 self.open.insert(call_id, pending);
-                Update {
-                    phase: "started",
-                    view,
-                }
+                update
             }
             ToolPhase::Finished { is_error } => {
                 if is_error {
@@ -96,19 +102,25 @@ impl LiveTools {
                             .unwrap_or(u64::MAX)
                     })
                 });
-                Update {
-                    phase: if is_error { "error" } else { "finished" },
-                    view: pending.view,
-                }
+                pending.update(if is_error { "error" } else { "finished" })
             }
         }
     }
 
     pub(super) fn unfinished(self) -> impl Iterator<Item = Update> {
-        self.open.into_values().map(|pending| Update {
-            phase: "incomplete",
-            view: pending.view,
-        })
+        let open = self.open.into_values();
+        open.map(|pending| pending.update("incomplete"))
+    }
+}
+
+impl Pending {
+    fn update(self, phase: &'static str) -> Update {
+        let Self { view, stand_in, .. } = self;
+        Update {
+            phase,
+            view,
+            stand_in,
+        }
     }
 }
 
@@ -138,7 +150,7 @@ impl Update {
             kind: format!("tool_{}", self.phase),
             text,
             tool_call: Some(Box::new(self.view)),
-            stand_in: None,
+            stand_in: self.stand_in.map(Box::new),
         }
     }
 }
@@ -160,6 +172,7 @@ mod tests {
                 "Bash",
                 phase,
                 details,
+                None,
                 &SecretRedactor::new(["private-key".into()]),
                 &mut metrics,
                 start + Duration::from_millis(seq * 40),

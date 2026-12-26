@@ -12,16 +12,14 @@
     {
       "case": "the model a person picked, alone",
       "sessions": [{ "id": 1, "model_name": "Opus 5.6", "effort": "high" }],
-      "entries": [{ "session": 1, "seq": 1 }, { "session": 1, "seq": 2, "is_tool": true }],
+      "entries": [{ "session": 1, "seq": 1 }, { "session": 1, "seq": 2 }],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1],
           "plain": "Opus 5.6 · High",
           "spoken": "Opus 5.6 · High",
           "parts": ["[claude] Opus 5.6 · High"],
-          "head": ["[claude] Opus 5.6 · High"],
-          "thread": ["0 Opus 5.6 (pick)", "1"],
+          "thread": ["0 Opus 5.6 (pick)", "1 Opus 5.6 (pick)"],
           "goes_on": false
         }
       ]
@@ -44,17 +42,15 @@
       "entries": [
         { "session": 1, "seq": 1 },
         { "session": 1, "seq": 2, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } },
-        { "session": 1, "seq": 3, "is_tool": true },
+        { "session": 1, "seq": 3, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } },
         { "session": 1, "seq": 4, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } }
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1],
           "plain": "Opus 5.6 → Opus 4.8 (flagged request)",
           "spoken": "Opus 5.6 then Opus 4.8",
           "parts": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
-          "head": ["[claude] Opus 5.6 (muted)", "then Opus 4.8 · High"],
           "thread": [
             "0 Opus 5.6 (pick)",
             {
@@ -64,7 +60,7 @@
               "list_of": "builder"
             },
             "1 ┆ Opus 4.8",
-            "2 ┆",
+            "2 ┆ Opus 4.8",
             "3 ┆ Opus 4.8"
           ],
           "goes_on": true
@@ -87,12 +83,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1],
           "plain": "Opus 5.6 → Haiku 5.5 (no reason given)",
           "spoken": "Opus 5.6 then Haiku 5.5",
           "parts": ["[claude] Opus 5.6 (muted)", "then Haiku 5.5"],
-          "head": ["[claude] Opus 5.6 (muted)", "then Haiku 5.5"],
           "thread": [
             {
               "session": 1,
@@ -123,16 +117,14 @@
         { "session": 1, "seq": 1 },
         { "session": 1, "seq": 2, "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" } },
         { "session": 1, "seq": 3 },
-        { "session": 1, "seq": 4, "is_tool": true }
+        { "session": 1, "seq": 4 }
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1],
           "plain": "GPT 6.3 Astra + GPT 6.2 Sol (flagged request)",
           "spoken": "GPT 6.3 Astra and GPT 6.2 Sol",
           "parts": ["[codex] GPT 6.3 Astra", "and GPT 6.2 Sol (muted)"],
-          "head": ["[codex] GPT 6.3 Astra · High"],
           "thread": [
             "0 GPT 6.3 Astra (pick)",
             {
@@ -143,7 +135,7 @@
             },
             "1 ┆ GPT 6.2 Sol",
             "2 GPT 6.3 Astra (pick)",
-            "3"
+            "3 GPT 6.3 Astra (pick)"
           ],
           "goes_on": false
         }
@@ -169,12 +161,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1],
           "plain": "Opus 9.9 + Haiku 5.5 + Sonnet 5.6 (no answer)",
           "spoken": "Opus 9.9 and Haiku 5.5 and Sonnet 5.6",
           "parts": ["[claude] Opus 9.9", "and Haiku 5.5 (muted)", "and Sonnet 5.6 (muted)"],
-          "head": ["[claude] Opus 9.9 · High"],
           "thread": [
             {
               "session": 1,
@@ -217,12 +207,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1],
           "plain": "Opus 5.6 → Haiku 5.5 (not available)",
           "spoken": "Opus 5.6 then Haiku 5.5",
           "parts": ["[claude] Opus 5.6 (muted)", "then Haiku 5.5"],
-          "head": ["[claude] Opus 5.6 (muted)", "then Haiku 5.5"],
           "thread": [
             {
               "session": 1,
@@ -264,12 +252,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Opus 5.6 → GPT 6.3 Astra (flagged request)",
           "spoken": "Opus 5.6 then GPT 6.3 Astra",
           "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
-          "head": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra · Medium"],
           "thread": [
             "2 Opus 5.6 (pick)",
             "1 Opus 5.6 (pick)",
@@ -303,12 +289,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Opus 5.6 → GPT 6.3 Astra (Haiku 5.5 not allowed)",
           "spoken": "Opus 5.6 then GPT 6.3 Astra",
           "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
-          "head": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
           "thread": [
             "0 Opus 5.6 (pick)",
             {
@@ -350,12 +334,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Opus 5.6 → GPT 6.3 Astra (Haiku 5.5 not allowed)",
           "spoken": "Opus 5.6 then GPT 6.3 Astra",
           "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
-          "head": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
           "thread": [
             {
               "session": 1,
@@ -393,12 +375,10 @@
       "entries": [],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Opus 5.6 · High (out of quota)",
           "spoken": "Opus 5.6 · High",
           "parts": ["[claude] Opus 5.6 · High"],
-          "head": ["[claude] Opus 5.6 · High"],
           "thread": [
             {
               "session": 2,
@@ -444,12 +424,10 @@
       ],
       "reads": [
         {
-          "name": "critic · review · visit 1",
           "sessions": [1, 2, 3],
           "plain": "Opus 5.6 → Corp 2 Large (could not start)",
           "spoken": "Opus 5.6 then Corp 2 Large",
           "parts": ["[claude] Opus 5.6 (muted)", "then [unknown] Corp 2 Large"],
-          "head": ["[claude] Opus 5.6 (muted)", "then [unknown] Corp 2 Large"],
           "thread": [
             "0 Opus 5.6 (pick)",
             {
@@ -486,12 +464,10 @@
       "entries": [],
       "reads": [
         {
-          "name": "critic · review · visit 1",
           "sessions": [1],
           "plain": "Opus 5.6 → Opus 4.8 (flagged request)",
           "spoken": "Opus 5.6 then Opus 4.8",
           "parts": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
-          "head": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
           "thread": [
             {
               "session": 1,
@@ -526,12 +502,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Opus 5.6 → GPT 6.3 Astra (out of quota)",
           "spoken": "Opus 5.6 then GPT 6.3 Astra",
           "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
-          "head": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra · Medium"],
           "thread": [
             {
               "session": 2,
@@ -553,7 +527,7 @@
       ]
     },
     {
-      "case": "what is left of the answers begins inside a stretch",
+      "case": "what is left begins inside a stretch",
       "sessions": [
         {
           "id": 1,
@@ -562,25 +536,23 @@
         }
       ],
       "entries": [
-        { "session": 1, "seq": 40, "is_tool": true },
+        { "session": 1, "seq": 40, "stand_in": { "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "overloaded" } },
         { "session": 1, "seq": 41, "stand_in": { "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "overloaded" } }
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1],
           "plain": "Fable 5.2 → Opus 4.8 (overloaded)",
           "spoken": "Fable 5.2 then Opus 4.8",
           "parts": ["[claude] Fable 5.2 (muted)", "then Opus 4.8"],
-          "head": ["[claude] Fable 5.2 (muted)", "then Opus 4.8"],
           "thread": [
-            "0",
             {
               "session": 1,
               "figure": "Fable 5.2 → Opus 4.8 (overloaded)",
               "sentence": "Fable 5.2 is overloaded. Claude Code chose Opus 4.8.",
               "list_of": null
             },
+            "0 ┆ Opus 4.8",
             "1 ┆ Opus 4.8"
           ],
           "goes_on": true
@@ -588,7 +560,7 @@
       ]
     },
     {
-      "case": "another one came in and has not answered yet",
+      "case": "another one came in and has done nothing yet",
       "sessions": [
         {
           "id": 1,
@@ -596,18 +568,16 @@
           "stand_in": { "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "flagged" }
         }
       ],
-      "entries": [{ "session": 1, "seq": 1 }, { "session": 1, "seq": 2, "is_tool": true }],
+      "entries": [{ "session": 1, "seq": 1 }, { "session": 1, "seq": 2 }],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1],
           "plain": "Fable 5.2 → Opus 4.8 (flagged request)",
           "spoken": "Fable 5.2 then Opus 4.8",
           "parts": ["[claude] Fable 5.2 (muted)", "then Opus 4.8"],
-          "head": ["[claude] Fable 5.2 (muted)", "then Opus 4.8"],
           "thread": [
             "0 Fable 5.2 (pick)",
-            "1",
+            "1 Fable 5.2 (pick)",
             {
               "session": 1,
               "figure": "Fable 5.2 → Opus 4.8 (flagged request)",
@@ -627,12 +597,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1],
           "plain": "Fable 5.2",
           "spoken": "Fable 5.2",
           "parts": ["[claude] Fable 5.2"],
-          "head": ["[claude] Fable 5.2"],
           "thread": [
             {
               "session": 1,
@@ -652,22 +620,18 @@
       "entries": [{ "session": 1, "seq": 1 }, { "session": 2, "seq": 1 }],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1],
           "plain": "Opus 5.6",
           "spoken": "Opus 5.6",
           "parts": ["[claude] Opus 5.6"],
-          "head": ["[claude] Opus 5.6"],
           "thread": ["0 Opus 5.6 (pick)"],
           "goes_on": false
         },
         {
-          "name": "builder · build · visit 2",
           "sessions": [2],
           "plain": "Opus 5.6",
           "spoken": "Opus 5.6",
           "parts": ["[claude] Opus 5.6"],
-          "head": ["[claude] Opus 5.6"],
           "thread": ["1 Opus 5.6 (pick)"],
           "goes_on": false
         }
@@ -699,12 +663,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Opus 5.6 + Opus 4.8 (flagged request)",
           "spoken": "Opus 5.6 and Opus 4.8",
           "parts": ["[claude] Opus 5.6", "and Opus 4.8 (muted)"],
-          "head": ["[claude] Opus 5.6 · High"],
           "thread": [
             {
               "session": 1,
@@ -741,12 +703,10 @@
       "entries": [],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Gemini 4 Neon",
           "spoken": "Gemini 4 Neon",
           "parts": ["[antigravity] Gemini 4 Neon"],
-          "head": ["[antigravity] Gemini 4 Neon"],
           "thread": [],
           "goes_on": false
         }
@@ -761,12 +721,10 @@
       "entries": [{ "session": 1, "seq": 1 }, { "session": 2, "seq": 1 }],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Opus 5.6 · Low",
           "spoken": "Opus 5.6 · Low",
           "parts": ["[claude] Opus 5.6 · Low"],
-          "head": ["[claude] Opus 5.6 · Low"],
           "thread": ["0 Opus 5.6 (pick)", "1 Opus 5.6 (pick)"],
           "goes_on": false
         }
@@ -781,12 +739,10 @@
       "entries": [{ "session": 1, "seq": 1 }, { "session": 2, "seq": 1 }],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Opus 5.5 → Opus 5.6 (changed by a person)",
           "spoken": "Opus 5.5 then Opus 5.6",
           "parts": ["[claude] Opus 5.5 (muted)", "then Opus 5.6"],
-          "head": ["[claude] Opus 5.6"],
           "thread": [
             "0 Opus 5.5 (pick)",
             {
@@ -820,12 +776,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Opus 5.6 → GPT 6.2 Sol (no reason given)",
           "spoken": "Opus 5.6 then GPT 6.2 Sol",
           "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.2 Sol"],
-          "head": ["[codex] GPT 6.3 Astra (muted)", "then GPT 6.2 Sol · Low"],
           "thread": [
             {
               "session": 2,
@@ -864,12 +818,10 @@
       "entries": [{ "session": 3, "seq": 1 }, { "session": 4, "seq": 1 }],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2, 3, 4],
           "plain": "Opus 5.6 + GPT 6.3 Astra (flagged request)",
           "spoken": "Opus 5.6 and GPT 6.3 Astra",
           "parts": ["[claude] Opus 5.6", "and [codex] GPT 6.3 Astra (muted)"],
-          "head": ["[claude] Opus 5.6 · High"],
           "thread": [
             {
               "session": 2,
@@ -928,12 +880,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2, 3, 4],
           "plain": "Opus 5.6 → Opus 4.8 (flagged request)",
           "spoken": "Opus 5.6 then Opus 4.8",
           "parts": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
-          "head": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
           "thread": [
             {
               "session": 2,
@@ -975,12 +925,10 @@
       "entries": [{ "session": 2, "seq": 1 }],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Corp Large → Corp Small (changed by a person)",
           "spoken": "Corp Large then Corp Small",
           "parts": ["[claude] Corp Large (muted)", "then Corp Small"],
-          "head": ["[claude] Corp Small"],
           "thread": [
             {
               "session": 2,
@@ -1003,12 +951,10 @@
       "entries": [{ "session": 2, "seq": 1 }],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2],
           "plain": "Opus",
           "spoken": "Opus",
           "parts": ["[claude] Opus"],
-          "head": ["[claude] Opus"],
           "thread": ["0 Opus 5.6 (pick)"],
           "goes_on": false
         }
@@ -1031,12 +977,10 @@
       "entries": [],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1, 2, 3, 4],
           "plain": "Opus 5.6 → GPT 6.3 Astra (changed by a person)",
           "spoken": "Opus 5.6 then GPT 6.3 Astra",
           "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
-          "head": ["[codex] GPT 6.3 Astra"],
           "thread": [
             {
               "session": 2,
@@ -1083,12 +1027,10 @@
       ],
       "reads": [
         {
-          "name": "builder · build · visit 1",
           "sessions": [1],
           "plain": "Opus 5.6 → Haiku 5.5 (overloaded)",
           "spoken": "Opus 5.6 then Haiku 5.5",
           "parts": ["[claude] Opus 5.6 (muted)", "then Haiku 5.5"],
-          "head": ["[claude] Opus 5.6 (muted)", "then Haiku 5.5"],
           "thread": [
             {
               "session": 1,
@@ -1169,7 +1111,7 @@
   ],
   "rows": [
     {
-      "case": "the line goes along a stretch, a tool call too, to where another model comes in or to its last thing",
+      "case": "the line goes along a stretch to where another model comes in or to its last thing",
       "sessions": [
         {
           "id": 1,
@@ -1184,7 +1126,7 @@
           "seq": 2,
           "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
         },
-        { "session": 1, "seq": 3, "is_tool": true },
+        { "session": 1, "seq": 3, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } },
         { "session": 1, "seq": 4 },
         {
           "session": 1,
@@ -1295,7 +1237,7 @@
         },
         { "id": 2, "goes_on_from": 1, "visit": 2, "model_name": "Opus 5.6" }
       ],
-      "entries": [{ "session": 2, "seq": 1, "is_tool": true }, { "session": 2, "seq": 2 }],
+      "entries": [{ "session": 2, "seq": 1 }, { "session": 2, "seq": 2 }],
       "row": [2],
       "shows": ["0", "1"]
     },
@@ -1324,7 +1266,7 @@
           "visit": 2
         }
       ],
-      "entries": [{ "session": 3, "seq": 1, "is_tool": true }, { "session": 3, "seq": 2 }],
+      "entries": [{ "session": 3, "seq": 1 }, { "session": 3, "seq": 2 }],
       "row": [3],
       "shows": ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 ┆", "1 …"]
     },
@@ -1368,7 +1310,7 @@
         }
       ],
       "entries": [
-        { "session": 2, "seq": 1, "is_tool": true },
+        { "session": 2, "seq": 1 },
         {
           "session": 2,
           "seq": 2,

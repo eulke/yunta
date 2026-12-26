@@ -3242,7 +3242,7 @@ export type RunResumeParams = {
 };
 
 export type RunResumeResult = {
-  picked?: ExactModel | null | undefined;
+  model?: ExactModel | null | undefined;
   run: RunView;
   warnings?: Array<string> | undefined;
 };

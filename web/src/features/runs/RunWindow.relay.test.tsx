@@ -76,8 +76,13 @@ class CapDaemon extends RunDaemon {
     await this.sends({ seq, kind: "voice", text, ...(standIn ? { stand_in: standIn } : {}) });
   }
 
-  async runs(seq: number, command: string, session_id = CAP) {
-    await this.sends({ ...callOf(seq, command), kind: "tool_started", session_id });
+  /** Its agent runs `command`, by the model `stand_in` when there is one. */
+  async runs(
+    seq: number,
+    command: string,
+    said: Pick<Partial<VoiceMessage>, "session_id" | "stand_in"> = {},
+  ) {
+    await this.sends({ ...callOf(seq, command), kind: "tool_started", ...said });
   }
 
   /** Its turn ends, and nobody said how `command` did. */
@@ -146,7 +151,7 @@ it("runs its line along what the agent is at, until the model of the person is b
   const { daemon } = await opened("building");
   await daemon.tells(1, "I read the policy first.");
   await daemon.tells(2, "The limit lives in one place.", FLAGGED);
-  await daemon.runs(3, "cargo test cap");
+  await daemon.runs(3, "cargo test cap", { stand_in: FLAGGED });
   const live = () => row().querySelector(".run-said:last-child > .run-tool-line")?.textContent;
   expect(live()).toContain("Running cargo test cap");
   expect(beside()).toEqual([null, "through", "through", "goes_on", "goes_on"]);
@@ -249,7 +254,7 @@ it("stays the same relay, open, while the run goes on", async () => {
 it("keeps apart the calls of two sessions of one step, and says which one never ended", async () => {
   const { daemon } = await opened("capping_on_sol");
   await daemon.leaves(1, "cargo test cap");
-  await daemon.runs(1, "cargo test api", SOL);
+  await daemon.runs(1, "cargo test api", { session_id: SOL });
   const calls = [...row().querySelectorAll<HTMLElement>(".run-call")];
   expect(calls.map(({ dataset }) => dataset.status)).toEqual(["incomplete"]);
   expect(calls[0]?.textContent).toContain("cargo test cap");

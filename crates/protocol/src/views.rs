@@ -334,8 +334,8 @@ pub struct StoppedSessionView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ExactModel>,
     /// The models a provider refused the last time this run asked for them, and the ones that did
-    /// not take a flagged request of this step, so no screen proposes one. A person can still pick
-    /// it.
+    /// not take a flagged request of this step, whether Yunta launched them or a CLI put them in
+    /// the place of another, so no screen proposes one. A person can still pick it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<ExactModel>,
     /// What the step's reviewers must not share, and the models of the others.
@@ -828,8 +828,8 @@ pub struct VoiceMessage {
     pub tool_call: Option<Box<ToolCallView>>,
     pub kind: String,
     pub text: String,
-    /// The model that wrote this answer. Absent when the session's own did, and on what is no
-    /// answer.
+    /// The model that wrote this answer or made this call. Absent when the session's own did. A
+    /// call keeps the one that made it, whoever runs when it ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stand_in: Option<Box<StandInView>>,
 }
@@ -867,19 +867,36 @@ impl VoiceCursor {
         self.run_id == other.run_id && self.session_id == other.session_id
     }
 
+    fn same_turn(&self, other: &Self) -> bool {
+        self.same_stream(other) && self.turn == other.turn
+    }
+
+    /// The model that did it, when its CLI put it in the place of the session's own.
+    #[must_use]
+    pub fn stand_in(&self) -> Option<&StandInView> {
+        self.stand_in.as_deref()
+    }
+
+    fn same_model(&self, other: &Self) -> bool {
+        match (self.stand_in(), other.stand_in()) {
+            (Some(one), Some(other)) => one.is_same_model(other),
+            (one, other) => one == other,
+        }
+    }
+
     /// Two structured previews belong to the same call only within one agent turn.
     #[must_use]
     pub fn same_call(&self, other: &Self) -> bool {
-        self.groups_with(other) && self.tool == other.tool
+        self.tool.is_some() && self.tool == other.tool && self.same_turn(other)
     }
 
-    /// Only consecutive tool rows in the same turn share a disclosure.
+    /// Only consecutive calls of one model in the same turn share a disclosure.
     #[must_use]
     pub fn groups_with(&self, other: &Self) -> bool {
         self.tool.is_some()
             && other.tool.is_some()
-            && self.same_stream(other)
-            && self.turn == other.turn
+            && self.same_turn(other)
+            && self.same_model(other)
     }
 
     /// The same stream and turn at another of its frames: a kept stretch of prose covers several.
@@ -902,8 +919,7 @@ impl VoiceCursor {
     pub fn continues_prose(&self, previous: &Self) -> bool {
         self.prose
             && previous.prose
-            && self.same_stream(previous)
-            && self.turn == previous.turn
+            && self.same_turn(previous)
             && self.stand_in == previous.stand_in
             && previous.seq.checked_add(1) == Some(self.seq)
     }

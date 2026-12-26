@@ -1010,7 +1010,7 @@ nodes:
         assert_eq!(resumed.status.code(), Some(3), "{resumed:?}");
         let answer: Value = serde_json::from_slice(&resumed.stdout).unwrap();
         assert_eq!(answer["run"]["status"], "waiting", "{answer:#}");
-        assert_eq!(answer["picked"]["name"], "Haiku 9.9", "{answer:#}");
+        assert_eq!(answer["model"]["name"], "Haiku 9.9", "{answer:#}");
         assert_eq!(answer["warnings"], serde_json::json!([warning]));
         assert!(resumed.stderr.is_empty(), "{resumed:?}");
         stop().await;

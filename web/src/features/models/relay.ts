@@ -3,10 +3,13 @@
 //
 // `conversations` joins the sessions of a run by the link each one has to the one whose work it
 // goes on with. `figureOf` says the model a person picked and the one that answers now, `threadOf`
-// puts what was said in order with a relay wherever another model comes in, `inARow` gives the part
-// of it that one row of the run shows, and `stepAgents` says who runs each seat of a step. No
-// screen works any of that out from a session, and none looks for the author of an answer by its
+// puts what was said and done in order with a relay wherever another model comes in, `inARow` gives
+// the part of it that one row of the run shows, and `stepAgents` says who runs each seat of a step.
+// No screen works any of that out from a session, and none looks for the author of something by its
 // `seq`, which two sessions of one conversation repeat.
+//
+// A model that takes over often runs a command or writes a file before it says a word, so a stretch
+// begins at the first thing of it, a tool or an answer.
 //
 // Every other program reads the same in `crates/domain/src/relay.rs` and
 // `crates/render/src/relay.rs`. The cases of `crates/testkit/data/relay.json` hold both.
@@ -274,23 +277,6 @@ export function figureOf<T extends SessionRecord>(conversation: Conversation<T>)
   return levelAlone(figure, factsOf(lastOf(conversation)));
 }
 
-/**
- * The same for the head of the conversation, from the last model that a person picked and with the
- * level of the one that answers. That pick stands there alone while it answers: who else did is
- * said below, where it did.
- */
-export function headOf<T extends SessionRecord>(conversation: Conversation<T>): Figure {
-  const since = conversation.findLast(({ isPick }) => isPick)?.modelSince ?? 0;
-  const pick = asked(factsOf((conversation[since] ?? conversation[0]).session));
-  const last = conversation.at(-1) ?? conversation[0];
-  const facts = factsOf(last.session);
-  const own = last.isPick ? null : asked(facts);
-  const answers = facts.standIn ? putThere(facts, facts.standIn) : own;
-  return answers
-    ? withLevel(change(pick, answers), answers)
-    : withLevel({ parts: [part(pick)], label: null }, facts);
-}
-
 /** The relay to `standIn`, which `cli` put in the place of another of its models. */
 export function figureOfStandIn(standIn: StandInView, cli: KnownCli | null): Figure {
   const { from, model_name: to } = standIn;
@@ -351,17 +337,10 @@ function change(from: Named, to: Named): Figure {
   return { parts, label: null };
 }
 
-function withLevel({ parts, label }: Figure, { effort = null }: Speaker): Figure {
-  const [first, ...rest] = parts;
-  const last = rest.pop();
-  return {
-    label,
-    parts: last ? [first, ...rest, { ...last, effort }] : [{ ...first, effort }],
-  };
-}
-
-function levelAlone(figure: Figure, speaker: Speaker): Figure {
-  return figure.parts.length === 1 ? withLevel(figure, speaker) : figure;
+/** `figure` with the level of `speaker`, where it is a model alone. */
+function levelAlone(figure: Figure, { effort = null }: Speaker): Figure {
+  const [first, ...rest] = figure.parts;
+  return rest.length > 0 ? figure : { ...figure, parts: [{ ...first, effort }] };
 }
 
 function asked({ name, effort, cli }: SessionFacts): Speaker {
@@ -468,11 +447,14 @@ export interface Author {
 /** One entry of a conversation. */
 export interface Said<E> {
   readonly entry: E;
-  /** Who wrote it, when it is an answer. */
-  readonly author: Author | null;
+  /**
+   * Who wrote the answer or called the tool. A screen puts the name on answers alone: the line
+   * along a stretch tells its tools.
+   */
+  readonly author: Author;
   /**
    * The place in its thread of the relay that its stretch began with. `null` where the model a
-   * person picked answers.
+   * person picked is at work.
    */
   readonly relay: number | null;
 }
@@ -484,21 +466,23 @@ export type ThreadLine<E> =
 export interface Thread<E> {
   readonly lines: readonly ThreadLine<E>[];
   /**
-   * Whether another model than the one a person picked is at work, so the line along its answers
+   * Whether another model than the one a person picked is at work, so the line along what it does
    * has no end yet.
    */
   readonly goesOn: boolean;
 }
 
-/** Who wrote an answer: the model its session was asked to run, or one its CLI put there. */
+/**
+ * Which model of a session wrote an answer, or called a tool: the one its session was asked to
+ * run, or one its CLI put there.
+ */
 export type Writer = "own" | StandInView;
 
 /** What a thread reads of something that a screen shows of a session. */
 export interface Entry {
   readonly session: string;
   readonly seq: number;
-  /** `null` for a tool call, a message of the person or a notice, which no model signs. */
-  readonly writer: Writer | null;
+  readonly writer: Writer;
 }
 
 type Step<E> =
@@ -508,9 +492,17 @@ type Step<E> =
       readonly turn: Turn<SessionView>;
       /** The entry, or nothing at the end of what the session has. */
       readonly entry?: E;
-      /** Who answers there, when that says it. */
-      readonly answers: Writer | null;
+      /** Who is at work there. */
+      readonly writer: Writer;
     };
+
+/**
+ * Whether both are one model in the place of the same other one. A CLI can say why, or at what
+ * level, after the first words of it, so neither tells them apart.
+ */
+export function isSameModel(one: StandInView, other: StandInView): boolean {
+  return one.model_name === other.model_name && one.from === other.from;
+}
 
 /**
  * `conversation` with what `entries` has of it, session by session and then by `seq`. The entries
@@ -524,11 +516,9 @@ export function threadOf<E extends Entry>(
   const steps = stepsOf(conversation, entries);
   const lines: ThreadLine<E>[] = [];
   const had = new Map<string, number>();
-  // Two answers in a row with one key are one stretch.
+  // Two things in a row with one key are one stretch.
   const beganAt = new Map<string, number>();
   let now = ownStretch(conversation[0]);
-  /** The session of the last thing that says who answers. */
-  let heard: string | null = null;
   const begin = (relay: Omit<Relay, "nth">) => {
     const nth = had.get(relay.session) ?? 0;
     had.set(relay.session, nth + 1);
@@ -544,25 +534,17 @@ export function threadOf<E extends Entry>(
       begin(takeover(role, step.takesOver, turn.session));
       return;
     }
-    const { answers, entry } = step;
-    if (answers) {
-      heard = turn.session.id;
-      const before = now;
-      now = stretchOf(turn, answers);
-      isPick = answers === "own" && turn.isPick;
-      if (answers !== "own" && now !== before) {
-        const isBack = givesBack(steps.slice(place + 1), now);
-        begin(swap(turn.session, leads(conversation, turn), answers, isBack));
-      }
-    } else if (heard !== turn.session.id) {
-      // A session begins on its own model, whoever answered last in the one before.
-      now = ownStretch(turn);
-      isPick = turn.isPick;
+    const { writer, entry } = step;
+    const before = now;
+    now = stretchOf(turn, writer);
+    isPick = writer === "own" && turn.isPick;
+    if (writer !== "own" && now !== before) {
+      const isBack = givesBack(steps.slice(place + 1), now);
+      begin(swap(turn.session, leads(conversation, turn), writer, isBack));
     }
     if (entry) {
-      const author = answers ? authorOf(turn, answers) : null;
       const relay = isPick ? null : (beganAt.get(now) ?? null);
-      lines.push({ kind: "said", entry, author, relay });
+      lines.push({ kind: "said", entry, author: authorOf(turn, writer), relay });
     }
   });
   return { lines, goesOn: lastOf(conversation).active && !isPick };
@@ -581,7 +563,7 @@ export type Shown<E> =
   | {
       readonly kind: "said";
       readonly entry: E;
-      readonly author: Author | null;
+      readonly author: Author;
       /** `null` for what is of no stretch. */
       readonly along: Along | null;
     };
@@ -622,44 +604,39 @@ function stepsOf<E extends Entry>(
     const own = entries.filter((entry) => entry.session === session.id);
     const said = own
       .sort((a, b) => a.seq - b.seq)
-      .map((entry) => ({ turn, entry, answers: entry.writer }));
-    const last = said.findLast(({ answers }) => answers !== null)?.answers ?? null;
+      .map((entry) => ({ turn, entry, writer: entry.writer }));
     return [
       ...(before && modelSince === place ? [{ takesOver: before, turn }] : []),
       ...said,
-      // The model it runs now may have answered nothing yet.
-      { turn, answers: runsNow(session, last) },
+      // The model it runs now may have done nothing yet.
+      { turn, writer: runsNow(session, said.at(-1)?.writer ?? "own") },
     ];
   });
   // A reason stands for the whole stretch, wherever in it the CLI said it.
   return withReasons(withReasons(steps).reverse()).reverse();
 }
 
-/** `steps` where each answer with no reason has the one that came before it in its stretch. */
+/** `steps` where each thing with no reason has the one that came before it in its stretch. */
 function withReasons<E>(steps: readonly Step<E>[]): Step<E>[] {
   let last: StandInView | null = null;
   return steps.map((step) => {
-    const answers = step.takesOver ? "own" : step.answers;
-    if (answers === null) return step;
-    if (answers === "own") {
+    if (step.takesOver || step.writer === "own") {
       last = null;
       return step;
     }
-    const isSame = last?.model_name === answers.model_name && last.from === answers.from;
-    if (isSame && !answers.because) return { ...step, answers: last };
-    last = answers;
+    const { writer } = step;
+    if (last && isSameModel(last, writer) && !writer.because) return { ...step, writer: last };
+    last = writer;
     return step;
   });
 }
 
-/** The model that `session` runs, where `last` wrote its last answer. */
-function runsNow({ stand_in, earlier_stand_ins = [] }: SessionView, last: Writer | null): Writer {
+/** The model that `session` runs, where `last` did the last thing. */
+function runsNow({ stand_in, earlier_stand_ins = [] }: SessionView, last: Writer): Writer {
   if (stand_in) return stand_in;
-  // An answer reaches a screen before the session that says who came in.
+  // What it does reaches a screen before the session that says who came in.
   const isNews =
-    last !== null &&
-    last !== "own" &&
-    !earlier_stand_ins.some(({ model_name }) => model_name === last.model_name);
+    last !== "own" && !earlier_stand_ins.some(({ model_name }) => model_name === last.model_name);
   return isNews ? last : "own";
 }
 
@@ -674,10 +651,8 @@ function stretchOf(turn: Turn<SessionView>, writer: Writer): string {
 
 /** Whether `stretch`, which `after` goes on with, ends where the session's own model is back. */
 function givesBack<E>(after: readonly Step<E>[], stretch: string): boolean {
-  const end = after.find(
-    (step) => step.takesOver || (step.answers && stretchOf(step.turn, step.answers) !== stretch),
-  );
-  return end !== undefined && !end.takesOver && end.answers === "own";
+  const end = after.find((step) => step.takesOver || stretchOf(step.turn, step.writer) !== stretch);
+  return end !== undefined && !end.takesOver && end.writer === "own";
 }
 
 function authorOf({ session, isPick }: Turn<SessionView>, writer: Writer): Author {
@@ -757,12 +732,6 @@ export function cliName({ provider, cli }: Pick<SessionView, "provider" | "cli">
 export function roleOf(conversation: Conversation<SessionView>): string {
   const { accounting, runner } = conversation[0].session;
   return accounting?.review_role ?? runner;
-}
-
-/** `builder · implement · visit 1`, which a conversation keeps whoever takes over. */
-export function nameOf(conversation: Conversation<SessionView>): string {
-  const { node, visit } = conversation[0].session;
-  return `${roleOf(conversation)} · ${node} · visit ${visit}`;
 }
 
 /** Who works in a step. */

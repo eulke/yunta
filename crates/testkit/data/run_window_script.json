@@ -6790,7 +6790,7 @@
         {
           "step": "resumed",
           "to": "building_on",
-          "picked": {
+          "model": {
             "provider": "codex",
             "cli": "codex",
             "id": "gpt-6.2-sol",
@@ -8152,7 +8152,7 @@
     },
     {
       "name": "another_model_is_told_where_it_answers",
-      "rule": "The relay goes before the first thing it says, what it writes has its name, and a line goes along all it does.",
+      "rule": "The relay goes before the first thing it does, what it writes has its name, and a line goes along all of it.",
       "at": "building",
       "steps": [
         { "step": "open" },
@@ -8238,7 +8238,8 @@
                 "command": "cargo test cap",
                 "duration_ms": 1200,
                 "exit_code": 0
-              }
+              },
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
             }
           ]
         },
@@ -8333,6 +8334,235 @@
               "along": "ends"
             },
             { "kind": "prose", "text": "I cap it there." }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_tool_is_of_the_model_that_ran_it",
+      "rule": "What another model runs is under its relay before it writes a word, and what the picked one runs once it is back is not. Calls of two models share no group.",
+      "at": "capping_back_on_opus_5_6",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_row", "session": "01J000000000000000000S0CAP" },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 1,
+              "first_seq": 1,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "I read the policy first."
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 2,
+              "first_seq": 2,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 2,
+                "name": "bash",
+                "command": "cargo check",
+                "duration_ms": 1200
+              }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 3,
+              "first_seq": 3,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 3,
+                "name": "bash",
+                "command": "cargo test cap",
+                "duration_ms": 900
+              },
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 4,
+              "first_seq": 4,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "The limit lives in one place.",
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 5,
+              "first_seq": 5,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 5,
+                "name": "bash",
+                "command": "cargo fmt",
+                "duration_ms": 300
+              },
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 6,
+              "first_seq": 6,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 6,
+                "name": "bash",
+                "command": "cargo test",
+                "duration_ms": 2000
+              }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 7,
+              "first_seq": 7,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "I cap it there."
+            }
+          ]
+        },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "said": [
+            { "kind": "prose", "text": "I read the policy first." },
+            {
+              "kind": "tools",
+              "summary": "",
+              "folded": false,
+              "calls": [{ "about": "cargo check", "status": "finished", "took": "1.2 s" }]
+            },
+            {
+              "kind": "relay",
+              "models": "Opus 5.6 → Opus 4.8",
+              "label": "flagged request",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8 for this one.",
+              "along": "through"
+            },
+            {
+              "kind": "tools",
+              "summary": "",
+              "folded": false,
+              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "900 ms" }],
+              "along": "through"
+            },
+            {
+              "kind": "prose",
+              "text": "The limit lives in one place.",
+              "by": "Opus 4.8",
+              "along": "through"
+            },
+            {
+              "kind": "tools",
+              "summary": "",
+              "folded": false,
+              "calls": [{ "about": "cargo fmt", "status": "finished", "took": "300 ms" }],
+              "along": "ends"
+            },
+            {
+              "kind": "tools",
+              "summary": "",
+              "folded": false,
+              "calls": [{ "about": "cargo test", "status": "finished", "took": "2.0 s" }]
+            },
+            { "kind": "prose", "text": "I cap it there." }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_reason_reaches_the_calls_before_it",
+      "rule": "A CLI can say why after its model has begun to work, and the calls of both moments share a group.",
+      "at": "capping_on_opus_4_8",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_row", "session": "01J000000000000000000S0CAP" },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 1,
+              "first_seq": 1,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 1,
+                "name": "bash",
+                "command": "cargo check",
+                "duration_ms": 1200
+              },
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6" }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 2,
+              "first_seq": 2,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 2,
+                "name": "bash",
+                "command": "cargo test cap",
+                "duration_ms": 900
+              },
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            }
+          ]
+        },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "said": [
+            {
+              "kind": "relay",
+              "models": "Opus 5.6 → Opus 4.8",
+              "label": "flagged request",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "along": "through"
+            },
+            {
+              "kind": "tools",
+              "summary": "2 tools · 2 finished",
+              "folded": false,
+              "calls": [
+                { "about": "cargo check", "status": "finished", "took": "1.2 s" },
+                { "about": "cargo test cap", "status": "finished", "took": "900 ms" }
+              ],
+              "along": "goes_on"
+            }
           ]
         }
       ]

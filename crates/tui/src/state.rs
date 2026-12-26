@@ -2083,7 +2083,7 @@ impl TuiApp {
             }
             News::RunResumed(resumed) => {
                 let run_id = resumed.run.id.clone();
-                let goes_on = goes_on_lines(resumed.picked.as_ref(), &resumed.warnings);
+                let goes_on = goes_on_lines(resumed.model.as_ref(), &resumed.warnings);
                 effects.extend(self.apply_news(News::RunUpdated(resumed.run)));
                 if !goes_on.is_empty() {
                     self.tell_about_run(&run_id, goes_on.join("\n"));

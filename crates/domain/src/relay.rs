@@ -300,23 +300,6 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
         figure.with_level_alone(effort).labeled(label)
     }
 
-    /// The same for the head of the conversation, from the last model that a person picked and
-    /// with the level of the one that answers. That pick stands there alone while it answers: who
-    /// else did is said below, where it did.
-    #[must_use]
-    pub fn head(&self) -> Figure {
-        let picked = self.turns().filter(|turn| turn.is_pick).last();
-        let picked = picked.and_then(|turn| self.turns().nth(turn.model_since));
-        let pick = asked(&picked.map_or(self.first, |turn| turn.session).facts());
-        let last = self.last().facts();
-        let took_over = self.turns().last().is_some_and(|turn| !turn.is_pick);
-        let stand_in = last.stand_in.map(|it| put_there(&last, it));
-        match stand_in.or_else(|| took_over.then(|| asked(&last))) {
-            Some(answers) => Figure::change(&pick, &answers).with_level(answers.effort),
-            None => Figure::alone(Part::of(&pick, false)).with_level(last.effort),
-        }
-    }
-
     /// The model that answers now, or answered last, when it is not the one a person picked first.
     fn taker(&self) -> Option<Speaker<'a>> {
         let last = self.turns().last()?;
@@ -527,21 +510,12 @@ impl Figure {
         self.rest.push((joint, Part { marked, ..next }));
     }
 
-    fn with_level(mut self, effort: Option<&str>) -> Self {
-        let last = self
-            .rest
-            .last_mut()
-            .map_or(&mut self.first, |(_, part)| part);
-        last.effort = effort.map(str::to_owned);
-        self
-    }
-
-    fn with_level_alone(self, effort: Option<&str>) -> Self {
+    /// The figure with the level `effort`, where it is a model alone.
+    fn with_level_alone(mut self, effort: Option<&str>) -> Self {
         if self.rest.is_empty() {
-            self.with_level(effort)
-        } else {
-            self
+            self.first.effort = effort.map(str::to_owned);
         }
+        self
     }
 
     fn labeled(self, label: Option<Cow<'static, str>>) -> Self {

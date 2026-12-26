@@ -1186,14 +1186,14 @@ impl<'a> Driver<'a> {
             }
             Step::Resumed {
                 to,
-                picked,
+                model,
                 warnings,
             } => {
                 let call = self.next(|call| matches!(call, Call::Resume(_)))?;
                 self.moves(to)?;
                 let result = RunResumeResult {
                     run: self.here.run.clone(),
-                    picked: picked.clone(),
+                    model: model.clone(),
                     warnings: warnings.clone(),
                 };
                 self.tell_answer(call.into(), Ok(value(result)))
