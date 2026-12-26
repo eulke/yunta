@@ -11,7 +11,7 @@ import { isAbout, proofFilesOf, proofSays, provesOf, SENTENCES, waitsFor } from 
 import { PlainText } from "../PlainText";
 import { useRunScreen } from "../runScreen";
 import { FindingRow } from "../thread/FindingRow";
-import { SessionTalk } from "../thread/SessionTalk";
+import { Talk } from "../thread/SessionTalk";
 import { blockOf, type Chosen } from "./evidence";
 import { NotesOn, PlaceActs } from "./PlaceActs";
 import { QuotableCode } from "./QuotableCode";
@@ -59,14 +59,7 @@ export const TaskEvidence = memo(function TaskEvidence({
       {task.sessions.length > 0 ? (
         <section className="run-inside">
           <h3>What its agent said</h3>
-          {task.sessions.map((session, at) => (
-            <SessionTalk
-              key={session}
-              row={task.sessions}
-              session={session}
-              working={task.state === "working" && at === task.sessions.length - 1}
-            />
-          ))}
+          <Talk of="evidence" sessions={task.sessions} working={task.state === "working"} />
         </section>
       ) : null}
     </>

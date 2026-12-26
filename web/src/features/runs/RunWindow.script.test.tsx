@@ -383,10 +383,12 @@ class Driver {
     return one(".run-step", found(document.getElementById(`entry-${entry}`), session));
   }
 
-  /** What the row shows of `session` alone. */
+  /** What the row shows of `session` alone. A closed one is all there is of it. */
   private talk(session: string): HTMLElement {
+    const row = this.row(session);
+    if (!this.isOpen(row)) return row;
     const at = this.stepOf(session).sessions.indexOf(session);
-    return found(all(".run-talk", this.row(session))[at], session);
+    return found(all(".run-talk", row)[at], session);
   }
 
   private isOpen(row: HTMLElement): boolean {

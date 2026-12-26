@@ -312,6 +312,12 @@ export function spokenFigure(figure: Figure): string {
   return inWords(figure, (joint) => joint);
 }
 
+/** `words` that have the plain text of a figure in them, for the same reader. */
+export function spoken(words: string): string {
+  const joints: readonly Joint[] = ["then", "and"];
+  return joints.reduce((said, joint) => said.replaceAll(` ${signOf(joint)} `, ` ${joint} `), words);
+}
+
 /** The plain text: `Opus 5.6 → Opus 4.8 (flagged request)`. */
 export function plainFigure(figure: Figure): string {
   return figure.label === null ? figureNames(figure) : `${figureNames(figure)} (${figure.label})`;

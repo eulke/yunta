@@ -609,6 +609,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.run-step-when {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.run-model-changed > svg {
+  width: 14px;
+  height: 14px;
+}
 .run-inside {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -619,12 +628,160 @@
   max-width: 68ch;
   padding: 7px 0 2px 24px;
 }
-.run-inside > :is(.run-tools, .run-tool-line, .run-output, .run-findings, div) {
+.run-inside > :is(.run-output, .run-findings, div) {
   width: 100%;
 }
+/* What a session said. In the air at its left, where the mark of a step has its middle, stand the
+   sign of another model that comes in and the line along what that one says and does. */
+.run-talk {
+  --air: 8px;
+  --node: 20px;
+  --axis: -16px;
+  --dash: 7px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--air);
+}
+.run-said {
+  position: relative;
+  min-width: 0;
+}
+/* The dashes repeat whole times over each part of the line, so two parts read as one. */
+.run-said[data-along]::before {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--axis) - 0.75px);
+  width: 1.5px;
+  background:
+    linear-gradient(var(--s-border-strong) 58%, transparent 0) 0 0 / 100% var(--dash) round;
+  content: "";
+}
+.run-said[data-along="through"]::before {
+  bottom: calc(-1 * var(--air));
+}
+.run-said[data-along="goes_on"]:not(:last-child)::before {
+  bottom: calc(-1 * var(--air));
+}
+.run-said[data-along="goes_on"]:last-child::before {
+  mask: linear-gradient(#000 calc(100% - 26px), transparent);
+}
+.run-said:has(> .run-relay)::before {
+  top: var(--node);
+}
+/* The model that came in has said nothing yet, and its line shows all the same. */
+.run-said[data-along="goes_on"]:last-child:has(> .run-relay) {
+  padding-bottom: 28px;
+}
 .run-prose {
+  display: flow-root;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+/* Who wrote it: at the end of the last line where it fits, and under it where it does not. It is
+   no word of the answer, so nobody copies it with one. */
+.run-by {
+  float: right;
+  max-width: 100%;
+  margin-left: 16px;
+  font-size: 12px;
+  line-height: 1lh;
+  user-select: none;
+  color: var(--s-ink-muted);
+}
+.run-relay > button {
+  position: relative;
+  display: flex;
+  gap: 6px;
+  max-width: calc(100% + 26px);
+  margin-left: calc(var(--axis) - var(--node) / 2);
+  border-radius: calc(var(--node) / 2);
+  font-size: 13px;
+  line-height: var(--node);
+  text-align: left;
+  color: var(--s-ink-muted);
+}
+.run-relay-node {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--node);
+  height: var(--node);
+  border: 1.5px dashed var(--s-border-strong);
+  border-radius: 50%;
+  color: var(--s-ink-primary);
+}
+.run-relay-node > svg {
+  width: 11px;
+  height: 11px;
+}
+.run-relay-words {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 10px;
+  min-width: 0;
+}
+.run-relay-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.run-relay > button:hover .run-relay-label {
+  color: var(--s-ink-primary);
+}
+.run-relay-label > svg {
+  width: 12px;
+  height: 12px;
+  transition: rotate var(--s-motion-normal) var(--s-ease-standard);
+}
+.run-relay > button[aria-expanded="true"] .run-relay-label > svg {
+  rotate: 90deg;
+}
+.run-relay > p {
+  padding-top: 4px;
+  font-size: 13px;
+  text-wrap: pretty;
+  color: var(--s-ink-muted);
+}
+.run-relay > p > a {
+  border-radius: var(--s-radius-xs);
+  font-weight: 500;
+  color: var(--s-tone-accent-fg);
+}
+.run-relay > p > a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+/* It comes in where the person looks: the sign draws, and then its line grows. */
+.run-said[data-fresh="true"] .run-relay-node {
+  animation: run-relay-node 340ms cubic-bezier(0.2, 0.9, 0.25, 1.15) both;
+}
+.run-said[data-fresh="true"] .run-relay-words {
+  animation: run-relay-words 300ms 60ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.run-said[data-fresh="true"]::before,
+.run-said[data-fresh="true"] + .run-said[data-along]::before {
+  transform-origin: top;
+  animation: run-relay-line 420ms 140ms cubic-bezier(0.3, 0.7, 0.3, 1) both;
+}
+@keyframes run-relay-node {
+  from {
+    rotate: -90deg;
+    scale: 0.5;
+    opacity: 0;
+  }
+}
+@keyframes run-relay-words {
+  from {
+    translate: -6px 0;
+    opacity: 0;
+  }
+}
+@keyframes run-relay-line {
+  from {
+    scale: 1 0;
+  }
 }
 .run-writes::after {
   content: "";
@@ -1441,13 +1598,9 @@
 .run-side-body .run-inside > h3 {
   width: 100%;
 }
-.run-side-body .run-inside > :is(.run-tools, .run-tool-line, .run-output, div) {
+.run-side-body .run-inside > .run-talk {
   width: calc(100% - 32px);
-}
-.run-side-body .run-inside > .run-prose {
-  padding: 0;
-  font-size: 14px;
-  color: var(--s-ink-body);
+  padding-left: 24px;
 }
 .run-side-body section > .run-output {
   margin: 0 16px;
@@ -2080,6 +2233,11 @@
   .run-tools > button,
   .run-call > summary {
     min-height: 40px;
+  }
+  .run-relay > button::after {
+    position: absolute;
+    inset: -10px 0;
+    content: "";
   }
 }
 @media print {

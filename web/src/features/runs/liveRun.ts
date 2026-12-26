@@ -12,6 +12,7 @@ import type {
   VoiceMessage,
 } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
+import type { LeftPlace } from "./leftPlace";
 import type { Action, Call, Focus, Link, Opens, Reaction, RunWindow, Written } from "./runWindow";
 
 /** A place nobody recorded as opened is told to the daemon again this many times: 2, 4 and 8 s. */
@@ -58,6 +59,8 @@ class Painted {
  * message on its way arrives after they leave. `keep` holds it over a reload too.
  */
 export class LiveRun {
+  /** Where the person left by a link, until they are back. */
+  left: LeftPlace | null = null;
   readonly window = new Painted();
   readonly clock = new Painted();
   private readonly voices = new Map<string, Painted>();

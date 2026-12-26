@@ -20,7 +20,7 @@ import {
   renderRunApp,
   settle,
 } from "./runWindowApp";
-import { SCRIPT } from "./runWindowScript";
+import { named, SCRIPT } from "./runWindowScript";
 
 /** The session that caps the delay, and the entry of its step. */
 const CAP = "01J000000000000000000S0CAP";
@@ -50,16 +50,24 @@ class CapDaemon extends RunDaemon {
   /** The steps of the thread as a test needs them, by entry. */
   steps: Record<string, object> = {};
 
-  /** The task that caps the delay is the work of its agent, as the plan of the thread says. */
   protected override thread(): RunThread {
     const told = structuredClone(super.thread());
     for (const { id, body } of told.entries) {
       if (body.kind === "step") Object.assign(body, this.steps[id]);
-      if (body.kind !== "plan") continue;
-      const task = body.tasks.find((one) => one.id === "cap");
-      if (task) Object.assign(task, { state: "working", sessions: [CAP] });
     }
-    return told;
+    const plan = structuredClone(named(SCRIPT.entries, "plan_building"));
+    if (plan.body.kind !== "plan") throw new Error("the plan of the script is no plan");
+    plan.body.tasks = [
+      {
+        id: "cap",
+        title: "Cap the delay at one minute",
+        paths: ["src/retry.rs"],
+        proof: "with a proof",
+        state: "working",
+        sessions: [CAP],
+      },
+    ];
+    return { ...told, entries: [plan, ...told.entries] };
   }
 
   /** The agent that caps the delay says `text`, by the model `standIn` when there is one. */

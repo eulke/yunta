@@ -98,10 +98,29 @@ class SteadyScroll {
     if (!pane) return;
     this.endOf(pane);
     this.goTo(pane, this.topOf(entry, pane) - OVER_AN_ENTRY);
-    this.held = { element: entry, top: pane.getBoundingClientRect().top + OVER_AN_ENTRY };
+    const { top } = pane.getBoundingClientRect();
+    this.showing(pane, { element: entry, top: top + OVER_AN_ENTRY });
+  }
+
+  private showing(pane: HTMLElement, held: Held): void {
+    this.held = held;
     this.shows = true;
     this.last = this.lastEntry(pane);
     this.setFollows(pane, this.isAtTheEnd(pane));
+  }
+
+  /** What the person has in sight, for `putBack`. */
+  get inSight(): Held | null {
+    const { held } = this;
+    return held && { element: held.element, top: held.element.getBoundingClientRect().top };
+  }
+
+  /** Puts `element` at `top` of the screen, where a person left it, and holds it. */
+  putBack(element: Element, top: number): void {
+    const { pane } = this;
+    if (!pane) return;
+    this.stay(pane, pane.scrollTop + this.movedBy({ element, top }));
+    this.showing(pane, { element, top });
   }
 
   /** Goes to the last line and follows what comes after it. */

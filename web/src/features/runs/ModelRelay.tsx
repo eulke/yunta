@@ -1,85 +1,104 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRightLeft, ChevronRight } from "lucide-react";
-import { useId, useState } from "react";
+import { useContext, useId, useState } from "react";
 import { useActiveProject } from "../../lib/project";
 import { isMotionReduced } from "../../lib/ui-helpers";
-import type { RunView } from "../../protocol/generated";
 import { ModelFigure } from "../models/ModelFigure";
-import { type Relay, spokenFigure } from "../models/relay";
-
-/** How the dashed line goes on under a relay, or beside what the other model wrote. */
-export type Line = "on" | "ends" | "fades";
+import { type Along, type Relay, spokenFigure } from "../models/relay";
+import { OpenRows, useRunScreen } from "./runScreen";
 
 /**
- * Where another model takes a conversation: who stopped and who goes on, with what happened under it
- * once a person opens it.
+ * Where another model comes in: who stopped and who goes on, with what happened under it once a
+ * person opens it. Nothing else of the window says that.
  */
 export function ModelRelay({
+  id,
   relay: { figure, sentence, listOf },
-  place,
-  line,
+  along,
   isNews,
-  open,
-  onToggle,
-  run,
-  onLeave,
 }: {
+  /** What tells it from every other relay on screen, the same when a person comes back to it. */
+  id: string;
   relay: Relay;
-  /** What tells it from the other relays of the run. */
-  place: string;
-  line: Line;
+  along: Along;
   /** Whether it happens while the person looks, so it moves as it comes. */
   isNews: boolean;
-  open: boolean;
-  onToggle: () => void;
-  run: RunView;
-  /** The person takes its link, which stands this far under the top of the page. */
-  onLeave: (top: number) => void;
 }) {
-  const id = useId();
+  const { live, fold, leavesBy } = useRunScreen();
+  const open = useContext(OpenRows).get(id) ?? false;
   const [isFresh] = useState(() => isNews && !isMotionReduced());
-  const { activeProject, setActiveProject } = useActiveProject();
-  const project = run.project && run.project !== "default" ? run.project : null;
+  const why = useId();
   return (
-    <div className="talk-item model-relay" data-line={line} data-fresh={isFresh} data-relay={place}>
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={id}
-        aria-label={`${spokenFigure(figure)}, ${figure.label}`}
-        onClick={onToggle}
-      >
-        <span className="relay-node">
-          <ArrowRightLeft aria-hidden />
-        </span>
-        <span className="relay-words">
-          <ModelFigure of={figure} />
-          <span className="relay-label">
-            {figure.label}
-            <ChevronRight aria-hidden />
+    <div className="run-said" data-along={along} data-fresh={isFresh}>
+      <div id={relayId(id)} data-row className="run-relay">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={why}
+          aria-label={`${spokenFigure(figure)}, ${figure.label}`}
+          onClick={(event) => fold(id, event.currentTarget, !open)}
+        >
+          <span className="run-relay-node">
+            <ArrowRightLeft aria-hidden />
           </span>
-        </span>
-      </button>
-      <p id={id} hidden={!open}>
-        {sentence}
-        {listOf ? (
-          <>
-            {" "}
-            <Link
-              to="/settings/$scope"
-              params={{ scope: "project" }}
-              search={{ takes_over_from: listOf }}
-              onClick={(event) => {
-                onLeave(event.currentTarget.getBoundingClientRect().top);
-                // Settings writes the project in use, and a run can be of another one.
-                if (project !== activeProject) setActiveProject(project, run.target?.workspace);
-              }}
-            >
-              Choose who takes over
-            </Link>
-          </>
-        ) : null}
-      </p>
+          <span className="run-relay-words">
+            <ModelFigure of={figure} />
+            <span className="run-relay-label">
+              {figure.label}
+              <ChevronRight aria-hidden />
+            </span>
+          </span>
+        </button>
+        <p id={why} hidden={!open}>
+          {sentence}
+          {listOf ? (
+            <>
+              {" "}
+              <WhoTakesOver
+                of={listOf}
+                project={live.model.run?.project ?? null}
+                workspace={live.model.run?.target?.workspace}
+                onLeave={() => leavesBy(id)}
+              />
+            </>
+          ) : null}
+        </p>
+      </div>
     </div>
+  );
+}
+
+/** The id on the page of the relay `id`. */
+export function relayId(id: string): string {
+  return `relay-${id}`;
+}
+
+/** The way to the list of the runner `of`, in the Settings of the project of the run. */
+function WhoTakesOver({
+  of,
+  project: ofTheRun,
+  workspace,
+  onLeave,
+}: {
+  of: string;
+  project: string | null;
+  workspace: string | null | undefined;
+  onLeave: () => void;
+}) {
+  const { activeProject, setActiveProject } = useActiveProject();
+  const project = ofTheRun === "default" ? null : ofTheRun;
+  return (
+    <Link
+      to="/settings/$scope"
+      params={{ scope: "project" }}
+      search={{ takes_over_from: of }}
+      onClick={() => {
+        onLeave();
+        // Settings writes the project in use, and a run can be of another one.
+        if (project !== activeProject) setActiveProject(project, workspace);
+      }}
+    >
+      Choose who takes over
+    </Link>
   );
 }
