@@ -259,12 +259,15 @@ test("leads from a change of model to who takes over the next time, and back to 
   }
 
   const choose = page.getByRole("link", { name: "Choose who takes over" });
+  // A window whose first screen of Settings ends over the runners.
+  await page.setViewportSize({ width: page.viewportSize()?.width ?? 0, height: 620 });
   await choose.click();
   const list = page.getByRole("dialog", { name: "If builder can't run" });
   await expect(list).toContainText(
     "The run stops and waits for you. On a flagged request, Claude Code goes on with a model it chooses.",
   );
   await expect(list.locator(":focus")).toHaveCount(1);
+  await expect(page.locator(".runner-fallbacks button").first()).toBeInViewport();
   await list.getByRole("button", { name: "Another model" }).click();
   await list.getByRole("radio", { name: "GPT 6.3 Astra" }).click();
   await expect(list.getByRole("listitem")).toContainText("GPT 6.3 Astra · High");

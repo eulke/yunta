@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { ArrowRightLeft, ChevronRight } from "lucide-react";
 import { useId, useState } from "react";
 import { useActiveProject } from "../../lib/project";
+import { isMotionReduced } from "../../lib/ui-helpers";
 import type { RunView } from "../../protocol/generated";
 import { ModelFigure } from "../models/ModelFigure";
 import { type Relay, spokenFigure } from "../models/relay";
@@ -39,7 +40,7 @@ export function ModelRelay({
   onLeave: (top: number) => void;
 }) {
   const id = useId();
-  const [isFresh] = useState(isNews);
+  const [isFresh] = useState(() => isNews && !isMotionReduced());
   const { activeProject, setActiveProject } = useActiveProject();
   const project = run.project && run.project !== "default" ? run.project : null;
   return (

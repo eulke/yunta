@@ -9,7 +9,7 @@ import "./model-figure.css";
  * Who answers, each model beside the mark of its CLI: `Opus 5.6 → Opus 4.8 · High`, where the one a
  * person picked and gave its place reads muted.
  *
- * It breaks between its names, and inside one only when that one alone is wider than its place.
+ * It breaks before a sign, and inside a name only when that one alone is wider than its place.
  */
 export function ModelFigure({ of: { parts } }: { of: Figure }) {
   const isAlone = parts.length === 1;
@@ -17,17 +17,19 @@ export function ModelFigure({ of: { parts } }: { of: Figure }) {
     <span className="model-figure" data-alone={isAlone}>
       {parts.map((part) => (
         <Fragment key={part.name}>
-          {part.joint ? (
-            <>
-              {" "}
-              <JointSign of={part.joint} />{" "}
-            </>
-          ) : null}
-          <span className="model-name" data-muted={part.muted}>
+          {part.joint ? " " : null}
+          <span className="model-part">
+            {part.joint ? (
+              <>
+                <JointSign of={part.joint} />{" "}
+              </>
+            ) : null}
             {part.marked ? <ProviderMark cli={part.cli} size={14} /> : null}
-            <span>{isAlone ? modelWords(part) : part.name}</span>
+            <span className="model-name" data-muted={part.muted}>
+              {isAlone ? modelWords(part) : part.name}
+            </span>
+            {!isAlone && part.effort !== null ? <span> · {effortName(part.effort)}</span> : null}
           </span>
-          {!isAlone && part.effort !== null ? <span> · {effortName(part.effort)}</span> : null}
         </Fragment>
       ))}
     </span>

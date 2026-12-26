@@ -304,7 +304,7 @@
   width: 14px;
   height: 14px;
   color: var(--s-ink-muted);
-  transition: rotate 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: rotate var(--s-motion-normal) var(--s-ease-standard);
 }
 .fallback-another[aria-expanded="true"] > svg {
   rotate: 90deg;

@@ -143,9 +143,14 @@ export function RunReceipt({ run }: { run: RunView }) {
           <h3 className="font-semibold">Models</h3>
           <ul className="space-y-1">
             {models.map(([key, figure]) => (
-              <li key={key}>
+              <li key={key} className="flex flex-wrap items-center gap-x-2.5">
                 <ModelFigure of={figure} />
-                {figure.label ? <span className="text-ink-muted"> {figure.label}</span> : null}
+                {figure.label ? (
+                  <>
+                    {" "}
+                    <span className="text-ink-muted">{figure.label}</span>
+                  </>
+                ) : null}
               </li>
             ))}
           </ul>

@@ -96,13 +96,14 @@
   line-height: 24px;
   color: var(--s-ink-muted);
 }
-.talk-author > strong {
-  font-weight: 600;
-  color: var(--s-ink-primary);
-}
-.talk-author > span:last-child {
+.talk-author > p {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.talk-author strong {
+  margin-right: 4px;
+  font-weight: 600;
+  color: var(--s-ink-primary);
 }
 .talk-mark {
   position: relative;
@@ -128,6 +129,10 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   text-wrap: pretty;
+}
+.talk-said code {
+  font-family: var(--s-font-mono);
+  font-size: 0.9em;
 }
 .talk-item > :is(.tool-group, details, p:not(.talk-said)) {
   margin-left: 32px;
@@ -200,7 +205,7 @@
 .relay-label > svg {
   width: 12px;
   height: 12px;
-  transition: rotate 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: rotate var(--s-motion-normal) var(--s-ease-standard);
 }
 .model-relay > button[aria-expanded="true"] .relay-label > svg {
   rotate: 90deg;
@@ -276,18 +281,17 @@
   }
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .model-relay[data-fresh="true"] .relay-node {
-    animation: relay-node 340ms cubic-bezier(0.2, 0.9, 0.25, 1.15) both;
-  }
-  .model-relay[data-fresh="true"] .relay-words {
-    animation: relay-words 300ms 60ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
-  }
-  .model-relay[data-fresh="true"]::before,
-  .model-relay[data-fresh="true"] + [data-line]::before {
-    transform-origin: top;
-    animation: relay-line 420ms 140ms cubic-bezier(0.3, 0.7, 0.3, 1) both;
-  }
+/* It comes in where the person looks. */
+.model-relay[data-fresh="true"] .relay-node {
+  animation: relay-node 340ms cubic-bezier(0.2, 0.9, 0.25, 1.15) both;
+}
+.model-relay[data-fresh="true"] .relay-words {
+  animation: relay-words 300ms 60ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.model-relay[data-fresh="true"]::before,
+.model-relay[data-fresh="true"] + [data-line]::before {
+  transform-origin: top;
+  animation: relay-line 420ms 140ms cubic-bezier(0.3, 0.7, 0.3, 1) both;
 }
 @keyframes relay-node {
   from {

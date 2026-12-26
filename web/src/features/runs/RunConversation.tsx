@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner } from "../../components/StateNotice";
 import { Button } from "../../components/ui";
+import { Words } from "../../components/Words";
 import { GrowingText, WritingBox } from "../../components/WritingBox";
 import type { RunView, SessionView, VoiceMessage } from "../../protocol/generated";
 import { useRunMutations, useVoiceMessages } from "../../protocol/queries";
@@ -116,10 +117,13 @@ function Answer({
         <span className="talk-mark">
           <Bot aria-hidden />
         </span>
-        <strong>{role ?? "Agent"}</strong>
-        <span>{[node, author?.name].filter(Boolean).join(" · ")}</span>
+        <p>
+          <strong>{role ?? "Agent"}</strong> {[node, author?.name].filter(Boolean).join(" · ")}
+        </p>
       </div>
-      <p className="talk-said">{text}</p>
+      <p className="talk-said">
+        <Words of={text} />
+      </p>
     </>
   );
 }

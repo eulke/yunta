@@ -396,19 +396,19 @@ it("keeps the author of each answer, and says who answers now at the head", () =
     says(4, "And this", HAIKU),
   );
   const theyKeepTheirAuthors = () => {
-    expect(authorOf("Opus wrote this")).toBe("testerstep-0 · Opus 5.6");
-    expect(authorOf("Haiku wrote this")).toBe("testerstep-0 · Haiku 5.5");
-    expect(authorOf("And this")).toBe("testerstep-0 · Haiku 5.5");
+    expect(authorOf("Opus wrote this")).toBe("tester step-0 · Opus 5.6");
+    expect(authorOf("Haiku wrote this")).toBe("tester step-0 · Haiku 5.5");
+    expect(authorOf("And this")).toBe("tester step-0 · Haiku 5.5");
   };
   const view = render(talk({ stand_in: { ...HAIKU, effort: "low" } }));
   theyKeepTheirAuthors();
-  expect(screen.getByText("· Low").parentElement?.textContent).toBe(
+  expect(screen.getByText("· Low").closest(".model-figure")?.textContent).toBe(
     "Opus 5.6 then Haiku 5.5 · Low",
   );
   frames.push(says(5, "Opus is back"));
   view.rerender(talk({ active: false, earlier_stand_ins: [HAIKU] }));
   theyKeepTheirAuthors();
-  expect(authorOf("Opus is back")).toBe("testerstep-0 · Opus 5.6");
+  expect(authorOf("Opus is back")).toBe("tester step-0 · Opus 5.6");
   expect(screen.getByText("Opus 5.6 · High")).toBeTruthy();
 });
 
@@ -533,7 +533,7 @@ describe("a conversation that another session goes on with", () => {
     view.rerender(talk({}, ON_CODEX));
     expect(names()).toEqual(["tester · step-0 · visit 1 · draft"]);
     expect(screen.getByText("Opus wrote this")).toBeTruthy();
-    expect(authorOf("Sol wrote this")).toBe("testerstep-0 · GPT 6.2 Sol");
+    expect(authorOf("Sol wrote this")).toBe("tester step-0 · GPT 6.2 Sol");
     expect(draft().value).toBe("Keep the audit log");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(send).toHaveBeenCalledWith({

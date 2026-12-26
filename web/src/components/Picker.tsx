@@ -128,13 +128,17 @@ function OverKeyboard({ children }: { children: ReactNode }) {
   return children;
 }
 
-/** The part of a picker that scrolls. It fades at the bottom while more is under the edge. */
+/**
+ * The part of a picker that scrolls. It fades at the bottom while more is under the edge, and a
+ * line parts it from a title over it once something went under that one.
+ */
 export function PickerList({ children, ...rest }: Omit<ComponentProps<"div">, "ref">) {
   const list = useRef<HTMLDivElement>(null);
   const mark = useCallback(() => {
     const box = list.current;
     if (box) {
       box.dataset.more = String(box.scrollHeight - box.clientHeight - box.scrollTop > 6);
+      box.dataset.scrolled = String(box.scrollTop > 0);
     }
   }, []);
   useEffect(mark);

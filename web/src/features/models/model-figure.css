@@ -7,21 +7,24 @@
   max-width: 100%;
   color: var(--s-ink-muted);
 }
-.model-name {
+.model-part {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  overflow-wrap: anywhere;
 }
-.model-name > svg {
+.model-part > :not(.model-name) {
   flex: none;
+}
+.model-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .model-name[data-muted="false"] {
   font-weight: 600;
   color: var(--s-ink-primary);
 }
-.model-figure[data-alone="true"] > .model-name {
+.model-figure[data-alone="true"] .model-name {
   font-weight: 500;
   color: var(--s-ink-body);
 }

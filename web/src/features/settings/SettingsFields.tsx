@@ -144,20 +144,28 @@ export function SettingsFields({
   const [chosen, choose] = useState(leadsToRunners ? "Runners" : sections[0]);
   const [filter, setFilter] = useState("");
   const navigate = useNavigate();
-  // The form is read by the time an effect runs, so the list of a runner can open. The address
-  // stops naming it, or it would open again each time these fields come back on screen.
+  // The form is read by the time an effect runs, so the list of a runner can open.
   const openList = useEffectEvent((name: string) => {
     if (canEdit) runners.act({ kind: "open_fallbacks", runner: name });
-    if (runners.settings.model.openView(0) === null) return false;
-    void navigate({ to: ".", search: {}, replace: true });
-    return true;
+    return runners.settings.model.openView(0) !== null;
+  });
+  // The list opens beside its control, which can be under the edge of the window. The address stops
+  // naming it, or it would open again each time these fields come back on screen.
+  const showList = useEffectEvent((name: string) => {
+    const path = JSON.stringify(["runners", name, "fallback"]);
+    [...(sectionRef.current?.querySelectorAll<HTMLElement>("[data-setting-path]") ?? [])]
+      .find((control) => control.dataset.settingPath === path)
+      ?.scrollIntoView?.({ block: "center" });
+    void navigate({ to: ".", search: {}, replace: true, resetScroll: false });
   });
   useEffect(() => {
     if (!leadsToRunners) return;
     choose("Runners");
     setFilter("");
-    if (runner !== undefined && openList(runner)) return;
+    const opened = runner !== undefined && openList(runner) ? runner : undefined;
+    // The rows are on screen by the next frame.
     const frame = requestAnimationFrame(() => {
+      if (opened !== undefined) return showList(opened);
       sectionRef.current
         ?.querySelector<HTMLElement>("[data-group-title=runners]")
         ?.focus({ preventScroll: true });
