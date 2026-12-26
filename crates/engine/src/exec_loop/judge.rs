@@ -2537,6 +2537,9 @@ fn build_and_store_receipt(
             }
             EventBody::SessionOpened {
                 session,
+                node,
+                task,
+                review_role,
                 goes_on_from,
                 launch,
                 ..
@@ -2546,6 +2549,9 @@ fn build_and_store_receipt(
                     let own = ran.own();
                     sessions.push(ReceiptSession {
                         id: session.clone(),
+                        node: node.clone(),
+                        task: task.clone(),
+                        role: review_role.clone(),
                         provider: own.provider.clone(),
                         model: own.id.clone(),
                         model_name: own.name.clone(),

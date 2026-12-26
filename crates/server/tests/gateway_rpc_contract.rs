@@ -438,6 +438,9 @@ nodes:
             yunta_domain::document::ReceiptSession {
                 goes_on_from: None,
                 id: yunta_domain::id::SessionId::example(),
+                node: yunta_domain::id::NodePath::parse("sort").unwrap(),
+                task: None,
+                role: None,
                 took_over: None,
                 provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
                 model: "claude-sonnet-5-6".into(),
@@ -454,6 +457,9 @@ nodes:
             yunta_domain::document::ReceiptSession {
                 goes_on_from: None,
                 id: yunta_domain::id::SessionId::example(),
+                node: yunta_domain::id::NodePath::parse("sort").unwrap(),
+                task: None,
+                role: None,
                 took_over: None,
                 provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
                 model: "claude-sonnet-5-6".into(),
@@ -1077,6 +1083,9 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
             .map(|launch| yunta_domain::document::ReceiptSession {
                 goes_on_from: None,
                 id: yunta_domain::id::SessionId::example(),
+                node: yunta_domain::id::NodePath::parse("sort").unwrap(),
+                task: None,
+                role: None,
                 took_over: None,
                 provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
                 model: "claude-sonnet-5-6".into(),

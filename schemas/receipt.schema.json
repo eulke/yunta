@@ -262,8 +262,22 @@
           "description": "What people call the model it was asked to run: `Opus 5.6`.",
           "type": "string"
         },
+        "node": {
+          "$ref": "#/$defs/NodePath",
+          "description": "The step it worked on, with its task and which reviewer it was: a session goes on only\nfrom one of the same three."
+        },
         "provider": {
           "$ref": "#/$defs/ProviderId"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerName"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "sandbox": {
           "description": "The box the session ran in: the sandbox backend, and the read mode it launched with.",
@@ -278,7 +292,17 @@
               "type": "null"
             }
           ],
-          "description": "The model its CLI put in the place of that one, when one ran last."
+          "description": "The model its CLI put in the place of `model`, when one ran last."
+        },
+        "task": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "took_over": {
           "anyOf": [
@@ -294,6 +318,7 @@
       },
       "required": [
         "id",
+        "node",
         "provider",
         "model",
         "model_name",
@@ -449,6 +474,10 @@
         "changed_paths"
       ],
       "type": "object"
+    },
+    "RunnerName": {
+      "description": "Identifier of a configured runner.",
+      "type": "string"
     },
     "SandboxBackend": {
       "description": "The sandbox that confines a launched process.",
