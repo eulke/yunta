@@ -39,6 +39,7 @@ import type {
   ProviderStatusView,
 } from "../../protocol/generated";
 import {
+  defaultOf,
   effortFor,
   type Fallback,
   type FallbackModel,
@@ -572,7 +573,7 @@ export class RunnerSettings {
    * in it starts with already.
    */
   private offerToAdd(entry: Entry, now: number): Offer {
-    const starts = entry.fallback.map((each) => {
+    const starts = this.listOf(entry).map((each) => {
       if (each.kind === "model") {
         return this.choiceInPlaceOf(entry, each);
       }
@@ -1016,23 +1017,30 @@ export class RunnerSettings {
     return names.length > 0 ? `${listed(names)} ${verb} back to it.` : null;
   }
 
+  /**
+   * What each entry in the list of `entry` stands for. The name of a provider that no runner has is
+   * the model that provider runs by default.
+   */
+  private listOf({ fallback }: Entry): ReadonlyArray<Fallback> {
+    const isProvider = (name: string) => !this.named(name) && this.isProvider(name);
+    return fallback.map((each) =>
+      each.kind === "runner" && isProvider(each.name) ? defaultOf(each.name) : each,
+    );
+  }
+
   /** The fallbacks of `entry`, the one of `name`. */
   private fallbacksOf(name: string, entry: Entry): ReadonlyArray<FallbackRow> {
-    return entry.fallback.map((next, at) => {
-      const list: ListSoFar = { name, entry, before: entry.fallback.slice(0, at) };
-      return next.kind === "runner" ? this.runnerRow(list, next.name) : this.modelRow(list, next);
+    const list = this.listOf(entry);
+    return list.map((next, at) => {
+      const soFar: ListSoFar = { name, entry, before: list.slice(0, at) };
+      return next.kind === "runner" ? this.runnerRow(soFar, next.name) : this.modelRow(soFar, next);
     });
   }
 
-  /**
-   * The runner `next`. A provider can be one by its ID, and runs its default: no version is fixed
-   * for it, so nothing says that it starts with the same as another.
-   */
   private runnerRow(list: ListSoFar, next: string): FallbackRow {
     const { name, before } = list;
-    const defined = this.named(next);
-    const found = defined ?? (this.isProvider(next) ? { ...NO_ENTRY, provider: next } : null);
-    const rule = defined && this.ruleOf(defined);
+    const found = this.named(next);
+    const rule = found && this.ruleOf(found);
     let problem: string | null = null;
     if (next === name) {
       problem = `${name} can't take over from itself.`;

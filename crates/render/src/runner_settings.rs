@@ -614,7 +614,8 @@ impl RunnerSettings {
     /// The models the list of `entry` can take: without its own, the ones it has, and what a
     /// runner in it starts with already.
     fn offer_to_add(&self, entry: &Entry, now: Timestamp) -> Offer<'_> {
-        let starts = entry.fallback.iter().filter_map(|each| match each {
+        let list = self.list_of(entry);
+        let starts = list.iter().filter_map(|each| match each {
             Fallback::Model(model) => Some(self.choice_in_place_of(entry, model)),
             Fallback::Runner(runner) => {
                 let choice = self.choice_of(self.named(runner.as_str())?)?;
@@ -1177,11 +1178,28 @@ impl RunnerSettings {
         Some(format!("{} {verb} back to it.", listed(&names)))
     }
 
+    /// What each entry in the list of `entry` stands for. The name of a provider that no runner has
+    /// is the model that provider runs by default.
+    fn list_of(&self, entry: &Entry) -> Vec<Fallback> {
+        let provider = |name: &RunnerName| {
+            let id = ProviderId::parse(name.as_str()).ok();
+            id.filter(|id| self.named(name.as_str()).is_none() && self.is_provider(id))
+        };
+        let stands_for = |each: &Fallback| match each {
+            Fallback::Runner(name) => provider(name).map(FallbackModel::default_of),
+            Fallback::Model(_) => None,
+        };
+        let list = entry.fallback.iter();
+        list.map(|each| stands_for(each).map_or_else(|| each.clone(), Fallback::Model))
+            .collect()
+    }
+
     /// The fallbacks of `entry`, the one of `name`.
     fn fallbacks(&self, name: &str, entry: &Entry) -> Vec<FallbackRow> {
-        let rows = entry.fallback.iter().enumerate();
+        let list = self.list_of(entry);
+        let rows = list.iter().enumerate();
         rows.map(|(at, next)| {
-            let before = entry.fallback.get(..at).unwrap_or_default();
+            let before = list.get(..at).unwrap_or_default();
             let list = ListSoFar {
                 name,
                 entry,
@@ -1195,34 +1213,22 @@ impl RunnerSettings {
         .collect()
     }
 
-    /// The runner `next`. A provider can be one by its ID, and runs its default: no version is
-    /// fixed for it, so nothing says that it starts with the same as another.
     fn runner_row(&self, list: &ListSoFar<'_>, next: &str) -> FallbackRow {
         let name = list.name;
-        let provider = || {
-            let id: ProviderId = next.parse().ok()?;
-            self.is_provider(&id).then(|| Entry {
-                provider: Some(id),
-                ..Entry::default()
-            })
+        let problem = match self.named(next) {
+            _ if next == name => Some(format!("{name} can't take over from itself.")),
+            None => Some(format!("There is no runner called {next}.")),
+            Some(_) if has_runner(list.before, next) => {
+                Some(format!("{next} is in the list twice."))
+            }
+            Some(entry) => (self.rule_of(entry))
+                .and_then(|rule| self.starts_again(list, &rule, entry.effort.as_deref())),
         };
-        let defined = self.named(next);
-        let found = defined.cloned().or_else(provider);
         FallbackRow {
             kind: FallbackKind::Runner,
             name: next.to_owned(),
-            model: found.as_ref().and_then(|entry| self.words_of(entry)),
-            problem: if next == name {
-                Some(format!("{name} can't take over from itself."))
-            } else if found.is_none() {
-                Some(format!("There is no runner called {next}."))
-            } else if has_runner(list.before, next) {
-                Some(format!("{next} is in the list twice."))
-            } else {
-                defined.and_then(|entry| {
-                    self.starts_again(list, &self.rule_of(entry)?, entry.effort.as_deref())
-                })
-            },
+            model: self.named(next).and_then(|entry| self.words_of(entry)),
+            problem,
         }
     }
 

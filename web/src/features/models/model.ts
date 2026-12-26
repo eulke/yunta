@@ -156,6 +156,11 @@ export function fallbackOf(text: string): Fallback | null {
   return namesNone ? null : { kind: "model", provider, model, effort };
 }
 
+/** What `provider` runs when nobody says which model, at its own level. */
+export function defaultOf(provider: string): FallbackModel {
+  return { kind: "model", provider, model: "auto", effort: OWN_EFFORT };
+}
+
 /** The text `fallbackOf` reads as `fallback`. */
 export function fallbackText(fallback: Fallback): string {
   if (fallback.kind === "runner") {

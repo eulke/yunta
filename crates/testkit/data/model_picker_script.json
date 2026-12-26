@@ -2412,7 +2412,7 @@
               "model": "Latest Opus · High",
               "provider": "Claude Code",
               "today": "5.6",
-              "fallbacks": "triage, codex",
+              "fallbacks": "triage, Codex default",
               "problem": "There is no runner called triage."
             }
           ]
@@ -2423,7 +2423,7 @@
           "title": "If fixer can't run",
           "entries": [
             { "name": "triage", "problem": "There is no runner called triage." },
-            { "name": "codex", "model": "Codex default · Medium" }
+            { "model": "Codex default · Medium" }
           ],
           "moves": true,
           "add": "Then try",
@@ -2722,6 +2722,62 @@
           "add": "Then try",
           "others": [{ "name": "triage", "model": "Latest GPT Sol · Low" }],
           "foot": "In order, also when a request is flagged."
+        }
+      ]
+    },
+    {
+      "name": "a_provider_in_a_list_is_the_model_it_runs",
+      "rule": "The name of a provider that no runner has is the model that provider runs by default. It says what is wrong with it as any other model of the list does, and stays in the file as it was written.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "claude",
+              "model": "opus",
+              "effort": "max",
+              "fallback": ["codex", "codex/auto:default", "codex/auto", "triage"]
+            },
+            "scout": { "provider": "codex", "fallback": ["codex"] },
+            "triage": { "provider": "claude", "model": "haiku" }
+          }
+        }
+      },
+      "steps": [
+        {
+          "step": "runner_shows",
+          "name": "scout",
+          "model": "Codex default · Medium",
+          "provider": "Codex",
+          "today": "GPT 6.3 Astra",
+          "fallbacks": "Codex default",
+          "problem": "scout already runs Codex default."
+        },
+        { "step": "open_fallbacks", "runner": "builder" },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [
+            { "model": "Codex default · Medium" },
+            { "model": "Codex default · Medium", "problem": "Codex default is in the list twice." },
+            { "model": "Codex default · Max" },
+            { "name": "triage", "model": "Latest Haiku · Medium" }
+          ],
+          "moves": true,
+          "add": "Then try",
+          "others": [{ "name": "scout", "model": "Codex default · Medium" }],
+          "foot": "In order, also when a request is flagged."
+        },
+        { "step": "remove_fallback", "entry": "triage" },
+        {
+          "step": "edits_made",
+          "edits": [
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": ["codex", "codex/auto:default", "codex/auto"]
+            }
+          ]
         }
       ]
     },
@@ -3186,7 +3242,8 @@
           "model": "Latest Opus · High",
           "provider": "Claude Code (claude-corp)",
           "today": "5.6",
-          "fallbacks": "claude"
+          "fallbacks": "Claude Code (claude-corp) default",
+          "problem": "builder already runs Claude Code (claude-corp) default."
         },
         {
           "step": "runner_shows",
@@ -3209,7 +3266,10 @@
           "step": "fallbacks_show",
           "title": "If builder can't run",
           "entries": [
-            { "name": "claude", "model": "Claude Code (claude-corp) default · High" }
+            {
+              "model": "Claude Code (claude-corp) default · High",
+              "problem": "builder already runs Claude Code (claude-corp) default."
+            }
           ],
           "add": "Then try",
           "others": [
