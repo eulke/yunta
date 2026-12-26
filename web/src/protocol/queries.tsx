@@ -617,7 +617,8 @@ export function useRunTopicSubscription(
   }, [runId, includeVoice, subscribeTopic]);
 }
 
-// Keep raw frames for replay deduplication and use the first sequence as the stable row key.
+// Keep raw frames for replay deduplication and use the first sequence as the stable row key. A row
+// has one author, so the words of a model that took over begin another one.
 function voiceRows(frames: readonly VoiceMessage[]): VoiceMessage[] {
   const rows: VoiceMessage[] = [];
   let previous: VoiceMessage | undefined;
@@ -630,6 +631,7 @@ function voiceRows(frames: readonly VoiceMessage[]): VoiceMessage[] {
       frame.run_id === previous.run_id &&
       frame.session_id === previous.session_id &&
       (frame.turn ?? null) === (previous.turn ?? null) &&
+      sameAuthor(frame.stand_in, previous.stand_in) &&
       frame.seq === previous.seq + 1
     ) {
       row.text += frame.text;
@@ -639,6 +641,16 @@ function voiceRows(frames: readonly VoiceMessage[]): VoiceMessage[] {
     previous = frame;
   }
   return rows;
+}
+
+function sameAuthor(one: VoiceMessage["stand_in"], other: VoiceMessage["stand_in"]): boolean {
+  if (!one || !other) return !one && !other;
+  return (
+    one.model_name === other.model_name &&
+    (one.effort ?? null) === (other.effort ?? null) &&
+    one.from === other.from &&
+    (one.because ?? null) === (other.because ?? null)
+  );
 }
 
 export function useVoiceMessages(runId: string): readonly VoiceMessage[] {

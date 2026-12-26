@@ -4,8 +4,11 @@ import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button } from "../../components/ui";
 import { shortRunId } from "../../lib/format";
 import { YuntaRpcError } from "../../protocol/client";
-import type { RunView } from "../../protocol/generated";
+import type { Receipt, RunView } from "../../protocol/generated";
 import { useRunReceipt, useRunVerify } from "../../protocol/queries";
+import { type InUse, ModelInUse } from "../models/ModelInUse";
+import { knownCli } from "../models/model";
+import { sessionModelWords } from "../models/sessionModel";
 
 export function CopyValue({ value, label }: { value: string; label: string }) {
   const [result, setResult] = useState<{ value: string; ok: boolean }>();
@@ -48,6 +51,16 @@ export function CopyValue({ value, label }: { value: string; label: string }) {
     </span>
   );
 }
+/** What its sessions ran on, each once: many sessions of a run share one model. */
+function modelsOf({ sessions = [] }: Receipt): InUse[] {
+  const models = new Map<string, InUse>();
+  for (const session of sessions) {
+    const { pick, others } = sessionModelWords(session);
+    const model = { cli: knownCli(session.provider), words: pick, others };
+    models.set([session.provider, pick, ...others].join("\n"), model);
+  }
+  return [...models.values()];
+}
 export function RunReceipt({ run }: { run: RunView }) {
   const query = useRunReceipt(run.id);
   const verify = useRunVerify(run.id, query.isSuccess);
@@ -77,6 +90,7 @@ export function RunReceipt({ run }: { run: RunView }) {
   const ok = report?.ok && !verify.isFetching && !verify.isError;
   const json = JSON.stringify(receipt, null, 2);
   const diagnostic = report?.reasons.join("\n");
+  const models = modelsOf(receipt);
   return (
     <section className="min-w-0 max-w-full space-y-4 [overflow-wrap:anywhere]">
       <div role="status" className="space-y-2">
@@ -125,6 +139,18 @@ export function RunReceipt({ run }: { run: RunView }) {
           Retry verification
         </Button>
       )}
+      {models.length > 0 ? (
+        <div>
+          <h3 className="font-semibold">Models</h3>
+          <ul className="space-y-1">
+            {models.map((model) => (
+              <li key={[model.cli, model.words, ...model.others].join("\n")}>
+                <ModelInUse of={model} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {receipt.accepted_without_evidence?.length ? (
         <div>
           <h3 className="font-semibold">Accepted without evidence</h3>
