@@ -2830,6 +2830,58 @@ done
         }
     }
 
+    /// An agent whose process ends while it takes its model said nothing against the model. Its
+    /// session ends as one whose process died does, so a person reads why and is not asked for
+    /// another model.
+    ///
+    /// Reached by: `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn an_agent_that_dies_as_it_takes_its_model_did_not_refuse_it() {
+        let h = Harness::new().await;
+        let script = DoubleScript {
+            session_id: "dies".to_string(),
+            models: vec![
+                DoubleModel::new("maker-model-9-1", "Model 9.1", &[]),
+                DoubleModel::new("maker-model-9-2", "Model 9.2", &[]),
+            ],
+            // It ends its process when a model is asked for.
+            expect_no_model: true,
+            ..DoubleScript::default()
+        };
+        for asked in ["maker-model-9-1", "maker-model-9-2"] {
+            let mark = ProcessMark::new(&h.data_dir, &format!("dc-{asked}-{}", std::process::id()));
+            let mut session = h
+                .open_with_options(
+                    ProviderKind::Acp,
+                    &script,
+                    &mark,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    Some(asked.to_string()),
+                    None,
+                )
+                .await;
+            let mut end = None;
+            while let Some(event) = session.events.recv().await {
+                if let SessionEvent::Ended(how) = event {
+                    end = Some(how);
+                    break;
+                }
+            }
+            let Some(SessionEnd::Failed(cause)) = end else {
+                panic!("{asked}: {end:?}");
+            };
+            let said = format!("{cause:?}");
+            assert!(
+                !matches!(cause, SessionFailureCause::RefusedModel { .. })
+                    && said.contains("to be omitted"),
+                "{asked}: {said}"
+            );
+            session.control.close().await.unwrap();
+        }
+    }
+
     /// The box model discovery builds before the provider on the account `host_paths`: its home
     /// hidden but for `readable`, `unreadable` hidden inside what is readable, no network.
     fn discovery_box(

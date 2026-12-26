@@ -75,8 +75,6 @@ struct AcpUsageState {
 struct AcpModel {
     model: Option<String>,
     effort: Option<String>,
-    /// How many times the agent said its options, by which a request knows whether it did since.
-    said: u64,
     /// Whether the session is open. What the agent says before is what it opens with.
     is_open: bool,
 }
@@ -95,10 +93,13 @@ impl AcpModel {
         })
     }
 
-    /// Takes in every option of the session, and says what changed of the model.
+    /// Takes in every option of the session, and says what changed of the model. Options that
+    /// name neither a model nor a level say nothing of them.
     fn hears(&mut self, options: &[acp_schema::SessionConfigOption]) -> Option<ModelReport> {
         let AcpOptions { model, effort, .. } = AcpOptions::read(options);
-        self.said = self.said.wrapping_add(1);
+        if model.is_none() && effort.is_none() {
+            return None;
+        }
         let model = model.or_else(|| self.model.clone())?;
         let before = self.model.replace(model.clone());
         let effort_before = std::mem::replace(&mut self.effort, effort.clone());
@@ -112,25 +113,23 @@ impl AcpModel {
         })
     }
 
-    /// Takes in the answer of an agent that accepted `asked`, which it was asked for when it had
-    /// said its options `said` times. An answer can hold them all as they are now. One that does
-    /// not leaves what was asked for, or what the agent said since.
-    fn answers(&mut self, answer: &Value, asked: &Asked, said: u64) {
+    /// Takes in the answer of an agent that accepted `asked` while it ran `was`. An answer can
+    /// hold every option as it is now. One that does not leaves what was asked for, unless the
+    /// agent said on its way that it moved to another model.
+    fn answers(&mut self, answer: &Value, asked: &Asked, was: Option<&str>) {
         let now = acp_schema::SetSessionConfigOptionResponse::deserialize(answer);
-        match now {
-            Ok(now) if !now.config_options.is_empty() => {
-                self.hears(&now.config_options);
-            }
-            _ if self.said != said => {}
-            _ => match asked {
+        if let Some(now) = now.ok().filter(|now| !now.config_options.is_empty()) {
+            self.hears(&now.config_options);
+            return;
+        }
+        match asked {
+            Asked::Effort(effort) => self.effort = Some(effort.clone()),
+            Asked::Model(model) if self.model.as_deref() == was && was != Some(model.as_str()) => {
+                self.model = Some(model.clone());
                 // The level was of the model before it.
-                Asked::Model(model) if self.model.as_ref() != Some(model) => {
-                    self.model = Some(model.clone());
-                    self.effort = None;
-                }
-                Asked::Model(_) => {}
-                Asked::Effort(effort) => self.effort = Some(effort.clone()),
-            },
+                self.effort = None;
+            }
+            Asked::Model(_) => {}
         }
     }
 }
@@ -288,9 +287,7 @@ impl SessionControl for AcpControl {
                             .await;
                     }
                     Err(err) => {
-                        if acp::is_connection_terminated(&err)
-                            || acp::is_incoming_transport_closed(&err)
-                        {
+                        if is_gone(&err) {
                             // Process EOF/exit path handles `stderr` tail and single terminal `Ended`.
                             return;
                         }
@@ -818,10 +815,12 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
             match set.await {
                 Ok(()) => {}
                 Err(_) if AcpModel::of(&model_arc).model.as_ref() == Some(model) => {}
+                // It refused nothing, and the end of its process says what happened.
+                Err(why) if is_gone(&why) => {}
                 // An agent that lists its models would go on with another one. One that lists
                 // none can take its model from its own command, and nothing says it does not.
                 Err(why) if !observed_models.is_empty() => {
-                    refused = Some(format!("the agent does not run `{model}`: {why}"));
+                    refused = Some(format!("the agent does not run `{model}`: {}", why.message));
                 }
                 Err(_) => {}
             }
@@ -953,14 +952,19 @@ async fn change(
     asked: Asked,
 ) -> Result<(), acp::Error> {
     let request = acp::UntypedMessage::new(method, params)?;
-    let said = AcpModel::of(model).said;
+    let was = AcpModel::of(model).model.clone();
     let model = Arc::clone(model);
-    let hears = move |answer: &Value| AcpModel::of(&model).answers(answer, &asked, said);
+    let hears = move |answer: &Value| AcpModel::of(&model).answers(answer, &asked, was.as_deref());
     ask(cx, request, hears).await.map(drop)
 }
 
+/// Whether `err` is that the agent ended before it answered, and not something it answered.
+fn is_gone(err: &acp::Error) -> bool {
+    acp::is_connection_terminated(err) || acp::is_incoming_transport_closed(err)
+}
+
 /// Asks the agent to run `model`: by `session/set_model`, or by `config_id`, the model option it
-/// offers, when it does not know that method. `Err` is why it does not, in its words.
+/// offers, when it does not know that method.
 async fn set_acp_model(
     cx: &ConnectionTo<acp::Agent>,
     runs: &Arc<Mutex<AcpModel>>,
@@ -968,7 +972,7 @@ async fn set_acp_model(
     model: &str,
     config_id: Option<&str>,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<(), acp::Error> {
     let ask = |method: &'static str, params: Value| async move {
         let asked = Asked::Model(model.to_owned());
         let set = tokio::time::timeout(timeout, change(cx, runs, method, params, asked));
@@ -984,7 +988,7 @@ async fn set_acp_model(
         let params = json!({ "sessionId": session_id, "configId": config_id, "value": model });
         set = ask("session/set_config_option", params).await;
     }
-    set.map_err(|err| err.message)
+    set
 }
 
 async fn cleanup_failed_acp(
@@ -1648,33 +1652,30 @@ impl AcpOptions {
 mod tests {
     use super::*;
 
+    fn select(id: &str, category: &str, value: &str) -> acp_schema::SessionConfigOption {
+        let one = json!({"id": id, "name": id, "category": category, "type": "select",
+            "currentValue": value, "options": [{"value": value, "name": value}]});
+        serde_json::from_value(one).unwrap()
+    }
+
     /// The options of a session whose agent runs `model` at `level`.
     fn options(model: &str, level: &str) -> Vec<acp_schema::SessionConfigOption> {
-        let select = |id: &str, category: &str, value: &str| {
-            json!({"id": id, "name": id, "category": category, "type": "select",
-                "currentValue": value, "options": [{"value": value, "name": value}]})
-        };
-        serde_json::from_value(json!([
+        vec![
             select("model", "model", model),
-            select("effort", "thought_level", level)
-        ]))
-        .unwrap()
+            select("effort", "thought_level", level),
+        ]
     }
 
     /// An agent says all its options whenever one changes. Another model is told in the place of
     /// the one before, another level beside its model, and nothing else is news.
     #[test]
     fn an_agent_says_another_model_when_its_options_change() {
-        let (own, other) = ("gemini-4-neon", "gemini-helium");
+        let (was, own, other) = ("gemini-3", "gemini-4-neon", "gemini-helium");
         let mut model = AcpModel::default();
-        assert_eq!(
-            model.hears(&options("gemini-3", "low")),
-            None,
-            "not open yet"
-        );
-        let (bare, said) = (json!({}), model.said);
-        model.answers(&bare, &Asked::Model(own.to_owned()), said);
-        model.answers(&bare, &Asked::Effort("high".to_owned()), said);
+        assert_eq!(model.hears(&options(was, "low")), None, "not open yet");
+        let bare = json!({});
+        model.answers(&bare, &Asked::Model(own.to_owned()), Some(was));
+        model.answers(&bare, &Asked::Effort("high".to_owned()), Some(own));
         let opened = ModelReport {
             effort: Some("high".to_owned()),
             ..ModelReport::of(own)
@@ -1700,30 +1701,51 @@ mod tests {
     }
 
     /// An answer that holds the options is what the agent runs. One that holds none leaves the
-    /// model asked for, at a level nobody said, or what the agent said of itself on its way.
+    /// model asked for, at a level nobody said, or another one the agent said on its way.
     #[test]
     fn an_agent_runs_what_it_said_last() {
-        let (asked, other) = ("gemini-4-neon", "gemini-helium");
+        let (was, asked, other) = ("gemini-3", "gemini-4-neon", "gemini-helium");
         let bare = json!({});
         let full = json!({ "configOptions": options(asked, "medium") });
         let says = options(other, "low");
+        let as_before = options(was, "high");
+        let of_neither = vec![select("mode", "mode", "code")];
         for (on_its_way, answer, runs, level) in [
             (None, &bare, asked, None),
             (None, &full, asked, Some("medium")),
             (Some(&says), &bare, other, Some("low")),
             (Some(&says), &full, asked, Some("medium")),
+            (Some(&as_before), &bare, asked, None),
+            (Some(&of_neither), &bare, asked, None),
         ] {
             let mut model = AcpModel::default();
-            model.hears(&options("gemini-3", "high"));
-            let said = model.said;
+            model.hears(&options(was, "high"));
             on_its_way.map(|says| model.hears(says));
-            model.answers(answer, &Asked::Model(asked.to_owned()), said);
+            model.answers(answer, &Asked::Model(asked.to_owned()), Some(was));
             let expected = ModelReport {
                 effort: level.map(str::to_owned),
                 ..ModelReport::of(runs)
             };
             assert_eq!(model.opens(), Some(expected), "{on_its_way:?} {answer}");
         }
+    }
+
+    /// The level is asked for right after the model, so what the agent says of the model can come
+    /// in between. A level it accepts is the one it runs at, and options that name neither say
+    /// nothing of them.
+    #[test]
+    fn an_accepted_level_stands_over_what_came_with_the_model() {
+        let neon = "gemini-4-neon";
+        let mut model = AcpModel::default();
+        model.answers(&json!({}), &Asked::Model(neon.to_owned()), None);
+        model.hears(&options(neon, "high"));
+        model.answers(&json!({}), &Asked::Effort("low".to_owned()), Some(neon));
+        model.hears(&[select("mode", "mode", "code")]);
+        let expected = ModelReport {
+            effort: Some("low".to_owned()),
+            ..ModelReport::of(neon)
+        };
+        assert_eq!(model.opens(), Some(expected));
     }
 
     #[test]
