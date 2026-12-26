@@ -412,8 +412,9 @@ mod unix_contract {
         assert!(out.contains("TOP-SECRET-DECOY"));
     }
 
-    /// Where a box hides `/var`, `sh` complains of every command, `git` does not run or prints
-    /// errors, and the clock says UTC, unless it shows what macOS keeps there for them.
+    /// Where a box hides `/var`, `sh` complains of every command, `git` does not run, and the clock
+    /// says UTC, unless it shows what macOS keeps there for them. A tool that the person has not
+    /// used yet, as `m4` often is, prints errors when it cannot note where it is.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn the_tools_of_macos_run_where_var_is_hidden() {
@@ -434,11 +435,13 @@ mod unix_contract {
             "contract-var",
             &sess,
         );
-        let tools = "xcode-select --print-path && git --version && date +%Z";
+        let tools = "xcode-select --print-path && git --version && m4 --version && date +%Z";
         let outside = std::process::Command::new("/bin/sh")
             .args(["-c", tools])
             // The box finds the `git` of macOS before one that Homebrew installed.
             .envs(conf.env.get_key_value("PATH"))
+            // What it looks up here is not for the person's list.
+            .env("xcrun_db", root.path().join("tools"))
             .env_remove("TZ")
             .output()
             .unwrap();
@@ -448,8 +451,14 @@ mod unix_contract {
         assert_eq!(inside, String::from_utf8(outside.stdout).unwrap());
         assert_eq!(said, "");
 
-        for rest in ["/private/var/db", "/private/var/folders"] {
-            let (shown, _, _) = run_sh(&conf, &format!("ls {rest}"), "contract-var").await;
+        let tools_of_the_person = std::env::temp_dir().join("xcrun_db");
+        for rest in [
+            Path::new("/private/var/db"),
+            Path::new("/private/var/folders"),
+            &tools_of_the_person,
+        ] {
+            let rest = rest.display();
+            let (shown, _, _) = run_sh(&conf, &format!("ls '{rest}'"), "contract-var").await;
             assert!(!shown, "{rest} is shown");
         }
     }

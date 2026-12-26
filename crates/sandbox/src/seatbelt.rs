@@ -21,6 +21,7 @@
 //! sandbox checks the path a write resolves to.
 
 use std::collections::BTreeSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::confinement::{
@@ -50,9 +51,10 @@ const SYSTEM_PLACES: [&str; 3] = [
     "/private/var/select",
 ];
 
-/// The file in the person's temporary directory where the developer tools of macOS note which
-/// program each of them is. A box shows it too: without it `git` prints two errors each time, or
-/// asks Xcode again where it is.
+/// The list where the developer tools of macOS note which program each of them is: its file in the
+/// person's temporary directory, and the variable that puts it in another place. Every box has its
+/// own. `git` prints an error each time it has something to note and cannot, and the person's list
+/// is not for a box to write: whatever it names is what `git` runs outside.
 const TOOLS_FOUND: &str = "xcrun_db";
 
 /// Renders the exact Seatbelt Scheme profile for `confinement`.
@@ -307,8 +309,6 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
         push_glob(&mut read_rules, ReadRuleKind::Allow, glob);
     }
     let mut system_places = SYSTEM_PLACES.map(PathBuf::from).to_vec();
-    // The file itself and never what a link in its place leads to.
-    system_places.push(canonicalize_best_effort(&std::env::temp_dir()).join(TOOLS_FOUND));
     system_places.retain(|place| canon_unreadable.iter().any(|root| place.starts_with(root)));
     for place in &system_places {
         push_subpath(&mut read_rules, ReadRuleKind::Allow, place.clone());
@@ -473,16 +473,36 @@ pub(crate) fn wrap_with_alias(
     wrapped_args.push(profile);
     wrapped_args.push(program.to_string_lossy().into_owned());
     wrapped_args.extend(args.iter().cloned());
+    let mut env = confinement.env.clone();
+    if let Some(scratch) = &confinement.session_dir {
+        let own = own_list_of_tools(scratch, &std::env::temp_dir());
+        env.insert(TOOLS_FOUND.to_string(), own.to_string_lossy().into_owned());
+    }
 
     Ok(WrappedCommand {
         cache: None,
         program: bin,
         args: wrapped_args,
-        env: confinement.env.clone(),
+        env,
         cwd: canonicalize_best_effort(&confinement.tree),
         backend: SandboxBackend::Seatbelt,
         cleanup_markers: Vec::new(),
     })
+}
+
+/// The list of developer tools of the box that writes in `scratch`. It starts as the one of the
+/// person, in `temporary`, so that no tool asks Xcode again where it is. What is in its place
+/// already stays, whatever it is: the command before left it there, and through a link this write
+/// would go out of the box.
+fn own_list_of_tools(scratch: &Path, temporary: &Path) -> PathBuf {
+    let own = scratch.join(TOOLS_FOUND);
+    if let Ok(known) = std::fs::read(temporary.join(TOOLS_FOUND)) {
+        let mut new = std::fs::File::options();
+        let list = new.write(true).create_new(true).open(&own);
+        // best-effort: the tools write the list that is missing.
+        let _ = list.and_then(|mut list| list.write_all(&known));
+    }
+    own
 }
 
 fn escape_scheme(path: &Path) -> String {
@@ -1146,5 +1166,24 @@ mod tests {
         assert!(!ipc_profile.contains("(deny network-outbound (remote ip \"localhost:8080\"))"));
         assert!(ipc_profile.contains("(deny network-outbound (remote ip \"localhost:5432\"))"));
         assert!(ipc_profile.contains("(deny network-outbound (remote ip \"localhost:19000\"))"));
+    }
+
+    /// The daemon writes a box's list of developer tools, in a directory where the command before
+    /// could leave a link to a file of the person.
+    #[cfg(unix)]
+    #[test]
+    fn the_list_of_tools_of_a_box_never_leaves_it() {
+        let [scratch, person] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        std::fs::write(person.path().join(TOOLS_FOUND), "git").unwrap();
+        let own = own_list_of_tools(scratch.path(), person.path());
+        assert!(own.starts_with(scratch.path()));
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "git");
+
+        let notes = person.path().join("notes");
+        std::fs::write(&notes, "theirs").unwrap();
+        std::fs::remove_file(&own).unwrap();
+        std::os::unix::fs::symlink(&notes, &own).unwrap();
+        own_list_of_tools(scratch.path(), person.path());
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "theirs");
     }
 }

@@ -53,6 +53,9 @@ All notable product releases of Yunta are documented here.
 - Codex takes the effort level `persistent`.
 - Studio offers the runners of the project for a step, with what each one uses. The Providers page lists the models of each provider by family.
 
+### On macOS
+- `git`, `make` and the other developer tools of macOS print no error inside Yunta's sandbox. They note where their programs are in a list, and printed `couldn't create cache file` when they had something to note and could not. Each session and each command has a list of its own, and nothing it writes there reaches the one you use.
+
 ### What you change
 - **Runners:** a family such as `gpt-astra` or `gemini-neon` works for Codex and Antigravity too. It needs the provider's list, so a start that has none asks the CLI, and is refused with `models_not_listed` when the CLI gives none. An `effort` the model lacks is left out with a warning when a rule moves to that model. `yunta config set` and MCP refuse an edit that asks for one.
 - **Organization policies:** an entry of `models_allow` without a provider counts for every provider. A runner on a provider's default is refused with `policy_model_pin_required` only when the provider does not say which version its default is.
