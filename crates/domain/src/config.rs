@@ -470,6 +470,12 @@ pub fn credential_secrets(
         .filter_map(|var| secrets.get(*var).map(|name| (*var, name)))
 }
 
+/// Whether `cli` takes `level`, whatever the model.
+#[must_use]
+pub fn knows_effort(cli: KnownCli, level: &str) -> bool {
+    effort_choices(cli).any(|known| known == level)
+}
+
 pub(crate) fn effort_choices(cli: KnownCli) -> impl Iterator<Item = &'static str> {
     let levels = cli.profile().efforts;
     let adaptive = levels.contains(&"medium") && !levels.contains(&"adaptive");
@@ -503,7 +509,7 @@ pub fn validate_runner_effort(
     }
     if let Some(cli) = resolve_cli(provider, configured) {
         let normalized = trimmed.to_ascii_lowercase();
-        if effort_choices(cli).any(|level| level == normalized) {
+        if knows_effort(cli, &normalized) {
             Ok(normalized)
         } else {
             let options = effort_choices(cli).collect::<Vec<_>>().join(", ");

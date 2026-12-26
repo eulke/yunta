@@ -316,11 +316,7 @@ class ModelId {
     const words: string[] = [];
     const version: number[] = [];
     let beforeVersion = 0;
-    for (const part of base.split("-")) {
-      // A date, as `20251001`: no version has as many digits.
-      if (/^\d{8}$/.test(part)) {
-        continue;
-      }
+    for (const part of undated(base)) {
       const isVersion = /^\d+(\.\d+)*$/.test(part);
       if (isVersion && (version.length === 0 || beforeVersion === words.length)) {
         beforeVersion = words.length;
@@ -359,6 +355,16 @@ class ModelId {
     words.splice(this.beforeVersion, 0, version);
     return [...words, this.variant].filter((word) => word !== "").join(" ");
   }
+}
+
+/** The parts of `base` but for the date it came out, `20251001` or `2025-10-01`. */
+function undated(base: string): ReadonlyArray<string> {
+  const isOf = (digits: number, part = "") => part.length === digits && /^\d+$/.test(part);
+  const parts = base.split("-").filter((part) => !isOf(8, part));
+  const date = parts.findIndex(
+    (year, at) => isOf(4, year) && isOf(2, parts[at + 1]) && isOf(2, parts[at + 2]),
+  );
+  return date < 0 ? parts : parts.toSpliced(date, 3);
 }
 
 function capitalWord([first = "", ...rest]: string): string {

@@ -45,6 +45,7 @@ import {
   fallbackOf,
   fallbackText,
   knownCli,
+  knownEfforts,
   modelToday,
   modelWords,
   newerThan,
@@ -54,6 +55,7 @@ import {
   ruleLabel,
   ruleOf,
   ruleText,
+  takesLevel,
 } from "./model";
 import {
   beside,
@@ -565,11 +567,25 @@ export class RunnerSettings {
     return { search: picker.searched, sections, noMatch: picker.noMatch(sections) };
   }
 
-  /** The models the list of `entry` can take: without its own and the ones it has. */
+  /**
+   * The models the list of `entry` can take: without its own, the ones it has, and what a runner
+   * in it starts with already.
+   */
   private offerToAdd(entry: Entry, now: number): Offer {
-    const listed = modelsIn(entry.fallback).map((model) => this.choiceInPlaceOf(entry, model));
-    const own = this.choiceOf(entry);
-    const taken = own ? [own, ...listed] : listed;
+    const starts = entry.fallback.map((each) => {
+      if (each.kind === "model") {
+        return this.choiceInPlaceOf(entry, each);
+      }
+      const runner = this.named(each.name);
+      const choice = runner && this.choiceOf(runner);
+      const { provider, id } = choice?.model ?? {};
+      if (provider === undefined || id == null) {
+        return null;
+      }
+      const added = { kind: "model", provider, model: id, effort: null } as const;
+      return sameValue(this.choiceInPlaceOf(entry, added), choice) ? choice : null;
+    });
+    const taken = [this.choiceOf(entry), ...starts].filter((choice) => choice !== null);
     return new Offer({
       lists: this.lists,
       providers: this.knownProviders(),
@@ -1071,17 +1087,20 @@ export class RunnerSettings {
 
   /**
    * What `model` runs in the place of `entry`, whose list has it: its rule, and the level it writes
-   * or else the one of `entry` when it has it.
+   * or else the one of `entry` when its CLI knows it.
    */
   private inPlaceOf(
     entry: Entry,
     model: FallbackModel,
   ): { rule: ProviderRule; effort: string | null } {
     const rule = this.rule(model.provider, model.model);
-    if (model.effort === null) {
-      return { rule, effort: this.effortAt(rule, entry.effort, true).effort };
+    if (model.effort !== null) {
+      return { rule, effort: model.effort === OWN_EFFORT ? null : model.effort };
     }
-    return { rule, effort: model.effort === OWN_EFFORT ? null : model.effort };
+    const cli = this.cliOf(rule.provider);
+    const { effort } = entry;
+    const isKnown = effort !== null && (cli === null || takesLevel(knownEfforts(cli), effort));
+    return { rule, effort: isKnown ? effort : null };
   }
 
   /** What a session starts with when `model` takes the place of `entry`. */
@@ -1096,9 +1115,12 @@ export class RunnerSettings {
     return rule && this.choice(rule, entry.effort);
   }
 
+  /** Whether `name` is a provider. A CLI Yunta knows is one, whether or not its list came. */
   private isProvider(name: string): boolean {
     const listed = this.lists.listedAs(name);
-    return this.knownProviders().some((provider) => provider.id === listed);
+    return (
+      knownCli(name) !== null || this.knownProviders().some((provider) => provider.id === listed)
+    );
   }
 
   /** The providers of the form and of its runners, each once by the name of its list. */
@@ -1338,10 +1360,6 @@ function entryWritten(value: unknown): Entry {
 /** The list `texts` write, without what the configuration does not take. */
 function entriesIn(texts: ReadonlyArray<string>): ReadonlyArray<Fallback> {
   return texts.flatMap((text) => fallbackOf(text) ?? []);
-}
-
-function modelsIn(list: ReadonlyArray<Fallback>): ReadonlyArray<FallbackModel> {
-  return list.filter((each) => each.kind === "model");
 }
 
 function hasRunner(list: ReadonlyArray<Fallback>, name: string): boolean {

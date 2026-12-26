@@ -32,7 +32,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
-use yunta_domain::config::{provider_name, KnownCli};
+use yunta_domain::config::{knows_effort, provider_name, KnownCli};
 use yunta_domain::id::{IdError, ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{at_effort, Fallback, FallbackModel, Model, ModelRule, ProviderModels};
 use yunta_domain::settings::{ConfigEdit, ConfigForm, ConfigRunnerChoice};
@@ -611,10 +611,22 @@ impl RunnerSettings {
         }
     }
 
-    /// The models the list of `entry` can take: without its own and the ones it has.
+    /// The models the list of `entry` can take: without its own, the ones it has, and what a
+    /// runner in it starts with already.
     fn offer_to_add(&self, entry: &Entry, now: Timestamp) -> Offer<'_> {
-        let listed = models_in(&entry.fallback).map(|model| self.choice_in_place_of(entry, model));
-        let taken = self.choice_of(entry).into_iter().chain(listed);
+        let starts = entry.fallback.iter().filter_map(|each| match each {
+            Fallback::Model(model) => Some(self.choice_in_place_of(entry, model)),
+            Fallback::Runner(runner) => {
+                let choice = self.choice_of(self.named(runner.as_str())?)?;
+                let added = FallbackModel {
+                    provider: choice.model.provider.clone(),
+                    model: choice.model.id.clone()?,
+                    effort: None,
+                };
+                (self.choice_in_place_of(entry, &added) == choice).then_some(choice)
+            }
+        });
+        let taken = self.choice_of(entry).into_iter().chain(starts);
         Offer {
             lists: &self.lists,
             providers: self.known_providers(),
@@ -1255,11 +1267,13 @@ impl RunnerSettings {
     }
 
     /// What `model` runs in the place of `entry`, whose list has it: its rule, and the level it
-    /// writes or else the one of `entry` when it has it.
+    /// writes or else the one of `entry` when its CLI knows it.
     fn in_place_of(&self, entry: &Entry, model: &FallbackModel) -> (ProviderRule, Option<String>) {
         let rule = self.rule(&model.provider, Some(&model.model));
+        let cli = self.cli_of(&rule.provider);
+        let is_known = |level: &String| cli.is_none_or(|cli| knows_effort(cli, level));
         let effort = match model.effort {
-            None => self.effort_at(&rule, entry.effort.clone(), true).0,
+            None => entry.effort.clone().filter(is_known),
             Some(_) => model.level().map(str::to_owned),
         };
         (rule, effort)
@@ -1277,9 +1291,11 @@ impl RunnerSettings {
         Some(self.choice(&rule, entry.effort.as_deref()))
     }
 
+    /// Whether `id` is a provider. A CLI Yunta knows is one, whether or not its list came.
     fn is_provider(&self, id: &ProviderId) -> bool {
         let listed = self.lists.listed_as(id);
-        (self.known_providers().iter()).any(|provider| provider.id == listed)
+        KnownCli::lookup(id.as_str()).is_some()
+            || (self.known_providers().iter()).any(|provider| provider.id == listed)
     }
 
     /// The providers of the form and of its runners, each once by the name of its list.
@@ -1606,13 +1622,6 @@ impl From<&ConfigRunnerChoice> for Entry {
 /// The list `texts` write, without what the configuration does not take.
 fn entries_in<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<Fallback> {
     texts.filter_map(|text| text.parse().ok()).collect()
-}
-
-fn models_in(list: &[Fallback]) -> impl Iterator<Item = &FallbackModel> {
-    list.iter().filter_map(|each| match each {
-        Fallback::Runner(_) => None,
-        Fallback::Model(model) => Some(model),
-    })
 }
 
 fn has_runner(list: &[Fallback], name: &str) -> bool {
