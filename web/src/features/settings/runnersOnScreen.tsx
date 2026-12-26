@@ -34,7 +34,7 @@ import {
   type ShownRunner,
   type Step,
 } from "../models/pickerScript";
-import { ADD_RUNNER, FROM_OTHER_LAYERS } from "../models/runnerSettings";
+import { ADD_RUNNER, ANOTHER_MODEL, FROM_OTHER_LAYERS } from "../models/runnerSettings";
 import { Runners } from "./Runners";
 import { useRunnerSettings } from "./useRunnerSettings";
 
@@ -169,6 +169,8 @@ class Driver {
         return this.inFallbacks(`Move ${step.entry} down`);
       case "remove_fallback":
         return this.inFallbacks(`Remove ${step.entry}`);
+      case "another_model":
+        return this.inFallbacks(ANOTHER_MODEL);
       case "remove_runner":
         await this.press(`Remove ${step.runner}`);
         return this.confirmRemoval();
@@ -192,7 +194,7 @@ class Driver {
       case "models_asked":
         return this.lists.take(step);
       case "models_open":
-        return expect(openPicker()?.querySelector("[role=tablist]") != null).toBe(step.open);
+        return expect(openPicker()?.querySelector("[role=radiogroup]") != null).toBe(step.open);
       case "lead_says":
         return expect(wordsOf(document.querySelector(".runners-lead"))).toBe(step.words);
       case "runners_show":
@@ -224,14 +226,15 @@ class Driver {
       case "fallbacks_show": {
         const { step: _step, ...stated } = step;
         const picker = this.picker();
-        const others = within(picker).queryByRole("group");
+        const others = within(picker).getByRole("group");
+        const roles = within(others).getAllByRole("button");
         const shown = {
           title: picker.getAttribute("aria-label"),
           entries: within(picker).queryAllByRole("listitem").map(shownFallback),
           moves: within(picker).queryAllByRole("button", { name: /^Move .* up$/ }).length > 0,
           empty: wordsOf(picker.querySelector("ol + .picker-heading")),
-          add: wordsOf(others?.querySelector(".picker-heading")),
-          others: others ? within(others).getAllByRole("button").map(shownFallback) : [],
+          add: wordsOf(others.querySelector(".picker-heading")),
+          others: roles.filter((row) => wordsOf(row) !== ANOTHER_MODEL).map(shownFallback),
           foot: wordsOf(picker.querySelector(".picker-foot")),
         };
         return expect(bare(shown)).toEqual(bare(stated));
@@ -314,16 +317,11 @@ function shownFallback(row: HTMLElement): ShownFallback {
   }) as ShownFallback;
 }
 
-/**
- * Every case of the runners the table can run, on a screen `width` pixels wide. The list of what
- * takes over from a runner draws no row that opens the models, so a case that opens them there
- * runs on the model of the table alone.
- */
+/** Every case of the runners, on a screen `width` pixels wide. */
 export function runRunnersOn(width: number) {
   atTheMoment(now);
-  const opensModels = ({ steps }: PickerCase) => steps.some(({ step }) => step === "another_model");
   const settings = cases.flatMap((scriptCase) =>
-    "settings" in scriptCase.place && !opensModels(scriptCase)
+    "settings" in scriptCase.place
       ? [[scriptCase.name, scriptCase, scriptCase.place.settings] as const]
       : [],
   );

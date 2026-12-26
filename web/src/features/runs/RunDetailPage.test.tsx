@@ -5,6 +5,7 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -170,16 +171,15 @@ function renderRun(
     return (answers[method]?.() ?? {}) as never;
   });
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const rootRoute = createRootRoute({
-    component: () => <RunDetailPage runId={run.id} tab={tab} />,
-  });
-  const decisionRoute = createRoute({
-    getParentRoute: () => rootRoute,
-    path: "/runs/$runId/decisions/$decisionId",
-    component: () => null,
-  });
+  const rootRoute = createRootRoute({ component: Outlet });
+  const page = (path: string, component: () => React.ReactNode) =>
+    createRoute({ getParentRoute: () => rootRoute, path, component });
   const router = createRouter({
-    routeTree: rootRoute.addChildren([decisionRoute]),
+    routeTree: rootRoute.addChildren([
+      page("/runs/$runId", () => <RunDetailPage runId={run.id} tab={tab} />),
+      page("/runs/$runId/decisions/$decisionId", () => null),
+      page("/settings/$scope", () => <p>Settings</p>),
+    ]),
     history: createMemoryHistory({ initialEntries: [`/runs/${run.id}`] }),
   });
   render(
@@ -280,6 +280,41 @@ describe("RunDetailPage", () => {
       expect(router.state.location.pathname).toBe(`/runs/${LOOPBACK_RUN.id}/decisions/DEC-ROUND-2`);
     });
   });
+});
+
+it("comes back from who takes over to the same place of the conversation", async () => {
+  const [session] = LOOPBACK_RUN.sessions;
+  const because = "flagged";
+  const router = renderRun({
+    ...LOOPBACK_RUN,
+    sessions: [
+      { ...session, id: "first", active: true },
+      {
+        ...session,
+        id: "other",
+        node: "implement",
+        active: true,
+        stand_in: { model_name: "Opus 4.8", from: "Opus 5.6", because },
+      },
+    ] as SessionView[],
+  });
+  expect(await openTab()).toBe("Steps");
+  fireEvent.click(screen.getByRole("tab", { name: "Live" }));
+  const chooser = () => screen.findByRole<HTMLSelectElement>("combobox");
+  const draft = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: /^Message/ });
+  const link = () => screen.getByRole("link", { name: "Choose who takes over" });
+  fireEvent.change(await chooser(), { target: { value: "other" } });
+  fireEvent.change(draft(), { target: { value: "Keep the audit log" } });
+  fireEvent.click(screen.getByRole("button", { name: /Opus 4.8, flagged request$/ }));
+  fireEvent.click(link());
+  expect(await screen.findByText("Settings")).toBeTruthy();
+  expect(router.state.location.search).toEqual({ takes_over_from: "writer" });
+
+  act(() => router.history.back());
+  expect((await chooser()).value).toBe("other");
+  expect(await openTab()).toBe("Live");
+  expect(draft().value).toBe("Keep the audit log");
+  expect(document.activeElement).toBe(link());
 });
 
 /** The run stopped because the account of the model of `sort` ran out of quota. */

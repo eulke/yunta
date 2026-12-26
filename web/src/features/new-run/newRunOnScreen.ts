@@ -57,6 +57,9 @@ export const NARROW: Way = { name: "a narrow screen, with the keys", width: 390,
 
 type PillName = "Workflow" | "Model" | "Decisions" | "Options";
 
+/** The control that starts the run. A sheet hides it, with the page under it, from a screen reader. */
+const START = { name: /^(Start run|Starting)/, hidden: true };
+
 /** Text `user.type` types as written: `{` and `[` open key names unless doubled. */
 function typed(text: string): string {
   return text.replaceAll("{", "{{").replaceAll("[", "[[");
@@ -84,12 +87,13 @@ class Driver {
 
   // What is on screen.
 
+  /** Whether New run is on screen, and not the page of the run it became. */
+  isOpen(): boolean {
+    return screen.queryByRole("button", START) !== null;
+  }
+
   startButton(): HTMLButtonElement {
-    // A sheet hides the page under it from a screen reader, and the start with it.
-    const button = screen.getByRole<HTMLButtonElement>("button", {
-      name: /^(Start run|Starting)/,
-      hidden: true,
-    });
+    const button = screen.getByRole<HTMLButtonElement>("button", START);
     expect(button.disabled, "the start leaves the Tab order").toBe(false);
     return button;
   }
@@ -437,9 +441,14 @@ class Driver {
       }
       case "run_started": {
         const { params, resolve } = this.answered("run.start", 1);
-        resolve({ id: "01JSCRIPTRUN000000000000001", workflow: params.workflow, revision: 1 });
+        const { warnings = [], says = [] } = step;
+        const [before] = SCRIPT.recent_runs;
+        const run = { id: "01JSCRIPTRUN000000000000001", workflow: params.workflow, revision: 1 };
+        resolve({ ...before, ...run, status: "running", warnings });
         await settle();
-        expect(screen.getByText("/runs/$runId"), "the run's page opens").toBeTruthy();
+        expect(screen.getByRole("tablist", { name: "Run views" }), "its page opens").toBeTruthy();
+        const told = screen.queryAllByRole("status").map(wordsOf).join(" ");
+        expect(warnings.filter((warning) => told.includes(asRead(warning) ?? ""))).toEqual(says);
         break;
       }
       case "preflight_sent":
@@ -572,7 +581,7 @@ class Driver {
         expect(this.startButton().ariaLabel).toBe(step.words);
         break;
       case "screen_open":
-        expect(screen.queryByRole("main") !== null).toBe(step.open);
+        expect(this.isOpen()).toBe(step.open);
         break;
       default:
         await runInPicker(this.user, step);
