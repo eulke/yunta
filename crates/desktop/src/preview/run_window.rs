@@ -4,6 +4,8 @@
 //! The answers were recorded from real runs, at another time and some of them from one run at
 //! several moments. Each state gets a run and decisions of its own here, whose last act was moments
 //! ago. The palette brings one at a time, so the lists of the preview stay as a day's work looks.
+//!
+//! No recorded run had another model come in, so [`relays`] writes that into one of them.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -20,7 +22,7 @@ use yunta_protocol::thread::{
 };
 use yunta_protocol::views::{DecisionView, Page, RunView, VoiceMessage};
 
-use super::models;
+use super::{models, relays};
 use crate::clock::Clock;
 use crate::workspace::DesktopStore;
 
@@ -31,6 +33,9 @@ const FIRST_MOMENT_MS: i64 = 1_500_000_000_000;
 
 /// How long ago the last thing each run did was: long enough to read as over.
 const SINCE_THE_LAST_ACT_MS: i64 = 12_000;
+
+/// The recorded state where two agents work at once.
+const AT_WORK: &str = "building";
 
 /// The letters of a recorded id that every state shares. The two after them tell its state.
 const SHARED_ID: usize = 24;
@@ -47,7 +52,7 @@ pub(crate) struct RecordedRun {
     #[serde(default)]
     changes: Option<RunChanges>,
     #[serde(default)]
-    voice: BTreeMap<SessionId, Vec<VoiceMessage>>,
+    pub(crate) voice: BTreeMap<SessionId, Vec<VoiceMessage>>,
 }
 
 impl RecordedRun {
@@ -71,8 +76,13 @@ pub(crate) fn runs() -> &'static [RecordedRun] {
 
 fn read(recorded: &str, now: i64) -> serde_json::Result<Vec<RecordedRun>> {
     let states: Vec<Value> = serde_json::from_str(recorded)?;
+    let count = states.len();
+    let at_work = |state: &&Value| state.get("state").is_some_and(|state| state == AT_WORK);
+    let at_work = states.iter().find(at_work).cloned();
     let states = states.into_iter().enumerate();
-    states.map(|(at, state)| one_run(state, at, now)).collect()
+    let runs = states.map(|(at, state)| one_run(state, at, now));
+    let other = at_work.map(|state| one_run(state, count, now).map(relays::answered_by_others));
+    runs.chain(other).collect()
 }
 
 /// `state` as a run of its own that goes on at `now`.
@@ -309,5 +319,29 @@ mod tests {
             let last = entries.map(|entry| entry.at.as_millis()).max();
             assert!(last.is_some_and(|last| last <= now), "{}", held.state);
         }
+    }
+
+    /// Its models are written over the recording by the names of its steps.
+    ///
+    /// Reached by: `crates/testkit/data/run_thread.json`
+    #[test]
+    fn other_models_come_in_to_a_run_at_work() {
+        let held = read(RECORDED, 1_900_000_000_000).expect("the recording reads");
+        let of_others = held.iter().find(|held| held.words() == "Another model");
+        let of_others = of_others.expect("a run where another model comes in");
+        let changed = of_others.thread.entries.iter().filter(|entry| {
+            let ThreadEntryBody::Step { model_changed, .. } = &entry.body else {
+                return false;
+            };
+            *model_changed
+        });
+        assert_eq!(changed.count(), 3);
+        let sessions = &of_others.run.sessions;
+        let went = sessions
+            .iter()
+            .filter(|it| !it.earlier_stand_ins.is_empty());
+        let stays = sessions.iter().filter(|it| it.stand_in.is_some());
+        let took_over = sessions.iter().filter(|it| it.took_over.is_some());
+        assert_eq!((went.count(), stays.count(), took_over.count()), (1, 1, 1));
     }
 }
