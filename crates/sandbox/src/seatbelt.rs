@@ -21,14 +21,13 @@
 //! sandbox checks the path a write resolves to.
 
 use std::collections::BTreeSet;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::confinement::{
     canonicalize_best_effort, canonicalize_parent_preserving_leaf, intermediate_ancestors,
-    intermediate_ancestors_preserving_leaf, is_leaf_glob, verify_declared_paths,
-    verify_no_nested_writable_link, verify_no_protected_symlink_escapes, Confinement, Network,
-    ProxyEndpoint, SandboxError, WrappedCommand,
+    intermediate_ancestors_preserving_leaf, is_leaf_glob, open_nofollow_regular_file,
+    verify_declared_paths, verify_no_nested_writable_link, verify_no_protected_symlink_escapes,
+    Confinement, Network, ProxyEndpoint, SandboxError, WrappedCommand,
 };
 use yunta_domain::launch::SandboxBackend;
 
@@ -492,16 +491,19 @@ pub(crate) fn wrap_with_alias(
 
 /// The list of developer tools of the box that writes in `scratch`. It starts as the one of the
 /// person, in `temporary`, so that no tool asks Xcode again where it is. What is in its place
-/// already stays, whatever it is: the command before left it there, and through a link this write
-/// would go out of the box.
+/// already stays, whatever it is: a command of the box left it there, or reads it now.
 fn own_list_of_tools(scratch: &Path, temporary: &Path) -> PathBuf {
     let own = scratch.join(TOOLS_FOUND);
-    if let Ok(known) = std::fs::read(temporary.join(TOOLS_FOUND)) {
-        let mut new = std::fs::File::options();
-        let list = new.write(true).create_new(true).open(&own);
-        // best-effort: the tools write the list that is missing.
-        let _ = list.and_then(|mut list| list.write_all(&known));
-    }
+    let starts = || -> std::io::Result<()> {
+        // A link in its place could bring any file of the person into the box.
+        let mut known = open_nofollow_regular_file(&temporary.join(TOOLS_FOUND))?;
+        let mut list = tempfile::NamedTempFile::new_in(scratch)?;
+        std::io::copy(&mut known, &mut list)?;
+        list.persist_noclobber(&own)?;
+        Ok(())
+    };
+    // best-effort: the tools write the list that is missing.
+    let _ = starts();
     own
 }
 
@@ -1168,22 +1170,31 @@ mod tests {
         assert!(ipc_profile.contains("(deny network-outbound (remote ip \"localhost:19000\"))"));
     }
 
-    /// The daemon writes a box's list of developer tools, in a directory where the command before
-    /// could leave a link to a file of the person.
+    /// The daemon copies the person's list of developer tools into a box. A command that ran before
+    /// can leave a link to a file of the person at either end of the copy.
     #[cfg(unix)]
     #[test]
-    fn the_list_of_tools_of_a_box_never_leaves_it() {
+    fn the_list_of_tools_of_a_box_follows_no_link() {
+        use std::os::unix::fs::symlink;
         let [scratch, person] = [(); 2].map(|()| tempfile::tempdir().unwrap());
-        std::fs::write(person.path().join(TOOLS_FOUND), "git").unwrap();
+        let theirs = person.path().join(TOOLS_FOUND);
+        std::fs::write(&theirs, "git").unwrap();
         let own = own_list_of_tools(scratch.path(), person.path());
         assert!(own.starts_with(scratch.path()));
         assert_eq!(std::fs::read_to_string(&own).unwrap(), "git");
 
         let notes = person.path().join("notes");
-        std::fs::write(&notes, "theirs").unwrap();
+        std::fs::write(&notes, "private").unwrap();
         std::fs::remove_file(&own).unwrap();
-        std::os::unix::fs::symlink(&notes, &own).unwrap();
+        symlink(&notes, &own).unwrap();
         own_list_of_tools(scratch.path(), person.path());
-        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "theirs");
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "private");
+
+        for list in [&own, &theirs] {
+            std::fs::remove_file(list).unwrap();
+        }
+        symlink(&notes, &theirs).unwrap();
+        own_list_of_tools(scratch.path(), person.path());
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
     }
 }
