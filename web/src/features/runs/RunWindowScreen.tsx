@@ -64,7 +64,7 @@ export function RunWindowScreen({
   const scroll = useSteadyScroll(pane);
   const [rows, setRows] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [marked, setMarked] = useState<{ readonly entry: string } | null>(null);
-  const { leads, pickHere } = useWaysOut(live);
+  const { leads, pickHere } = useWaysOut(live, runs);
 
   // What the evidence was opened from takes the focus back.
   const opener = useRef<Element | null>(null);

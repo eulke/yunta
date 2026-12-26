@@ -7,7 +7,7 @@ import type {
   WorkflowSummaryView,
 } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
-import { keepStartWarnings } from "../runs/startWarnings";
+import { liveRunsOf } from "../runs/liveRuns";
 import type { Action, Call, DaemonError, Focus, NewRun, Question, Reaction } from "./newRun";
 
 /**
@@ -28,6 +28,7 @@ export class Draft {
 
   constructor(
     readonly model: NewRun,
+    private readonly actor: string,
     private readonly queries: QueryClient,
   ) {}
 
@@ -140,11 +141,13 @@ export class Draft {
   }
 
   private async start(params: RunStartParams): Promise<void> {
+    // Somebody else may use this browser by the time the answer comes.
+    const windows = liveRunsOf(this.queries, this.actor);
     let run: RunView;
     try {
       const { warnings = [], ...started } = await yuntaClient.call("run.start", params);
       run = started;
-      keepStartWarnings(this.queries, run.id, this.model.notShown(warnings));
+      windows.began(run.id, this.model.notShown(warnings));
     } catch (error) {
       this.react(this.model.startFailed(daemonError(error)));
       return;

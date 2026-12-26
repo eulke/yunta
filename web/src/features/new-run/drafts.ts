@@ -18,7 +18,7 @@ export class Drafts {
 
   /** The draft of a run in `target`. */
   of(target: Target): Draft {
-    return kept(this.runs, targetKey(target), () => new Draft(NewRun.of(target), this.queries));
+    return kept(this.runs, targetKey(target), () => this.draft(NewRun.of(target)));
   }
 
   /**
@@ -28,10 +28,14 @@ export class Drafts {
   following(earlier: RunView, target: Target): Draft {
     return kept(this.next, earlier.id, () => {
       const model = NewRun.following(target, earlier, crypto.randomUUID());
-      const draft = new Draft(model, this.queries);
+      const draft = this.draft(model);
       draft.onStarted(() => this.next.delete(earlier.id));
       return draft;
     });
+  }
+
+  private draft(model: NewRun): Draft {
+    return new Draft(model, this.actor, this.queries);
   }
 
   /** Forgets what is held for `target`, or for the run that follows `follows`. */

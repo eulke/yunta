@@ -17,6 +17,7 @@ import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { onScreenOf, settle } from "../../lib/onScreen";
+import type { RunView } from "../../protocol/generated";
 import {
   asRead,
   atTheMoment,
@@ -443,12 +444,20 @@ class Driver {
         const { params, resolve } = this.answered("run.start", 1);
         const { warnings = [], says = [] } = step;
         const [before] = SCRIPT.recent_runs;
-        const run = { id: "01JSCRIPTRUN000000000000001", workflow: params.workflow, revision: 1 };
-        resolve({ ...before, ...run, status: "running", warnings });
+        if (!before) throw new Error("the script has no run to start one like");
+        const run: RunView = {
+          ...before,
+          id: "01JSCRIPTRUN000000000000001",
+          workflow: params.workflow,
+          revision: 1,
+          status: "running",
+        };
+        this.daemon.runs(run);
+        resolve({ ...run, warnings });
         await settle();
-        expect(screen.getByRole("tablist", { name: "Run views" }), "its page opens").toBeTruthy();
-        const told = screen.queryAllByRole("status").map(wordsOf).join(" ");
-        expect(warnings.filter((warning) => told.includes(asRead(warning) ?? ""))).toEqual(says);
+        expect(screen.getByRole("region", { name: "Thread" }), "its window opens").toBeTruthy();
+        const told = [...document.querySelectorAll(".run-done .run-line")].map(wordsOf);
+        expect(told).toEqual(says.map(asRead));
         break;
       }
       case "preflight_sent":

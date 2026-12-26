@@ -350,7 +350,15 @@ export class LiveRun {
         this.ask("run.close", call.params, acted, refused);
         break;
       case "resume":
-        this.ask("run.resume", call.params, acted, refused);
+        this.ask(
+          "run.resume",
+          call.params,
+          (result) => {
+            this.runMoved(result.run);
+            return model.resumed(result, Date.now());
+          },
+          refused,
+        );
         break;
       case "grant":
         this.ask(
@@ -447,11 +455,12 @@ export class LiveRun {
     this.ask(
       "run.start",
       params,
-      (run) => {
+      (result) => {
+        const { warnings: _, ...run } = result;
         // The next run's window paints whole at once.
         this.runMoved(run);
         void this.queries.invalidateQueries({ queryKey: ["runs"] });
-        return this.model.started(run.id);
+        return this.model.started(result);
       },
       (error) => this.model.refused(error),
     );

@@ -14,15 +14,25 @@ import {
 import { render } from "@testing-library/react";
 import { vi } from "vitest";
 import { type ProjectChoice, ProjectChoicesContext } from "../../components/projectChoices";
+import { holdCodeReader } from "../../lib/codeReader";
+import { codeReaderFromDisk } from "../../lib/codeReaderFromDisk";
 import { ActiveProjectProvider, useActiveProject } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { yuntaClient } from "../../protocol/client";
-import { type InitializeResult, PROTOCOL_VERSION, type RunRequest } from "../../protocol/generated";
+import {
+  type InitializeResult,
+  PROTOCOL_VERSION,
+  type RunRequest,
+  type RunThread,
+  type RunView,
+} from "../../protocol/generated";
 import { RealtimeProvider, useInitialize } from "../../protocol/queries";
-import { RunDetailPage } from "../runs/RunDetailPage";
+import { RunWindowPage } from "../runs/RunWindowPage";
 import { SetupReturn } from "../work/SetupReturn";
 import { NewRunPage, type NewRunSearch } from "./NewRunPage";
 import { SCRIPT, scriptLists, scriptSummaries } from "./newRunScript";
+
+holdCodeReader(codeReaderFromDisk());
 
 export const ADMIN: InitializeResult = {
   protocol_version: PROTOCOL_VERSION,
@@ -91,6 +101,22 @@ export class DaemonStub {
     }) as typeof yuntaClient.call);
   }
 
+  /** `run` is under way and said nothing yet: its window reads it, and has who to write to. */
+  runs(run: RunView): void {
+    const thread: RunThread = {
+      run: run.id,
+      revision: run.revision,
+      moment: "",
+      outlook: { text: "" },
+      entries: [],
+      addressees: [
+        { to: { kind: "next_agent", node: "build" }, label: "builder", prompt: "Write to builder" },
+      ],
+    };
+    this.answers["run.get"] = () => run;
+    this.answers["run.thread"] = () => thread;
+  }
+
   sentTo(method: Sent["method"]): Sent[] {
     return this.sent.filter((sent) => sent.method === method);
   }
@@ -100,6 +126,11 @@ export class DaemonStub {
 class ClosedSocket {
   readonly readyState = WebSocket.CONNECTING;
   close() {}
+}
+
+class UnseenSizes {
+  observe() {}
+  disconnect() {}
 }
 
 /** The shell: links to the screen and away from it, the switch of projects, and the way back. */
@@ -121,6 +152,8 @@ function Shell({ projects }: { projects: readonly ProjectChoice[] }) {
 
 /** Opens the app at `at` on the script's project, with the other `projects` a person can go to. */
 export function renderApp(at = "/work", projects: readonly ProjectChoice[] = []) {
+  // The window of a run holds what a person reads, and jsdom gives nothing a size.
+  vi.stubGlobal("ResizeObserver", UnseenSizes);
   window.localStorage.setItem("yunta.web.activeProject", SCRIPT.project.name);
   const own = { name: SCRIPT.project.name, path: "/code/payments-api" };
   const rootRoute = createRootRoute({ component: () => <Shell projects={[own, ...projects]} /> });
@@ -138,7 +171,7 @@ export function renderApp(at = "/work", projects: readonly ProjectChoice[] = [])
   const run = createRoute({
     getParentRoute: () => rootRoute,
     path: "/runs/$runId",
-    component: () => <RunDetailPage runId={run.useParams().runId} />,
+    component: () => <RunWindowPage runId={run.useParams().runId} search={{}} />,
   });
   const router = createRouter({
     routeTree: rootRoute.addChildren([

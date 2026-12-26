@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ErrorCode, Part, ProtocolError } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
 import { openPicker, runInPicker } from "../models/pickerOnScreen";
+import { liveRunsOf } from "./liveRuns";
 import {
   ANSWER,
   type Asks,
@@ -435,6 +436,10 @@ class Driver {
       await settle();
     }
     switch (step.step) {
+      case "began_with":
+        // The person who started it is the one the daemon of the test knows.
+        liveRunsOf(this.app.queries, "ana").began(this.daemon.at.run.id, step.warnings);
+        return;
       case "open":
         if (this.place === RUN_ADDRESS) {
           // The person comes back to a page that was there all along.
@@ -669,20 +674,21 @@ class Driver {
       case "answered": {
         const asked = next("decision.resolve");
         daemon.at = momentCalled(step.to);
-        const { granted, picked } = step;
+        const { granted, picked, warnings } = step;
         return says(() =>
-          asked.answer({
-            run: daemon.at.run,
-            rebound: [],
-            ...(granted === undefined ? {} : { granted }),
-            ...(picked === undefined ? {} : { picked }),
-          }),
+          asked.answer({ run: daemon.at.run, rebound: [], granted, picked, warnings }),
         );
       }
       case "acted": {
-        const asked = next("run.stop", "run.close", "run.resume", "run.sync");
+        const asked = next("run.stop", "run.close", "run.sync");
         daemon.at = momentCalled(step.to);
         return says(() => asked.answer(daemon.at.run));
+      }
+      case "resumed": {
+        const asked = next("run.resume");
+        daemon.at = momentCalled(step.to);
+        const { picked, warnings } = step;
+        return says(() => asked.answer({ run: daemon.at.run, picked, warnings }));
       }
       case "granted": {
         const asked = next("run.grant");
@@ -694,7 +700,9 @@ class Driver {
       case "deleted":
         return says(() => next("run.delete").answer({ deleted: true }));
       case "started":
-        return says(() => next("run.start").answer({ ...daemon.at.run, id: step.run }));
+        return says(() =>
+          next("run.start").answer({ ...daemon.at.run, id: step.run, warnings: step.warnings }),
+        );
       case "keeps":
         daemon.voices.set(step.session, step.voice);
         return;
@@ -870,7 +878,10 @@ class Driver {
     if (opens === "runs") {
       expect(this.place).toBe("/work");
     } else if ("run" in opens) {
-      expect(this.place).toBe(`/runs/${opens.run}`);
+      const { id, warnings = [] } = opens.run;
+      expect(this.place).toBe(`/runs/${id}`);
+      const done = all(".run-done .run-line", this.box()).map(words);
+      expect(done).toEqual(withoutMarks(warnings));
       // What follows is about the run this one started from.
       await this.click(screen.getByRole("link", { name: "Open the run" }));
     } else {
