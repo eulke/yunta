@@ -14,7 +14,7 @@ use gpui::{
 use yunta_domain::event::RunStatus;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{RunView, SessionView};
-use yunta_render::relay::{conversation_of, Beside, Relay};
+use yunta_render::relay::{conversation_of, Along, Beside, Relay};
 
 use crate::connection::DaemonConnection;
 use crate::theme::{mono_font_family, DesktopTheme};
@@ -54,7 +54,7 @@ fn dock_rows(stream: &[VoiceEntry], sessions: &[SessionView]) -> Vec<DockRow> {
     let entries = stream.iter().enumerate();
     let entries = entries.filter_map(|(at, entry)| entry.of_conversation(at));
     let beside = Beside::of(sessions, &entries.collect::<Vec<_>>());
-    let relay = |relay: &Relay| DockRow::Relay {
+    let relay = |(relay, _): &(Relay, Along)| DockRow::Relay {
         sentence: relay.sentence.clone(),
     };
     let mut start = 0;
@@ -72,7 +72,8 @@ fn dock_rows(stream: &[VoiceEntry], sessions: &[SessionView]) -> Vec<DockRow> {
         let Some(group) = stream.get(start..end) else {
             break;
         };
-        rows.extend(beside.relays_before(start).iter().map(relay));
+        let relays = beside.entry(start).into_iter().flat_map(|it| &it.relays);
+        rows.extend(relays.map(relay));
         if group.len() > 1 {
             let mut stats = Group::default();
             for row in group {
@@ -102,7 +103,9 @@ fn dock_rows(stream: &[VoiceEntry], sessions: &[SessionView]) -> Vec<DockRow> {
                 expanded: row.expanded,
                 length: row.text.len(),
                 author: beside
-                    .other_author(start + offset)
+                    .entry(start + offset)
+                    .and_then(|entry| entry.author.as_ref())
+                    .filter(|author| !author.is_pick)
                     .map(|author| author.name.clone()),
             });
         }
