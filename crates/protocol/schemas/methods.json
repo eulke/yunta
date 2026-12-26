@@ -27783,6 +27783,13 @@
                     "format": "uint32",
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "why": {
+                    "description": "Why its work is not done, which a row that is open says last: its line says who works in\nit then. Absent where the line always says `summary`, and while an open question tells\nit.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [

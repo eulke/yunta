@@ -92,6 +92,12 @@ function StepInside({ entry, step }: { entry: string; step: Step }) {
       {step.sessions.length === 0 && !step.output && step.findings.length === 0 ? (
         <p className="run-quiet">{emptySays(step)}</p>
       ) : null}
+      {step.why ? (
+        <p className="run-fact">
+          <Mark state={step.state} />
+          <span>{step.why}</span>
+        </p>
+      ) : null}
     </div>
   );
 }

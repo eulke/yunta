@@ -144,7 +144,7 @@ If the run changes while you read, nothing is signed. Choose **Read again** to s
 
 ### Answer a failure or a limit
 
-A step that failed stays open in the thread with its output, its attempts and its exit code. The box asks how the run goes on. The buttons are the engine's own options, so `yunta decide` and the other apps show the same words:
+A step that failed stays open in the thread with its output, its attempts and its exit code. The box says why it failed and asks how the run goes on. Once you answer, the last line of the step keeps saying why. The buttons are the engine's own options, so `yunta decide` and the other apps show the same words:
 
 | Option | What it does |
 | --- | --- |

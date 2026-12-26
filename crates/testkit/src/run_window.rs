@@ -431,8 +431,8 @@ pub enum Step {
     ThreadStartsAt {
         entry: String,
     },
-    /// What the row of `entry` says of its counts, times and names. A row whose words are all the
-    /// daemon's says nothing here.
+    /// What the row of `entry` says of its counts, times and names, and an open step of why its
+    /// work is not done. A row whose words are all the daemon's says nothing here.
     EntrySays {
         entry: String,
         lines: Vec<String>,

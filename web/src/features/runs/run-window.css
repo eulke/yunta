@@ -643,6 +643,9 @@
   grid-template-columns: minmax(0, 1fr);
   gap: var(--air);
 }
+.run-talk:empty {
+  display: none;
+}
 .run-said {
   position: relative;
   min-width: 0;

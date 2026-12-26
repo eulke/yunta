@@ -1281,9 +1281,19 @@ impl<'a> Teller<'a> {
                 continue;
             };
             let spared = matches!(&work.share, Share::Task(task) if spared.contains(task));
+            // The step says what stopped the first of its reviewers that stopped.
+            let own = match (&work.share, &work.lost) {
+                (Share::Reviewer(_), Some(cause)) => Some(Failure::Session {
+                    cause: cause.clone(),
+                }),
+                _ => None,
+            };
             match &work.end {
                 None if spared => work.end = Some((at, End::Cut)),
-                None => work.end = Some((at, End::Failed(failure.clone()))),
+                None => {
+                    let failure = own.unwrap_or_else(|| failure.clone());
+                    work.end = Some((at, End::Failed(failure)));
+                }
                 // The step says why its task did not pass.
                 Some((ended, End::NotPassed)) => {
                     work.end = Some((*ended, End::Failed(failure.clone())));
@@ -1425,6 +1435,25 @@ impl<'a> Teller<'a> {
         let events = self.from.events;
         let before = events.partition_point(|event| event.seq.get() < seq);
         nobody_left(events.get(..before)?, node, cause)
+    }
+
+    /// Whether a question that is open tells why the work of `row` failed. A step asks about the
+    /// last failure of its last visit.
+    fn is_asked_about(&self, row: usize, work: &Work) -> bool {
+        let Some((_, End::Failed(failure))) = &work.end else {
+            return false;
+        };
+        let last = self.failed.get(&work.node);
+        let is_last = last.is_some_and(|last| last.failure == *failure)
+            && (self.current.get(&work.node)).is_some_and(|rows| rows.contains(&row));
+        let mut asked = self.asked.iter();
+        is_last
+            && !self.state.status.is_final()
+            && asked.any(|asked| {
+                asked.node == work.node
+                    && matches!(asked.kind, DecisionKind::Failure | DecisionKind::Cap)
+                    && self.state.open_decisions.contains_key(&asked.decision)
+            })
     }
 
     /// Keeps what the agent of a session asked, for the row its visit leaves once it is answered.
@@ -1969,14 +1998,23 @@ impl<'a> Teller<'a> {
             .collect();
         let mut rows = std::mem::take(&mut self.rows);
         rows.extend(self.request());
-        for work in &self.works {
+        for (at, work) in self.works.iter().enumerate() {
             if !work.shows() {
                 continue;
             }
+            let is_asked_about = self.is_asked_about(at, work);
             rows.push(Row::new(
                 (work.place, work.id(), work.at),
                 work.people(),
-                |reads| work.entry(&self.state, &clean_findings, self.from, reads),
+                |reads| {
+                    work.entry(
+                        &self.state,
+                        &clean_findings,
+                        is_asked_about,
+                        self.from,
+                        reads,
+                    )
+                },
             ));
         }
         for plan in &self.plans {

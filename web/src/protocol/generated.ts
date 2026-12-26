@@ -3866,6 +3866,7 @@ export type ThreadEntryBody = {
   summary: string;
   task?: TaskId | null | undefined;
   visit: number;
+  why?: string | null | undefined;
 } | {
   by: string;
   idempotency_key?: string | null | undefined;

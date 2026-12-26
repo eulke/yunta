@@ -6,6 +6,7 @@ use yunta_domain::id::RunnerName;
 use yunta_domain::model::ModelPick;
 use yunta_domain::session_model::RelayCause;
 use yunta_protocol::methods::RunResumeParams;
+use yunta_protocol::thread::{RunThread, ThreadEntryBody};
 use yunta_providers::port::SessionFailureCause;
 
 use crate::cast::{says, stays_in, submits, Act, Scene, Script};
@@ -217,6 +218,75 @@ fn reviews_without_opus(scene: &Scene<'_>) -> Vec<Act> {
     ]
 }
 
+/// What each row of a step says last when it is open: why its work is not done.
+fn whys(thread: &RunThread) -> Vec<(String, Option<String>)> {
+    let rows = thread.entries.iter();
+    let rows = rows.filter_map(|entry| match &entry.body {
+        ThreadEntryBody::Step { label, why, .. } => Some((label.clone(), why.clone())),
+        _ => None,
+    });
+    rows.collect()
+}
+
+/// The first reviewer has no quota left, and the CLI of the second one does not take the request.
+fn no_reviewer_can(scene: &Scene<'_>) -> Vec<Act> {
+    if scene.model == "claude-opus-5-6" {
+        return opus_has_no_quota(scene);
+    }
+    vec![Act::Fails(SessionFailureCause::FlaggedRequest {
+        message: "This request triggered safeguards".into(),
+    })]
+}
+
+/// A question tells why its step failed, so the row keeps it to itself until somebody answers, and
+/// then nothing else in the thread says it.
+///
+/// Reached by: `crates/engine/src/thread/step.rs`, `crates/engine/src/thread.rs`
+#[tokio::test]
+async fn a_row_says_why_it_failed_once_no_question_does() {
+    let mut at = Project::with(&[("say", SAY)], opus_has_no_quota);
+    let run = at.runs("say", Some(SMALL_REQUEST)).await;
+    let answer = "answer".to_owned();
+    assert_eq!(whys(&at.thread(&run)), [(answer.clone(), None)]);
+
+    at.answers_with(&run, "retry", |answer| answer.model = Some(sonnet()))
+        .await;
+    at.settles().await;
+    let out = "The provider account's quota is exhausted".to_owned();
+    assert_eq!(
+        whys(&at.thread(&run)),
+        [(answer.clone(), Some(out)), (answer, None)]
+    );
+}
+
+/// The step fails with what stopped one of its reviewers. The row of another one says what stopped
+/// that one, and says it while the question is open, which tells of the first alone.
+///
+/// Reached by: `crates/engine/src/thread.rs`, `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn each_reviewer_says_what_stopped_it() {
+    let mut at = Project::with(&[("review", REVIEWED)], no_reviewer_can);
+    let run = at.runs("review", Some(SMALL_REQUEST)).await;
+    let thread = at.thread(&run);
+    let flagged = "The model does not take requests flagged as unsafe";
+    let told = lines(&thread);
+    assert_eq!(
+        told[1..3],
+        [
+            "review · reviewer (reviewer · Opus 5.6 · High) failed: The provider account's quota \
+             is exhausted"
+                .to_owned(),
+            format!("review · reviewer-alt (reviewer-alt · Sonnet 5.6 · High) failed: {flagged}"),
+        ],
+        "{told:#?}"
+    );
+    let [reviewer, alt] = ["reviewer", "reviewer-alt"].map(|role| format!("review · {role}"));
+    assert_eq!(
+        whys(&thread),
+        [(reviewer, None), (alt, Some(flagged.to_owned()))]
+    );
+}
+
 /// Opus does not take the request while the other reviewer asks the person. Both make their review
 /// once they are told the answer.
 fn one_asks_and_opus_is_flagged(scene: &Scene<'_>) -> Vec<Act> {
@@ -243,16 +313,22 @@ async fn a_reviewer_that_stopped_says_that_it_waits_for_the_answer_to_another() 
         let told = lines(&at.thread(&run)).into_iter();
         told.filter(|line| line.starts_with("review · ")).collect()
     };
+    let last = |at: &Project| -> Vec<Option<String>> {
+        let whys = whys(&at.thread(&run)).into_iter();
+        whys.map(|(_, why)| why).collect()
+    };
     let flagged = "review · reviewer (reviewer · Opus 5.6 · High)";
     let asked = "review · reviewer-alt (reviewer-alt · Sonnet 5.6 · High)";
     let why = "The model does not take requests flagged as unsafe";
+    let waits = format!("{why} · it starts again with the answer");
     assert_eq!(
         rows(&at),
         [
-            format!("{flagged} waiting: {why} · it starts again with the answer"),
+            format!("{flagged} waiting: {waits}"),
             format!("{asked} waiting: "),
         ]
     );
+    assert_eq!(last(&at), [Some(waits), None]);
 
     at.answers_with(&run, "answer", |answer| {
         answer.answers = [("from".to_owned(), json!("The first"))].into();
@@ -268,6 +344,7 @@ async fn a_reviewer_that_stopped_says_that_it_waits_for_the_answer_to_another() 
             format!("{asked} done: No findings"),
         ]
     );
+    assert_eq!(last(&at), [Some(why.to_owned()), None, None, None]);
 }
 
 /// A retry makes the reviews that are missing. One that stays opens no session, so it has the row

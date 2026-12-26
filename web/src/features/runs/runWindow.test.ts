@@ -801,6 +801,8 @@ function entryLines(entry: ThreadEntryBody): string[] {
     }
     case "outcome":
       return outcomeRows(entry).map(([name, value]) => `${name} ${value}`);
+    case "step":
+      return entry.why ? [entry.why] : [];
     default:
       return [];
   }

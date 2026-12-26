@@ -409,6 +409,7 @@ impl Telling<'_> {
             sessions,
             output,
             findings,
+            why,
             ..
         } = &entry.body
         else {
@@ -416,6 +417,12 @@ impl Telling<'_> {
         };
         let theme = self.pen.theme;
         let pen = self.pen.narrower(INSIDE);
+        let marked = |state: StepState, says: &str| {
+            let (sign, tone) = mark_of(state);
+            let sign = format!("{} ", theme.node_glyph(sign));
+            let sign = ratatui::text::Span::styled(sign, theme.tone(tone));
+            shifted(after(sign, pen.narrower(INSIDE).muted(says)))
+        };
         let mut add = |name: String, rows: Vec<Row>| {
             pieces.push(Arc::new(Piece::new(PieceId::part(&entry.id, name), rows)));
         };
@@ -424,10 +431,7 @@ impl Telling<'_> {
             .map(|run| earlier_attempts(run, node, *visit, *state))
             .unwrap_or_default();
         for (at, says) in attempts.iter().enumerate() {
-            let sign = format!("{} ", theme.node_glyph("failed"));
-            let sign = ratatui::text::Span::styled(sign, theme.tone(Tone::Danger));
-            let lines = pen.narrower(INSIDE).muted(says);
-            add(format!("attempt {at}"), shifted(after(sign, lines)));
+            add(format!("attempt {at}"), marked(StepState::Failed, says));
         }
         for (at, session) in sessions.iter().enumerate() {
             let last = at + 1 == sessions.len();
@@ -450,6 +454,9 @@ impl Telling<'_> {
         if sessions.is_empty() && output.is_none() && findings.is_empty() {
             let says = pen.muted(empty_says(*does, *state));
             add("nothing", indented(INSIDE, says));
+        }
+        if let Some(why) = why {
+            add("why", marked(*state, why));
         }
         pieces
     }

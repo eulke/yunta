@@ -73,6 +73,11 @@ pub enum ThreadEntryBody {
         state: StepState,
         /// What came of it, in one line. Empty while it works.
         summary: String,
+        /// Why its work is not done, which a row that is open says last: its line says who works in
+        /// it then. Absent where the line always says `summary`, and while an open question tells
+        /// it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
         /// The task the step builds, when it is one of a plan's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<TaskId>,

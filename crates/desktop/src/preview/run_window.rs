@@ -224,6 +224,7 @@ fn an_example(
                         StepState::Stopped
                     },
                     summary: String::new(),
+                    why: None,
                     task: None,
                     sessions: Vec::new(),
                     ended_at: Some(at),

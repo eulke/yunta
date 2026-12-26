@@ -150,10 +150,12 @@ impl Work {
         run.status == RunStatus::Waiting && matches!(self.share, Share::Reviewer(_)) && stopped
     }
 
+    /// Its row. An open question already tells why it failed when `is_asked_about`.
     pub(super) fn entry(
         &self,
         run: &RunState,
         findings: &[FindingView],
+        is_asked_about: bool,
         from: &Sources<'_>,
         reads: Reads<'_>,
     ) -> ThreadEntryBody {
@@ -163,6 +165,14 @@ impl Work {
             .filter(|finding| self.findings.iter().any(|id| id.as_str() == finding.id))
             .cloned()
             .collect();
+        let summary = if state == StepState::Waiting && self.has_its_answer(run) {
+            "It has its answer and goes on with the rest of its step".to_owned()
+        } else {
+            self.summary(state, &found, from, reads)
+        };
+        let is_unfinished = matches!(state, StepState::Failed | StepState::Waiting);
+        let says_who = self.by.is_some() && !summary.is_empty();
+        let why = (is_unfinished && says_who && !is_asked_about).then(|| summary.clone());
         ThreadEntryBody::Step {
             node: self.node.clone(),
             visit: self.visit,
@@ -171,11 +181,8 @@ impl Work {
             by: self.by.as_ref().map(Worker::to_string),
             model_changed: (self.by.as_ref()).is_some_and(|worker| worker.figure.is_relayed()),
             state,
-            summary: if state == StepState::Waiting && self.has_its_answer(run) {
-                "It has its answer and goes on with the rest of its step".to_owned()
-            } else {
-                self.summary(state, &found, from, reads)
-            },
+            summary,
+            why,
             task: match &self.share {
                 Share::Task(task) => Some(task.clone()),
                 _ => None,
