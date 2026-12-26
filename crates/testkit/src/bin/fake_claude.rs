@@ -126,6 +126,7 @@ fn main() -> ExitCode {
 
         let mut interrupted = false;
         let mut failed_msg: Option<String> = None;
+        let mut refused: Option<String> = None;
         let mut last_usage: Option<Value> = None;
 
         for action in actions {
@@ -508,6 +509,18 @@ fn main() -> ExitCode {
                     );
                     failed_msg = Some(words.to_string());
                 }
+                TurnAction::RefuseRequest => {
+                    refused = Some(refuse_request(&mut stdout, &session_id, set_to.as_deref()));
+                    break;
+                }
+                // Its own switch is off, so no other model takes the request.
+                TurnAction::SwapModel { trigger, .. }
+                    if trigger.as_deref() == Some("refusal")
+                        && std::env::var_os("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK").is_some() =>
+                {
+                    refused = Some(refuse_request(&mut stdout, &session_id, set_to.as_deref()));
+                    break;
+                }
                 TurnAction::SwapModel { to, trigger } => {
                     let from = set_to.clone().unwrap_or_default();
                     if let Some(trigger) = trigger {
@@ -544,7 +557,21 @@ fn main() -> ExitCode {
 
         let result_usage =
             last_usage.unwrap_or_else(|| json!({"input_tokens": 0, "output_tokens": 0}));
-        if let Some(err_msg) = failed_msg {
+        if let Some(words) = refused {
+            emit(
+                &mut stdout,
+                &json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": true,
+                    "stop_reason": "refusal",
+                    "terminal_reason": "api_error",
+                    "session_id": session_id,
+                    "result": words,
+                    "usage": result_usage,
+                }),
+            );
+        } else if let Some(err_msg) = failed_msg {
             emit(
                 &mut stdout,
                 &json!({
@@ -572,6 +599,43 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Says that `model` does not take the request, because it is flagged as unsafe, and that no other
+/// one does. Returns the words, which the end of the turn repeats.
+fn refuse_request(stdout: &mut io::Stdout, session_id: &str, model: Option<&str>) -> String {
+    let model = model.unwrap_or_default();
+    let words = format!(
+        "API Error: {model}'s safeguards flagged this message. Claude Code can't respond to this \
+         message with {model}."
+    );
+    emit(
+        stdout,
+        &json!({
+            "type": "system",
+            "subtype": "model_refusal_no_fallback",
+            "session_id": session_id,
+            "original_model": model,
+            "api_refusal_category": "cyber",
+            "content": "",
+        }),
+    );
+    emit(
+        stdout,
+        &json!({
+            "type": "assistant",
+            "session_id": session_id,
+            "error": "invalid_request",
+            "is_api_error_message": true,
+            "message": {
+                "role": "assistant",
+                "model": "<synthetic>",
+                "stop_reason": "refusal",
+                "content": [{ "type": "text", "text": words }]
+            }
+        }),
+    );
+    words
 }
 
 fn wait_for_control_allow<B: BufRead>(lines: &mut io::Lines<B>, req_id: &str) -> bool {

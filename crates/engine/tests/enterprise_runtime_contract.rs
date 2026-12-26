@@ -4859,11 +4859,12 @@ async fn a_kept_open_task_session_that_replaces_the_login_in_a_repair_turn_fails
 /// A repair turn that fails with a CLI error naming no cause, against a gateway whose
 /// certificate the session's roots do not trust, fails the node with the host and
 /// `network.ca_bundle` as its fix; against a gateway the bundle trusts it keeps the CLI's words.
+/// The session it repaired in is lost with that cause: it did not complete.
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/witness.rs`, `crates/sandbox/src/endpoint_trust.rs`
 #[tokio::test]
 async fn a_repair_turn_failing_against_an_untrusted_issuer_names_the_host_and_the_fix() {
     use std::sync::atomic::Ordering;
-    use yunta_domain::event::SessionFailureCause;
+    use yunta_domain::event::{EventBody, SessionFailureCause};
     use yunta_domain::launch::GatewaySource;
 
     let cli_error = "stream error: request failed".to_string();
@@ -4899,6 +4900,12 @@ async fn a_repair_turn_failing_against_an_untrusted_issuer_names_the_host_and_th
         let events = engine.events_for_run(&run_id).unwrap();
         assert_eq!(trace.repairs.load(Ordering::SeqCst), 1, "{events:#?}");
         let (question, cause) = failed_session(&engine, &run_id);
+        let ends = events.iter().rev().find_map(|event| match &event.body {
+            EventBody::SessionLost { refusal, .. } => Some(refusal.as_ref()),
+            EventBody::SessionClosed { .. } => Some(None),
+            _ => None,
+        });
+        assert_eq!(ends, Some(Some(&cause)), "the session it repaired in");
         if trusted {
             assert_eq!(
                 cause,

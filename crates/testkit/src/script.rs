@@ -166,8 +166,9 @@ pub enum TurnAction {
     /// it apart from its words. An ACP agent refuses it before any turn.
     RefuseModel,
     /// Another model answers from here on, said in each CLI's own messages. Claude Code goes back
-    /// to its own at the next turn, but for the trigger `refusal`, which holds for the session.
-    /// Codex goes back at the next turn. An ACP agent stays.
+    /// to its own at the next turn, but for the trigger `refusal`, which holds for the session,
+    /// and which it answers as [`Self::RefuseRequest`] when its own switch is off. Codex goes back
+    /// at the next turn. An ACP agent stays.
     SwapModel {
         to: String,
         /// Claude Code's word for why. Without one it says nothing, as behind a gateway, and only
@@ -175,6 +176,9 @@ pub enum TurnAction {
         #[serde(default)]
         trigger: Option<String>,
     },
+    /// The model does not take the request because it is flagged as unsafe, and Claude Code goes
+    /// on with no other one: it ends the turn there, and stays. The other CLIs fail the turn.
+    RefuseRequest,
     ExitWithCode {
         code: i32,
         stderr: String,
