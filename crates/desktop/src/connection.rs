@@ -1329,6 +1329,8 @@ impl DaemonConnection {
                     let mut resync_all = false;
                     let mut closed_tearoffs: Vec<gpui::AnyWindowHandle> = Vec::new();
                     store.update(cx, |s, cx| {
+                        let answers = update.may_change_who_answers().cloned();
+                        let relays = answers.map(|run| (s.relays_of(&run), run));
                         match update {
                             PumpUpdate::Event { epoch, event } if epoch == active_epoch => {
                                 match *event {
@@ -1364,6 +1366,9 @@ impl DaemonConnection {
                                 resync_all = true;
                             }
                             _ => return,
+                        }
+                        if let Some((before, run)) = relays {
+                            s.note_relays(&run, &before, cx.background_executor().now());
                         }
                         applied = true;
                         cx.notify();
@@ -6014,4 +6019,22 @@ enum PumpUpdate {
     ResyncNeeded {
         epoch: u64,
     },
+}
+
+impl PumpUpdate {
+    /// The run where another model may answer after this. An answer says it too, and can come
+    /// before the session that does.
+    fn may_change_who_answers(&self) -> Option<&RunId> {
+        match self {
+            Self::RunRefreshed { run, .. } => Some(&run.id),
+            Self::Event { event, .. } => match &**event {
+                SubscriptionEvent::RunChanged { change, .. } => Some(&change.run_id),
+                SubscriptionEvent::RunVoice {
+                    run_id, message, ..
+                } => message.stand_in.as_ref().map(|_| run_id),
+                _ => None,
+            },
+            Self::ResyncNeeded { .. } => None,
+        }
+    }
 }

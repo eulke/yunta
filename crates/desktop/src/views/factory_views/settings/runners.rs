@@ -75,6 +75,8 @@ pub(in crate::views::factory_views) struct RunnersView {
     models: ModelPanel,
     /// The control whose panel is open.
     opened: Option<SharedString>,
+    /// The runner whose list of fallbacks opens as soon as the layer is read.
+    to_open: Option<String>,
     fallbacks: ScrollHandle,
     /// The models that list can take.
     to_add: Entity<ModelsToAdd>,
@@ -176,6 +178,7 @@ impl RunnersView {
             layers: BTreeMap::new(),
             place: Place::default(),
             opened: None,
+            to_open: None,
             fallbacks: ScrollHandle::new(),
             page: ScrollHandle::new(),
             stops: Vec::new(),
@@ -208,8 +211,13 @@ impl RunnersView {
         &self.page
     }
 
+    /// Opens the list of who takes over from `runner` the next time the table paints.
+    pub(super) fn opens_fallbacks_of(&mut self, runner: String) {
+        self.to_open = Some(runner);
+    }
+
     /// Settings paints at `place`. The lists are asked for when the runners come on screen.
-    pub(super) fn paints_at(&mut self, place: Place, cx: &mut Context<Self>) {
+    pub(super) fn paints_at(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         let on = layer(self.store.read(cx));
         let came = place.shows && !(self.place.shows && self.layers.contains_key(&on));
         if came || place.query.is_empty() != self.place.query.is_empty() {
@@ -217,10 +225,18 @@ impl RunnersView {
         }
         self.place = place;
         if !self.place.shows {
+            self.to_open = None;
             self.close(cx);
             return;
         }
         self.sync(cx);
+        if self.held(cx).is_some() {
+            if let Some(runner) = self.to_open.take() {
+                self.close(cx);
+                let opens = RunnersAction::OpenFallbacks(runner.clone());
+                self.toggle(fallback_id(&runner), opens, window, cx);
+            }
+        }
         // The layer is read after the place shows, and every paint until then gets here.
         let Some(held) = self.layers.get_mut(&on).filter(|_| came) else {
             return;
@@ -620,7 +636,7 @@ impl RunnersView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let id: SharedString = format!("runner-fallback-{name}").into();
+        let id = fallback_id(name);
         let opens = RunnersAction::OpenFallbacks(name.to_owned());
         let lead = narrow.then(|| {
             div()
@@ -1092,6 +1108,10 @@ fn words_of(state: &RuleState) -> &str {
     match state {
         RuleState::Today(words) | RuleState::NewerIsOut(words) => words,
     }
+}
+
+fn fallback_id(runner: &str) -> SharedString {
+    format!("runner-fallback-{runner}").into()
 }
 
 fn add_id(name: &str) -> SharedString {

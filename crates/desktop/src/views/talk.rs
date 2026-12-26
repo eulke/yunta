@@ -5,20 +5,21 @@
 //! over the same draft, so a person goes on in one where they left the other.
 
 use gpui::{
-    div, prelude::*, AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable,
+    div, prelude::*, px, AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable,
     FontWeight, Render, SharedString, Subscription, Window,
 };
 use yunta_domain::id::RunId;
 use yunta_protocol::views::RunView;
-use yunta_render::relay::{conversation_of, role_of, Said, Thread, ThreadLine};
+use yunta_render::relay::{conversation_of, role_of, Along, Said, Shown, Thread, ThreadLine};
 
 use super::components::{agent_mark, figure_parts};
+use super::relay::{RelayRow, Signed, Talk, HALF_GAP, INDENT};
 use super::text_input::{TextInput, TextInputEvent};
 use super::writing_box::{send_button, writing_box, SendFace, LETTER, LINE, MOST_HEIGHT};
 use crate::actions::SendMessage;
 use crate::connection::DaemonConnection;
 use crate::theme::DesktopTheme;
-use crate::workspace::{DesktopStore, Recipient, VoiceEntryKind};
+use crate::workspace::{DesktopStore, Recipient, VoiceEntry, VoiceEntryKind};
 
 /// Two rows: a message to an agent is mostly shorter than what a run begins with.
 const LEAST_HEIGHT: f32 = 48.;
@@ -40,7 +41,7 @@ pub struct MessageBoxView {
 }
 
 /// What the box says for the run it is on, and what it takes.
-struct Shown {
+struct BoxFace {
     placeholder: String,
     /// Whom the message goes to, or why it goes nowhere.
     foot: String,
@@ -50,7 +51,7 @@ struct Shown {
     sendable: bool,
 }
 
-impl Shown {
+impl BoxFace {
     fn for_run(store: &DesktopStore, run: &RunView) -> Self {
         let recipient = if store.can_control_run(&run.id) {
             store.recipient(run)
@@ -137,7 +138,7 @@ impl MessageBoxView {
         let Some(run) = self.held_run(store) else {
             return;
         };
-        if message.is_empty() || !Shown::for_run(store, run).sendable {
+        if message.is_empty() || !BoxFace::for_run(store, run).sendable {
             return;
         }
         let run = run.id.clone();
@@ -167,7 +168,7 @@ impl Render for MessageBoxView {
         let Some(run) = self.held_run(store) else {
             return div();
         };
-        let shown = Shown::for_run(store, run);
+        let shown = BoxFace::for_run(store, run);
         let draft = store.steer_draft(&run.id).to_string();
         let off = !shown.sendable || draft.trim().is_empty();
         let moved = self.held_for != self.run;
@@ -227,10 +228,13 @@ impl Render for MessageBoxView {
 /// Who answers in the conversation with the agent of `run`, and what was said last there, or that
 /// the agent is still to say something. `None` when no agent is at work and none comes.
 pub(crate) fn last_said(
-    store: &DesktopStore,
+    entity: &Entity<DesktopStore>,
+    connection: &Entity<DaemonConnection>,
     run: &RunView,
-    t: &DesktopTheme,
+    cx: &App,
 ) -> Option<AnyElement> {
+    let store = entity.read(cx);
+    let t = &store.theme;
     let (who, conversation) = match store.recipient(run) {
         Recipient::Live(agent) => {
             let conversation = conversation_of(&run.sessions, &agent.id)?;
@@ -243,34 +247,85 @@ pub(crate) fn last_said(
         Recipient::Unchosen | Recipient::Nobody => return None,
     };
     let figure = conversation.as_ref().map(|it| it.head());
+    let session = conversation.as_ref().map(|it| it.first());
     let stream = store.voice_streams.get(&run.id);
     let stream = stream.map_or(&[][..], Vec::as_slice);
     let entries = stream.iter().enumerate();
     let entries = entries.filter_map(|(at, entry)| entry.of_conversation(at));
     let entries: Vec<_> = entries.collect();
-    let thread = conversation.map(|it| Thread::of(&it, &entries));
-    let is = |said: &Said, kind: fn(&VoiceEntryKind) -> bool| {
-        stream.get(said.at).is_some_and(|entry| kind(&entry.kind))
-    };
-    let is_call = |said: &Said| is(said, |kind| matches!(kind, VoiceEntryKind::ToolCall { .. }));
-    let lines = thread.iter().flat_map(|thread| &thread.lines);
-    let mut said = lines.filter_map(|line| match line {
-        ThreadLine::Said(said) => Some(said),
-        ThreadLine::Relay(_) => None,
+    let (lines, goes_on) = conversation.map_or((Vec::new(), false), |it| {
+        let thread = Thread::of(&it, &entries);
+        let goes_on = thread.goes_on;
+        (last_lines(thread, stream), goes_on)
     });
-    let heard = said
-        .clone()
-        .any(|said| !is(said, |kind| matches!(kind, VoiceEntryKind::OperatorSteer)));
-    // A call that something was said after is over.
-    let at_work = said.next_back().filter(|said| is_call(said));
-    let at_work = at_work.and_then(|said| Some((said.at, stream.get(said.at)?)));
-    let last = thread.map(|thread| thread.last(LAST_SAID, |said| !is_call(said)));
+    let heard = lines.iter().any(|line| match line {
+        ThreadLine::Said(said) => stream
+            .get(said.at)
+            .is_some_and(|it| !matches!(it.kind, VoiceEntryKind::OperatorSteer)),
+        ThreadLine::Relay(_) => false,
+    });
+    let talk = Talk {
+        id: "run-talk",
+        letter: 14.,
+        side: px(0.),
+        surface: t.surface_base(),
+        mark: t.surface_subtle(),
+        theme: *t,
+    };
     let muted = |id: ElementId, words: String| {
         div()
-            .mt(t.scaled(6.))
+            .pl(t.scaled(INDENT))
             .text_color(t.ink_muted())
             .child(gpui::Text::new(id, words.into()))
     };
+    let mut rows = Vec::new();
+    for line in Shown::all(lines, goes_on) {
+        let (said, along) = match line {
+            Shown::Said(said, along) => (said, along),
+            Shown::Relay(relay, along) => {
+                // What it waits for goes along the line, under it.
+                let waits = !heard && along == Along::GoesOn;
+                let relay = RelayRow {
+                    talk,
+                    run: run.id.clone(),
+                    relay,
+                    along: if waits { Along::Through } else { along },
+                    store: entity.clone(),
+                    connection: connection.clone(),
+                };
+                rows.push(relay.into_any_element());
+                continue;
+            }
+        };
+        let Some(entry) = stream.get(said.at) else {
+            continue;
+        };
+        let id = said_id(said.at);
+        let content = match entry.kind {
+            VoiceEntryKind::OperatorSteer => own_words(id, &entry.text, t),
+            VoiceEntryKind::AgentProse => {
+                let signed = said.author.as_ref().zip(session);
+                let signed = signed.map(|(author, session)| Signed::new(&who, session, author));
+                let words = gpui::Text::new(id, entry.text.clone().into());
+                talk.answer(said.at, signed.as_ref(), words)
+            }
+            VoiceEntryKind::ToolCall { .. } => muted(id, entry.text.clone()).truncate(),
+            VoiceEntryKind::SystemNotice => muted(id, entry.text.clone()),
+        };
+        rows.push(
+            talk.row(said.at, along, t.scaled(HALF_GAP), content)
+                .into_any_element(),
+        );
+    }
+    if !heard {
+        let words = "Waiting for the first update from this agent.";
+        let waiting = muted("run-talk-waiting".into(), words.into());
+        let along = goes_on.then_some(Along::GoesOn);
+        rows.push(
+            talk.row(stream.len(), along, t.scaled(HALF_GAP), waiting)
+                .into_any_element(),
+        );
+    }
     Some(
         div()
             .id("run-talk")
@@ -293,6 +348,7 @@ pub(crate) fn last_said(
                         || who.clone(),
                         |figure| format!("{who} · {}", figure.spoken()),
                     )))
+                    .mb(t.scaled(HALF_GAP))
                     .flex()
                     .flex_wrap()
                     .gap_x(t.scaled(6.))
@@ -307,55 +363,25 @@ pub(crate) fn last_said(
                         head.child("·").children(figure_parts(&figure, 21., t))
                     }),
             )
-            .when(!heard, |talk| {
-                talk.child(muted(
-                    "run-talk-waiting".into(),
-                    "Waiting for the first update from this agent.".into(),
-                ))
-            })
-            .children(
-                last.into_iter()
-                    .flatten()
-                    .enumerate()
-                    .filter_map(|(place, line)| {
-                        let said = match line {
-                            ThreadLine::Said(said) => said,
-                            ThreadLine::Relay(relay) => {
-                                let id =
-                                    ElementId::NamedInteger("run-talk-relay".into(), place as u64);
-                                return Some(muted(id, relay.sentence).text_size(t.scaled(13.)));
-                            }
-                        };
-                        let entry = stream.get(said.at)?;
-                        let id = said_id(said.at);
-                        Some(match entry.kind {
-                            VoiceEntryKind::OperatorSteer => own_words(id, &entry.text, t),
-                            VoiceEntryKind::AgentProse => {
-                                let author = said.author.filter(|author| !author.is_pick);
-                                div()
-                                    .mt(t.scaled(6.))
-                                    .children(author.map(|author| {
-                                        let id = "run-talk-author".into();
-                                        let id = ElementId::NamedInteger(id, said.at as u64);
-                                        written_by(id, &author.name, t).text_size(t.scaled(13.))
-                                    }))
-                                    .child(gpui::Text::new(id, entry.text.clone().into()))
-                            }
-                            VoiceEntryKind::ToolCall { .. } | VoiceEntryKind::SystemNotice => {
-                                muted(id, entry.text.clone())
-                            }
-                        })
-                    }),
-            )
-            .children(at_work.map(|(at, call)| muted(said_id(at), call.text.clone()).truncate()))
+            .children(rows)
             .into_any_element(),
     )
 }
 
-/// The name above an answer, when a person did not pick the model that wrote it.
-pub(crate) fn written_by(id: ElementId, name: &str, t: &DesktopTheme) -> gpui::Div {
-    let name = gpui::Text::new(id, name.to_owned().into());
-    div().text_color(t.ink_primary()).child(name)
+/// The last things said of `thread` among the ones of `stream`, with the relays among them. A call
+/// shows while it is at work: one that something was said after is over.
+fn last_lines(thread: Thread, stream: &[VoiceEntry]) -> Vec<ThreadLine> {
+    let is_call = |said: &Said| {
+        let entry = stream.get(said.at);
+        entry.is_some_and(|it| matches!(it.kind, VoiceEntryKind::ToolCall { .. }))
+    };
+    let mut said = thread.lines.iter().rev().filter_map(|line| match line {
+        ThreadLine::Said(said) => Some(said),
+        ThreadLine::Relay(_) => None,
+    });
+    let at_work = said.next().filter(|said| is_call(said)).map(|said| said.at);
+    let count = LAST_SAID + usize::from(at_work.is_some());
+    thread.last(count, |said| !is_call(said) || Some(said.at) == at_work)
 }
 
 /// By its place in the stream, because two sessions repeat a `seq`.
@@ -365,7 +391,7 @@ fn said_id(at: usize) -> ElementId {
 
 /// A message of the person, on their side of the column.
 fn own_words(id: ElementId, text: &str, t: &DesktopTheme) -> gpui::Div {
-    div().mt(t.scaled(14.)).flex().justify_end().child(
+    div().flex().justify_end().child(
         div()
             .max_w(gpui::relative(0.8))
             .px(t.scaled(12.))

@@ -120,6 +120,15 @@ Choose **Agent** on a run or press **Alt+Cmd+B** or **Alt+Ctrl+B** to follow liv
 
 On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or use **Open in $EDITOR** (terminal editors such as `vim`, `nvim`, `nano`, `hx`, and `emacs -nw` open directly inside the embedded terminal dock). A Windows or remote connection offers a read-only file inspector. Select the connection in the status bar or your role in Inbox to change servers.
 
+### When another model answers
+
+Above each answer stand its role, its step and the model that wrote it, such as `builder  implement · Opus 5.6`. That model can change in the middle of the work: a CLI goes on with another one after a flagged request, or the runner's `fallback` takes over when an account runs out of quota.
+
+The conversation shows the change in a line of its own, `Opus 5.6 → Opus 4.8  flagged request`, on the page of the run, in the Agent dock and in a window of its own. A dashed line runs beside everything the other model writes and ends where the first one is back.
+
+- Open the line to read what happened: `Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.`
+- After a flagged request, **Choose who takes over** opens the list of that runner in **Settings**, for the project of the run. A list there comes before the choice of the CLI the next time. It does not show for a reviewer that must differ from the others, whom nobody takes over from, or when you cannot change the project's configuration.
+
 ## Start or edit work
 
 Choose **New run** or press **Cmd+N** or **Ctrl+N**. Write what the run is for, then choose **Start run** or press **Cmd+Enter** or **Ctrl+Enter**. The title names the project the run works in and the branch it starts from. Choose either one to change it. With workspaces, the project list shows the projects of each one and leads to **Manage workspaces**.

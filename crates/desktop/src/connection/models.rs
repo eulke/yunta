@@ -3,8 +3,8 @@
 //! [`yunta_render::model_picker::ModelLists`] says when to ask and with what, so nothing here asks
 //! on its own.
 
-use crate::workspace::ConfigScope;
 use gpui::{App, Context};
+use yunta_domain::id::RunId;
 use yunta_protocol::methods::{ConfigGetParams, Method, ModelRefresh, ProviderModelsParams};
 use yunta_protocol::views::{ConfigGetResult, ProviderModelsView};
 use yunta_render::next_model::NextModel;
@@ -13,6 +13,7 @@ use yunta_render::project_runners::ProjectRunners;
 use super::DaemonConnection;
 use crate::next_model::StoppedPlace;
 use crate::preview;
+use crate::workspace::{ConfigScope, SettingsAt};
 
 impl DaemonConnection {
     /// Asks the daemon the app is on for the models of its providers, and gives `take` the
@@ -109,7 +110,26 @@ impl DaemonConnection {
 
     /// Opens the runners of the project in Settings.
     pub(crate) fn open_runners(&self, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, _| s.settings_at_runners = true);
+        self.open_settings_at(SettingsAt::Runners, cx);
+    }
+
+    /// Opens the list of who takes over from `runner` in Settings, for the project of `run`.
+    pub(crate) fn open_fallbacks(&self, run: &RunId, runner: String, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let target = store.runs.iter().find(|held| held.id == *run);
+        let target = target.and_then(|run| run.target.as_ref());
+        let on = target.and_then(|it| Some((it.workspace.clone()?, it.project_id.clone())));
+        let place = store.new_run_place();
+        if let Some((workspace, project)) =
+            on.filter(|on| place.workspace.clone().zip(place.project.clone()).as_ref() != Some(on))
+        {
+            self.select_workspace(Some(workspace), Some(project), cx);
+        }
+        self.open_settings_at(SettingsAt::FallbacksOf(runner), cx);
+    }
+
+    fn open_settings_at(&self, at: SettingsAt, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, _| s.settings_at = Some(at));
         self.open_settings(ConfigScope::Project, cx);
     }
 

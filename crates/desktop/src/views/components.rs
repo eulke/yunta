@@ -10,7 +10,7 @@ use gpui::{
 use yunta_domain::config::KnownCli;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::NodePath;
-use yunta_domain::relay::Figure;
+use yunta_domain::relay::{Figure, Joint};
 use yunta_protocol::views::RunView;
 
 use super::arrival::time_gone;
@@ -62,6 +62,7 @@ pub(crate) enum Icon {
     Back,
     Warning,
     Spinner,
+    Swap,
 }
 
 impl Icon {
@@ -111,6 +112,7 @@ impl Icon {
             Self::Back => "M 15 6L9 12L15 18",
             Self::Warning => "M 21.7 18L13.7 4Q12 1.5 10.3 4L2.3 18Q1.3 21 4 21H20Q22.7 21 21.7 18M 12 9V13M 12 17V17.1",
             Self::Spinner => "M 21 12A9 9 0 1 1 14.8 3.4",
+            Self::Swap => "M 16 3L20 7L16 11M 20 7H4M 8 21L4 17L8 13M 4 17H20",
         };
         let data = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="{path}" stroke="black" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65"/></svg>"#
@@ -203,9 +205,13 @@ pub(crate) fn model_figure(
 pub(crate) fn figure_parts(figure: &Figure, line: f32, t: &DesktopTheme) -> Vec<Div> {
     let is_alone = figure.parts().count() == 1;
     let parts = figure.parts().map(|(joint, part)| {
-        let mark = part.marked.then(|| {
-            let mark = agent_mark(part.cli, t, 14., t.ink_muted());
-            div().h(t.scaled(line)).flex().items_center().child(mark)
+        let middle = |sign: Svg| div().h(t.scaled(line)).flex().items_center().child(sign);
+        let mark = part
+            .marked
+            .then(|| middle(agent_mark(part.cli, t, 14., t.ink_muted())));
+        let joint = joint.map(|joint| match joint {
+            Joint::Then => middle(Icon::Arrow.draw(t, 13., t.border_strong())),
+            Joint::And => div().text_color(t.ink_muted()).child(joint.sign()),
         });
         let ink = if part.muted {
             t.ink_muted()
@@ -218,12 +224,15 @@ pub(crate) fn figure_parts(figure: &Figure, line: f32, t: &DesktopTheme) -> Vec<
             .items_start()
             .gap(t.scaled(6.))
             .line_height(t.scaled(line))
-            .children(joint.map(|joint| div().text_color(t.ink_muted()).child(joint.sign())))
+            .children(joint)
             .children(mark)
             .child(
                 div()
                     .min_w_0()
                     .when(!is_alone, |name| name.text_color(ink))
+                    .when(!is_alone && !part.muted, |name| {
+                        name.font_weight(FontWeight::SEMIBOLD)
+                    })
                     .child(SharedString::from(part.words())),
             )
     });

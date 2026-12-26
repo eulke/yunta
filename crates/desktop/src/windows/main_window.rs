@@ -31,6 +31,7 @@ use crate::geometry::{
     FOCUS_FRAME_BREAKPOINT_PX, MAX_BOTTOM_DOCK_PX, MAX_LEFT_DOCK_PX, MAX_RIGHT_DOCK_PX,
     MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX, MIN_RIGHT_DOCK_PX,
 };
+use crate::relays::Teller;
 use crate::terminal::TerminalPane;
 use crate::theme::{mono_font_family, ui_font_family, ZOOM_STEP};
 use crate::views::canvas::WorkflowCanvasView;
@@ -40,6 +41,7 @@ use crate::views::factory_views::FactoryWorkspaceView;
 use crate::views::going_on::GoingOnView;
 use crate::views::new_run::NewRunView;
 use crate::views::palette::PaletteOverlay;
+use crate::views::relay::told;
 use crate::views::session_view::AgentDockView;
 use crate::views::talk::MessageBoxView;
 use crate::views::text_input::{TextInput, TextInputEvent};
@@ -189,6 +191,7 @@ pub struct MainWindow {
     was_compact: bool,
     explorer: bool,
     focus_mode: bool,
+    relays_told: Teller,
     active_drag: Option<DockResizeDrag>,
     tab_overflow_open: bool,
     armed_delete_run: Option<(yunta_domain::id::RunId, String, Instant)>,
@@ -483,6 +486,7 @@ impl MainWindow {
             was_compact: initial_compact,
             explorer: false,
             focus_mode: false,
+            relays_told: Teller::default(),
             active_drag: None,
             tab_overflow_open: false,
             armed_delete_run: None,
@@ -2981,6 +2985,9 @@ impl Render for MainWindow {
         });
         let status_bar = self.render_status_bar(cx);
         let popover = self.render_popovers(cx);
+        let store = self.store.read(cx);
+        let told_here = store.told_in_the_main_window(right_open);
+        let relay_told = told(self.relays_told.tells(told_here, store));
 
         let root = div()
             .id("yunta-main-window-root")
@@ -3275,6 +3282,7 @@ impl Render for MainWindow {
                 cx.quit();
             }))
             .child(titlebar)
+            .children(relay_told)
             .children(maintenance_banner)
             .children(notice)
             .child(

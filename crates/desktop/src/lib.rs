@@ -28,6 +28,7 @@ pub mod inbox;
 pub mod new_run;
 pub mod next_model;
 pub mod preview;
+pub(crate) mod relays;
 pub mod syntax;
 pub mod terminal;
 pub mod theme;
