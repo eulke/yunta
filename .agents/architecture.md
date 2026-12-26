@@ -52,6 +52,6 @@ Crates separate workflow semantics, OS confinement, provider drivers, the daemon
 - `yunta-tui` and `yunta-desktop` never name `RunState`/`RunEvent`/`fold`/`next`; `yunta-render` never shadows Surco names. [smell ui_names_run_state] [smell surco_shadow_type]
 - Fold reducers handle every event variant explicitly without `_ =>`. [smell wildcard_in_fold]
 - Every HTTP client starts from a trust-store builder. [smell http_client_outside_owner]
-- What waits without an `await` goes through `yunta_blocking::run`, so the daemon's other tasks go on. [test workspace/git::others_go_on_while_git_works]
+- What waits without an `await` goes through `yunta_blocking`, so the daemon's other tasks go on. [test workspace/git::others_go_on_while_git_works]
 - Daemon-side crates read the home and `PATH` only through `HostPaths`. [smell home_lookup_outside_owner]
 - Smell counters never rise above `xtask/smells.baseline` or `origin/main`. [smell version_words]

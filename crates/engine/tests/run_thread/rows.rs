@@ -1195,9 +1195,10 @@ async fn a_run_whose_worker_is_lost_says_so_and_says_when_another_takes_it() {
 }
 
 /// A run whose worker was lost waits for another one, or for somebody who resumes it. Once
-/// somebody did, no screen offers to resume it again.
+/// somebody did, no screen offers to resume it again. Its work stays queued, and another worker
+/// goes on with it, as whoever resumed it was told.
 #[tokio::test]
-async fn a_run_resumed_after_its_worker_was_lost_waits_for_no_worker() {
+async fn a_run_resumed_after_its_worker_was_lost_goes_to_another_worker() {
     let mut at = project();
     let run = at.runs("wording", None).await;
     a_worker_takes(&at, &run);
@@ -1217,6 +1218,16 @@ async fn a_run_resumed_after_its_worker_was_lost_waits_for_no_worker() {
     assert_eq!(at.view(&run).worker_recovery, None);
     let told = lines(&at.thread(&run));
     assert_eq!(told[3], "good: You resumed the run", "{told:#?}");
+    let any = WorkerClaimParams {
+        run_id: None,
+        worker_id: worker(2),
+        pool: None,
+    };
+    let taken = at.engine.worker_claim(&any).unwrap();
+    assert_eq!(taken.lease.run_id, run.as_str());
+    let told = lines(&at.thread(&run));
+    let goes_on = "good: Another worker went on with the run";
+    assert_eq!(told[4], goes_on, "{told:#?}");
 }
 
 #[tokio::test]

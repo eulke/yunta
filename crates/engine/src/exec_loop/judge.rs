@@ -2761,7 +2761,10 @@ pub fn evaluate_gone_criterion(tree: &Path, needle: &str, in_glob: &str) -> bool
         .build()
         .ok()
         .map(|g| g.compile_matcher());
+    yunta_blocking::run(|| a_file_contains(tree, needle, matcher.as_ref()))
+}
 
+fn a_file_contains(tree: &Path, needle: &str, matcher: Option<&globset::GlobMatcher>) -> bool {
     let mut it = walkdir::WalkDir::new(tree)
         .follow_links(false)
         .min_depth(1)
@@ -2783,7 +2786,7 @@ pub fn evaluate_gone_criterion(tree: &Path, needle: &str, in_glob: &str) -> bool
                 .strip_prefix(tree)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            let matches = matcher.as_ref().is_none_or(|m| m.is_match(&rel));
+            let matches = matcher.is_none_or(|m| m.is_match(&rel));
             if matches {
                 if let Ok(content) = std::fs::read_to_string(entry.path()) {
                     if content.contains(needle) {

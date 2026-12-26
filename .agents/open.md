@@ -15,15 +15,15 @@ Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 
 `run.start` builds the launch report and `admit_run` then loads the configuration and the workflow again, so a file edited between the two is judged by the start's own checks alone: a fault only the launch check sees fails its node with `launch_refused` when it launches, instead of refusing the start. One read decides a start once the report and the admission take the same loaded configuration and workflow.
 
-### A control plane that loses the lead goes on driving its runs
+### Two control planes can drive one run
 Paths: `crates/server/src/cluster_runtime.rs`, `crates/engine/src/engine.rs`
 
-`run_drivers` says who drives a run inside one process. A control plane that loses the lead while it still runs stops its rounds and keeps the drives it has, and the one that takes the lead resumes the same `Running` runs (`resume_interrupted_runs`), so two agents can work on one step. A drive ends with the lead once the store fences its events by the term of the leader, as `lease_epoch` fences those of a worker.
+`run_drivers` says who drives a run inside one process. A control plane that loses the lead keeps the drives it has while the next one resumes the same `Running` runs (`resume_interrupted_runs`), and any of them drives a run it is asked to resume, so two agents can work on one step. A drive ends with the lead once the store fences its events by the term of the leader, as `lease_epoch` fences those of a worker.
 
 ### A retried start key lives only in memory
 Paths: `crates/engine/src/engine.rs`, `crates/engine/src/merge_queue.rs`, `crates/server/src/dispatch/initiative_ops.rs`
 
-The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. That includes the keys of the daemon itself: one that ends after it created the run of a stage or of a merge repair, and before it bound the run to its stage or queue item, starts another. The key outlives the daemon once a store keeps it with its run.
+The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. So does a daemon that ended between creating the run of a stage or of a merge repair and binding it to its stage or queue item. The key outlives the daemon once a store keeps it with its run.
 
 ### Two workspaces that send one ticket share its first run
 Paths: `crates/server/src/dispatch/work.rs`
@@ -91,9 +91,9 @@ Paths: `crates/bridge-slack/src/lib.rs`, `web/src/features/work/WorkPage.tsx`
 A bridge's answer to a decision does not say what `rebind` or `grant` applied. Every screen offers the same answers and reports what the engine applied.
 
 ### The shared scripts skip Windows
-Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
+Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/tui/src/views/run.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
 
-The terminal UI and the desktop app run the scripts of New run and of the model picker on Unix only, because `yunta-testkit`, which reads them, depends on crates that build there alone. Both run them on every target they ship for.
+The terminal UI and the desktop app run the scripts of New run, of the model picker and of a run's window on Unix only, because `yunta-testkit`, which reads them, depends on crates that build there alone. Both run them on every target they ship for.
 
 ### No second layer of the organization's policy exists
 Paths: `crates/server/src/policy.rs`, `crates/domain/src/policy.rs`

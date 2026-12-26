@@ -27,10 +27,11 @@ use yunta_domain::document::{
 };
 use yunta_domain::event::{Actor, EventBody, RunStatus, StopReason, Surface};
 use yunta_domain::id::{
-    DecisionId, Digest, GateId, NodePath, OptionId, OutputName, RunnerName, SessionId, TaskId,
-    Timestamp,
+    DecisionId, Digest, GateId, NodePath, OptionId, OutputName, ProviderId, RunnerName, SessionId,
+    TaskId, Timestamp,
 };
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourceSpec};
+use yunta_domain::model::ModelPick;
 use yunta_domain::outline::{RouteStopMark, RunOutline};
 use yunta_domain::workflow::OutputType;
 use yunta_engine::engine::{Clock, Engine};
@@ -8408,43 +8409,67 @@ async fn grants_that_arrive_together_stay_under_the_ceiling() {
 }
 
 /// A resume counts once, however many people send it at the same time: the first sets the run
-/// going and the others find it going on. A plain one is answered all the same. One that would
-/// raise the tokens once more is refused.
+/// going and the others find it going on. A plain one, or one with another runner or model, is
+/// answered all the same. One that would raise the tokens once more is refused.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/backend.rs`
 #[tokio::test]
 async fn resumes_that_arrive_together_count_once() {
     const ROUNDS: usize = 20;
     let tmp = TempDir::new().unwrap();
-    let engine = engine_with(&tmp, LIMITED, &[("gated", WAITS_AT_A_GATE)]);
+    let then_works = format!(
+        "{WAITS_AT_A_GATE}  work:
+    kind: agent
+    after: [ask]
+    runner: builder
+    prompt: Work.
+    outputs: {{ summary: text }}
+"
+    );
+    let engine = engine_with(&tmp, LIMITED, &[("gated", &then_works)]);
     let actor = Actor::person("alice", Surface::Cli);
     let gated = RunRequest {
         workflow: "gated".into(),
         ..Default::default()
     };
-    for more in [None, Some(500)] {
+    let builder = RunnerName::parse("builder").unwrap();
+    let opus = ModelPick {
+        runner: Some(builder.clone()),
+        provider: Some(ProviderId::parse("claude").unwrap()),
+        model: "claude-opus-5-6".into(),
+        ..ModelPick::default()
+    };
+    for (grant_tokens, runner_override, model) in [
+        (None, None, None),
+        (Some(500), None, None),
+        (None, Some(builder), None),
+        (None, None, Some(opus)),
+    ] {
         let run = engine.start_run(&gated, actor.clone()).await.unwrap().id;
         let resume = RunResumeParams {
             run_id: run.clone(),
-            runner_override: None,
-            grant_tokens: more,
-            model: None,
+            runner_override,
+            grant_tokens,
+            model,
             delegated_actor: None,
         };
         for round in 1..=ROUNDS {
             engine.stop_run(&run, actor.clone()).await.unwrap();
             let answers = answers_at_once(|| engine.commit_resume(&resume, actor.clone()));
             let refused: Vec<_> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
-            let turned_down = more.map_or(0, |_| answers.len() - 1);
+            let turned_down = grant_tokens.map_or(0, |_| answers.len() - 1);
             assert_eq!(refused.len(), turned_down, "{round}: {answers:?}");
             for refusal in refused {
                 let rule = refusal.rule.as_deref();
                 assert_eq!(rule, Some("run_not_stopped"), "{refusal:?}");
             }
             let resumed = |body: &EventBody| matches!(body, EventBody::RunResumed { .. });
-            assert_eq!(how_many(&engine, &run, resumed), round);
-            let grants = more.map_or(0, |_| round);
+            assert_eq!(how_many(&engine, &run, resumed), round, "{resume:?}");
+            let grants = grant_tokens.map_or(0, |_| round);
             assert_eq!(how_many(&engine, &run, is_a_grant), grants);
+            let picked = |body: &EventBody| matches!(body, EventBody::ModelPicked { .. });
+            let picks = resume.model.as_ref().map_or(0, |_| round);
+            assert_eq!(how_many(&engine, &run, picked), picks);
         }
     }
 }

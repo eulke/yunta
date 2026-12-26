@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 use yunta_domain::cluster::{DeploymentOutcome, DeploymentStatusRecord, LeaderRole};
 use yunta_domain::event::{Actor, Event, EventBody};
 use yunta_domain::id::{
-    Digest, NodePath, ProjectId, RunId, Seq, StepId, StepKind, Timestamp, WorkflowName,
+    DecisionId, Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind, Timestamp,
+    WorkflowName,
 };
 use yunta_store::migrations::{sqlite_migrations, SCHEMA_VERSION};
 use yunta_store::postgres::pubsub::PG_CHANNEL_RUN_EVENTS;
@@ -23,7 +24,7 @@ use yunta_store::postgres::{
     PG_CHANNEL_WORKER_CONTROL,
 };
 use yunta_store::s3::{S3BlobStore, S3Config};
-use yunta_store::sqlite::{IncidentCheck, SqliteStore};
+use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
 
 fn require_or_skip_env(name: &str) -> Option<String> {
@@ -636,24 +637,18 @@ fn postgres_suffix_lookup_and_atomic_run_deletion_parity() {
     assert!(live_refs.contains(&ingest_blob));
 }
 
+/// The ticket `key` with its `run`, where one run goes on at a time, and what that run does at once.
+fn ticket(key: &str, run: &RunId, at_once: &[(Actor, EventBody)]) -> PreparedIngestItem {
+    let mut created = run_created_event(run);
+    if let EventBody::RunCreated { config, .. } = &mut created.body {
+        config.limits.parallel_runs = 1;
+    }
+    let (now, project) = (created.at.as_millis(), "default".to_owned());
+    PreparedIngestItem::prepare(key.into(), now, 60_000, created, at_once, project).unwrap()
+}
+
 fn check_run_admission(store: &yunta_store::backend::ControlStore) {
-    use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem};
-    let prepare = |key: &str, n| {
-        let id = RunId::from_parts(1_700_000_310_000, n);
-        let mut created = run_created_event(&id);
-        if let EventBody::RunCreated { config, .. } = &mut created.body {
-            config.limits.parallel_runs = 1;
-        }
-        PreparedIngestItem::prepare(
-            key.into(),
-            1_700_000_310_000,
-            60_000,
-            created,
-            &[],
-            "default".into(),
-        )
-        .unwrap()
-    };
+    let prepare = |key: &str, n| ticket(key, &RunId::from_parts(1_700_000_310_000, n), &[]);
     let outcomes = store
         .ingest_incident_and_create_run_batch(vec![
             prepare("first", 1),
@@ -763,21 +758,101 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
 
 #[test]
 fn sqlite_run_admission() {
-    check_run_admission(&yunta_store::backend::ControlStore::open_in_memory().unwrap());
+    on_sqlite(check_run_admission);
 }
 
 #[test]
 fn postgres_run_admission() {
+    on_postgres("admission", check_run_admission);
+}
+
+/// A run takes one of the `parallel_runs` places when a batch sets it going. It needs none to go
+/// on, to go back to its question, to stop with the answer to it, or to come in with a question.
+fn check_who_takes_a_place(store: &yunta_store::backend::ControlStore) {
+    let runs = [1, 2, 3, 4].map(|nth| RunId::from_parts(1_700_000_320_000, nth));
+    let [asks, other, works, asks_first] = runs;
+    let writes = |run: &RunId, last_seq: u64, bodies: Vec<EventBody>| {
+        let batch = bodies.into_iter().map(|body| (Actor::engine(), body));
+        let at = Timestamp::from_millis(1_700_000_320_000);
+        store.append_admitted_batch(run, last_seq, at, batch.collect(), 1)
+    };
+    let created = |run: &RunId| vec![run_created_event(run).body];
+    let resumed = || EventBody::RunResumed {
+        runner_override: None,
+    };
+    let opened = || EventBody::DecisionOpened {
+        decision: DecisionId::example(),
+        decision_kind: yunta_domain::event::DecisionKind::Gate,
+        node: NodePath::parse("approve").unwrap(),
+        menu: Vec::new(),
+        commit: None,
+        expires_at: None,
+        parked_session: None,
+        discarded_auto: None,
+        allowed_approvers: None,
+    };
+    let answered = || EventBody::DecisionResolved {
+        decision: DecisionId::example(),
+        option: OptionId::parse("go").unwrap(),
+        text: None,
+        how: yunta_domain::event::DecisionResolutionHow::Expiry,
+        checked_revision: None,
+    };
+    let stopped = EventBody::RunStopped {
+        reason: yunta_domain::event::StopReason::Person,
+    };
+    writes(&asks, 0, created(&asks)).unwrap();
+    let no_place = writes(&other, 0, created(&other));
+    assert!(matches!(no_place, Err(StoreError::ParallelRuns)));
+    writes(&asks, 1, vec![resumed()]).expect("the run has its place already");
+    writes(&asks, 2, vec![opened()]).unwrap();
+    writes(&other, 0, created(&other)).expect("a run that waits leaves its place");
+    writes(&asks, 3, vec![resumed()]).expect("the run goes back to its question");
+    let no_place = writes(&asks, 4, vec![answered()]);
+    assert!(matches!(no_place, Err(StoreError::ParallelRuns)));
+    assert_eq!(store.events_for_run(&asks).unwrap().len(), 4);
+    writes(&asks, 4, vec![answered(), stopped]).expect("the answer stops the run");
+
+    let tickets = vec![
+        ticket("works", &works, &[]),
+        ticket("asks first", &asks_first, &[(Actor::engine(), opened())]),
+    ];
+    let taken_in = store.ingest_incident_and_create_run_batch(tickets).unwrap();
+    assert!(matches!(
+        &taken_in[..],
+        [
+            Err(StoreError::ParallelRuns),
+            Ok((IncidentCheck::Accepted, _))
+        ]
+    ));
+}
+
+/// Runs `check` on a store in memory.
+fn on_sqlite(check: impl Fn(&yunta_store::backend::ControlStore)) {
+    check(&yunta_store::backend::ControlStore::open_in_memory().unwrap());
+}
+
+/// Runs `check` on a PostgreSQL schema of its own when the environment names a server.
+fn on_postgres(schema: &str, check: impl Fn(&yunta_store::backend::ControlStore)) {
     let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
         return;
     };
-    let store = yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+    let config = PostgresConfig {
         dsn,
-        schema: unique_test_schema("admission"),
+        schema: unique_test_schema(schema),
         ..PostgresConfig::default()
-    })
-    .unwrap();
-    check_run_admission(&store);
+    };
+    check(&yunta_store::backend::ControlStore::connect_postgres(config).unwrap());
+}
+
+#[test]
+fn sqlite_a_run_takes_a_place_when_it_sets_going() {
+    on_sqlite(check_who_takes_a_place);
+}
+
+#[test]
+fn postgres_a_run_takes_a_place_when_it_sets_going() {
+    on_postgres("places", check_who_takes_a_place);
 }
 
 #[test]

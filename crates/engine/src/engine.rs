@@ -830,9 +830,6 @@ pub struct AdmittedWorkItem {
     pub to_drive: Option<RunId>,
 }
 
-/// Resolved per-stage input maps produced when an initiative stage unlocks downstream stages.
-pub type StageInputMap = BTreeMap<String, BTreeMap<String, String>>;
-
 /// Terminal outcome and metadata recorded when completing one initiative stage.
 #[derive(Debug, Clone)]
 pub struct StageCompletion {
@@ -924,10 +921,8 @@ const INFLIGHT_BLOB_GC_GRACE_SECS: u64 = 60;
 /// Milliseconds in one 24-hour day for organization retention ceilings.
 const RETENTION_DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
-/// Reserved prefix for engine-internal idempotency keys (such as merge-repair child runs)
-/// so user-supplied `RunRequest.idempotency_key` values cannot collide with or pre-seed them.
-/// Prefix reserving internal run idempotency keys (merge-repair and scheduled firings)
-/// so external `run.start` callers cannot hijack or collide with internal admissions.
+/// What the idempotency key of a run that a schedule fires begins with. A caller's key never does,
+/// so no caller takes that run, nor has theirs taken for it.
 pub const INTERNAL_IDEMPOTENCY_PREFIX: &str = "__yunta_internal:";
 
 /// Refuses a request that names what only internal runs may: the merge-repair input or an
@@ -1727,13 +1722,13 @@ pub struct Engine {
     run_counts: Arc<RunStatusCounts>,
     blobs: Arc<BlobBackend>,
     in_flight_blobs: Arc<Mutex<BTreeMap<Digest, usize>>>,
-    gc_backup_lock: Arc<Mutex<()>>,
-    active_policy: Arc<Mutex<Option<OrgPolicy>>>,
+    gc_backup_lock: Arc<yunta_blocking::Mutex<()>>,
+    active_policy: Arc<yunta_blocking::Mutex<Option<OrgPolicy>>>,
     policy_generation: Arc<std::sync::atomic::AtomicU64>,
     config_cache: Mutex<(Option<CachedConfig>, Option<CachedConfig>)>,
     checked_wf_cache: Mutex<CheckedWfCache>,
     pub(crate) repository_cache: Mutex<Option<crate::target::CachedRepository>>,
-    adoption_levels: Arc<Mutex<BTreeMap<(String, String), u8>>>,
+    adoption_levels: Arc<yunta_blocking::Mutex<BTreeMap<(String, String), u8>>>,
     ingest_permits: Arc<tokio::sync::Semaphore>,
     ingest_queue: Arc<Mutex<IngestGroupQueue>>,
     spend_hook: Arc<Mutex<Option<SpendHook>>>,
@@ -1952,13 +1947,13 @@ impl Engine {
             run_counts,
             blobs,
             in_flight_blobs: Arc::new(Mutex::new(BTreeMap::new())),
-            gc_backup_lock: Arc::new(Mutex::new(())),
-            active_policy: Arc::new(Mutex::new(None)),
+            gc_backup_lock: Arc::new(yunta_blocking::Mutex::new(())),
+            active_policy: Arc::new(yunta_blocking::Mutex::new(None)),
             policy_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
             repository_cache: Mutex::new(None),
-            adoption_levels: Arc::new(Mutex::new(BTreeMap::new())),
+            adoption_levels: Arc::new(yunta_blocking::Mutex::new(BTreeMap::new())),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(INGEST_BLOCKING_PERMITS)),
             ingest_queue: Arc::new(Mutex::new(IngestGroupQueue::default())),
             spend_hook: Arc::new(Mutex::new(None)),
@@ -7776,27 +7771,20 @@ impl Engine {
         ))
     }
 
-    fn decision_admission(&self, state: &RunState, batch: &[(Actor, EventBody)]) -> Option<u32> {
-        (state.status == RunStatus::Waiting && state.open_decisions.len() == 1 &&
-        batch.iter().any(|(_,body)| matches!(body,EventBody::DecisionResolved{decision,..} if state.open_decisions.contains_key(decision)))
-        && !batch.iter().any(|(_,body)|matches!(body,EventBody::DecisionOpened{..} | EventBody::RunClosed)))
-            .then(||self.load_config().run.limits.parallel_runs)
-    }
-
     fn commit_automatic_decision(
         &self,
         run: &RunId,
         state: &RunState,
         batch: Vec<(Actor, EventBody)>,
     ) -> Result<Written, ProtocolError> {
-        let admission = self.decision_admission(state, &batch);
+        let parallel_runs = self.load_config().run.limits.parallel_runs;
         match self.store.append_decision_batch(
             run,
             state.last_seq,
             (self.clock)(),
             batch,
             None,
-            admission,
+            parallel_runs,
             None,
         ) {
             Ok(Some(_)) => {
@@ -9740,14 +9728,13 @@ impl Engine {
             } else {
                 None
             };
-            let admission = self.decision_admission(&state, &batch);
             let appended = self.store.append_decision_batch(
                 &params.run_id,
                 expected_rev,
                 at,
                 batch,
                 enqueue,
-                admission,
+                self.load_config().run.limits.parallel_runs,
                 relay_key,
             );
             match appended {
@@ -11534,8 +11521,8 @@ impl Engine {
     }
 
     /// Records that a stopped run goes on, optionally granting tokens, overriding the runner or
-    /// picking the model its next sessions run on, and nothing for a run that goes on already.
-    /// The caller drives it.
+    /// picking the model its next sessions run on. Records nothing for a run that goes on already,
+    /// nor for the same resume sent again before the run did anything. The caller drives it.
     pub fn commit_resume(
         &self,
         params: &RunResumeParams,
@@ -11570,7 +11557,9 @@ impl Engine {
                     runner_override: params.runner_override.clone(),
                 },
             ));
-            Ok(batch)
+            let last = events.iter().rev().map(|event| &event.body);
+            let is_there = (last.take(batch.len())).eq(batch.iter().rev().map(|(_, body)| body));
+            Ok(if is_there { Vec::new() } else { batch })
         })?;
         // best-effort: rehydrate recorded RAG snippets for deterministic resume replay.
         let _ = self.rehydrate_rag_replay(&params.run_id);
@@ -15460,13 +15449,8 @@ impl Engine {
                 models: Vec::new(),
                 base: Some(diff_base),
                 with_changes: false,
-                idempotency_key: Some(format!(
-                    "{INTERNAL_IDEMPOTENCY_PREFIX}merge-repair:{}:{}:{}:{}",
-                    item.item_id,
-                    item.pr_head_sha,
-                    cur_rev,
-                    item.repair_count + 1
-                )),
+                // Each round makes a run of its own, and the item's revision says which counts.
+                idempotency_key: None,
                 project: Some(item.project_id.clone()),
             };
             if !still_owned(cur_rev)? {
@@ -15482,9 +15466,9 @@ impl Engine {
                     |_| std::future::ready(Ok(())),
                 )
                 .await;
-            let (repair, created) = match admission {
-                Ok(Admission::Created(run_id)) => (run_id, true),
-                Ok(Admission::AlreadyStarted(run)) => (run.id, false),
+            let repair = match admission {
+                Ok(Admission::Created(run_id)) => run_id,
+                Ok(Admission::AlreadyStarted(run)) => run.id,
                 Err(err)
                     if (err.code == ErrorCode::Refused
                         && !matches!(
@@ -15555,16 +15539,12 @@ impl Engine {
             if !matches!(bound, Ok(true)) {
                 // The item moved while its repair was made. Nothing leads to that run any more,
                 // so it ends here instead of taking a place.
-                if created {
-                    if let Err(error) = self.close_run(&repair, Actor::engine()).await {
-                        tracing::warn!(run = %repair, %error, "cannot close a repair nobody waits for");
-                    }
+                if let Err(error) = self.close_run(&repair, Actor::engine()).await {
+                    tracing::warn!(run = %repair, %error, "cannot close a repair nobody waits for");
                 }
                 return bound.map(|_| None);
             }
-            if created {
-                news.repair = Some(repair.clone());
-            }
+            news.repair = Some(repair.clone());
             store
                 .append_merge_queue_event(
                     &repairing.item_id,
@@ -17629,41 +17609,15 @@ impl Engine {
         })
     }
 
-    /// Records completion of one initiative stage, propagates skips/readiness to downstream stages,
-    /// and resolves `${stages.<id>.* }` inputs for newly ready stages.
+    /// Records stage completion including safe declared outputs, operation status, and failure
+    /// detail, propagating skips and unlocking ready downstream stages. The initiative is over with
+    /// the last stage at work, and has failed when that leaves one failed or never started.
     pub fn initiative_complete_stage(
         &self,
         id: &str,
         stage_id: &str,
-        status: yunta_domain::initiative::InitiativeStageStatus,
-        pr_url: Option<String>,
-        head_sha: Option<String>,
-        merge_sha: Option<String>,
-    ) -> Result<(yunta_domain::initiative::InitiativeView, StageInputMap), ProtocolError> {
-        self.initiative_complete_stage_detailed(
-            id,
-            stage_id,
-            StageCompletion {
-                status,
-                expected_attempt: None,
-                pr_url,
-                head_sha,
-                merge_sha,
-                outputs: BTreeMap::new(),
-                operation_status: None,
-                failure_reason: None,
-            },
-        )
-    }
-
-    /// Records stage completion including safe declared outputs, operation status, and failure
-    /// detail, propagating skips and unlocking ready downstream stages.
-    pub fn initiative_complete_stage_detailed(
-        &self,
-        id: &str,
-        stage_id: &str,
         completion: StageCompletion,
-    ) -> Result<(yunta_domain::initiative::InitiativeView, StageInputMap), ProtocolError> {
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
         let now_ms = (self.clock)().as_millis();
         let store = &*self.store;
         let (spec, mut view) = store
@@ -17701,7 +17655,7 @@ impl Engine {
         }
         if rt.status != yunta_domain::initiative::InitiativeStageStatus::Running {
             if rt.status == status {
-                return Ok((view, BTreeMap::new()));
+                return Ok(view);
             }
             return Err(ProtocolError::conflict(
                 "initiative_stage_state",
@@ -17718,46 +17672,37 @@ impl Engine {
             rt.operation_status = Some(op_status);
         }
         rt.failure_reason = failure_reason;
-        let mut rendered_inputs = BTreeMap::new();
-        if status == yunta_domain::initiative::InitiativeStageStatus::Failed {
-            let any_running = view
-                .stages
-                .iter()
-                .any(|s| s.status == yunta_domain::initiative::InitiativeStageStatus::Running);
-            if !any_running {
-                view.state = yunta_domain::initiative::InitiativeState::Failed;
-            }
-        } else {
+        if status != yunta_domain::initiative::InitiativeStageStatus::Failed {
             yunta_domain::initiative::propagate_no_changes_and_skips(&spec, &mut view);
             let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
             for next_id in &ready {
-                if let Some(stage_spec) = spec.stages.iter().find(|s| s.id == *next_id) {
-                    let inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, &view)
-                        .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
-                    rendered_inputs.insert(next_id.clone(), inputs);
-                }
                 if let Some(rt) = view.stages.iter_mut().find(|s| s.id == *next_id) {
                     rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
                 }
             }
-            let all_terminal = view.stages.iter().all(|s| {
-                matches!(
-                    s.status,
-                    yunta_domain::initiative::InitiativeStageStatus::Succeeded
-                        | yunta_domain::initiative::InitiativeStageStatus::NoChanges
-                        | yunta_domain::initiative::InitiativeStageStatus::Skipped
-                )
-            });
-            if all_terminal {
-                view.state = yunta_domain::initiative::InitiativeState::Completed;
-            }
+        }
+        let is_done = |s: &yunta_domain::initiative::InitiativeStageRuntime| {
+            matches!(
+                s.status,
+                yunta_domain::initiative::InitiativeStageStatus::Succeeded
+                    | yunta_domain::initiative::InitiativeStageStatus::NoChanges
+                    | yunta_domain::initiative::InitiativeStageStatus::Skipped
+            )
+        };
+        let is_at_work = |s: &yunta_domain::initiative::InitiativeStageRuntime| {
+            s.status == yunta_domain::initiative::InitiativeStageStatus::Running
+        };
+        if view.stages.iter().all(is_done) {
+            view.state = yunta_domain::initiative::InitiativeState::Completed;
+        } else if !view.stages.iter().any(is_at_work) {
+            view.state = yunta_domain::initiative::InitiativeState::Failed;
         }
         view.updated_at_ms = now_ms;
         store.upsert_initiative(&spec, &view).map_err(store_err)?;
         store
             .append_initiative_event(id, now_ms, &format!("stage `{stage_id}` finished"))
             .map_err(store_err)?;
-        Ok((view, rendered_inputs))
+        Ok(view)
     }
 
     /// Validates a published operation's static contract definition against the owner workflow

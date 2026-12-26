@@ -117,7 +117,7 @@ struct StoredToken {
 /// backed durably by a [`ControlStore`] or operating ephemerally in memory during Maintenance Mode.
 pub struct TokenStore {
     store: Option<Arc<ControlStore>>,
-    inner: Mutex<TokenStoreInner>,
+    inner: yunta_blocking::Mutex<TokenStoreInner>,
 }
 
 #[derive(Default)]
@@ -140,7 +140,7 @@ impl TokenStore {
     pub fn new() -> Self {
         Self {
             store: None,
-            inner: Mutex::new(TokenStoreInner::default()),
+            inner: yunta_blocking::Mutex::new(TokenStoreInner::default()),
         }
     }
 
@@ -157,7 +157,7 @@ impl TokenStore {
         }
         Ok(Self {
             store: Some(store),
-            inner: Mutex::new(TokenStoreInner {
+            inner: yunta_blocking::Mutex::new(TokenStoreInner {
                 next_id: max_seq,
                 tokens,
                 by_hash,

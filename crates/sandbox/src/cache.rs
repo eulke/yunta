@@ -103,7 +103,7 @@ pub(super) fn configure(
             None => private.insert(allocate(scratch, templates, checkout)?),
         };
         let target = copy.root.join(&name);
-        copy_template(&source, &target)?;
+        yunta_blocking::run(|| copy_template(&source, &target))?;
         env.insert(
             name,
             target.to_str().ok_or_else(|| invalid(&target))?.into(),

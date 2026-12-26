@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -41,8 +41,8 @@ use yunta_domain::event::{
 };
 use yunta_domain::id::{OptionId, RunId, Timestamp};
 use yunta_domain::initiative::{
-    InitiativeSpec, InitiativeStageRuntime, InitiativeStageSpec, InitiativeState,
-    UpstreamNoChangesPolicy,
+    InitiativeSpec, InitiativeStageRuntime, InitiativeStageSpec, InitiativeStageStatus,
+    InitiativeState, UpstreamNoChangesPolicy,
 };
 use yunta_domain::merge_queue::{
     MergeQueueItem, MergeQueueItemState, DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
@@ -280,13 +280,15 @@ fn waits_if(held: &Held) -> Result<(), ForgeError> {
 }
 
 /// A forge whose next answer about a pull request a test can hold on its way, and whose next
-/// check and last request it can keep waiting. It counts the checks it took.
+/// check and last request it can keep waiting. It counts the checks it took, and says that every
+/// branch `conflicts` with its base once a test wants that.
 struct SlowForge {
     forge: Arc<InMemoryForge>,
     answer: Held,
     check: Held,
     last_request: Held,
     receipts_checked: Mutex<Vec<String>>,
+    conflicts: AtomicBool,
 }
 
 impl ForgePort for SlowForge {
@@ -313,6 +315,13 @@ impl ForgePort for SlowForge {
         let answer = self.forge.get_pull_request(number);
         waits_if(&self.answer)?;
         answer
+    }
+
+    fn sync_pr_branch(&self, number: u64, base: &str) -> Result<String, ForgeError> {
+        if self.conflicts.load(Ordering::SeqCst) {
+            return Err(ForgeError::Conflict(format!("PR #{number} and `{base}`")));
+        }
+        Ok(self.forge.get_pull_request(number)?.head_sha)
     }
 
     fn post_comment(&self, number: u64, body: &str) -> Result<(), ForgeError> {
@@ -396,6 +405,7 @@ fn fixture_with_places(places: u32) -> Fixture {
         check: Held::default(),
         last_request: Held::default(),
         receipts_checked: Mutex::default(),
+        conflicts: AtomicBool::default(),
     });
     let engine = Arc::new(
         Engine::open(
@@ -1308,33 +1318,117 @@ async fn a_stage_waits_for_a_place_while_another_works() {
     goes_on_to_its_end(&fx, &guide).await;
 }
 
-/// An initiative with a stage that cannot start says so to whoever starts it. The stages that
-/// need nothing of that one start all the same, and whoever follows the initiatives hears of it.
+/// How the initiative `rollout` stands, with each of its stages and why it failed.
+fn rollout(fx: &Fixture) -> (InitiativeState, Vec<(InitiativeStageStatus, String)>) {
+    let rollout = fx.engine.initiative_get("rollout").unwrap();
+    let of_a_stage =
+        |stage: InitiativeStageRuntime| (stage.status, stage.failure_reason.unwrap_or_default());
+    let stages = rollout.stages.into_iter().map(of_a_stage).collect();
+    (rollout.state, stages)
+}
+
+/// A stage that cannot start fails and says why. The stages that need nothing of it start all the
+/// same, and the initiative has failed once the last of them ends. Resumed, it starts the failed
+/// stage again, and the refusal is the answer when that leaves nothing at work. Whoever follows
+/// the initiatives hears of each.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_stage_that_cannot_start_fails_and_holds_up_no_other() {
+    use InitiativeStageStatus::{Failed, NoChanges, Pending, Running};
+
+    let guide = held_stage("guide", &[]);
+    let asks_nothing = InitiativeStageSpec {
+        inputs: BTreeMap::new(),
+        ..guide.clone()
+    };
+    let of_a_workflow_that_goes = InitiativeStageSpec {
+        workflow: "print".into(),
+        ..guide
+    };
+    for (guide, lacks) in [
+        (asks_nothing, "request"),
+        (of_a_workflow_that_goes, "print"),
+    ] {
+        let fx = fixture();
+        let goes = fx.tmp.path().join("repo/.yunta/workflows/print.yaml");
+        std::fs::write(&goes, HELD_WORKFLOW).unwrap();
+        let spec = InitiativeSpec {
+            id: "rollout".into(),
+            description: "Tell the release".into(),
+            stages: vec![
+                guide,
+                held_stage("notes", &[]),
+                held_stage("news", &["guide"]),
+            ],
+        };
+        fx.engine.initiative_define(&spec).unwrap();
+        std::fs::remove_file(goes).unwrap();
+        let mut told = fx.disp.subscribe_notifications();
+        let asks = |method| {
+            let answers = rpc(&fx.disp, method, json!({"id": "rollout"}));
+            within("the initiative answering", answers)
+        };
+        asks("initiative.start").await.unwrap();
+        assert!(heard_of_the_rollout(&mut told));
+        let (state, stages) = rollout(&fx);
+        assert_eq!(state, InitiativeState::Running);
+        let [(Failed, why), (Running, _), (Pending, _)] = &stages[..] else {
+            panic!("{stages:#?}");
+        };
+        assert!(why.contains(lacks), "{why}");
+
+        let first = stage_runs(&fx);
+        assert_eq!(first.keys().collect::<Vec<_>>(), ["notes"]);
+        goes_on_to_its_end(&fx, &first["notes"]).await;
+        within("a round of the initiatives", fx.disp.tick_initiatives()).await;
+        assert!(heard_of_the_rollout(&mut told));
+        let (state, stages) = rollout(&fx);
+        assert_eq!(state, InitiativeState::Failed);
+        let [(Failed, _), (NoChanges, _), (Pending, _)] = &stages[..] else {
+            panic!("{stages:#?}");
+        };
+
+        let resumed = asks("initiative.resume").await;
+        let refused = resumed.expect_err("nothing of it works");
+        assert!(refused.fix.contains(lacks), "{refused:?}");
+        assert!(heard_of_the_rollout(&mut told));
+        assert_eq!(rollout(&fx), (state, stages));
+        assert_eq!(fx.engine.list_runs().unwrap().len(), 1);
+    }
+}
+
+/// A stage whose run was closed or deleted fails and says which of the two.
 ///
 /// Reached by: `crates/server/src/dispatch.rs`
 #[tokio::test]
-async fn a_stage_that_cannot_start_holds_up_no_other() {
-    let fx = fixture();
-    let mut asks_nothing = held_stage("guide", &[]);
-    asks_nothing.inputs.clear();
-    let spec = InitiativeSpec {
-        id: "rollout".into(),
-        description: "Tell the release".into(),
-        stages: vec![asks_nothing, held_stage("notes", &[])],
-    };
-    fx.engine.initiative_define(&spec).unwrap();
-    let mut told = fx.disp.subscribe_notifications();
-    let refused = within(
-        "the initiative answering its start",
-        rpc(&fx.disp, "initiative.start", json!({"id": "rollout"})),
-    )
-    .await
-    .expect_err("a stage whose workflow wants a request cannot start without one");
-    assert!(refused.fix.contains("request"), "{refused:?}");
-    let first = stage_runs(&fx);
-    assert_eq!(first.keys().collect::<Vec<_>>(), ["notes"]);
-    assert!(heard_of_the_rollout(&mut told));
-    goes_on_to_its_end(&fx, &first["notes"]).await;
+async fn a_stage_fails_with_its_run() {
+    for (method, what_becomes_of_it) in [("run.close", "closed"), ("run.delete", "deleted")] {
+        let fx = fixture();
+        let spec = InitiativeSpec {
+            id: "rollout".into(),
+            description: "Tell the release".into(),
+            stages: vec![held_stage("notes", &[])],
+        };
+        fx.engine.initiative_define(&spec).unwrap();
+        rpc(&fx.disp, "initiative.start", json!({"id": "rollout"}))
+            .await
+            .unwrap();
+        let run = stage_runs(&fx).remove("notes").unwrap();
+        opened(&fx.hold).await;
+        for (method, params) in [
+            ("run.stop", json!({"run_id": run})),
+            (method, json!({"run_id": run, "force": true})),
+        ] {
+            within(method, rpc(&fx.disp, method, params)).await.unwrap();
+        }
+        let mut told = fx.disp.subscribe_notifications();
+        within("a round of the initiatives", fx.disp.tick_initiatives()).await;
+        assert!(heard_of_the_rollout(&mut told));
+        let why = format!("run `{run}` was {what_becomes_of_it}");
+        let failed = (InitiativeStageStatus::Failed, why);
+        assert_eq!(rollout(&fx), (InitiativeState::Failed, vec![failed]));
+    }
 }
 
 /// An initiative that is starting its stages is aborted once each of them has its run, so the
@@ -1356,14 +1450,17 @@ async fn an_initiative_is_aborted_once_its_stages_have_their_runs() {
     fx.engine.set_run_event_sink(Arc::new(move |_| {
         first_event.call_once(|| {
             let disp = Arc::clone(&disp);
+            let (begins, begun) = mpsc::channel();
             let (over, waits) = mpsc::channel::<()>();
             let asks = std::thread::spawn(move || {
                 let runtime = tokio::runtime::Runtime::new().unwrap();
                 let abort = rpc(&disp, "initiative.abort", json!({"id": "rollout"}));
+                begins.send(()).unwrap();
                 let answer = runtime.block_on(abort);
                 drop(over);
                 answer
             });
+            begun.recv_timeout(WAIT_BOUND).unwrap();
             // An abort that does not wait for the start is over by then.
             let _ = waits.recv_timeout(GOES_AHEAD_WITHIN);
             *asked.lock().unwrap() = Some(asks);
@@ -1572,41 +1669,63 @@ async fn a_pull_request_whose_repair_was_deleted_goes_on() {
     assert_eq!(deleted.len(), repairs);
 }
 
-/// A pull request that somebody pauses while the queue creates its repair gets none: that run is
-/// closed before any agent works on it, and counts for nothing. Once the pull request is back in
-/// the queue, a round starts another.
+/// A round that loses its pull request while it creates the repair closes that run before any
+/// agent works on it, and the repair counts for nothing. The next round that has the pull request
+/// starts another. A round loses it when somebody pauses it, and when the queue passes to another
+/// holder.
 ///
 /// Reached by: `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn a_pull_request_paused_while_its_repair_starts_keeps_none() {
-    let fx = fixture();
-    let queued = queues_a_broken_pull_request(&fx).await;
-    let (engine, item) = (Arc::downgrade(&fx.engine), queued.item_id.clone());
-    let first_event = std::sync::Once::new();
-    fx.engine.set_run_event_sink(Arc::new(move |_| {
-        first_event.call_once(|| {
-            let engine = engine.upgrade().unwrap();
-            engine.merge_queue_pause(&item).unwrap();
-        });
-    }));
-    assert_eq!(queue_round(&fx).await, None);
-    let paused = queue_item(&fx, &queued.item_id);
-    assert_eq!(paused.state, MergeQueueItemState::Paused, "{paused:#?}");
-    assert_eq!((paused.repair_run_id, paused.repair_count), (None, 0));
-    let runs = fx.engine.list_runs().unwrap();
-    let repairs: Vec<_> = (runs.iter())
-        .filter(|run| run.workflow == "merge-repair")
-        .collect();
-    assert_eq!(repairs.len(), 1, "{runs:#?}");
-    assert_eq!(repairs[0].status, RunStatus::Closed, "{repairs:#?}");
+async fn a_round_that_loses_its_pull_request_leaves_no_repair() {
+    type Moves = fn(&Engine, &str);
+    let paused: [Moves; 2] = [
+        |engine, item| engine.merge_queue_pause(item).map(drop).unwrap(),
+        |engine, item| engine.merge_queue_resume(item).map(drop).unwrap(),
+    ];
+    let passed_on: [Moves; 2] = [
+        |engine, _| {
+            let store = engine.store_arc();
+            let taken =
+                store.try_acquire_merge_queue_reconcile_lock("default", "another", i64::MAX, 1);
+            assert!(taken.unwrap());
+        },
+        |engine, _| {
+            let store = engine.store_arc();
+            (store.release_merge_queue_reconcile_lock("default", "another")).unwrap();
+        },
+    ];
+    for (conflicts, [loses, gets_back]) in [
+        (false, paused),
+        (false, passed_on),
+        (true, paused),
+        (true, passed_on),
+    ] {
+        let fx = fixture();
+        fx.slow_forge.conflicts.store(conflicts, Ordering::SeqCst);
+        let queued = queues_a_broken_pull_request(&fx).await;
+        let (engine, item) = (Arc::downgrade(&fx.engine), queued.item_id.clone());
+        let first_event = std::sync::Once::new();
+        fx.engine.set_run_event_sink(Arc::new(move |_| {
+            first_event.call_once(|| loses(&engine.upgrade().unwrap(), &item));
+        }));
+        assert_eq!(queue_round(&fx).await, None);
+        let left = queue_item(&fx, &queued.item_id);
+        assert_eq!((left.repair_run_id, left.repair_count), (None, 0));
+        let runs = fx.engine.list_runs().unwrap();
+        let repairs: Vec<_> = (runs.iter())
+            .filter(|run| run.workflow == "merge-repair")
+            .collect();
+        assert_eq!(repairs.len(), 1, "{runs:#?}");
+        assert_eq!(repairs[0].status, RunStatus::Closed, "{repairs:#?}");
 
-    fx.engine.merge_queue_resume(&queued.item_id).unwrap();
-    let repairing = queue_round(&fx)
-        .await
-        .expect("the round takes the pull request");
-    let another = repair_of(&repairing);
-    assert_ne!(another, repairs[0].id);
-    goes_on_to_its_end(&fx, &another).await;
+        gets_back(&fx.engine, &queued.item_id);
+        let repairing = queue_round(&fx)
+            .await
+            .expect("the round takes the pull request");
+        let another = repair_of(&repairing);
+        assert_ne!(another, repairs[0].id);
+        goes_on_to_its_end(&fx, &another).await;
+    }
 }
 
 /// Each kind of round comes round on its own: while the round that asks the forge about a pull
@@ -1797,6 +1916,35 @@ fn a_late_check_does_not_hide_what_the_merge_queue_found() {
     let shown = fx.forge.checks_for(opened_pr.number);
     let states: Vec<_> = shown.iter().map(|check| check.state.as_str()).collect();
     assert_eq!(states, ["failure"], "{shown:#?}");
+}
+
+/// The check of a run that was deleted while it was on its way reaches no pull request.
+///
+/// Reached by: `crates/server/src/dispatch.rs`
+#[test]
+fn a_late_check_says_nothing_of_a_deleted_run() {
+    let fx = fixture();
+    let receipt = to_the_last_thread(async {
+        let (_, params) = ships(&fx).await;
+        let answers_the_call = holds_the_next(&fx.slow_forge.answer);
+        let ana = AuthContext::remote_principal("ana".to_string(), Role::Admin, None);
+        let disp = Arc::clone(&fx.disp);
+        let asks = tokio::spawn(async move { rpc_of(&ana, &disp, "run.sync", params).await });
+        let taken = || fx.slow_forge.answer.lock().unwrap().is_none();
+        until("the call asking the forge", taken).await;
+        let lets_the_check_go = holds_the_next(&fx.slow_forge.answer);
+        answers_the_call.send(()).unwrap();
+        let found = within("the call answering", asks).await.unwrap().unwrap();
+        until("the check asking what is on the pull request", taken).await;
+        delete(&fx, serde_json::from_value(found["id"].clone()).unwrap()).await;
+        lets_the_check_go.send(()).unwrap();
+        found["receipt"].clone()
+    });
+    let checked = fx.slow_forge.receipts_checked.lock().unwrap();
+    assert!(
+        checked.iter().all(|one| receipt != json!(one)),
+        "{checked:?}"
+    );
 }
 
 /// A daemon that stops gives the forge a moment to end what it was asked, and goes on without it.

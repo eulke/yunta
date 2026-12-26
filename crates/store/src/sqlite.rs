@@ -7,7 +7,7 @@
 //! object roots intact.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,8 +25,8 @@ use crate::migrations::{
     PROJECTION_VERSION,
 };
 use crate::traits::{
-    EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
-    StoreError,
+    every_place_taken, EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow,
+    RunSummary, StoreError,
 };
 
 use yunta_domain::cluster::worker_project;
@@ -229,6 +229,8 @@ impl RunStatusCounts {
 /// and an optional read-only WAL reader connection so analytical reads never stall
 /// behind writer commits or WAL autocheckpoints.
 pub struct SqliteStore {
+    /// Where the database is, or `None` for one kept in memory.
+    path: Option<PathBuf>,
     conn: Mutex<Connection>,
     read_conn: Option<Mutex<Connection>>,
     run_counts: Arc<RunStatusCounts>,
@@ -283,6 +285,7 @@ impl SqliteStore {
         let failed_total = crate::server_state::total_failed_webhook_deliveries_on_conn(&conn)?;
         let failed_webhook_deliveries = Arc::new(AtomicU64::new(failed_total));
         Ok(Self {
+            path: Some(path.to_path_buf()),
             conn: Mutex::new(conn),
             read_conn,
             run_counts,
@@ -304,6 +307,7 @@ impl SqliteStore {
         let failed_total = crate::server_state::total_failed_webhook_deliveries_on_conn(&conn)?;
         let failed_webhook_deliveries = Arc::new(AtomicU64::new(failed_total));
         Ok(Self {
+            path: None,
             conn: Mutex::new(conn),
             read_conn: None,
             run_counts,
@@ -727,9 +731,10 @@ impl SqliteStore {
             }
         }
         claim_relay_key(&tx, relay_key.as_deref(), at)?;
-        if let Some(limit) = parallel_runs {
-            crate::traits::check_run_admission(count_live_and_waiting_on_conn(&tx)?.0, limit)?;
-        }
+        let taken = match parallel_runs {
+            Some(limit) => every_place_taken(count_live_and_waiting_on_conn(&tx)?.0, limit),
+            None => None,
+        };
         let mut next_seq = current_last_seq.saturating_add(1);
         let mut finalized = false;
         let mut appended = Vec::with_capacity(items.len());
@@ -750,6 +755,11 @@ impl SqliteStore {
             append_event_unchecked_in_tx(&tx, &ev)?;
             appended.push(ev);
             next_seq = next_seq.saturating_add(1);
+        }
+        if let Some(taken) = taken {
+            if count_live_and_waiting_on_conn(&tx)?.0 > taken {
+                return Err(StoreError::ParallelRuns);
+            }
         }
         if let Some(ref wq_row) = enqueue_worker {
             let active_lease: Option<i64> = tx
@@ -4131,7 +4141,14 @@ impl EventStore for SqliteStore {
     }
 
     fn backup(&self, destination: &Path) -> Result<(), StoreError> {
-        let conn = self.lock()?;
+        let Some(path) = &self.path else {
+            return crate::migrations::write_private_vacuum_backup(&*self.lock()?, destination);
+        };
+        // The copy takes as long as the database is large, and the runs go on writing meanwhile.
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         crate::migrations::write_private_vacuum_backup(&conn, destination)
     }
 }
@@ -4280,15 +4297,21 @@ fn apply_prepared_ingest_in_tx(
         item.cooldown_ms,
     )?;
     if res == IncidentCheck::Accepted {
-        if let EventBody::RunCreated { config, .. } = &item.created.body {
-            crate::traits::check_run_admission(
-                count_live_and_waiting_on_conn(tx)?.0,
-                config.limits.parallel_runs,
-            )?;
-        }
+        let taken = match &item.created.body {
+            EventBody::RunCreated { config, .. } => {
+                let going = count_live_and_waiting_on_conn(tx)?.0;
+                every_place_taken(going, config.limits.parallel_runs)
+            }
+            _ => None,
+        };
         append_preserialized_checked_in_tx(tx, &item.created, &item.created_ser)?;
         for (ev, ser) in item.follow_events.iter().zip(item.follow_ser.iter()) {
             append_preserialized_in_tx(tx, ev, ser)?;
+        }
+        if let Some(taken) = taken {
+            if count_live_and_waiting_on_conn(tx)?.0 > taken {
+                return Err(StoreError::ParallelRuns);
+            }
         }
         if let Some((at_ms, actor_id, method, detail_json)) = item.audit_row {
             tx.prepare_cached(
@@ -5245,6 +5268,38 @@ mod tests {
         assert_eq!(store.pending_outbox(10).unwrap().len(), 1);
         store.complete_outbox(oid).unwrap();
         assert!(store.pending_outbox(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_backup_leaves_the_store_free_to_write() {
+        /// How long a backup may take here: a green test takes no time, and a red one ends.
+        const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteStore::open(dir.path().join("yunta.db")).unwrap());
+        store.set_cursor("public_events", "github", 7).unwrap();
+        let writer = store.lock().unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute(
+                "UPDATE meta SET value = '999' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+
+        let (tell, told) = std::sync::mpsc::channel();
+        let copy = dir.path().join("backup.db");
+        std::thread::spawn({
+            let (store, copy) = (Arc::clone(&store), copy.clone());
+            move || tell.send(store.backup(&copy))
+        });
+        told.recv_timeout(ENDS_WITHIN)
+            .expect("a backup waited for whoever writes")
+            .unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        let copy = SqliteStore::open(copy).expect("a copy holds what was committed");
+        assert_eq!(copy.get_cursor("public_events", "github").unwrap(), 7);
     }
 
     #[test]

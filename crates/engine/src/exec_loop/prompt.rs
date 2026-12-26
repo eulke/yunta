@@ -1287,7 +1287,7 @@ pub(crate) async fn resolve_context_reads(
                 };
                 let matcher = g.compile_matcher();
                 let mut matched = Vec::new();
-                collect_glob_files(tree, &matcher, &mut matched);
+                yunta_blocking::run(|| collect_glob_files(tree, &matcher, &mut matched));
                 if matched.is_empty() {
                     continue;
                 }

@@ -465,17 +465,22 @@ impl Dispatcher {
             completion.expected_attempt = Some(attempt);
             completion.operation_status = Some(WorkStatus::Closed);
             completion.failure_reason = Some(reason);
-            let (updated, _) = self.engine.initiative_complete_stage_detailed(
-                &spec.id,
-                &stage_spec.id,
-                completion,
-            )?;
+            let updated =
+                self.engine
+                    .initiative_complete_stage(&spec.id, &stage_spec.id, completion)?;
             *view = updated;
             return Ok(());
         };
         let rendered_inputs = render_stage_inputs(stage_spec, view)
             .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
-        let owner_engine = self.engine_for_project(&op.project)?;
+        // Whoever asks never learns the name of the project that is not there.
+        let owner_engine = self.engine_for_project(&op.project).map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("operation_unavailable"),
+                format!("published operation `{op_name}` is currently unavailable"),
+            )
+        })?;
         let validated_inputs = owner_engine
             .validate_operation_contract(OperationContractCheck {
                 operation_name: op_name,
@@ -748,11 +753,9 @@ impl Dispatcher {
             completion.expected_attempt = Some(attempt);
             completion.operation_status = Some(WorkStatus::Declined);
             completion.failure_reason = Some(reason);
-            let (updated, _) = self.engine.initiative_complete_stage_detailed(
-                &spec.id,
-                &stage_spec.id,
-                completion,
-            )?;
+            let updated =
+                self.engine
+                    .initiative_complete_stage(&spec.id, &stage_spec.id, completion)?;
             return Ok(Some(updated));
         }
 
@@ -803,11 +806,9 @@ impl Dispatcher {
             completion.expected_attempt = Some(attempt);
             completion.operation_status = Some(WorkStatus::Closed);
             completion.failure_reason = Some(reason);
-            let (updated, _) = self.engine.initiative_complete_stage_detailed(
-                &spec.id,
-                &stage_spec.id,
-                completion,
-            )?;
+            let updated =
+                self.engine
+                    .initiative_complete_stage(&spec.id, &stage_spec.id, completion)?;
             return Ok(Some(updated));
         };
 
@@ -891,11 +892,9 @@ impl Dispatcher {
                 completion.expected_attempt = Some(attempt);
                 completion.operation_status = Some(WorkStatus::Closed);
                 completion.failure_reason = Some(reason);
-                let (updated, _) = self.engine.initiative_complete_stage_detailed(
-                    &spec.id,
-                    &stage_spec.id,
-                    completion,
-                )?;
+                let updated =
+                    self.engine
+                        .initiative_complete_stage(&spec.id, &stage_spec.id, completion)?;
                 Ok(Some(updated))
             }
             RunStatus::Finished => {
@@ -938,7 +937,7 @@ impl Dispatcher {
                     completion.expected_attempt = Some(attempt);
                     completion.operation_status = Some(WorkStatus::Closed);
                     completion.failure_reason = Some(reason);
-                    let (updated, _) = self.engine.initiative_complete_stage_detailed(
+                    let updated = self.engine.initiative_complete_stage(
                         &spec.id,
                         &stage_spec.id,
                         completion,
@@ -985,7 +984,7 @@ impl Dispatcher {
                         completion.expected_attempt = Some(attempt);
                         completion.operation_status = Some(WorkStatus::Closed);
                         completion.failure_reason = Some(reason);
-                        let (updated, _) = self.engine.initiative_complete_stage_detailed(
+                        let updated = self.engine.initiative_complete_stage(
                             &spec.id,
                             &stage_spec.id,
                             completion,
@@ -1062,11 +1061,9 @@ impl Dispatcher {
                 completion.expected_attempt = Some(attempt);
                 completion.outputs = safe_outputs;
                 completion.operation_status = Some(WorkStatus::Finished);
-                let (updated, _) = self.engine.initiative_complete_stage_detailed(
-                    &spec.id,
-                    &stage_spec.id,
-                    completion,
-                )?;
+                let updated =
+                    self.engine
+                        .initiative_complete_stage(&spec.id, &stage_spec.id, completion)?;
                 Ok(Some(updated))
             }
         }
@@ -1121,9 +1118,9 @@ impl Dispatcher {
                 completion.expected_attempt = Some(attempt);
                 completion.operation_status = Some(WorkStatus::Declined);
                 completion.failure_reason = Some(reason);
-                let (updated, _) = self
+                let updated = self
                     .engine
-                    .initiative_complete_stage_detailed(init_id, stage_id, completion)?;
+                    .initiative_complete_stage(init_id, stage_id, completion)?;
                 self.publish_initiative_change(&updated.id, updated.state);
             }
             WorkStatus::Running if handoff.run.is_some() => {

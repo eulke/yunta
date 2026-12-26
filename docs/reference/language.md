@@ -204,7 +204,7 @@ providers:
 To prevent silent no-ops, Yunta rejects unwired keys at parse time with explicit diagnostics:
 
 - `hooks:`, `mcp:`, YAML `knowledge.sources` objects, and unimplemented top-level keys (`packs`, `client`, `daemon`, `retention`, `learning`, `flaky`, `project.attributes`, and non-routing `server.*`) fail configuration parsing.
-- `limits.*` (`visits`, `parallel_runs`, `object_size`, `artifact_size`, `checkpoint_size`, `contest_rounds`, `max_concurrent_runs_per_repo`, `disk`) and `permissions.commands` merge across layers and are checked by `yunta doctor --box`. Waiting runs consume no `parallel_runs` slot.
+- `limits.*` (`visits`, `parallel_runs`, `object_size`, `artifact_size`, `checkpoint_size`, `contest_rounds`, `max_concurrent_runs_per_repo`, `disk`) and `permissions.commands` merge across layers and are checked by `yunta doctor --box`. Waiting runs consume no `parallel_runs` slot. A start, a resume or an answer that sets a run going needs a free one.
 
 ## Static checking and simulation
 

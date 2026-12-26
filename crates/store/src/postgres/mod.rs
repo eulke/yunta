@@ -58,8 +58,8 @@ use crate::sqlite::{
     deserialize_event_body, IncidentCheck, IngestItemOutcome, PreparedIngestItem, RunStatusCounts,
 };
 use crate::traits::{
-    EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
-    StoreError,
+    every_place_taken, EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow,
+    RunSummary, StoreError,
 };
 
 pub use crate::postgres::leader::{
@@ -1565,12 +1565,10 @@ impl PostgresStore {
                 }
             }
             claim_relay_key(&tx, relay_key.as_deref(), at).await?;
-            if let Some(limit) = parallel_runs {
-                crate::traits::check_run_admission(
-                    count_live_and_waiting_on_tx(&tx).await?.0,
-                    limit,
-                )?;
-            }
+            let taken = match parallel_runs {
+                Some(limit) => every_place_taken(count_live_and_waiting_on_tx(&tx).await?.0, limit),
+                None => None,
+            };
             let mut next_seq = current_last_seq.saturating_add(1);
             let mut finalized = false;
             let mut appended = Vec::with_capacity(items.len());
@@ -1591,6 +1589,11 @@ impl PostgresStore {
                 insert_event_and_projections_in_tx(&tx, &ev).await?;
                 appended.push(ev);
                 next_seq = next_seq.saturating_add(1);
+            }
+            if let Some(taken) = taken {
+                if count_live_and_waiting_on_tx(&tx).await?.0 > taken {
+                    return Err(StoreError::ParallelRuns);
+                }
             }
             if let Some(ref wq_row) = enqueue_worker {
                 let active_lease = tx
@@ -3234,18 +3237,24 @@ async fn apply_prepared_ingest_pg(
         }
         return Ok((check, Vec::new()));
     }
-    if let EventBody::RunCreated { config, .. } = &item.created.body {
-        crate::traits::check_run_admission(
-            count_live_and_waiting_on_tx(tx).await?.0,
-            config.limits.parallel_runs,
-        )?;
-    }
+    let taken = match &item.created.body {
+        EventBody::RunCreated { config, .. } => {
+            let going = count_live_and_waiting_on_tx(tx).await?.0;
+            every_place_taken(going, config.limits.parallel_runs)
+        }
+        _ => None,
+    };
     lock_run_xact(tx, item.created.run.as_str()).await?;
     insert_event_and_projections_in_tx(tx, &item.created).await?;
     let mut follow_committed = Vec::with_capacity(item.follow_events.len());
     for follow in item.follow_events {
         insert_event_and_projections_in_tx(tx, &follow).await?;
         follow_committed.push(follow);
+    }
+    if let Some(taken) = taken {
+        if count_live_and_waiting_on_tx(tx).await?.0 > taken {
+            return Err(StoreError::ParallelRuns);
+        }
     }
     if let Some((at_ms, actor_id, method, detail_json)) = audit_row {
         let audit_stmt = tx

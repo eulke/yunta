@@ -1280,7 +1280,7 @@ pub struct EngineRuntimeHandle {
     pub data_dir: PathBuf,
     pub store: Arc<ControlStore>,
     pub blobs: Arc<BlobBackend>,
-    pub active_policy: Arc<Mutex<Option<yunta_domain::policy::OrgPolicy>>>,
+    pub active_policy: Arc<yunta_blocking::Mutex<Option<yunta_domain::policy::OrgPolicy>>>,
     pub cached_resolved_secrets: Arc<Mutex<std::collections::VecDeque<String>>>,
     pub extra_redaction_secrets: Arc<Mutex<Option<crate::engine::ExtraSecretsHook>>>,
     pub workspace: WorktreeManager,

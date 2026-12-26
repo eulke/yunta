@@ -10,6 +10,12 @@
 //! calls `git` from a hundred places, and only the one that starts the process knows that it
 //! waits. What ends in a few milliseconds whatever the project, like a row of the local store or
 //! a small file, goes without it.
+//!
+//! What stays locked during such work is waited for as long as the work takes, so it is kept in
+//! the [`Mutex`] of this crate. That goes for what is locked while the shared store answers too,
+//! whose database is at the other end of a network.
+
+use std::sync::{LockResult, MutexGuard, TryLockError};
 
 use tokio::runtime::{Handle, RuntimeFlavor};
 
@@ -29,12 +35,35 @@ pub fn run<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
+/// What stays locked during work that waits. Whoever finds it locked waits as the work of [`run`].
+///
+/// Not [`tokio::sync::Mutex`], for what stays locked over an `await`, nor [`std::sync::Mutex`],
+/// for what is locked for an instant.
+#[derive(Debug, Default)]
+pub struct Mutex<T: ?Sized>(std::sync::Mutex<T>);
+
+impl<T> Mutex<T> {
+    pub const fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+}
+
+impl<T: ?Sized> Mutex<T> {
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+        match self.0.try_lock() {
+            Ok(held) => Ok(held),
+            Err(TryLockError::Poisoned(poisoned)) => Err(poisoned),
+            Err(TryLockError::WouldBlock) => run(|| self.0.lock()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
-    use super::run;
+    use super::{run, Mutex};
 
     /// How long the work waits for the task that ends its wait: a green test takes no time, and
     /// a red one ends.
@@ -53,6 +82,27 @@ mod tests {
         waits.await.unwrap();
         tokio::spawn(async move { tell.send("the others went on") });
         assert_eq!(work.await.unwrap(), Ok("the others went on"));
+    }
+
+    /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/budget.rs`,
+    /// `crates/engine/src/tools/session_handler.rs`, `crates/server/src/auth.rs`,
+    /// `crates/server/src/dispatch.rs`, `crates/server/src/policy.rs`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_rest_of_the_runtime_goes_on_while_somebody_waits_for_a_lock() {
+        let held = Arc::new(Mutex::new(()));
+        let (started, waits) = tokio::sync::oneshot::channel();
+        let (tell, told) = mpsc::channel();
+        let holder = Arc::clone(&held);
+        let work = tokio::spawn(async move {
+            let _held = holder.lock().unwrap();
+            started.send(()).unwrap();
+            run(|| told.recv_timeout(WAITS_FOR))
+        });
+        waits.await.unwrap();
+        let next = tokio::spawn(async move { drop(held.lock().unwrap()) });
+        tokio::spawn(async move { tell.send("the others went on") });
+        assert_eq!(work.await.unwrap(), Ok("the others went on"));
+        next.await.unwrap();
     }
 
     #[tokio::test]

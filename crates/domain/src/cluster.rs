@@ -305,7 +305,8 @@ pub fn worker_step_history(events: &[crate::event::Event]) -> WorkerStepHistory<
 }
 
 /// Whether the worker that held the run was lost and nobody took the run on since, neither
-/// another worker nor whoever resumed it. Not a run its worker gave back or finished.
+/// another worker nor whoever resumed it. A resume leaves the work of the run queued all the same,
+/// so another worker can still go on with it. Not a run its worker gave back or finished.
 #[must_use]
 pub fn waits_for_a_worker(events: &[crate::event::Event]) -> bool {
     use crate::event::EventBody;
