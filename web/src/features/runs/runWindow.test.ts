@@ -518,7 +518,9 @@ class Screen {
           model: call?.kind === "resume" ? call.params.model : undefined,
           force: call?.kind === "delete" && call.params.force === true,
         }).toEqual({ method, model, force });
-        if (call?.kind === "resume") expect(call.params.return_after_commit).toBe(true);
+        if (call?.kind === "resume" || call?.kind === "sync") {
+          expect(call.params.return_after_commit).toBe(true);
+        }
         return;
       }
       case "grant_sent": {

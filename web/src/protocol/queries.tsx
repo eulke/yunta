@@ -1393,7 +1393,8 @@ export function useRunMutations() {
       onSuccess: (granted) => invalidateRuns(granted.run.id),
     }),
     syncRun: useMutation({
-      mutationFn: (runId: string) => yuntaClient.call("run.sync", { run_id: runId }),
+      mutationFn: (runId: string) =>
+        yuntaClient.call("run.sync", { run_id: runId, return_after_commit: true }),
       onSuccess: (run) => invalidateRuns(run.id),
     }),
     closeRun: useMutation({

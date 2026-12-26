@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use yunta_domain::config::Config;
-use yunta_domain::event::{Actor, RunFollows, RunOutcome, RunStatus};
+use yunta_domain::event::{RunFollows, RunOutcome, RunStatus};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{ProjectId, RunId};
 use yunta_forge::port::PullRequestState;
@@ -226,7 +226,7 @@ impl Engine {
     /// commit, its branch is read again from the remote.
     async fn merge_of(&self, change: &Change) -> Option<String> {
         // best-effort: a forge that does not answer leaves what it last said.
-        let _ = self.sync_run(&change.by, Actor::engine()).await;
+        let _ = self.hear_from_the_forge(&change.by).await;
         let merge = self.get_run(&change.by).ok()?.pull_request?.merge_commit?;
         let cfg = self.load_config_arc();
         let base = self.base_branch(&cfg);

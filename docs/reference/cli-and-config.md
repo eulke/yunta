@@ -46,7 +46,7 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta events <run-id>` / `yunta events --public --reader <name>` | Inspect raw run events or poll the public event stream (`yunta events ack <reader> <cursor>`) |
 | `yunta stop <run-id>` / `yunta resume <run-id> [--model PICK \| --runner <name>]` | Pause a live run or resume a stopped run over its intact worktree, with another model or another configured runner when you say so |
 | `yunta grant <run-id> <amount> [--cap <cap>] [--node <path>]` | Raise a cap on a live or stopped run: `tokens` (the default, the run's budget, which takes no node), `session_tokens`, `wall_time`, `visits`, `memory`, `processes`, or `disk`, at the node `--node` names or, without it, at every node. The amount takes the notation the configuration takes for that limit (`20000`, `10m`, `512MiB`) |
-| `yunta sync <run-id>` | Ask the forge about a run's pull request. The answer settles the gate that waits for it, and a finished run shows what became of it |
+| `yunta sync <run-id>` | Ask the forge about a run's pull request. The answer settles the gate that waits for it, and the command then waits until the run finishes, stops, or needs a decision. A finished run shows what became of its pull request |
 | `yunta close <run-id>` / `yunta delete <run-id> [--force]` | End a run and drop its worktree (`close`) or permanently delete its record (`delete`) |
 | `yunta prune --dry-run \| --apply [--finished]` | Bulk-delete closed (and optionally finished) runs and unreferenced worktrees |
 | `yunta gc [--dry-run]` | Reclaim orphaned worktrees and unreferenced content-addressed blobs |

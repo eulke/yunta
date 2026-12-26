@@ -9969,88 +9969,92 @@ impl Engine {
         })
     }
 
-    /// Asks the forge about the run's pull request. The answer resolves the open `external` gate
-    /// it matches, and once the run ended it shows in the run's view.
+    /// Asks the forge about the run's pull request, and drives on the run its answer moved.
     pub async fn sync_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
-        let pr_num = self.existing_pr_for_run(run_id);
-        if let Some(num) = pr_num {
-            let forge = Arc::clone(&self.forge);
-            let fetched = tokio::task::spawn_blocking(move || forge.get_pull_request(num))
-                .await
-                .map_err(|e| {
-                    ProtocolError::new(
-                        ErrorCode::Unavailable,
-                        Some("forge_sync_failed"),
-                        format!("forge sync task failed for PR #{num}: {e}"),
-                    )
-                })?
-                .map_err(|e| {
-                    ProtocolError::new(
-                        ErrorCode::Unavailable,
-                        Some("forge_sync_failed"),
-                        format!("failed to query forge PR #{num}: {e}"),
-                    )
-                })?;
-            {
-                let pr = fetched;
-                let events = self.events_for_run(run_id)?;
-                let state = events.iter().fold(RunState::default(), fold);
-                if state.status.is_final() {
-                    return self.keep_forge_answer(run_id, &pr);
-                }
-                if let Some(opt_name) = pr.state.gate_option_name() {
-                    let matching_gate = state.open_decisions.values().find_map(|d| {
-                        if d.kind != DecisionKind::Gate {
-                            return None;
-                        }
-                        let is_external = self
-                            .workflow_for_node_path(run_id, &events, &d.node)
-                            .and_then(|w| w.nodes.get(&d.node.leaf()).cloned())
-                            .is_some_and(
-                                |n| matches!(&n.kind, NodeKind::Gate(g) if g.external.is_some()),
-                            );
-                        if !is_external {
-                            return None;
-                        }
-                        let chosen = d
-                            .menu
-                            .iter()
-                            .find(|o| o.offered && o.id.as_str() == opt_name)?;
-                        Some((d, &chosen.id))
-                    });
-                    if let Some((dec, option)) = matching_gate {
-                        self.validate_run_continuation_policy(run_id, &state)?;
-                        self.validate_launches_to_come(run_id, &state)?;
-                        let mut batch = vec![
-                            (
-                                Actor::engine(),
-                                EventBody::PullRequestChanged {
-                                    number: num,
-                                    state: opt_name.to_string(),
-                                    receipt: None,
-                                    reviewer: None,
-                                },
-                            ),
-                            (
-                                Actor::engine(),
-                                EventBody::DecisionResolved {
-                                    decision: dec.decision.clone(),
-                                    option: option.clone(),
-                                    text: None,
-                                    checked_revision: None,
-                                    how: DecisionResolutionHow::Forge,
-                                },
-                            ),
-                        ];
-                        batch.extend(Self::gate_completion(&state, dec, option, "gate"));
-                        if self.commit_automatic_decision(run_id, &state, batch)? {
-                            self.drive_run(run_id, actor).await?;
-                        }
-                    }
-                }
-            }
+        if self.hear_from_the_forge(run_id).await? {
+            self.drive_run(run_id, actor).await?;
         }
         self.get_run(run_id)
+    }
+
+    /// Asks the forge about the run's pull request. The answer resolves the open `external` gate
+    /// it matches, and once the run ended it shows in the run's view. Returns whether it moved the
+    /// run, which the caller then drives.
+    pub async fn hear_from_the_forge(&self, run_id: &RunId) -> Result<bool, ProtocolError> {
+        let Some(num) = self.existing_pr_for_run(run_id) else {
+            return Ok(false);
+        };
+        let forge = Arc::clone(&self.forge);
+        let pr = tokio::task::spawn_blocking(move || forge.get_pull_request(num))
+            .await
+            .map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("forge_sync_failed"),
+                    format!("forge sync task failed for PR #{num}: {e}"),
+                )
+            })?
+            .map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("forge_sync_failed"),
+                    format!("failed to query forge PR #{num}: {e}"),
+                )
+            })?;
+        let events = self.events_for_run(run_id)?;
+        let state = events.iter().fold(RunState::default(), fold);
+        if state.status.is_final() {
+            self.keep_forge_answer(run_id, &pr)?;
+            return Ok(false);
+        }
+        let Some(opt_name) = pr.state.gate_option_name() else {
+            return Ok(false);
+        };
+        let matching_gate = state.open_decisions.values().find_map(|d| {
+            if d.kind != DecisionKind::Gate {
+                return None;
+            }
+            let is_external = self
+                .workflow_for_node_path(run_id, &events, &d.node)
+                .and_then(|w| w.nodes.get(&d.node.leaf()).cloned())
+                .is_some_and(|n| matches!(&n.kind, NodeKind::Gate(g) if g.external.is_some()));
+            if !is_external {
+                return None;
+            }
+            let chosen = d
+                .menu
+                .iter()
+                .find(|o| o.offered && o.id.as_str() == opt_name)?;
+            Some((d, &chosen.id))
+        });
+        let Some((dec, option)) = matching_gate else {
+            return Ok(false);
+        };
+        self.validate_run_continuation_policy(run_id, &state)?;
+        self.validate_launches_to_come(run_id, &state)?;
+        let mut batch = vec![
+            (
+                Actor::engine(),
+                EventBody::PullRequestChanged {
+                    number: num,
+                    state: opt_name.to_string(),
+                    receipt: None,
+                    reviewer: None,
+                },
+            ),
+            (
+                Actor::engine(),
+                EventBody::DecisionResolved {
+                    decision: dec.decision.clone(),
+                    option: option.clone(),
+                    text: None,
+                    checked_revision: None,
+                    how: DecisionResolutionHow::Forge,
+                },
+            ),
+        ];
+        batch.extend(Self::gate_completion(&state, dec, option, "gate"));
+        self.commit_automatic_decision(run_id, &state, batch)
     }
 
     /// Resolves a user-facing [`RunRef`] (full 26-character ULID or 4–25 character trailing

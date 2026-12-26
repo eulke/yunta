@@ -3,8 +3,8 @@
 //! call answers once the run settles. Everything else a start answers is the same either way: a
 //! refusal carries its launch report, a reserved name is refused, and one idempotency key gives
 //! one run however close its starts come. A drive that fails after a detached answer stops the
-//! run with its fault, as an inline drive does. `run.resume` takes the same field, and a call
-//! that waits for its run does not hold it: the run goes on when the caller hangs up.
+//! run with its fault, as an inline drive does. `run.resume` and `run.sync` take the same field,
+//! and a call that waits for its run does not hold it: the run goes on when the caller hangs up.
 //!
 //! A test holds the run's first node with a provider whose session opens only once the test
 //! releases it, so whether the call answered before the node ended needs no clock. Each wait is
@@ -30,7 +30,7 @@ use tokio::sync::broadcast;
 use yunta_domain::event::{RunStatus, StopReason, Surface};
 use yunta_domain::id::{RunId, Timestamp};
 use yunta_engine::engine::{Clock, Engine};
-use yunta_forge::port::InMemoryForge;
+use yunta_forge::port::{InMemoryForge, PullRequestState};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
 use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
@@ -92,12 +92,46 @@ nodes:
     script: "true"
 "#;
 
-/// A repository with the workflows `held`, `calls` and `leaf`, served by a dispatcher that owns
-/// itself as a daemon's does, and whose agent sessions open as [`Fixture::hold`] lets them.
+/// A change, its pull request, the gate that waits for the forge's answer, and the agent node
+/// that follows an approval.
+const SHIPS_WORKFLOW: &str = r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  change:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: "printf 'ready\n' > README.md"
+  open-pr:
+    kind: pull_request
+    after: [change]
+    title: Ready to ship
+  wait-pr:
+    kind: gate
+    after: [open-pr]
+    external: pull_request
+    options:
+      - { id: approved, label: Approved }
+      - { id: merged, label: Merged }
+      - { id: closed, label: Closed }
+  announce:
+    kind: agent
+    after: [wait-pr]
+    prompt: Say what changed
+    outputs:
+      summary: text
+"#;
+
+/// A repository with the workflows `held`, `calls`, `leaf` and `ships`, served by a dispatcher
+/// that owns itself as a daemon's does, and whose agent sessions open as [`Fixture::hold`] lets
+/// them.
 struct Fixture {
     tmp: TempDir,
     engine: Arc<Engine>,
     disp: Arc<Dispatcher>,
+    forge: Arc<InMemoryForge>,
     hold: OpenHold,
 }
 
@@ -114,6 +148,7 @@ fn fixture() -> Fixture {
         ("held", HELD_WORKFLOW),
         ("calls", CALLS_WORKFLOW),
         ("leaf", LEAF_WORKFLOW),
+        ("ships", SHIPS_WORKFLOW),
     ] {
         std::fs::write(repo.join(format!(".yunta/workflows/{name}.yaml")), text).unwrap();
     }
@@ -127,12 +162,13 @@ fn fixture() -> Fixture {
     git.run(&repo, &["commit", "-m", "initial"]).unwrap();
 
     let clock: Clock = Arc::new(|| Timestamp::from_millis(1_780_000_000_000));
+    let forge = Arc::new(InMemoryForge::new());
     let engine = Arc::new(
         Engine::open(
             repo,
             person,
             data,
-            Arc::new(InMemoryForge::new()),
+            Arc::<InMemoryForge>::clone(&forge),
             clock,
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -154,6 +190,7 @@ fn fixture() -> Fixture {
         tmp,
         engine,
         disp,
+        forge,
         hold,
     }
 }
@@ -488,6 +525,42 @@ async fn a_detached_resume_answers_while_its_agent_works() {
     let mut told = fx.disp.subscribe_notifications();
     fx.hold.release.notify_one();
     let finished = settled(&mut told, &run).await;
+    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+}
+
+/// With `return_after_commit`, asking about an approved pull request answers with the run
+/// `running` while the agent that follows its gate is held, and the daemon drives the run to its
+/// end. While the forge has nothing to say, the same call answers with the run as it waits.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/protocol/src/methods.rs`
+#[tokio::test]
+async fn a_detached_sync_answers_while_the_run_it_moved_goes_on() {
+    let fx = fixture();
+    let waiting = start(&fx.disp, json!({"workflow": "ships"})).await.unwrap();
+    assert_eq!(waiting.status, RunStatus::Waiting, "{waiting:#?}");
+    let opened_pr = waiting.pull_request.expect("the run opened a pull request");
+    let asks = || {
+        within(
+            "the forge's answer reaching the caller",
+            rpc(
+                &fx.disp,
+                "run.sync",
+                json!({"run_id": waiting.id, "return_after_commit": true}),
+            ),
+        )
+    };
+    let unmoved = asks().await.unwrap();
+    assert_eq!(unmoved["status"], json!(RunStatus::Waiting), "{unmoved:#}");
+
+    fx.forge
+        .set_state(opened_pr.number, PullRequestState::Approved)
+        .unwrap();
+    let moved = asks().await.unwrap();
+    assert_eq!(moved["status"], json!(RunStatus::Running), "{moved:#}");
+    opened(&fx.hold).await;
+    let mut told = fx.disp.subscribe_notifications();
+    fx.hold.release.notify_one();
+    let finished = settled(&mut told, &waiting.id).await;
     assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
 }
 

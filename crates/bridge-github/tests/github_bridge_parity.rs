@@ -21,7 +21,7 @@ use yunta_bridge_github::{
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Part;
-use yunta_domain::event::{EventBody, Surface};
+use yunta_domain::event::{EventBody, RunStatus, Surface};
 use yunta_domain::id::Timestamp;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::{InMemoryForge, PullRequestState};
@@ -32,6 +32,8 @@ use yunta_protocol::views::{DecisionView, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_store::traits::EventStore;
+use yunta_testkit::agent_double::OpenHold;
+use yunta_testkit::parity::until;
 
 const BRIDGE_CFG: &str = r#"version: 1
 runners:
@@ -76,6 +78,11 @@ nodes:
       - { id: approved, label: Approved }
       - { id: merged, label: Merged }
       - { id: closed, label: Closed }
+  announce:
+    kind: agent
+    after: [wait-pr]
+    prompt: Say what changed.
+    outputs: { summary: text }
 "#;
 
 fn fixed_clock() -> Clock {
@@ -487,6 +494,9 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
     }))
     .unwrap();
     let review_sig = sign_github_webhook(secret, &review_body);
+    // GitHub gives a webhook ten seconds, so it is answered while the agent after the gate works.
+    let hold = OpenHold::default();
+    disp_b.engine().set_provider_factory(hold.factory());
     let review_resp = http
         .post(format!("{bridge_url}/webhook"))
         .header("x-github-event", "pull_request_review")
@@ -497,8 +507,13 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         .await
         .unwrap();
     assert_eq!(review_resp.status().as_u16(), 200);
-    let finished = disp_b.engine().get_run(&run_b.id).unwrap();
-    assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
+    let status = || disp_b.engine().get_run(&run_b.id).unwrap().status;
+    assert_eq!(status(), RunStatus::Running);
+    hold.release.notify_one();
+    until("the approved run finishing", || {
+        status() == RunStatus::Finished
+    })
+    .await;
 
     let receipt_link = format!("https://review.example/runs/{run_b_id}?tab=receipt");
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1407,7 +1422,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
 #[tokio::test]
 async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_byte() {
     use yunta_protocol::methods::{DecisionResolveParams, DecisionResolveResult, RunActionParams};
-    use yunta_testkit::parity::{assert_canonical_event_logs_match, until, CanonicalizeOptions};
+    use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
 
     let (_tmp_a, forge_a, disp_a) = setup_repo();
     let (_tmp_b, forge_b, disp_b) = setup_repo();
@@ -1641,7 +1656,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
     assert_eq!(decide_resp.status().as_u16(), 200);
     until("the approved run waiting for its pull request", || {
         let run = disp_b.engine().get_run(&run_b.id).unwrap();
-        run.pull_request.is_some() && run.status == yunta_domain::event::RunStatus::Waiting
+        run.pull_request.is_some() && run.status == RunStatus::Waiting
     })
     .await;
 
@@ -1683,6 +1698,10 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         .await
         .unwrap();
     assert_eq!(review_resp.status().as_u16(), 200);
+    until("the approved run finishing", || {
+        disp_b.engine().get_run(&run_b.id).unwrap().status == RunStatus::Finished
+    })
+    .await;
 
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
     let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();

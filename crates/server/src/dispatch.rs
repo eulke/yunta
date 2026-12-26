@@ -61,14 +61,15 @@ use yunta_protocol::methods::{
     MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
     ProjectParams, ResumeSubmission, RunActionParams, RunChangesParams, RunDeleteParams,
     RunEventsParams, RunGrantParams, RunIdParams, RunListParams, RunPlanParams, RunPreflightParams,
-    RunPruneParams, RunRequest, RunStartParams, RunStatsParams, RunVoiceParams, ScheduleCatchup,
-    ScheduleFireParams, ScheduleFireResult, ScheduleListParams, ScheduleNameParams,
-    ScheduleSetParams, SessionMessageParams, SideChatAskParams, SideChatGetParams, SubscribeParams,
-    SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
-    WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
-    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
-    WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
+    RunPruneParams, RunRequest, RunStartParams, RunStatsParams, RunSyncParams, RunVoiceParams,
+    ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
+    ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SideChatAskParams,
+    SideChatGetParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
+    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
+    WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
+    WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
+    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
+    PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -2939,14 +2940,17 @@ impl Dispatcher {
                 to_val(granted)
             }
             "run.sync" => {
-                let p: RunIdParams = parse_params(params)?;
+                let p: RunSyncParams = parse_params(params)?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "sync run")?;
-                let run = eng.sync_run(&p.run_id, actor).await?;
-                if auth.remote {
-                    self.maybe_publish_verified_check(&run);
-                }
-                self.outbox.notify_deliveries();
-                self.publish_run_change(&run);
+                let run = if eng.hear_from_the_forge(&p.run_id).await? {
+                    let early = p.return_after_commit;
+                    self.drive_on(&eng, &p.run_id, actor, auth.remote, early)
+                        .await?
+                } else {
+                    let run = eng.get_run(&p.run_id)?;
+                    self.tell_after_a_drive(&run, auth.remote);
+                    run
+                };
                 to_val(run)
             }
             "run.events" => {
@@ -9132,9 +9136,9 @@ self.engine.person_root(),
         Ok(view)
     }
 
-    /// Drives `run_id` on once `engine` recorded what moves it, for a start, a resume and an
-    /// answer alike, and answers with the run: as it settles, or, for an `early` answer, as the
-    /// daemon reads it while a task of its own drives it.
+    /// Drives `run_id` on once `engine` recorded what moves it, for a start, a resume, an answer
+    /// and what the forge says alike, and answers with the run: as it settles, or, for an `early`
+    /// answer, as the daemon reads it while a task of its own drives it.
     async fn drive_on(
         &self,
         engine: &Arc<yunta_engine::engine::Engine>,

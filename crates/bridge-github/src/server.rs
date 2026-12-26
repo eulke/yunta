@@ -31,6 +31,7 @@ use yunta_forge::port::ForgePort;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, RunIdParams, RunListParams,
+    RunSyncParams,
 };
 use yunta_protocol::views::{Page, RunView};
 
@@ -1403,8 +1404,9 @@ async fn dispatch_github_event_inner(
                 .client
                 .call(
                     "run.sync",
-                    &RunIdParams {
+                    &RunSyncParams {
                         run_id: run_id.clone(),
+                        return_after_commit: true,
                     },
                 )
                 .await?;

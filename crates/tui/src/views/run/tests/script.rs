@@ -37,7 +37,7 @@ use yunta_domain::id::{SessionId, TaskId, Timestamp};
 use yunta_domain::outline::TaskProof;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveResult, DecisionSubmission, ResumeSubmission, RunGrantResult,
-    RunIdParams, SideChatGetParams,
+    RunIdParams, RunSyncParams, SideChatGetParams,
 };
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{
@@ -1370,7 +1370,10 @@ impl<'a> Driver<'a> {
                 let (sent, with, forced) = match self.taken()? {
                     Call::Stop(_) => ("run.stop", None, false),
                     Call::Close(_) => ("run.close", None, false),
-                    Call::Sync(_) => ("run.sync", None, false),
+                    Call::Sync(RunSyncParams {
+                        return_after_commit: true,
+                        ..
+                    }) => ("run.sync", None, false),
                     Call::Resume(ResumeSubmission {
                         resume,
                         return_after_commit: true,

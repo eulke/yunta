@@ -14,7 +14,7 @@ use yunta_domain::id::{SessionId, Timestamp};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveResult, DecisionSubmission, ResumeSubmission, RunGrantResult,
-    SideChatGetParams,
+    RunSyncParams, SideChatGetParams,
 };
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::ThreadEntryBody;
@@ -623,7 +623,10 @@ impl<'a> Screen<'a> {
                 let (sent, with, forced) = match self.taken()? {
                     Call::Stop(_) => ("run.stop", None, false),
                     Call::Close(_) => ("run.close", None, false),
-                    Call::Sync(_) => ("run.sync", None, false),
+                    Call::Sync(RunSyncParams {
+                        return_after_commit: true,
+                        ..
+                    }) => ("run.sync", None, false),
                     Call::Resume(ResumeSubmission {
                         resume,
                         return_after_commit: true,

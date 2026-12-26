@@ -31,7 +31,7 @@ use yunta_protocol::methods::{
     ProjectParams, ProviderModelsParams, ProviderProbeParams, ProviderProbeResult,
     ResumeSubmission, Role, RunDeleteParams, RunGrantParams, RunGrantResult, RunListParams,
     RunPreflightParams, RunPruneParams, RunPruneResult, RunResumeParams, RunStartParams,
-    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowListParams,
+    RunSyncParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowListParams,
     WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
@@ -346,9 +346,13 @@ impl Effect {
                 project: None,
             }),
             Self::Run { call, .. } => call.params(),
-            Self::StopRun { run_id } | Self::CloseRun { run_id } | Self::SyncRun { run_id } => {
+            Self::StopRun { run_id } | Self::CloseRun { run_id } => {
                 json!({ "run_id": run_id.as_str() })
             }
+            Self::SyncRun { run_id } => to_json(RunSyncParams {
+                run_id: run_id.clone(),
+                return_after_commit: true,
+            }),
             Self::RunPreflight { params, .. } => to_json(params),
             Self::PreviewProjectInit { project } => to_json(ProjectInitParams {
                 force: false,

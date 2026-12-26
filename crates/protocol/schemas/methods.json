@@ -15469,8 +15469,12 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for a method that takes one run and nothing else.",
+        "description": "Parameters for `run.sync`.",
         "properties": {
+          "return_after_commit": {
+            "description": "`true` answers as soon as the forge's answer is recorded, while the daemon drives the run it\nmoved, with the run as the daemon reads it then. `false` (default) answers once a run that\nmoved finishes, stops or waits for a decision.",
+            "type": "boolean"
+          },
           "run_id": {
             "$ref": "#/$defs/RunId"
           }
@@ -15478,7 +15482,7 @@
         "required": [
           "run_id"
         ],
-        "title": "RunIdParams",
+        "title": "RunSyncParams",
         "type": "object"
       },
       "result_schema": {

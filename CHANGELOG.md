@@ -12,7 +12,7 @@ All notable product releases of Yunta are documented here.
 - `session.steer` takes an `idempotency_key`, as `run.start` does. A message sent again under its key is recorded once.
 - The daemon carries out each request it receives, even when whoever sent it goes away. Before, reloading the page that resumed a run left that run with nobody driving it.
 - The daemon works on everything a client asks at the same time. Before, the terminal UI and the desktop app stood still behind the slowest answer, such as a CLI that lists its models or a run that went on after **Refresh pull request**.
-- `run.resume` takes `return_after_commit`, as `run.start` does. The screens use it, so a run that goes on shows at once. `yunta resume` waits for the run to finish, stop or need a decision.
+- `run.resume` and `run.sync` take `return_after_commit`, as `run.start` does. The screens use it, so a run that goes on shows at once, and the GitHub bridge answers a webhook before GitHub gives up on it. `yunta resume` and `yunta sync` wait for the run to finish, stop or need a decision.
 - The steps New run shows stay under the run's title and say how far it is: which one works, which one waits for you, which one failed, and where a stopped run was.
 - A finding opens with what its reviewer wrote about it. The screens showed its title alone.
 - An agent of a step starts and works while another agent of the same step waits for an answer. Before, its start failed the step.
