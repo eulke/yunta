@@ -455,6 +455,33 @@ fn fields(values: &Value, scope: ConfigScope, effective: Option<&Config>) -> Vec
         "Choose the checks that must pass for this project.",
         json!(run.guards),
     );
+    let side_chat = &c.host.side_chat;
+    add(
+        "Side chat",
+        "side_chat.enabled",
+        "Answer questions",
+        Toggle,
+        "Ask about a run without touching it.",
+        json!(side_chat.enabled),
+    );
+    if scope == ConfigScope::Person {
+        add(
+            "Side chat",
+            "side_chat.runner",
+            "Runner",
+            Text,
+            "Runner that answers. Without one, the provider of the run answers.",
+            json!(side_chat.runner),
+        );
+    }
+    add(
+        "Side chat",
+        "side_chat.weighted_tokens_per_day",
+        "Tokens per day",
+        Number,
+        "Weighted tokens one person can spend on questions in 24 hours.",
+        json!(side_chat.weighted_tokens_per_day),
+    );
 
     let limits = &run.limits;
     let resolved = json!(limits);
@@ -940,6 +967,39 @@ mod tests {
         let custom = acp.providers.iter().find(|p| p.id == "agent").unwrap();
         assert!(custom.cli.is_none());
         assert!(custom.efforts.is_empty());
+    }
+
+    #[test]
+    fn the_side_chat_settings_say_what_a_layer_above_decided() {
+        let organization = parse_config(
+            "side_chat: {enabled: false, weighted_tokens_per_day: 200000}\n",
+            ConfigScope::Organization,
+        )
+        .unwrap();
+        let source = "side_chat: {enabled: true, weighted_tokens_per_day: 900000}\n";
+        let field = |scope, path: &str| {
+            layered_form(source, scope, &[], Some(vec![organization.clone()]), |_| {})
+                .unwrap()
+                .fields
+                .into_iter()
+                .find(|field| field.path.join(".") == path)
+        };
+
+        let day = field(ConfigScope::Person, "side_chat.weighted_tokens_per_day").unwrap();
+        assert_eq!(day.effective.as_deref(), Some("200000"));
+        let rules = day.rules.unwrap();
+        assert_eq!(
+            rules.impact.as_deref(),
+            Some("Organization limits this setting to 200000.")
+        );
+        assert!(rules.zero.is_some());
+
+        let answers = field(ConfigScope::Person, "side_chat.enabled").unwrap();
+        assert_eq!(answers.effective.as_deref(), Some("false"));
+        assert!(answers.rules.unwrap().blocked.contains_key("true"));
+
+        assert!(field(ConfigScope::Person, "side_chat.runner").is_some());
+        assert!(field(ConfigScope::Project, "side_chat.runner").is_none());
     }
 
     #[test]

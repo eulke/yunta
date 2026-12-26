@@ -118,7 +118,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         pull_request: None,
         receipt: None,
         failures: Vec::new(),
-        corrects: None,
+        follows: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     }
@@ -915,11 +915,284 @@ fn payments_target() -> yunta_protocol::views::RunTargetView {
     .expect("recorded workspace target")
 }
 
-/// A correction checks and starts the original workflow in the same workspace. The daemon
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/reading.rs`
+#[tokio::test]
+async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
+    let session = |id: u128, visit: u32, runner: &str| {
+        json!({
+            "id": yunta_domain::id::SessionId::from_parts(1_700_000_000_000, id),
+            "node": "plan", "visit": visit, "runner": runner, "provider": "claude",
+            "model": "claude-opus-5-6", "model_name": "Opus 5.6",
+            "active": false, "parked": false, "backend": "external",
+        })
+    };
+    let mut run = json!(sample_run_view(RunStatus::Running));
+    run["sessions"] = json!([
+        session(1, 1, "first-visit"),
+        session(2, 2, "planner"),
+        session(3, 2, "fallback"),
+    ]);
+    let id_of = |index: usize| run["sessions"][index]["id"].clone();
+    let said = |index: usize, seq: u64, text: &str| {
+        json!({
+            "run_id": run["id"], "session_id": id_of(index), "seq": seq, "first_seq": seq,
+            "at": 1_700_000_000_000_u64 + index as u64 * 1_000 + seq, "kind": "agent", "text": text,
+        })
+    };
+    let tool = json!({
+        "run_id": run["id"], "session_id": id_of(2), "seq": 9, "first_seq": 9,
+        "at": 1_700_000_003_000_u64, "kind": "tool_error", "text": "Bash",
+        "tool_call": { "id": 9, "name": "Bash", "command": "cargo test", "exit_code": 101 },
+    });
+    let pages = || {
+        vec![
+            Ok(run.clone()),
+            Ok(json!({ "items": [said(1, 5, "Then I cap it.")], "next_cursor": "5" })),
+            Ok(json!({ "items": [said(1, 1, "First I read it.")] })),
+            Ok(json!({ "items": [said(2, 2, "I take over."), tool.clone()] })),
+        ]
+    };
+    let id = run["id"].as_str().unwrap();
+    let tx = RecordingTransport::with_responses(pages());
+    let args = argv(&["read", id, "--step", "plan"]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let mut rest = out.stdout.as_str();
+    for words in [
+        "planner · Opus 5.6",
+        "First I read it.",
+        "Then I cap it.",
+        "fallback · Opus 5.6",
+        "I take over.",
+        "Bash  cargo test  failed, exit 101",
+    ] {
+        let Some((_, after)) = rest.split_once(words) else {
+            panic!("{words:?} is missing or out of order:\n{}", out.stdout);
+        };
+        rest = after;
+    }
+    let asked: Vec<_> = tx.recorded().into_iter().skip(1).collect();
+    assert!(asked.iter().all(|(method, _)| *method == Method::RunVoice));
+    let of = |index: usize| {
+        (
+            asked[index].1["session_id"].clone(),
+            asked[index].1["before"].clone(),
+        )
+    };
+    assert_eq!(of(0), (id_of(1), Value::Null));
+    assert_eq!(of(1), (id_of(1), json!("5")));
+    assert_eq!(of(2), (id_of(2), Value::Null));
+
+    let tx = RecordingTransport::with_responses(pages());
+    let args = argv(&["--json", "read", id, "--step", "plan"]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    let page: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 4);
+
+    let first = json!({ "items": [said(0, 1, "I write the first plan.")] });
+    let tx = RecordingTransport::with_responses(vec![Ok(run.clone()), Ok(first)]);
+    let args = argv(&["read", id, "--step", "plan", "--visit", "1"]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert!(out.stdout.contains("I write the first plan."), "{out:?}");
+    assert_eq!(tx.recorded().remove(1).1["session_id"], id_of(0));
+
+    for (step, visit, missing) in [("nowhere", "1", "nowhere"), ("plan", "3", "3 of plan")] {
+        let tx = RecordingTransport::with_responses(vec![Ok(run.clone())]);
+        let args = argv(&["read", id, "--step", step, "--visit", visit]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 1);
+        assert!(out.stderr.contains(missing), "{}", out.stderr);
+    }
+
+    let digest = |name: &str| yunta_domain::id::Digest::of_bytes(name.as_bytes());
+    let accepted = |seq: u64, kind: &str, document: &str| {
+        json!({
+            "run": run["id"], "seq": seq, "at": seq,
+            "actor": yunta_domain::event::Actor::engine(),
+            "body": {
+                "kind": "document_accepted", "node": "plan", "visit": seq, "output": "tasks",
+                "doc_kind": kind, "digest": digest(document),
+            },
+        })
+    };
+    let events = json!({ "items": [
+        accepted(1, "tasks", "replaced"),
+        accepted(2, "tasks", "current"),
+        accepted(3, "findings", "review"),
+    ]});
+    for (visit, document) in [(None, "current"), (Some("1"), "replaced")] {
+        let mut args = argv(&["read", id, "--plan"]);
+        args.extend(
+            visit
+                .into_iter()
+                .flat_map(|visit| ["--visit".into(), visit.into()]),
+        );
+        let tx = RecordingTransport::with_responses(vec![Ok(events.clone()), Ok(json!({}))]);
+        run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        let (method, params) = tx.recorded().remove(1);
+        assert_eq!(method, Method::RunPlan);
+        assert_eq!(params["document"], json!(digest(document)));
+    }
+
+    let none = json!({ "items": [] });
+    for (events, visit, why) in [
+        (none, None, "no plan yet"),
+        (events, Some("3"), "No step wrote a plan in its visit 3."),
+    ] {
+        let mut args = argv(&["read", id, "--plan"]);
+        args.extend(
+            visit
+                .into_iter()
+                .flat_map(|visit| ["--visit".into(), visit.into()]),
+        );
+        let tx = RecordingTransport::with_responses(vec![Ok(events)]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 1);
+        assert!(out.stderr.contains(why), "{}", out.stderr);
+    }
+}
+
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/thread.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn reading_a_run_prints_it_from_top_to_bottom_or_as_the_daemon_answers_it() {
+    let recorded = yunta_testkit::run_thread::RecordedRun::in_state("ship").unwrap();
+    let answer = json!(recorded.thread);
+    let id = recorded.run.id.as_str();
+
+    let tx = RecordingTransport::with_responses(vec![Ok(answer.clone())]);
+    let out = run_cli_with_context(&argv(&["read", id]), &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(
+        tx.recorded(),
+        [(Method::RunThread, json!({ "run_id": id }))]
+    );
+    assert!(
+        out.stdout.contains(&recorded.thread.moment),
+        "{}",
+        out.stdout
+    );
+
+    let tx = RecordingTransport::with_responses(vec![Ok(answer.clone())]);
+    let args = argv(&["--json", "read", id]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(serde_json::from_str::<Value>(&out.stdout).unwrap(), answer);
+}
+
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/reading.rs`
+#[tokio::test]
+async fn changes_go_to_the_daemon_as_they_were_typed() {
+    let id = RunId::example();
+    let line = |kind: &str, old: Value, new: Value, text: &str| json!({ "kind": kind, "old": old, "new": new, "text": text });
+    let changes = json!({
+        "base": "aaa", "head": "bbb",
+        "files": [
+            { "path": "src/new.rs", "previous_path": "src/old.rs", "added": 1, "removed": 1,
+              "lines": [
+                line("removed", json!(4), Value::Null, "sleep(1)"),
+                line("added", Value::Null, json!(4), "sleep(2)"),
+              ], "cut": 7 },
+            { "path": "logo.png", "added": 0, "removed": 0, "lines": [], "cut": 0 },
+        ],
+    });
+    let tx = RecordingTransport::with_responses(vec![Ok(changes)]);
+    let args = argv(&["changes", id.as_str(), "src/new.rs"]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    for words in [
+        "src/old.rs -> src/new.rs",
+        "logo.png",
+        "sleep(1)",
+        "sleep(2)",
+        "7 more changed lines are not shown",
+    ] {
+        assert!(out.stdout.contains(words), "{words}\n{}", out.stdout);
+    }
+    assert_eq!(
+        tx.recorded(),
+        [(
+            Method::RunChanges,
+            json!({ "run_id": id, "path": "src/new.rs" })
+        )]
+    );
+
+    let gone = json!({ "base": "aaa", "head": "bbb", "files": [], "unavailable": "It is gone." });
+    let tx = RecordingTransport::with_responses(vec![Ok(gone)]);
+    let args = argv(&["changes", id.as_str()]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert!(out.stdout.contains("It is gone."), "{}", out.stdout);
+}
+
+fn asked_chat(id: &RunId, state: Value, answer: &str) -> Value {
+    json!({
+        "run": id, "answered_by": "haiku", "mark": answer, "suggestions": [],
+        "spent": { "weighted_tokens": 0 },
+        "exchanges": [{
+            "id": 7, "asked_at": 1_767_225_600_000_i64, "moment": "Working",
+            "question": "why did it stop?", "state": state, "answer": answer, "cites": [],
+        }],
+    })
+}
+
+/// Asking reads the chat again from the mark it has. An answer that fails says so to a script.
+///
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/side_chat.rs`
+#[tokio::test]
+async fn asking_waits_for_the_answer_and_prints_it_once() {
+    let id = RunId::example();
+    let answering = json!({ "kind": "answering" });
+    let failed = json!({ "kind": "failed", "reason": "It took too long.", "fix": "Ask it again." });
+    let asks = argv(&["ask", id.as_str(), "why", "did it", "stop?"]);
+    for (end, exit_code, words) in [
+        (json!({ "kind": "answered" }), 0, "It waits for you."),
+        (failed, 1, "It took too long."),
+    ] {
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(asked_chat(&id, answering.clone(), "")),
+            Ok(asked_chat(&id, answering.clone(), "It waits")),
+            Ok(asked_chat(&id, end, "It waits for you.")),
+        ]);
+        let out = run_cli_with_context(&asks, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, exit_code, "{out:?}");
+        assert!(out.stdout.contains(words), "{}", out.stdout);
+        assert_eq!(out.stdout.matches("It waits").count(), 1, "{}", out.stdout);
+        let question = json!({ "run_id": id, "question": "why did it stop?" });
+        assert_eq!(
+            tx.recorded(),
+            [
+                (Method::SideChatAsk, question),
+                (Method::SideChatGet, json!({ "run_id": id, "after": "" })),
+                (
+                    Method::SideChatGet,
+                    json!({ "run_id": id, "after": "It waits" })
+                ),
+            ]
+        );
+    }
+
+    let answered = asked_chat(&id, json!({ "kind": "answered" }), "It waits for you.");
+    let tx = RecordingTransport::with_responses(vec![Ok(answered.clone())]);
+    let mut as_json = asks.clone();
+    as_json.push("--json".to_string());
+    let out = run_cli_with_context(&as_json, &tx, StreamContext::non_tty()).await;
+    let printed: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(printed["exchanges"], answered["exchanges"]);
+
+    let tx = RecordingTransport::with_responses(vec![Ok(answered)]);
+    let reads = argv(&["ask", id.as_str()]);
+    let out = run_cli_with_context(&reads, &tx, StreamContext::non_tty()).await;
+    assert!(out.stdout.contains("why did it stop?"), "{}", out.stdout);
+    assert_eq!(
+        tx.recorded(),
+        [(Method::SideChatGet, json!({ "run_id": id }))]
+    );
+}
+
+/// A run that follows another checks and starts its workflow in the same workspace. The daemon
 /// assigns the new work item only at launch.
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/cli/runs.rs`
 #[tokio::test]
-async fn correcting_a_run_keeps_its_route_through_preflight_and_launch() {
+async fn following_a_run_keeps_its_route_through_preflight_and_launch() {
     let mut original = sample_run_view(RunStatus::Stopped);
     original.project = Some("ledger".into());
     original.target = Some(payments_target());
@@ -928,7 +1201,7 @@ async fn correcting_a_run_keeps_its_route_through_preflight_and_launch() {
             "run",
             "yunta/fix",
             "--detach",
-            "--corrects",
+            "--follows",
             original.id.as_str(),
         ];
         let mut responses = Vec::new();
@@ -954,11 +1227,7 @@ async fn correcting_a_run_keeps_its_route_through_preflight_and_launch() {
             assert_eq!(params["project"], "ledger", "{method:?}: {params}");
             assert_eq!(params["workspace"], "payments", "{method:?}: {params}");
             assert!(params.get("work_item").is_none());
-            if *method == Method::RunStart {
-                assert_eq!(params["corrects"], original.id.as_str());
-            } else {
-                assert!(params.get("corrects").is_none());
-            }
+            assert_eq!(params["follows"], original.id.as_str(), "{method:?}");
         }
     }
 }
@@ -1028,6 +1297,27 @@ async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view()
         "{}",
         pipe.stdout
     );
+}
+
+/// The step the checks stand before never started, so the run has no failure of it to tell.
+/// Reached by: `crates/render/src/views.rs`, `crates/testkit/data/run_thread.json`
+#[cfg(unix)]
+#[tokio::test]
+async fn status_says_that_the_checks_failed_and_before_which_step() {
+    let recorded = yunta_testkit::run_thread::RecordedRun::in_state("checks_failed").unwrap();
+    let id = recorded.run.id.as_str();
+    let args = argv(&["status", id, "--no-tui", "--color", "never"]);
+    let tx = RecordingTransport::new(json!(recorded.run));
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    let out = run_cli_with_context(&args, &tx, tty).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let says = out.stdout;
+    assert!(says.contains("\nChecks failed before ship\n"), "{says}");
+    assert!(!says.contains("Last failure"), "{says}");
+    let pipe = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    let says = pipe.stdout;
+    assert!(says.contains("Checks failed before ship"), "{says}");
 }
 
 #[tokio::test]
@@ -2386,6 +2676,7 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
             mode: PreflightMode::Launch,
             workflow: "yunta/fix".into(),
             base_sha: Some("abc1234".into()),
+            follows: None,
             warnings: Vec::new(),
             issues,
             project_initialized: true,
@@ -2918,6 +3209,57 @@ async fn workspace_work_and_initiative_cli_normal_output_shows_named_values_and_
     assert!(out_tsv.stdout.contains("checkout\t"), "{}", out_tsv.stdout);
 }
 
+/// The step the checks come before has not started, so nobody is told to look at it.
+#[tokio::test]
+async fn a_failure_of_the_checks_is_not_told_as_one_of_the_step() {
+    let mut decision = yunta_render::stories::sample_rebind_decision();
+    decision.node = NodePath::parse("ship").unwrap();
+    decision.config_drift = None;
+    decision
+        .menu
+        .retain(|entry| entry.option.as_str() != "rebind");
+    let mut run = sample_run_view(RunStatus::Waiting);
+    run.id = decision.run.clone();
+    run.decisions = vec![yunta_protocol::views::DecisionSummaryView {
+        id: decision.id.clone(),
+        kind: decision.kind,
+        node: decision.node.clone(),
+        open: true,
+        about_the_checks: false,
+        can_resolve: Some(true),
+        note_count: 0,
+        resolved_option: None,
+        expires_at: None,
+    }];
+    let mut said = Vec::new();
+    for about_the_checks in [false, true] {
+        decision.about_the_checks = about_the_checks;
+        let decisions = json!({ "items": run.decisions, "next_cursor": null });
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(decisions),
+            Ok(json!(decision)),
+            Ok(json!(run)),
+        ]);
+        let out = run_cli_with_context(
+            &argv(&["decide", run.id.as_str()]),
+            &tx,
+            StreamContext::non_tty(),
+        )
+        .await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        said.push(out.stdout);
+    }
+    let [step, checks] = said.as_slice() else {
+        panic!("{said:?}");
+    };
+    assert!(step.contains("Retry repeats the step on"), "{step}");
+    assert!(
+        checks.contains("The checks failed before ship started.")
+            && checks.contains("Retry repeats the checks on"),
+        "{checks}"
+    );
+}
+
 #[tokio::test]
 async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_and_omit_when_absent()
 {
@@ -2986,6 +3328,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
         kind: DecisionKind::Gate,
         node: NodePath::parse("untrusted-entry").unwrap(),
         open: true,
+        about_the_checks: false,
         can_resolve: Some(true),
         note_count: 0,
         resolved_option: None,
@@ -3000,6 +3343,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
         serde_json::to_value(DecisionView {
             id: dec_id.clone(),
             run: run_id.clone(),
+            revision: run.revision,
             kind: DecisionKind::Gate,
             node: NodePath::parse("untrusted-entry").unwrap(),
             open: true,
@@ -3016,7 +3360,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
                 settles_findings: BTreeMap::new(),
                 note_routing: vec![],
                 recommended: false,
-                label: None,
+                label: "Approve".to_string(),
                 grant: None,
             }],
             recommendation: None,
@@ -3032,6 +3376,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
             resolved_option: None,
             resolved_text: None,
             operation_inputs: op_inputs,
+            about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,
@@ -4439,11 +4784,11 @@ async fn a_retry_sends_the_model_it_goes_on_with() {
     let run = id.as_str();
     let decision = yunta_domain::id::DecisionId::from_parts(100, 10);
     let asked = json!({
-        "id": decision, "run": run, "kind": "failure", "node": "fix", "open": true,
+        "id": decision, "run": run, "revision": 1, "kind": "failure", "node": "fix", "open": true,
         "question": "fix failed: quota exhausted", "stopped_on": stopped_on(),
         "menu": [{
-            "option": "retry", "offered": true, "next_nodes": [], "settles_findings": {},
-            "note_routing": [], "recommended": false,
+            "option": "retry", "label": "Retry step", "offered": true, "next_nodes": [],
+            "settles_findings": {}, "note_routing": [], "recommended": false,
         }],
     });
     let answer = [
@@ -4539,7 +4884,7 @@ async fn a_grant_whose_resume_is_refused_says_that_it_stands() {
     let run = RunId::example();
     let granted = json!({
         "run": sample_run_view(RunStatus::Stopped),
-        "granted": "granted the run 5 more node visits",
+        "granted": "Granted the run 5 more visits",
     });
     let refusal = ProtocolError::invalid("unknown_model", "Claude Code has no Opus 9.");
     for json in [false, true] {
@@ -4553,7 +4898,7 @@ async fn a_grant_whose_resume_is_refused_says_that_it_stands() {
         let said = words.collect::<Vec<_>>().join(" ");
         assert!(
             said.contains(
-                "Claude Code has no Opus 9. This command granted the run 5 more node visits, \
+                "Claude Code has no Opus 9. Granted the run 5 more visits, \
                  and that stands: try again without --grant."
             ),
             "{said}"

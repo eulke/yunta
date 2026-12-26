@@ -24,10 +24,10 @@ use crate::config::{ConfigScope, RunConfig, RunnerConfig};
 use crate::id::RunnerName;
 
 /// The words of the option that applies the runner definitions the configuration now gives.
-pub const REBIND_LABEL: &str = "apply the new runner from here";
+pub const REBIND_LABEL: &str = "Apply the new runner from here";
 
 /// The words of `retry` when `rebind` is on offer: a retry keeps the runner the run has.
-pub const RETRY_AS_IT_WAS_LABEL: &str = "retry as it was";
+pub const RETRY_AS_IT_WAS_LABEL: &str = "Retry as it was";
 
 /// The first line of a drift: the file that defines the changed runners now, named as the
 /// project names it, or the configuration when no one file does:

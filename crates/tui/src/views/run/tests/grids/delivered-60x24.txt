@@ -1,0 +1,24 @@
+ yunta / Runs / ECB43W                            Connected
+ Cap webhook retry backoff at 30 seconds and cover the att…
+ Delivered  Pull request #1 is open   r Record  a Side chat
+ ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
+─────────────────────────────────────────── 52 more above ──
+ Changes 6 files · +17 −3
+ ±  docs/webhooks.md                                  +1 −1
+ ±  src/attempt.rs                                    +1 −1
+ ±  src/retry.rs                                      +6 −1
+ ±  tests/attempt_64_stays_bounded.sh                 +3 −0
+ ±  tests/caps_at_thirty_seconds.sh                   +3 −0
+ ±  tests/guide_names_the_cap.sh                      +3 −0
+
+ Delivered pull request #1                          Receipt
+ Pull request  #1 · https://example.invalid/org/repo/pull/1
+ Commit        60d4c8b
+ Checks        8 passed on this commit
+ Took          6 m 12 s, 4 decisions by you
+
+┌──────────────────────────────────────────────────────────┐
+│ What should change next?                                 │
+│ From this run's branch                 [Start follow-up] │
+└──────────────────────────────────────────────────────────┘
+  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys

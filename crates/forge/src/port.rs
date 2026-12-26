@@ -32,15 +32,21 @@ pub enum PullRequestState {
 }
 
 impl PullRequestState {
-    /// Maps a forge PR state to the option name expected by an `external: pull_request` gate.
-    pub fn gate_option_name(self) -> Option<&'static str> {
+    /// The state as the log and the view of a run name it.
+    pub const fn name(self) -> &'static str {
         match self {
-            Self::Open => None,
-            Self::Approved => Some("approved"),
-            Self::ChangesRequested => Some("changes_requested"),
-            Self::Merged => Some("merged"),
-            Self::Closed => Some("closed"),
+            Self::Open => "open",
+            Self::Approved => "approved",
+            Self::ChangesRequested => "changes_requested",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
         }
+    }
+
+    /// The option of an `external: pull_request` gate this state answers. An open pull request
+    /// answers none.
+    pub fn gate_option_name(self) -> Option<&'static str> {
+        (self != Self::Open).then(|| self.name())
     }
 }
 
@@ -266,6 +272,7 @@ struct InMemoryForgeState {
     sync_seq: u64,
     direct_push_count: u64,
     default_branch: Option<String>,
+    repository_url: Option<String>,
     branch_heads: BTreeMap<String, String>,
     pr_synced_base: BTreeMap<u64, String>,
     prs: BTreeMap<u64, PullRequestRecord>,
@@ -286,6 +293,14 @@ impl InMemoryForge {
     pub fn set_default_branch(&self, branch: impl Into<String>) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.default_branch = Some(branch.into());
+        }
+    }
+
+    /// Sets the web address of the repository this double opens its pull requests on, such as
+    /// `https://github.com/acme/app`.
+    pub fn set_repository_url(&self, url: impl Into<String>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.repository_url = Some(url.into());
         }
     }
 
@@ -484,9 +499,13 @@ impl ForgePort for InMemoryForge {
             .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
         guard.next_number = guard.next_number.saturating_add(1);
         let number = guard.next_number;
+        let repository = guard
+            .repository_url
+            .as_deref()
+            .unwrap_or("https://example.invalid/org/repo");
         let rec = PullRequestRecord {
             number,
-            url: format!("https://example.invalid/org/repo/pull/{number}"),
+            url: format!("{repository}/pull/{number}"),
             head_branch: spec.head_branch.clone(),
             base_branch: spec.base_branch.clone(),
             head_sha: head_sha.to_string(),

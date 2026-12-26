@@ -7,6 +7,7 @@
 //! from the text of the CLI.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use yunta_domain::config::{provider_name, HostConfig, KnownCli, LoadsPolicy, RunnerConfig};
 use yunta_domain::event::{DecisionKind, Event, EventBody, SessionFailureCause, StopReason};
@@ -163,6 +164,21 @@ pub(crate) fn takeovers(events: &[Event]) -> BTreeMap<SessionId, TookOverView> {
         }
     }
     takeovers
+}
+
+/// What people read each session of `events` ran, with why for one that took over from another:
+/// `GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota`.
+pub(crate) fn models_in_words(events: &[Event]) -> BTreeMap<SessionId, String> {
+    let took_over = takeovers(events);
+    let ran = models_run(events).into_iter().map(|(session, model)| {
+        let words = model.to_string();
+        let words = match took_over.get(&session) {
+            Some(before) => before.after(&words),
+            None => words,
+        };
+        (session, words)
+    });
+    ran.collect()
 }
 
 /// Why a model could not go on, to read after its name.
@@ -450,11 +466,25 @@ fn refused_models(events: &[Event]) -> Vec<ExactModel> {
     refused
 }
 
-/// What a person reads when the last failure of `step` in `events` is an account without quota:
-/// the account, then what the step was using and why nothing took over. When the account is that
-/// of a fallback, why the step was on it comes first. `None` when no session of that visit says
-/// so.
-pub(crate) fn out_of_quota(events: &[Event], step: &NodePath) -> Option<String> {
+/// What a person reads when an account without quota fails a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutOfQuota {
+    /// `Claude Code ran out of quota`
+    pub(crate) account: String,
+    /// What the step was using, why nothing took over and what a person can do.
+    pub(crate) step: String,
+}
+
+impl fmt::Display for OutOfQuota {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}\n{}", self.account, self.step)
+    }
+}
+
+/// The account behind the last failure of `step` in `events`, when it has no quota left. For the
+/// account of a fallback, why the step was on it comes first. `None` when no session of that
+/// visit says so.
+pub(crate) fn out_of_quota(events: &[Event], step: &NodePath) -> Option<OutOfQuota> {
     let state = events.iter().fold(RunState::default(), fold);
     let visit = state.nodes.get(step)?.visits;
     let ran = sessions(events);
@@ -497,7 +527,8 @@ pub(crate) fn out_of_quota(events: &[Event], step: &NodePath) -> Option<String> 
     } else {
         format!("was using {model}")
     };
-    Some(format!(
-        "{account} ran out of quota\nThe {step} step {was}. Wait and retry, or go on with another model."
-    ))
+    Some(OutOfQuota {
+        account: format!("{account} ran out of quota"),
+        step: format!("The {step} step {was}. Wait and retry, or go on with another model."),
+    })
 }

@@ -13,6 +13,8 @@
 //! - `webhooks_schedules`: PostgreSQL cron schedules, overlap queues, webhooks, and outbox delivery retries.
 //! - `learning_metrics`: PostgreSQL learning signals/proposals, flaky tests, and aggregate metrics summaries.
 //! - `merge_initiatives`: PostgreSQL merge queue, tracked pull requests, and multi-repository initiatives.
+//! - `side_chat`: PostgreSQL persistence for what people asked about a run on the side.
+//! - `voice`: PostgreSQL persistence for what the agents of a run said and did.
 
 pub mod leader;
 pub mod learning_metrics;
@@ -20,7 +22,9 @@ pub mod merge_initiatives;
 pub mod migrations;
 pub mod pubsub;
 pub mod server_state;
+pub mod side_chat;
 pub mod tokens_audit;
+pub mod voice;
 pub mod webhooks_schedules;
 pub mod workers;
 
@@ -77,6 +81,25 @@ pub const POSTGRES_PUBLIC_EVENTS_LOCK_KEY: i64 = 0x5955_4E54_415F_5045;
 
 /// Advisory transaction lock key serializing `learning_events.signal_seq` order across pods (`"YUNTA_LE"`).
 pub const POSTGRES_LEARNING_EVENTS_LOCK_KEY: i64 = 0x5955_4E54_415F_4C45;
+
+/// The tables whose rows go with their run, by their `run_id`. A table that holds one and is not
+/// here outlives the run on purpose, with its reason in the test that reads the schema.
+const DELETED_WITH_RUN: &[&str] = &[
+    "events",
+    "runs",
+    "run_snapshots",
+    "run_voice",
+    "side_chat",
+    "decisions",
+    "decision_runs",
+    "run_starters",
+    "worker_leases",
+    "worker_queue",
+    "active_branches",
+    "active_worktrees",
+    "opened_places",
+    "gateway_run_usage",
+];
 
 /// Callback executing a real `pg_dump` backup from a crate permitted to spawn subprocesses.
 pub type PgDumpExecutor =
@@ -408,7 +431,7 @@ impl OwnedIoRuntime {
             // best-effort: caller may have dropped wait receiver on cancellation.
             let _ = tx.send(fut.await);
         })?;
-        rx.recv().map_err(|_| {
+        yunta_blocking::run(|| rx.recv()).map_err(|_| {
             StoreError::Postgres("postgres I/O task terminated without reply".to_string())
         })?
     }
@@ -640,36 +663,21 @@ impl PostgresStore {
                     continue;
                 };
                 crate::traits::check_deletable(run_id, row.get(0), allow_stopped)?;
-                tx.execute("DELETE FROM events WHERE run_id = $1", &[&rid])
+                tx.execute(
+                    "DELETE FROM gateway_run_usage
+                     WHERE run_id IN (SELECT ledger FROM side_chat WHERE run_id = $1)",
+                    &[&rid],
+                )
+                .await
+                .map_err(pg_err)?;
+                for table in DELETED_WITH_RUN {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE run_id = $1"),
+                        &[&rid],
+                    )
                     .await
                     .map_err(pg_err)?;
-                tx.execute("DELETE FROM runs WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM run_snapshots WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM decisions WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM decision_runs WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM run_starters WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM worker_leases WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM worker_queue WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM active_branches WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM active_worktrees WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
+                }
                 tx.execute(
                     "DELETE FROM object_refs
                      WHERE (owner_kind = 'run' OR owner_kind = 'worker_upload') AND owner_id = $1",
@@ -681,12 +689,6 @@ impl PostgresStore {
                     .await
                     .map_err(pg_err)?;
                 tx.execute("DELETE FROM incidents WHERE active_run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM opened_places WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM gateway_run_usage WHERE run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?;
                 tx.execute(
@@ -728,7 +730,7 @@ impl PostgresStore {
         Arc::clone(&self.failed_webhook_deliveries)
     }
 
-    /// Runs an async closure against the internal PostgreSQL pool without blocking the caller's runtime.
+    /// Waits for `fut`, which runs on this store's own runtime, while the caller's goes on.
     pub(crate) fn block_on<F, T>(&self, fut: F) -> Result<T, StoreError>
     where
         F: Future<Output = Result<T, StoreError>> + Send + 'static,
@@ -1563,12 +1565,6 @@ impl PostgresStore {
                 }
             }
             claim_relay_key(&tx, relay_key.as_deref(), at).await?;
-            if let Some(limit) = parallel_runs {
-                crate::traits::check_run_admission(
-                    count_live_and_waiting_on_tx(&tx).await?.0,
-                    limit,
-                )?;
-            }
             let mut next_seq = current_last_seq.saturating_add(1);
             let mut finalized = false;
             let mut appended = Vec::with_capacity(items.len());
@@ -1589,6 +1585,9 @@ impl PostgresStore {
                 insert_event_and_projections_in_tx(&tx, &ev).await?;
                 appended.push(ev);
                 next_seq = next_seq.saturating_add(1);
+            }
+            if let Some(limit) = parallel_runs {
+                check_its_place(&tx, &run_clone, &status_s, limit).await?;
             }
             if let Some(ref wq_row) = enqueue_worker {
                 let active_lease = tx
@@ -3232,18 +3231,15 @@ async fn apply_prepared_ingest_pg(
         }
         return Ok((check, Vec::new()));
     }
-    if let EventBody::RunCreated { config, .. } = &item.created.body {
-        crate::traits::check_run_admission(
-            count_live_and_waiting_on_tx(tx).await?.0,
-            config.limits.parallel_runs,
-        )?;
-    }
     lock_run_xact(tx, item.created.run.as_str()).await?;
     insert_event_and_projections_in_tx(tx, &item.created).await?;
     let mut follow_committed = Vec::with_capacity(item.follow_events.len());
     for follow in item.follow_events {
         insert_event_and_projections_in_tx(tx, &follow).await?;
         follow_committed.push(follow);
+    }
+    if let EventBody::RunCreated { config, .. } = &item.created.body {
+        check_its_place(tx, &item.created.run, "", config.limits.parallel_runs).await?;
     }
     if let Some((at_ms, actor_id, method, detail_json)) = audit_row {
         let audit_stmt = tx
@@ -3415,6 +3411,37 @@ async fn count_live_and_waiting_on_tx(
     ))
 }
 
+/// Refuses what was just written when it set `run` going with every place of `parallel_runs` taken
+/// by others. A run that waits or stops needs none, and one that went on `before` keeps its own,
+/// also when the limit was lowered under the runs that go on. A run that stops takes no admission
+/// lock, so the count is of one moment: it may not be compared with an earlier one.
+async fn check_its_place(
+    tx: &deadpool_postgres::Transaction<'_>,
+    run: &RunId,
+    before: &str,
+    parallel_runs: u32,
+) -> Result<(), StoreError> {
+    if before == "running" {
+        return Ok(());
+    }
+    let stmt = tx
+        .prepare_cached(
+            "SELECT COALESCE(BOOL_OR(run_id = $1), FALSE), COUNT(*)
+             FROM runs WHERE status = 'running'",
+        )
+        .await
+        .map_err(pg_err)?;
+    let row = tx
+        .query_one(&stmt, &[&run.as_str()])
+        .await
+        .map_err(pg_err)?;
+    let (goes_on, going): (bool, i64) = (row.get(0), row.get(1));
+    if goes_on && going > i64::from(parallel_runs) {
+        return Err(StoreError::ParallelRuns);
+    }
+    Ok(())
+}
+
 async fn total_failed_webhooks_on_client(client: &Client) -> Result<u64, StoreError> {
     let row = client
         .query_one(
@@ -3503,6 +3530,53 @@ async fn claim_relay_key(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// One thread serves both tasks, and the read ends when the second has run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn others_go_on_while_the_database_answers() {
+        let io = OwnedIoRuntime::new().unwrap();
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let read = tokio::spawn(async move {
+            io.block_on_io(async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), told)
+                    .await
+                    .map_err(|_| StoreError::Postgres("nobody else ran meanwhile".to_string()))
+            })
+        });
+        tokio::spawn(async move { tell.send(7) });
+        assert_eq!(read.await.unwrap().unwrap(), Ok(7));
+    }
+
+    /// Reached by: `crates/store/src/postgres/migrations.rs`, `crates/store/src/migrations.rs`
+    #[test]
+    fn deleting_a_run_covers_every_table_that_names_one() {
+        let Ok(dsn) = std::env::var("YUNTA_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let schema = format!("yunta_run_tables_{}", std::process::id());
+        let store = PostgresStore::connect(PostgresConfig {
+            dsn,
+            schema: schema.clone(),
+            ..PostgresConfig::default()
+        })
+        .unwrap();
+        let pool = store.pool();
+        let tables: Vec<String> = store
+            .block_on(async move {
+                let client = get_client(&pool).await?;
+                let rows = client
+                    .query(
+                        "SELECT table_name::TEXT FROM information_schema.columns
+                         WHERE table_schema = $1 AND column_name = 'run_id'",
+                        &[&schema],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                Ok(rows.iter().map(|row| row.get(0)).collect())
+            })
+            .unwrap();
+        crate::traits::assert_every_table_of_a_run_is_deleted(&tables, DELETED_WITH_RUN);
+    }
 
     #[test]
     fn postgres_config_strips_password_from_pg_dump_spec_and_validates_schema() {

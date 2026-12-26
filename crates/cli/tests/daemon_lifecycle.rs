@@ -30,6 +30,7 @@ use yunta_protocol::methods::{Method, RunRequest};
 use yunta_protocol::views::{DaemonStatusView, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::socket::{DaemonLock, LocalDaemon};
+use yunta_store::lock::DatabaseFileLock;
 
 /// The program under test, already started once. macOS assesses a program at its first start, and
 /// cargo writes a new copy at each build: that start alone can outlast the five seconds a client
@@ -1438,6 +1439,259 @@ fn daemon_install_json_server_refusal_and_listen_lock_conflict_contract() {
         "daemon start --postgres-url on held lock must exit 1: stderr={}",
         String::from_utf8_lossy(&out_pg.stderr)
     );
+}
+
+/// A CLI of agents that says a word at its first turn and works until it is told to stop.
+const WORKS_UNTIL_TOLD: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"init-1","response":{}}}\n' ;;
+    *'"type":"user"'*)
+      printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"At work"}}}\n' ;;
+  esac
+done
+"#;
+
+/// Whoever waits for their run from another machine is told how far it came when the daemon stops
+/// while an agent works.
+///
+/// Reached by: `crates/cli/src/main.rs`, `crates/server/src/http.rs`
+#[tokio::test]
+async fn whoever_waits_over_the_network_hears_from_a_daemon_that_stops() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, _data, sock) = init_temp_repo(tmp.path());
+    let _cleanup = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+    let agent = tmp.path().join("claude");
+    std::fs::write(&agent, WORKS_UNTIL_TOLD).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = format!(
+        "version: 1\nproviders:\n  claude: {{ cli: claude, command: [\"{}\"] }}\n\
+         runners:\n  builder: {{ provider: claude, model: sonnet }}\n",
+        agent.display()
+    );
+    std::fs::write(repo.join(".yunta/config.yaml"), config).unwrap();
+    let workflow = "version: 1\ndefaults: { runner: builder, on_failure: { \"*\": ask } }\n\
+                    nodes:\n  talk: { kind: agent, prompt: Talk, outputs: { said: text } }\n";
+    std::fs::write(repo.join(".yunta/workflows/talks.yaml"), workflow).unwrap();
+    let nobodys = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = nobodys.local_addr().unwrap();
+    drop(nobodys);
+    let mut daemon = Command::new(yunta_bin())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .args(["--listen", &at.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start a daemon");
+    wait_for_daemon_ready(&sock, &mut daemon, "the daemon of a team").await;
+    let here = UnixSocketClient::connect(&sock, "test", "0.1.0", Surface::Cli)
+        .await
+        .unwrap();
+    let ana = json!({ "name": "ana", "role": "admin", "purpose": "service" });
+    let made = here.call_raw(Method::TokenCreate.name(), ana).await;
+    let token = made.unwrap()["token"].as_str().unwrap().to_owned();
+
+    let mut there = tokio::net::TcpStream::connect(at).await.unwrap();
+    let asks = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": Method::RunStart.name(),
+        "params": { "workflow": "talks" },
+    })
+    .to_string();
+    let request = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {at}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{asks}",
+        asks.len()
+    );
+    there.write_all(request.as_bytes()).await.unwrap();
+    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    let speaks = async {
+        let reads = |method: Method, params| here.call_raw(method.name(), params);
+        loop {
+            tick.tick().await;
+            let runs = reads(Method::RunList, json!({})).await.unwrap();
+            let run = &runs["items"][0];
+            let session = &run["sessions"][0]["id"];
+            if session.is_null() {
+                continue;
+            }
+            let of_it = json!({ "run_id": run["id"], "session_id": session });
+            let said = reads(Method::RunVoice, of_it).await.unwrap();
+            if said.to_string().contains("At work") {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(INTERRUPT_WAIT_BOUND, speaks)
+        .await
+        .expect("the agent at work");
+
+    here.call_raw(Method::DaemonStop.name(), json!({}))
+        .await
+        .unwrap();
+    let mut answered = String::new();
+    tokio::time::timeout(INTERRUPT_WAIT_BOUND, there.read_to_string(&mut answered))
+        .await
+        .expect("an answer over the network")
+        .unwrap();
+    let (_, body) = answered.split_once("\r\n\r\n").unwrap_or_default();
+    let answer: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    assert_eq!(answer["result"]["status"], "running", "{answered}");
+    assert!(daemon.wait().unwrap().success());
+}
+
+/// Puts first in the `PATH` that comes back a `git` that says so at `waits` and stands still while
+/// `holds` is there.
+fn git_that_can_be_held(tmp: &Path, holds: &Path, waits: &Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = std::env::var_os("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git");
+    let first = tmp.join("bin");
+    std::fs::create_dir_all(&first).unwrap();
+    let git = first.join("git");
+    let script = format!(
+        "#!/bin/sh\nif [ -e '{holds}' ]; then\n  : > '{waits}'\n  \
+         while [ -e '{holds}' ]; do sleep 0.05; done\nfi\nexec '{real}' \"$@\"\n",
+        holds = holds.display(),
+        waits = waits.display(),
+        real = real.display(),
+    );
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::join_paths(std::iter::once(first).chain(std::env::split_paths(&path))).unwrap()
+}
+
+/// A request the daemon did not finish before it stopped can still write what it was asked. So
+/// the next daemon finds the locks taken until the process of this one is gone, which waits for
+/// nobody.
+///
+/// Reached by: `crates/cli/src/main.rs`, `crates/server/src/socket.rs`
+#[tokio::test]
+async fn the_locks_of_a_daemon_that_stops_are_free_once_its_process_is_gone() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, data, sock) = init_temp_repo(tmp.path());
+    let _cleanup = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+    let workflow = "version: 1\nnodes:\n  asks: { kind: gate, ask: always, \
+                    options: [{ id: ship, label: Ship }] }\n";
+    std::fs::write(repo.join(".yunta/workflows/asks.yaml"), workflow).unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+    let (holds, waits) = (tmp.path().join("holds"), tmp.path().join("waits"));
+    let mut daemon = Command::new(yunta_bin())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("PATH", git_that_can_be_held(tmp.path(), &holds, &waits))
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start a daemon");
+    wait_for_daemon_ready(&sock, &mut daemon, "a daemon whose git can be held").await;
+    let client = || UnixSocketClient::connect(&sock, "test", "0.1.0", Surface::Cli);
+    let (asks, stops) = (client().await.unwrap(), client().await.unwrap());
+
+    std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+    std::fs::write(&holds, "").unwrap();
+    let start = json!({ "workflow": "asks", "with_changes": true });
+    let asked = tokio::spawn(async move { asks.call_raw(Method::RunStart.name(), start).await });
+    let mut tick = tokio::time::interval(Duration::from_millis(5));
+    while !waits.exists() {
+        tick.tick().await;
+        assert!(!asked.is_finished(), "{:?}", asked.await);
+    }
+    stops
+        .call_raw(Method::DaemonStop.name(), json!({}))
+        .await
+        .unwrap();
+
+    let database = data.join("yunta.db");
+    let is_free = || !DatabaseFileLock::is_locked(&database) || !DaemonLock::is_locked(&sock);
+    let free = async {
+        while !is_free() {
+            tick.tick().await;
+        }
+    };
+    tokio::time::timeout(INTERRUPT_WAIT_BOUND, free)
+        .await
+        .expect("the locks of a daemon that stopped");
+    // The system lets go of the locks of a process while it takes it down.
+    let gone = async {
+        while daemon.try_wait().unwrap().is_none() {
+            tick.tick().await;
+        }
+    };
+    let gone = tokio::time::timeout(Duration::from_secs(1), gone).await;
+    std::fs::remove_file(&holds).unwrap();
+    assert!(gone.is_ok(), "a daemon let go of its locks and lives on");
+    assert!(daemon.wait().unwrap().success());
+    assert!(asked.await.unwrap().is_err());
+}
+
+/// The terminal looks for a daemon that went away. While nobody starts one its looks start none,
+/// so a person can stop theirs with a terminal open, and it reaches the next one that starts.
+#[tokio::test]
+async fn a_terminal_reaches_the_daemon_that_came_back_and_starts_none_itself() {
+    use yunta_tui::{TransportEvent, TuiTransport};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let sock = tmp.path().join("back.sock");
+    let _cleanup = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+    let start = || {
+        Command::new(yunta_bin())
+            .current_dir(&home)
+            .env("HOME", &home)
+            .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start a daemon")
+    };
+    let mut before = start();
+    wait_for_daemon_ready(&sock, &mut before, "the daemon before").await;
+    let terminal = SocketRpcTransport::new(sock.clone(), Surface::Tui, true)
+        .with_quiet_notices(true)
+        .with_skip_upgrade_check(true)
+        .with_daemon_exe(yunta_bin());
+    let mut events = terminal.transport_events().unwrap();
+    CliTransport::invoke(&terminal, Method::DaemonStop, json!({}))
+        .await
+        .expect("stop the daemon");
+    assert!(before.wait().unwrap().success());
+    assert!(SocketRpcTransport::wait_for_daemon_stop(&sock).await);
+    let told = events.recv().await.unwrap();
+    assert!(matches!(told, TransportEvent::Disconnected(_)), "{told:?}");
+
+    terminal.reconnect().await;
+    assert!(!sock.exists(), "a look started a daemon");
+    assert!(events.try_recv().is_err());
+
+    let mut after = start();
+    wait_for_daemon_ready(&sock, &mut after, "the daemon after").await;
+    terminal.reconnect().await;
+    let told = events.recv().await.unwrap();
+    assert!(matches!(told, TransportEvent::Reconnected), "{told:?}");
 }
 
 #[tokio::test]

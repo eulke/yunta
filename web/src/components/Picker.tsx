@@ -37,6 +37,7 @@ export function Picker({
   onEscape,
   staysOn,
   startAt,
+  align = "start",
   children,
 }: {
   label: string;
@@ -57,6 +58,8 @@ export function Picker({
   staysOn?: ((control: Element) => boolean) | undefined;
   /** The id of the control to put the person in, over the first one. */
   startAt?: string | undefined;
+  /** The edge of the control it stands at: the one that stays put while its words change. */
+  align?: "start" | "end";
   children: ReactNode;
 }) {
   const sheet = useNarrowScreen();
@@ -109,7 +112,7 @@ export function Picker({
       <Popover.Portal>
         <Popover.Content
           {...shared}
-          align="start"
+          align={align}
           alignOffset={-1}
           sideOffset={5}
           collisionPadding={12}

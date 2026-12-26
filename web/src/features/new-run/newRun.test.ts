@@ -435,8 +435,8 @@ describe("the New run model runs the script", () => {
   );
 });
 
-// What the script leaves to each screen: the projects, a correction, a daemon that answers with an
-// error, and lists that arrive late.
+// What the script leaves to each screen: the projects, a run that follows another, a daemon that
+// answers with an error, and lists that arrive late.
 
 const STOPPED = {
   ...SCRIPT.recent_runs[0],
@@ -445,6 +445,13 @@ const STOPPED = {
   status: "stopped",
   request: " Round refunds ",
   base_sha: "abc1234",
+} as RunView;
+
+const FINISHED = {
+  ...STOPPED,
+  id: "01J00000000000000000000010",
+  status: "finished",
+  branch: "yunta/round-refunds",
 } as RunView;
 
 const TARGET = { project: SCRIPT.project.name, workspace: null };
@@ -458,7 +465,7 @@ function opened(model: NewRun): NewRun {
 
 /** A correction the person is on, with the first check still unanswered. */
 function correction(): NewRun {
-  return opened(NewRun.correcting(TARGET, STOPPED, "key"));
+  return opened(NewRun.following(TARGET, STOPPED, "key"));
 }
 
 /** The question or the start `reaction` asks for, if any. */
@@ -585,7 +592,7 @@ describe("a correction", () => {
     expect(model.recentRuns()).toEqual([]);
   });
 
-  it("asks before it repeats the stopped run's own commit, and every start carries one key", () => {
+  it("asks before it repeats the stopped run's own commit, and a start sent again keeps its key", () => {
     const model = correction();
     const withheld = answerTo(model, model.act({ kind: "start" }));
     expect(model.notice()?.says[0]?.lead).toBe("The commit has not changed.");
@@ -599,7 +606,7 @@ describe("a correction", () => {
     const start = model.act({ kind: "take", remedy: { kind: "repeat_commit" } });
     expect(model.notice()).toBeNull();
     expect(sentBy(start)?.kind).toBe("start");
-    expect(sentBy(start)?.params).toMatchObject({ corrects: STOPPED.id, idempotency_key: "key" });
+    expect(sentBy(start)?.params).toMatchObject({ follows: STOPPED.id, idempotency_key: "key-0" });
     model.startFailed({ fix: "try again later" });
     const again = model.act({ kind: "take", remedy: { kind: "try_again" } });
     expect(sentBy(again)?.params).toEqual(sentBy(start)?.params);
@@ -628,7 +635,7 @@ describe("a correction", () => {
   // title goes on naming the branch.
   it("asks which commit it starts from before it goes out", () => {
     for (const answeredBefore of [false, true]) {
-      const model = NewRun.correcting(TARGET, STOPPED, "key");
+      const model = NewRun.following(TARGET, STOPPED, "key");
       model.projectRead(SCRIPT.project);
       model.workflowsListed(scriptSummaries());
       const opening = model.act({ kind: "open" });
@@ -641,7 +648,7 @@ describe("a correction", () => {
       expect(model.isStarting()).toBe(true);
       expect(model.startLabel()).toBe("Starting…");
       const start = answerTo(model, asks, "def5678");
-      expect(sentBy(start)?.params).toMatchObject({ corrects: STOPPED.id, base: "def5678" });
+      expect(sentBy(start)?.params).toMatchObject({ follows: STOPPED.id, base: "def5678" });
       expect(model.notice()).toBeNull();
       model.startFailed({ fix: "try again later" });
       expect(titleText(model.title())).toBe("Run a correction in payments-api from main");
@@ -692,7 +699,7 @@ describe("a correction", () => {
   // before anybody starts one.
   it("does not start in another repository than the one the stopped run worked in", () => {
     const stopped = { ...STOPPED, target: targetIn("shop-payments") };
-    const model = NewRun.correcting(TARGET, stopped, "key");
+    const model = NewRun.following(TARGET, stopped, "key");
     model.workflowsListed(scriptSummaries());
     answerTo(model, model.act({ kind: "open" }), "def5678", targetIn("shop-storefront"));
     const checkAgain: WayOut = { at: "here", remedy: { kind: "check_again" } };
@@ -714,6 +721,135 @@ describe("a correction", () => {
     const start = answerTo(model, back, "def5678", targetIn("shop-payments"));
     expect(model.notice()).toBeNull();
     expect(sentBy(start)?.kind).toBe("start");
+  });
+});
+
+describe("a run that follows another one", () => {
+  /** The run whose change the earlier one started from. */
+  const FIRST = "01JX4VQ8R1NTZQ7B9M3H5K2C9X";
+  const AFTER_FIRST = { run: FIRST, includes: FIRST };
+
+  /** The screen that follows `earlier`, with the question it opens with. */
+  function following(earlier: RunView): [NewRun, Reaction] {
+    const model = NewRun.following(TARGET, earlier, "key");
+    model.projectRead(SCRIPT.project);
+    model.workflowsListed(scriptSummaries());
+    return [model, model.act({ kind: "open" })];
+  }
+
+  /** The follow-up a person is on, once a report says whose change it `includes`. */
+  function followUp(includes?: string): NewRun {
+    const [model, opening] = following(FINISHED);
+    saysWhere(model, opening, includes);
+    return model;
+  }
+
+  function saysWhere(model: NewRun, reaction: Reaction, includes?: string): void {
+    const { question, params } = questionOf(reaction);
+    const follows = { run: String(params.follows), includes };
+    model.checked(question, { ...reportOf(params, "readiness", {}), follows });
+  }
+
+  // Its own request is done and its commit needs no fix, so the box is empty and the start goes out
+  // at once. It names no commit, so the daemon looks where the change is when it has the start.
+  it("starts where the daemon says", () => {
+    const model = followUp(FINISHED.id);
+    const title = model.title();
+    expect(titleText(title)).toBe("Follow-up run in payments-api from yunta/round-refunds");
+    expect(title.fromChanged).toBe(false);
+    expect(title.note).toBe("Starts from the change of the finished run and delivers it as well.");
+    expect(model.notice()).toBeNull();
+    model.act({ kind: "type", field: { kind: "text" }, text: "Round credits too" });
+    const start = sentBy(model.act({ kind: "start" }));
+    expect(start?.kind).toBe("start");
+    expect(start?.params).toMatchObject({
+      follows: FINISHED.id,
+      idempotency_key: "key-0",
+      request: "Round credits too",
+    });
+    expect(start?.params.base ?? null).toBeNull();
+  });
+
+  // The daemon answers a key it knows with the run it has, whatever the request says by then.
+  it("sends each request under a key of its own", () => {
+    const model = followUp(FINISHED.id);
+    const keyOf = (text: string) => {
+      model.act({ kind: "type", field: { kind: "text" }, text });
+      const start = sentBy(model.act({ kind: "start" }));
+      model.startFailed({ fix: "The connection dropped." });
+      return start?.params.idempotency_key;
+    };
+    const first = keyOf("Round credits too");
+    expect(first).toBeTruthy();
+    expect(keyOf("Round debits too")).not.toBe(first);
+    expect(keyOf("Round credits too")).toBe(first);
+  });
+
+  it("starts from the project's branch once that has the change", () => {
+    const model = followUp();
+    expect(titleText(model.title())).toBe("Follow-up run in payments-api from main");
+    expect(model.title().note).toBe(
+      "Your project's branch has everything the finished run delivered.",
+    );
+    expect(model.startFromPicker()?.branches[0]).toMatchObject({ branch: "main", picked: true });
+  });
+
+  // A run that stopped or changed nothing leaves the change it started from. Neither of its own
+  // names leads there, so the screen names the run that made it.
+  it.each([
+    [
+      { ...FINISHED, outcome: "no_changes" as const, follows: AFTER_FIRST },
+      "Follow-up run in payments-api from run 5K2C9X",
+      "Starts from the change of that run and delivers it as well.",
+    ],
+    [
+      { ...STOPPED, follows: AFTER_FIRST },
+      "Run a correction in payments-api from run 5K2C9X",
+      "Starts from the change of that run, like the stopped one, and delivers it as well.",
+    ],
+  ])("starts from the change the earlier one started from", (earlier, title, note) => {
+    const [model, opening] = following(earlier);
+    expect(model.title().from, "no report says where yet").toBeNull();
+    saysWhere(model, opening, FIRST);
+    expect(titleText(model.title())).toBe(title);
+    expect(model.title().note).toBe(note);
+    const [first] = model.startFromPicker()?.branches ?? [];
+    expect(first).toEqual({ branch: "run 5K2C9X", note: "Finished run", picked: true });
+  });
+
+  // A change that is no longer in the repository starts nothing, and the way out is a branch, so
+  // the title still names the place and the picker opens from it.
+  it.each([
+    [FINISHED, "yunta/round-refunds"],
+    [{ ...STOPPED, follows: AFTER_FIRST }, "run 5K2C9X"],
+  ])("can start from a branch when the change is gone", (earlier, place) => {
+    const [model, opening] = following(earlier);
+    expect(model.title().from, "no report says where yet").toBeNull();
+    answerTo(model, opening, null);
+    expect(model.notice()).not.toBeNull();
+    expect(model.title().from).toBe(place);
+    const asks = model.act({ kind: "start_from", branch: "main" });
+    expect(sentBy(asks)?.params).toMatchObject({ base: "main" });
+    answerTo(model, asks, "def5678");
+    expect(model.notice()).toBeNull();
+  });
+
+  it("can leave the change of the finished run, and take it back", () => {
+    const model = followUp(FINISHED.id);
+    const offered = () => model.startFromPicker()?.branches.slice(0, 2);
+    const rows = (change: boolean) => [
+      { branch: "yunta/round-refunds", note: "Finished run", picked: change },
+      { branch: "main", note: "Project default", picked: !change },
+    ];
+    expect(offered()).toEqual(rows(true));
+    saysWhere(model, model.act({ kind: "start_from", branch: "main" }));
+    expect(offered()).toEqual(rows(false));
+    expect(titleText(model.title())).toBe("Follow-up run in payments-api from main");
+    model.act({ kind: "start_from", branch: "yunta/round-refunds" });
+    model.act({ kind: "type", field: { kind: "text" }, text: "Round credits too" });
+    const start = sentBy(model.act({ kind: "start" }));
+    expect(start?.kind).toBe("start");
+    expect(start?.params.base ?? null).toBeNull();
   });
 });
 
@@ -1241,7 +1377,7 @@ describe("what the daemon answers", () => {
     model.workflowsListed(scriptSummaries());
     expect(model.awaitsWorkflows()).toBe(false);
     expect(sentBy(model.act({ kind: "start" }))?.kind).toBe("start");
-    expect(NewRun.correcting(TARGET, STOPPED, "key").awaitsWorkflows()).toBe(false);
+    expect(NewRun.following(TARGET, STOPPED, "key").awaitsWorkflows()).toBe(false);
   });
 
   it("keeps the workflow and the text on screen when a list arrives again in another order", () => {

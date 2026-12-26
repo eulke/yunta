@@ -182,10 +182,10 @@ nodes:
         let route = route.clone();
         async move {
             engine
-                .ingest_work_item_with_resolved_route(
+                .admit_work_item(
                     &params,
                     None,
-                    yunta_domain::event::Actor::engine(),
+                    &yunta_domain::event::Actor::engine(),
                     None,
                     Some(route),
                     None,
@@ -197,7 +197,7 @@ nodes:
     let err = submit(params.clone()).await.unwrap_err();
     assert_eq!(err.rule.as_deref(), Some("invalid_input"), "{err:?}");
     params.envelope.payload.title = "true".into();
-    let (started, _) = submit(params).await.unwrap();
+    let started = submit(params).await.unwrap().answer;
     let events = engine.events_for_run(&started.run_id.unwrap()).unwrap();
     assert!(events.iter().any(|ev| matches!(&ev.body, EventBody::DecisionOpened { node, .. } if node.as_str() == "approve")));
 }

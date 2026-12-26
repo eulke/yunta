@@ -178,13 +178,13 @@ fn practice_stops_then_verifies_a_correction_without_rewriting_the_failure() {
     let out = home
         .cli()
         .current_dir(&repo)
-        .args(["run", "check-receipt", "--corrects", id, "--json"])
+        .args(["run", "check-receipt", "--follows", id, "--json"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let fixed: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(fixed["status"], "finished");
-    assert_eq!(fixed["corrects"], id);
+    assert_eq!(fixed["follows"]["run"], id);
     assert_ne!(fixed["id"], id);
     assert_ne!(fixed["base_sha"], run["base_sha"]);
     assert_eq!(

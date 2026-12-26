@@ -100,6 +100,7 @@ pub(crate) fn report(params: &RunPreflightParams) -> PreflightReport {
         target: Some(target(run)),
         workflow: run.workflow.clone(),
         base_sha: Some("4a91c8e".to_string()),
+        follows: None,
         warnings: Vec::new(),
         project_initialized: true,
         execution,
@@ -339,6 +340,7 @@ fn outline(run: &RunRequest, execution: &ExecutionPlan) -> RunOutline {
                     Some(answer) => format!("{label}: {}", answer.label),
                     None => label.to_string(),
                 },
+                node: NodePath::parse(label).ok(),
                 mark: match (kind, given) {
                     (Kind::Gate, Some(_)) => Mark::Answered,
                     (Kind::Gate, None) if run.ask_always || !recommended => Mark::Asks,

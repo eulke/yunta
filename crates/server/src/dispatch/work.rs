@@ -711,10 +711,10 @@ impl Dispatcher {
         )
         .hex()
         .to_string();
-        // Ordinary retries must match persisted signatures. A correction also binds its
-        // source. When to return the response has no bearing on either request.
-        let signed = match &params.corrects {
-            Some(source) => serde_json::to_vec(&(&*req, source)),
+        // Ordinary retries must match persisted signatures. A run that follows another also binds
+        // that one. When to return the response has no bearing on either request.
+        let signed = match &params.follows {
+            Some(earlier) => serde_json::to_vec(&(&*req, earlier)),
             None => serde_json::to_vec(req),
         }
         .map_err(storage_error)?;
@@ -1931,6 +1931,8 @@ impl Dispatcher {
         self.work_response(r.view(self, &catalog, &caller).ok_or_else(denied)?)
     }
 
+    /// Starts the run of `item` for `caller` and answers with its id once it exists: the run
+    /// goes on in a task of its own.
     async fn launch_item(
         &self,
         item: &WorkItem,
@@ -2006,14 +2008,14 @@ impl Dispatcher {
             workflow: item.workflow.clone(),
             inputs: yunta_domain::ingestion::IngestionInputBindings::Literals(input_map.clone()),
         };
-        let (result, _) = target
-            .ingest_work_item_with_resolved_route(
+        let admitted = target
+            .admit_work_item(
                 &IngestionSubmitParams {
                     envelope,
                     cooldown_ms: None,
                 },
                 policy.as_ref(),
-                actor,
+                &actor,
                 Some(yunta_engine::engine::PreloadedStartConfig {
                     config: report.effective,
                     revision: report.revision,
@@ -2024,8 +2026,14 @@ impl Dispatcher {
                 false,
             )
             .await?;
-        let id = result.run_id.ok_or_else(conflict)?;
-        let run = target.get_run(&id)?;
+        let id = admitted.answer.run_id.ok_or_else(conflict)?;
+        let run = match &admitted.to_drive {
+            Some(run_id) => {
+                self.drive_on(&target, run_id, actor, auth.remote, true)
+                    .await?
+            }
+            None => target.get_run(&id)?,
+        };
         if run.target.as_ref().and_then(|t| t.work_item.as_ref()) != Some(&item.id) {
             return Err(conflict());
         }

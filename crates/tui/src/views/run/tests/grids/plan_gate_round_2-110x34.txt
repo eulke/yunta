@@ -1,0 +1,34 @@
+ yunta / Runs / ECB43W                                                                              Connected
+      Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
+      Needs you  Nothing is written until you answer                               r Record  a Side chat
+      ✓ plan ── ✓ spec ── ◆ approve-plan ── implement ── review ── tests ── ◆ ship ── pr
+────────────────────────────────────────────────────────────────────────────────────────────── 8 more above ──
+      › Add a proof that attempts 0 to 4 keep today's delays.
+        Ask for changes · you chose it
+
+      ✓ plan Answered your 2 notes                                                                14 s ▾
+      ✓ spec Proofs for 3 tasks                                                                   10 s ▾
+
+      Plan round 2 · 1 task changed
+      Every wait goes through one capped function, and attempt 64 stops overflowing.
+      1  Cap the delay at 30 seconds                                                             changed
+         src/retry.rs · with a proof · covers your note
+      2  Stop attempt 64 from overflowing
+         src/attempt.rs · with a proof
+      3  State the cap in the webhook guide
+         docs/webhooks.md · with a proof
+
+      Choices made for you
+         Where does the cap live?
+         One constant in src/retry.rs                                                                  ▾
+         What happens from attempt 64 on?
+         It keeps waiting 30 seconds                                                                   ▾
+
+         How it works · 1 risk · 1 left out
+
+     ┌ ◆ Approve the plan and its proofs before anyone writes code? ────────────────────────────────────┐
+     │   Round 2. One task changed with your notes.                                                     │
+     │ What should change in the plan?                                                                  │
+     │                                         2 [Ask for changes → plan]  1 [Approve plan → implement] │
+     └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+  1 2 Answer  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys

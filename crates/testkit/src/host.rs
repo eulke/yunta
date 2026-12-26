@@ -14,6 +14,9 @@
 //! that must reach a real CLI or a protocol double names it with `providers.<id>.command`, one of
 //! what a CLI offers plants another in that directory with [`crate::models::plant_cli`], and a
 //! test of a missing login removes the file.
+//!
+//! A test that starts the `yunta` program gives it the same home as `HOME`: a program whose daemon
+//! went away starts another, on the store of that home.
 
 use std::path::{Path, PathBuf};
 

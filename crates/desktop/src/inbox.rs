@@ -122,16 +122,6 @@ impl DesktopStore {
             })
     }
 
-    pub(crate) fn review_editable(&self, id: &DecisionId) -> bool {
-        self.online()
-            && self.can_answer_decision(id)
-            && !self.stale_decisions.contains(id)
-            && self
-                .loaded_decisions
-                .get(id)
-                .is_some_and(|decision| decision.open)
-    }
-
     /// The last-known count remains visible while disconnected. Actions require a live read.
     pub fn attention(&self) -> Vec<InboxTarget> {
         let mut targets = Vec::new();
@@ -304,25 +294,27 @@ impl DesktopStore {
             .map(|case| case.target)
     }
 
+    /// Opens the window of the run `target` is about, at its decision while that is open.
     pub fn open_case(&mut self, target: &InboxTarget) {
+        self.open_case_at(target, None);
+    }
+
+    /// The same, with what `place` of the decision names beside the thread.
+    pub fn open_case_at(&mut self, target: &InboxTarget, place: Option<String>) {
         self.inbox.selection = Some(target.clone());
-        if let InboxTarget::Decision(run, id) = target {
-            if self
-                .open_decisions
-                .get(run)
-                .is_some_and(|open| open.iter().any(|d| d.id == *id))
-            {
-                self.open_decision_tab(run, id);
-                return;
-            }
-        }
-        if let Some(run) = self.runs.iter().find(|r| r.id == *target.run()) {
-            let tab = crate::workspace::EditorTab::session(run);
-            self.switch_session(target.run().as_str());
-            self.active_session_mut().open_or_focus_tab(tab);
-        } else {
+        let run = target.run();
+        if !self.runs.iter().any(|held| held.id == *run) {
             self.open_inbox();
+            return;
         }
+        let decision = match target {
+            InboxTarget::Decision(_, id) => {
+                let open = self.open_decisions.get(run).into_iter().flatten();
+                open.into_iter().any(|held| held.id == *id).then_some(id)
+            }
+            InboxTarget::Run(_) => None,
+        };
+        self.open_run_at(run, decision, place);
     }
 }
 
@@ -349,29 +341,9 @@ pub fn stop_summary(reason: Option<&StopReason>) -> String {
             format!("Engine fault {fault_id}. Check the daemon before resuming.")
         }
         Some(StopReason::Cap { cap }) => {
-            use yunta_domain::event::CapKind;
-            let limit = match cap {
-                CapKind::Tokens => "tokens",
-                CapKind::SessionTokens => "session tokens",
-                CapKind::WallTime => "elapsed time",
-                CapKind::Visits => "node visits",
-                CapKind::Memory => "memory",
-                CapKind::Processes => "processes",
-                CapKind::Disk => "disk space",
-            };
+            let limit = cap.noun();
             format!("Limit reached for {limit}. Review the allowance before resuming.")
         }
         None => "Stopped · Reason unavailable".into(),
-    }
-}
-
-pub fn consequence(decision: &yunta_protocol::views::DecisionView, option: &str) -> Option<String> {
-    use yunta_domain::event::DecisionKind;
-    match (decision.kind,option) {
-        (DecisionKind::Failure,"retry") => Some(format!("Retry runs “{}” on the same commit. To change the files, commit the fix and start another run.",decision.node)),
-        (DecisionKind::Failure,"stop") => Some("Stop ends this attempt. The failed check stays in run history.".into()),
-        (DecisionKind::Cap,"grant") => Some("Grant increases the run allowance. The run stays stopped until you resume it.".into()),
-        (_, "repeat") => decision.menu.iter().find(|choice|choice.option.as_str()==option)?.to_node.as_ref().map(|node|format!("Repeat runs “{node}” again.")),
-        _ => None
     }
 }

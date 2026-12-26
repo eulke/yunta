@@ -4,28 +4,189 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::document::{
-    DocumentKind, QuestionsDocument, Receipt, RecommendationDocument, SpecDocument, TasksDocument,
+    DocumentKind, QuestionsDocument, Receipt, RecommendationDocument, SpecDocument, TaskItem,
+    TasksDocument,
 };
 use yunta_domain::event::{
-    CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, NoteKey, RunOutcome,
-    SessionFailureCause,
+    CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, NoteKey,
+    RunOutcome, SessionFailureCause,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::GrantProposal;
-use yunta_domain::id::{DecisionId, Digest, GateId, NodePath, OptionId, RunId, SessionId, TaskId};
+use yunta_domain::id::{
+    DecisionId, Digest, FindingId, GateId, NodePath, OptionId, RunId, SessionId, TaskId,
+};
 use yunta_domain::workflow::{NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
+use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
-    BaseCriterionView, DecisionMenuEntry, DecisionSummaryView, DecisionView, DeliveryView,
-    DocumentDelivererView, FindingView, GrantProposalView, NodeRouteView, NoteAnswerView, NoteView,
-    PartDiffState, PullRequestView, RecommendationView, RoundComparisonView, RouteView, RunView,
-    SessionView, StatsView, TaskView, TreeView, UsageView, VerifyReport,
+    BaseCriterionView, BaseStatus, DecisionMenuEntry, DecisionSummaryView, DecisionView,
+    DeliveryView, DocumentDelivererView, FindingView, GrantProposalView, NodeRouteView,
+    NoteAnswerView, NoteView, PartDiffState, PullRequestView, RecommendationView,
+    RoundComparisonView, RouteView, RunView, SessionView, StatsView, TaskView, TreeView, UsageView,
+    VerifyReport,
 };
 use yunta_store::traits::BlobStore;
 
 use crate::model_views::{models_run, out_of_quota, reviews_done, seat_views, takeovers};
-use crate::notes::{compare_passage_across_rounds, derive_note_state, route_note_for_option};
+use crate::next_steps::NextSteps;
+use crate::notes::{
+    compare_passage_across_rounds, derive_note_state, parse_unified_diff_lines,
+    route_note_for_option, AnswerDraft,
+};
+use crate::thread::words::{checks_label, failure_asks, option_name};
+use crate::tools::validate::validate_spec_against_plan;
 use crate::workflows::sha256_hex;
+
+/// `None` when what the digest names is gone.
+pub type ReadBlob<'a> = &'a dyn Fn(&Digest) -> Option<Vec<u8>>;
+
+/// The findings of a run, in the order their reviewers posted them.
+#[derive(Default)]
+pub(crate) struct Findings(Vec<FindingView>);
+
+impl Findings {
+    pub(crate) fn known_so_far(&self) -> &[FindingView] {
+        &self.0
+    }
+
+    pub(crate) fn hear(&mut self, body: &EventBody, read: ReadBlob<'_>) {
+        match body {
+            EventBody::FindingPosted {
+                id,
+                severity,
+                title,
+                location,
+                ..
+            } => {
+                self.0.retain(|known| known.id != id.as_str());
+                self.0.push(FindingView {
+                    id: id.to_string(),
+                    severity: *severity,
+                    summary: title.clone(),
+                    detail: None,
+                    location: Some(location.to_string()),
+                    settled: false,
+                    proposed_criterion: None,
+                    answer: None,
+                });
+            }
+            EventBody::FindingUpdated { id, detail } => {
+                if let Some(finding) = self.known(id) {
+                    finding.detail = Some(detail.clone());
+                }
+            }
+            EventBody::FindingAnswered { id, answer, .. } => {
+                if let Some(finding) = self.known(id) {
+                    finding.answer = read(answer).and_then(|text| String::from_utf8(text).ok());
+                }
+            }
+            EventBody::FindingSettled { id, .. } | EventBody::FindingWithdrawn { id, .. } => {
+                if let Some(finding) = self.known(id) {
+                    finding.settled = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// As a run and a decision list them, by their summaries.
+    fn listed(self) -> Vec<FindingView> {
+        let summary = |finding| FindingView {
+            detail: None,
+            ..finding
+        };
+        self.0.into_iter().map(summary).collect()
+    }
+
+    fn known(&mut self, id: &FindingId) -> Option<&mut FindingView> {
+        self.0.iter_mut().find(|known| known.id == id.as_str())
+    }
+}
+
+#[derive(Default)]
+struct TaskPlans {
+    by_step: BTreeMap<NodePath, Digest>,
+    /// Oldest first.
+    accepted: Vec<Digest>,
+}
+
+impl TaskPlans {
+    fn hear(&mut self, body: &EventBody) {
+        match body {
+            // The step that accepts it also builds it when it plans its own tasks.
+            EventBody::DocumentAccepted {
+                node,
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                ..
+            } => {
+                self.by_step.insert(node.clone(), digest.clone());
+                self.accepted.push(digest.clone());
+            }
+            EventBody::TaskClosed {
+                node,
+                plan_digest: Some(digest),
+                ..
+            } => {
+                self.by_step.insert(node.clone(), digest.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Names each task with the title of the plan its step builds. A step inside a called
+    /// workflow says which plan that is only when its first task closes: until then the last
+    /// plan that knows the task names it.
+    fn name(&self, tasks: &mut BTreeMap<(String, NodePath), TaskView>, read: ReadBlob<'_>) {
+        let mut titles: BTreeMap<&Digest, BTreeMap<String, String>> = BTreeMap::new();
+        for ((id, step), task) in tasks {
+            let plans = self.by_step.get(step).into_iter();
+            for digest in plans.chain(self.accepted.iter().rev()) {
+                let known = titles.entry(digest).or_insert_with(|| {
+                    read(digest)
+                        .and_then(|bytes| serde_json::from_slice::<TasksDocument>(&bytes).ok())
+                        .into_iter()
+                        .flat_map(|plan| plan.tasks)
+                        .map(|task| (task.id.to_string(), task.title))
+                        .collect()
+                });
+                if let Some(title) = known.get(id) {
+                    task.title.clone_from(title);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// A check that was not meant to run counts on neither side.
+pub(crate) fn delivery_of(commit: &str, results: &[CriterionJudgment]) -> DeliveryView {
+    let passed_checks = results
+        .iter()
+        .filter(|r| matches!(r.verdict, CriterionVerdict::Green))
+        .count();
+    let failed_checks = results.iter().filter(|r| !r.verdict.passed()).count();
+    DeliveryView {
+        commit: commit.to_owned(),
+        passed: failed_checks == 0,
+        passed_checks,
+        failed_checks,
+        clone_ms: 0,
+        command_ms: results.iter().map(|r| r.duration_ms).sum(),
+    }
+}
+
+pub(crate) fn scope_asks(who: &str, paths: &[String]) -> String {
+    format!("Allow {who} to edit {}?", paths.join(", "))
+}
+
+pub(crate) const CONTEST_WAIVES: &str =
+    "Waiving the base proof keeps candidate and delivery checks. Full approval waives all three.";
+
+pub(crate) fn contest_asks(criterion: &str, who: &str) -> String {
+    format!("Accept {criterion} without proof for {who}?")
+}
 
 /// Folds `events` into a [`RunView`] snapshot using optional `workflow` metadata.
 pub fn project_run_view(
@@ -33,11 +194,13 @@ pub fn project_run_view(
     events: &[Event],
     workflow: Option<&Workflow>,
     request_text: Option<String>,
+    read: ReadBlob<'_>,
 ) -> RunView {
     let mut state = RunState::default();
     let mut sessions_map: BTreeMap<SessionId, SessionView> = BTreeMap::new();
     let mut decision_summaries: BTreeMap<DecisionId, DecisionSummaryView> = BTreeMap::new();
-    let mut findings_map: BTreeMap<String, FindingView> = BTreeMap::new();
+    let mut findings = Findings::default();
+    let mut plans = TaskPlans::default();
     let mut session_tasks = BTreeMap::new();
     let mut tasks_map: BTreeMap<(String, NodePath), TaskView> = BTreeMap::new();
     // Only a referenced task document queues work. A self-planned node closes
@@ -72,6 +235,8 @@ pub fn project_run_view(
         if duplicate {
             continue;
         }
+        findings.hear(&ev.body, read);
+        plans.hear(&ev.body);
         match &ev.body {
             EventBody::SessionOpened {
                 session,
@@ -196,6 +361,8 @@ pub fn project_run_view(
                         kind: *decision_kind,
                         node: node.clone(),
                         open: true,
+                        about_the_checks: *decision_kind == DecisionKind::Failure
+                            && red_checks(events, node, ev.seq.get()).is_some(),
                         note_count: 0,
                         resolved_option: None,
                         expires_at: *expires_at,
@@ -219,30 +386,6 @@ pub fn project_run_view(
                     summary.resolved_option = Some(option.clone());
                 }
             }
-            EventBody::FindingPosted {
-                id,
-                severity,
-                title,
-                ..
-            } => {
-                findings_map.insert(
-                    id.to_string(),
-                    FindingView {
-                        id: id.to_string(),
-                        severity: *severity,
-                        summary: title.clone(),
-                        location: None,
-                        settled: false,
-                        proposed_criterion: None,
-                        answer: None,
-                    },
-                );
-            }
-            EventBody::FindingSettled { id, .. } | EventBody::FindingWithdrawn { id, .. } => {
-                if let Some(f) = findings_map.get_mut(id.as_str()) {
-                    f.settled = true;
-                }
-            }
             EventBody::NodeFinished { node, outputs, .. } => {
                 for (key, value) in outputs {
                     let source = format!("nodes.{node}.{key}");
@@ -252,8 +395,15 @@ pub fn project_run_view(
                     let Some(ids) = value.get("tasks").and_then(|v| v.as_array()) else {
                         continue;
                     };
+                    let plan = value
+                        .get("digest")
+                        .and_then(|v| v.as_str())
+                        .and_then(|digest| Digest::parse(digest).ok());
                     for owner in owners {
                         tasks_map.retain(|(_, path), _| path != owner);
+                        if let Some(plan) = &plan {
+                            plans.by_step.insert(owner.clone(), plan.clone());
+                        }
                         for id in ids.iter().filter_map(|v| v.as_str()) {
                             tasks_map.insert(
                                 (id.to_owned(), owner.clone()),
@@ -262,7 +412,6 @@ pub fn project_run_view(
                                     title: id.into(),
                                     status: "pending".into(),
                                     commit: None,
-                                    carried_notes: Vec::new(),
                                 },
                             );
                         }
@@ -277,7 +426,6 @@ pub fn project_run_view(
                         title: task.to_string(),
                         status: "running".to_string(),
                         commit: None,
-                        carried_notes: Vec::new(),
                     },
                 );
             }
@@ -295,7 +443,6 @@ pub fn project_run_view(
                         title: task.to_string(),
                         status: "closed".to_string(),
                         commit: None,
-                        carried_notes: Vec::new(),
                     });
                 entry.status = if *passed {
                     "passed".to_string()
@@ -307,28 +454,7 @@ pub fn project_run_view(
             EventBody::DeliveryJudged {
                 commit, results, ..
             } => {
-                let passed_checks = results
-                    .iter()
-                    .filter(|r| matches!(r.verdict, CriterionVerdict::Green))
-                    .count();
-                let failed_checks = results
-                    .iter()
-                    .filter(|r| {
-                        !matches!(
-                            r.verdict,
-                            CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
-                        )
-                    })
-                    .count();
-                let command_ms = results.iter().map(|r| r.duration_ms).sum();
-                deliveries.push(DeliveryView {
-                    commit: commit.clone(),
-                    passed: failed_checks == 0,
-                    passed_checks,
-                    failed_checks,
-                    clone_ms: 0,
-                    command_ms,
-                });
+                deliveries.push(delivery_of(commit, results));
             }
             EventBody::TreeLeased {
                 lease_id,
@@ -352,13 +478,21 @@ pub fn project_run_view(
             EventBody::TreeReleased { lease_id, .. } => {
                 trees_map.remove(lease_id.as_str());
             }
-            EventBody::PullRequestOpened { url, number, .. } => {
+            EventBody::PullRequestOpened {
+                url,
+                number,
+                head_branch,
+                base_branch,
+                ..
+            } => {
                 pr_view = Some(PullRequestView {
                     number: *number,
                     url: url.clone(),
-                    head_branch: String::new(),
-                    base_branch: "main".to_string(),
+                    head_branch: head_branch.clone(),
+                    base_branch: base_branch.clone(),
                     state: "open".to_string(),
+                    merge_commit: None,
+                    stale: false,
                 });
             }
             EventBody::PullRequestChanged { state: st, .. } => {
@@ -415,6 +549,7 @@ pub fn project_run_view(
         session.active = state.active_sessions.contains_key(&session.id);
         session.parked = state.parked_sessions.contains_key(&session.id);
     }
+    plans.name(&mut tasks_map, read);
     let mut seen = BTreeSet::new();
     let mut shared = BTreeSet::new();
     for (id, _) in tasks_map.keys() {
@@ -557,20 +692,25 @@ pub fn project_run_view(
         tasks,
         decisions: decision_summaries.into_values().collect(),
         failures,
-        corrects: state.corrects,
-        findings: findings_map.into_values().collect(),
+        follows: state.follows,
+        findings: findings.listed(),
         sessions: sessions_map.into_values().collect(),
         usage,
         trees: trees_map.into_values().collect(),
         delivery: deliveries,
         pull_request: pr_view,
         receipt: state.receipt,
-        worker_recovery: lost_worker.map(|lost| yunta_protocol::views::WorkerRecoveryView {
-            lost_worker: lost,
-            resumed_worker: resumed_worker.unwrap_or_else(|| "pending".to_string()),
-            checkpoint_digest: checkpoint_digest.unwrap_or_else(|| "none".to_string()),
-            interrupted_non_repeatable,
-        }),
+        // Whoever resumed the run took it on without waiting for another worker.
+        worker_recovery: lost_worker
+            .filter(|_| {
+                resumed_worker.is_some() || yunta_domain::cluster::waits_for_a_worker(events)
+            })
+            .map(|lost| yunta_protocol::views::WorkerRecoveryView {
+                lost_worker: lost,
+                resumed_worker: resumed_worker.unwrap_or_else(|| "pending".to_string()),
+                checkpoint_digest: checkpoint_digest.unwrap_or_else(|| "none".to_string()),
+                interrupted_non_repeatable,
+            }),
         work_item_fingerprint: state.work_item_fingerprint,
         project: state
             .target
@@ -608,7 +748,7 @@ impl ShownSlotDocs {
                 proves: test.proves,
                 command: test.command,
                 is_guard: test.is_guard,
-                base_status: "pending".into(),
+                base_status: BaseStatus::Pending,
                 proof_files: proof.files.iter().map(|f| f.path.clone()).collect(),
             }),
         );
@@ -621,48 +761,13 @@ impl ShownSlotDocs {
         multiple_specs: bool,
         out: &mut Vec<BaseCriterionView>,
     ) {
-        use yunta_domain::document::TaskCriterion;
         if multiple_plans {
-            if let Some(plan) = &self.plan {
-                for task in &plan.tasks {
-                    for (index, c) in task.criteria.iter().enumerate() {
-                        let (command, proves, files, guard) = match c {
-                            TaskCriterion::Cmd {
-                                cmd,
-                                proves,
-                                proof,
-                                guard,
-                                ..
-                            } => (cmd.clone(), proves, proof.clone(), *guard),
-                            TaskCriterion::Run {
-                                run,
-                                proves,
-                                proof,
-                                guard,
-                                ..
-                            } => (format!("run {run}"), proves, proof.clone(), *guard),
-                            TaskCriterion::Gone {
-                                gone,
-                                in_glob,
-                                proves,
-                            } => (
-                                format!("Remove {gone} from {in_glob}"),
-                                proves,
-                                Vec::new(),
-                                false,
-                            ),
-                        };
-                        out.push(BaseCriterionView {
-                            task_id: task.id.to_string(),
-                            criterion_id: format!("shown:{slot}/task:{}:c{}", task.id, index + 1),
-                            proves: format!("{} · {proves}", task.title),
-                            command,
-                            is_guard: guard,
-                            base_status: "pending".into(),
-                            proof_files: files,
-                        });
-                    }
-                }
+            for task in self.plan.iter().flat_map(|plan| &plan.tasks) {
+                out.extend(criteria_of(task).map(|criterion| BaseCriterionView {
+                    criterion_id: format!("shown:{slot}/{}", criterion.criterion_id),
+                    proves: format!("{} · {}", task.title, criterion.proves),
+                    ..criterion
+                }));
             }
         }
         for mut check in self.checks.iter().cloned() {
@@ -672,6 +777,175 @@ impl ShownSlotDocs {
             out.push(check);
         }
     }
+}
+
+fn criteria_of(task: &TaskItem) -> impl Iterator<Item = BaseCriterionView> + '_ {
+    use yunta_domain::document::TaskCriterion;
+    task.criteria.iter().enumerate().map(|(index, criterion)| {
+        let (command, proves, files, guard) = match criterion {
+            TaskCriterion::Cmd {
+                cmd,
+                proves,
+                proof,
+                guard,
+                ..
+            } => (cmd.clone(), proves, proof.clone(), *guard),
+            TaskCriterion::Run {
+                run,
+                proves,
+                proof,
+                guard,
+                ..
+            } => (format!("run {run}"), proves, proof.clone(), *guard),
+            TaskCriterion::Gone {
+                gone,
+                in_glob,
+                proves,
+            } => (
+                format!("Remove {gone} from {in_glob}"),
+                proves,
+                Vec::new(),
+                false,
+            ),
+        };
+        BaseCriterionView {
+            task_id: task.id.to_string(),
+            criterion_id: format!("task:{}:c{}", task.id, index + 1),
+            proves: proves.clone(),
+            command,
+            is_guard: guard,
+            base_status: BaseStatus::Pending,
+            proof_files: files,
+        }
+    })
+}
+
+pub(crate) fn promised(
+    plan: &TasksDocument,
+    proof: Option<&SpecDocument>,
+) -> Vec<BaseCriterionView> {
+    let mut documents = ShownSlotDocs::default();
+    for (task, tests) in proof.into_iter().flat_map(|spec| &spec.tasks) {
+        documents.add_proof(task, tests);
+    }
+    let mut checks: Vec<_> = plan.tasks.iter().flat_map(criteria_of).collect();
+    checks.append(&mut documents.checks);
+    checks
+}
+
+/// The checks of the delivery judged last for `node` before `opened`, while one of them did not
+/// pass: what a failure asked there is about, instead of the step itself.
+fn red_checks<'a>(
+    events: &'a [Event],
+    node: &NodePath,
+    opened: u64,
+) -> Option<&'a [CriterionJudgment]> {
+    let mut before = events.iter().rev().filter(|event| event.seq.get() < opened);
+    let judged = before.find_map(|event| match &event.body {
+        EventBody::DeliveryJudged {
+            delivery_point,
+            results,
+            ..
+        } if delivery_point == node.as_str() => Some(results),
+        _ => None,
+    })?;
+    let red = judged.iter().any(|check| !check.verdict.passed());
+    red.then_some(judged)
+}
+
+/// A plan accepted in the run, every check it promises, and the proofs written for it, whether
+/// or not a gate shows it.
+///
+/// A check is `pending` until the engine judges it on the base commit, which it does when an
+/// agent ends the work of its task: the log holds nothing about it before that.
+pub(crate) fn project_run_plan(
+    document: &Digest,
+    events: &[Event],
+    read: ReadBlob<'_>,
+) -> Option<RunPlan> {
+    let plan: TasksDocument = events
+        .iter()
+        .any(|ev| {
+            matches!(&ev.body, EventBody::DocumentAccepted { doc_kind: DocumentKind::Tasks, digest, .. }
+                if digest == document)
+        })
+        .then(|| read(document))
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+    let spec =
+        |digest: &Digest| -> Option<SpecDocument> { serde_json::from_slice(&read(digest)?).ok() };
+
+    // Where the plan comes from, and whether the last plan from there is this one: a proof
+    // belongs to the plan its author saw.
+    let mut outputs = BTreeSet::new();
+    let mut stands = false;
+    let mut proof: Option<SpecDocument> = None;
+    let mut judged: BTreeMap<(&NodePath, &TaskId), &[CriterionJudgment]> = BTreeMap::new();
+    let mut on_base = BTreeMap::new();
+    for ev in events {
+        match &ev.body {
+            EventBody::DocumentAccepted {
+                node,
+                output,
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                ..
+            } => {
+                if digest == document {
+                    outputs.insert((node, output));
+                    stands = true;
+                } else if outputs.contains(&(node, output)) {
+                    stands = false;
+                }
+            }
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Spec,
+                digest,
+                ..
+            } if stands => {
+                proof = spec(digest)
+                    .filter(|proof| validate_spec_against_plan(proof, &plan).is_ok())
+                    .or(proof);
+            }
+            EventBody::CriteriaJudged {
+                node,
+                task: Some(task),
+                results,
+                ..
+            } if results.iter().any(|r| r.phase == CriterionPhase::Proof) => {
+                judged.insert((node, task), results);
+            }
+            EventBody::TaskClosed {
+                node,
+                task,
+                plan_digest: Some(digest),
+                spec_digest,
+                ..
+            } if digest == document => {
+                proof = spec_digest.as_ref().and_then(spec).or(proof);
+                for result in judged.remove(&(node, task)).into_iter().flatten() {
+                    on_base.insert(result.name.as_str(), BaseStatus::from(&result.verdict));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut documents = ShownSlotDocs::default();
+    for (task, tests) in proof.iter().flat_map(|spec| &spec.tasks) {
+        documents.add_proof(task, tests);
+    }
+    let mut base_criteria = promised(&plan, proof.as_ref());
+    for check in &mut base_criteria {
+        if let Some(status) = on_base.get(check.criterion_id.as_str()) {
+            check.base_status = *status;
+        }
+    }
+    Some(RunPlan {
+        plan,
+        base_criteria,
+        proof_files: documents.proof_files,
+    })
 }
 
 /// Companion slot context returned alongside [`DecisionView`] so note validation,
@@ -725,18 +999,27 @@ pub fn project_decision_view<B: BlobStore>(
     workflow: Option<&Workflow>,
     blobs: &B,
 ) -> Result<DecisionView, ProtocolError> {
-    project_decision_view_with_slots(run_id, decision_id, events, workflow, blobs)
-        .map(|(view, _)| view)
+    project_decision_view_with_slots(
+        run_id,
+        decision_id,
+        events,
+        workflow,
+        blobs,
+        &AnswerDraft::default(),
+    )
+    .map(|(view, _)| view)
 }
 
 /// Projects [`DecisionView`] alongside the per-slot resolved documents for a gate's 1-based
-/// `shows:` list so note validation, passage quoting, and note routing share one resolver.
+/// `shows:` list so note validation, passage quoting, and note routing share one resolver. The
+/// menu says where the notes left so far go, and what `draft` holds with them.
 pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     run_id: &RunId,
     decision_id: &DecisionId,
     events: &[Event],
     workflow: Option<&Workflow>,
     blobs: &B,
+    draft: &AnswerDraft,
 ) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
     let mut request_question = None;
     let mut infrastructure = BTreeMap::new();
@@ -778,11 +1061,9 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         Digest,
         BTreeMap<String, yunta_domain::event::CallInputDocument>,
     )> = Vec::new();
-    let mut node_diff_digests: BTreeMap<NodePath, Digest> = BTreeMap::new();
-    let mut target_diff_digest: Option<Digest> = None;
     let mut document_deliverers: BTreeMap<String, DocumentDelivererView> = BTreeMap::new();
     let mut base_criteria: Vec<BaseCriterionView> = Vec::new();
-    let mut notes_by_decision: BTreeMap<DecisionId, BTreeMap<NoteKey, Digest>> = BTreeMap::new();
+    let decision_notes = crate::notes::DecisionNotes::read(events);
     let mut note_answers: BTreeMap<NoteKey, Vec<NoteAnswerView>> = BTreeMap::new();
     let mut failed_sessions: BTreeSet<SessionId> = BTreeSet::new();
     let mut session_commits: BTreeMap<SessionId, String> = BTreeMap::new();
@@ -802,12 +1083,14 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         OptionId,
         Option<String>,
     )> = Vec::new();
-    let mut findings: Vec<FindingView> = Vec::new();
+    let mut findings = Findings::default();
+    let read = |digest: &Digest| blobs.get(digest).ok();
     let mut route_rounds_by_node: BTreeMap<NodePath, u32> = BTreeMap::new();
     let mut run_finished = false;
     let models_run = models_run(events);
 
     for (at, ev) in events.iter().enumerate() {
+        findings.hear(&ev.body, &read);
         match &ev.body {
             EventBody::CallEntered {
                 node,
@@ -815,7 +1098,6 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 input_documents,
                 ..
             } => {
-                node_diff_digests.retain(|p, _| p != node && p.strip_prefix(node).is_none());
                 call_entries.push((
                     ev.seq.get(),
                     node.clone(),
@@ -887,17 +1169,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                     }
                 }
             }
-            EventBody::NodeStarted {
-                node,
-                run_changed_digest,
-                ..
-            } => {
+            EventBody::NodeStarted { node, .. } => {
                 infrastructure.remove(node);
-                if let Some(d) = run_changed_digest {
-                    node_diff_digests.insert(node.clone(), d.clone());
-                } else {
-                    node_diff_digests.remove(node);
-                }
             }
             EventBody::DocumentAccepted {
                 node,
@@ -927,12 +1200,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                             proves: r.name.clone(),
                             command: String::new(),
                             is_guard: !r.red_on_base,
-                            base_status: match &r.verdict {
-                                CriterionVerdict::Green => "green".to_string(),
-                                CriterionVerdict::Red { .. } => "red".to_string(),
-                                CriterionVerdict::Skipped { .. } => "skipped".to_string(),
-                                CriterionVerdict::NoResult { .. } => "no_result".to_string(),
-                            },
+                            base_status: BaseStatus::from(&r.verdict),
                             proof_files: Vec::new(),
                         });
                     }
@@ -940,27 +1208,6 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             }
             EventBody::TaskStarted { node, task, .. } => {
                 started_tasks_history.push((ev.seq.get(), node.clone(), task.clone()));
-            }
-            EventBody::FindingPosted {
-                id,
-                severity,
-                title,
-                ..
-            } => {
-                findings.push(FindingView {
-                    id: id.to_string(),
-                    severity: *severity,
-                    summary: title.clone(),
-                    location: None,
-                    settled: false,
-                    proposed_criterion: None,
-                    answer: None,
-                });
-            }
-            EventBody::FindingSettled { id, .. } | EventBody::FindingWithdrawn { id, .. } => {
-                if let Some(f) = findings.iter_mut().find(|x| x.id == id.as_str()) {
-                    f.settled = true;
-                }
             }
             EventBody::ScopeRequested {
                 decision,
@@ -1071,7 +1318,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                             } else if let Some(cause) = session_failures.get(node) {
                                 let quota = (*cause == &SessionFailureCause::QuotaExhausted)
                                     .then(|| out_of_quota(events.get(..at)?, node))
-                                    .flatten();
+                                    .flatten()
+                                    .map(|out| out.to_string());
                                 let message = cause.message();
                                 request_question = quota.or(Some(match cause.fix() {
                                     Some(fix) => format!("{node} failed: {message}; {fix}"),
@@ -1089,10 +1337,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                     .get(&(s, Some(decision)))
                                     .or_else(|| scope_requests.get(&(s, None)))
                             }) {
-                                request_question = Some(format!(
-                                    "Allow {task} to edit {}?\n{reason}",
-                                    paths.join(", ")
-                                ));
+                                request_question =
+                                    Some(format!("{}\n{reason}", scope_asks(&task, paths)));
                             }
                         }
                         DecisionKind::Contest => {
@@ -1102,7 +1348,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                             {
                                 let task = owner.as_ref().map_or(task, ToString::to_string);
                                 request_question = Some(format!(
-                                    "Accept {criterion} without proof for {task}? Waiving the base proof keeps candidate and delivery checks. Full approval waives all three.\n{reason}"
+                                    "{} {CONTEST_WAIVES}\n{reason}",
+                                    contest_asks(criterion, &task)
                                 ));
                             }
                         }
@@ -1112,27 +1359,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                     target_node = Some(node.clone());
                     target_opened_seq = ev.seq.get();
                     raw_menu = menu.clone();
-                    target_diff_digest = node_diff_digests.get(node).cloned();
                     open = true;
-                }
-            }
-            EventBody::DecisionNoted {
-                decision,
-                part,
-                passage,
-                text,
-            } => {
-                let key = NoteKey {
-                    decision: decision.clone(),
-                    part: part.clone(),
-                    passage: *passage,
-                    author: ev.actor.id.clone(),
-                };
-                let map = notes_by_decision.entry(decision.clone()).or_default();
-                if let Some(d) = text {
-                    map.insert(key, d.clone());
-                } else {
-                    map.remove(&key);
                 }
             }
             EventBody::NoteAnswered {
@@ -2197,11 +2424,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         }
     }
 
-    let diff_files: BTreeMap<String, Vec<(usize, String)>> = target_diff_digest
-        .as_ref()
-        .and_then(|d| blobs.get(d).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let diff_files = decision_diff_files(decision_id, events, blobs);
 
     let recommendation_doc: Option<RecommendationDocument> = latest_recommendation_digest
         .as_ref()
@@ -2234,24 +2457,11 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         })
         .unwrap_or_default();
 
-    let raw_notes = notes_by_decision
-        .get(decision_id)
-        .cloned()
-        .unwrap_or_default();
+    let raw_notes = decision_notes.on(decision_id).cloned().unwrap_or_default();
 
-    let leaf_str = node.leaf();
-    let downstream_next_nodes: Vec<NodePath> = effective_workflow
-        .map(|w| {
-            w.nodes
-                .iter()
-                .filter(|(_, n)| n.common.after.iter().any(|dep| dep.1 == leaf_str))
-                .map(|(nid, _)| match &call_parent {
-                    Some(cp) => cp.join(nid),
-                    None => NodePath::from_node(nid),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let next_steps = workflow
+        .filter(|_| matches!(kind, DecisionKind::Gate | DecisionKind::Reopen))
+        .and_then(|workflow| NextSteps::at(decision_id, workflow, events, blobs));
     let gate_shows_findings = gate_node_def.is_some_and(|g| {
         g.shows
             .iter()
@@ -2259,7 +2469,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     });
     let open_finding_counts: BTreeMap<String, usize> = if gate_shows_findings {
         let mut counts = BTreeMap::new();
-        for f in &findings {
+        for f in &findings.0 {
             if !f.settled {
                 let sev = match f.severity {
                     yunta_domain::document::FindingSeverity::Blocking => "blocking",
@@ -2309,13 +2519,33 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         false
     };
 
+    let mut spoken_of: Vec<(
+        yunta_domain::document::Part,
+        Option<yunta_domain::document::Passage>,
+    )> = raw_notes
+        .keys()
+        .map(|k| (k.part.clone(), k.passage))
+        .collect();
+    for about in draft.parts() {
+        if !spoken_of.contains(&about) {
+            spoken_of.push(about);
+        }
+    }
+    // What a person says of the whole decision comes first, as the agent reads it.
+    spoken_of.sort_by_key(|(part, _)| *part != yunta_domain::document::Part::Decision);
+
     let mut menu_entries = Vec::new();
     for opt in &raw_menu {
+        let sent_back = decision_notes.sent_back(decision_id, &opt.id);
         let routing: Vec<_> = if let Some(wf) = effective_workflow {
-            raw_notes
-                .keys()
-                .map(|k| {
-                    let (route_plan, route_spec_writer, route_unstarted) = match &k.part {
+            spoken_of
+                .iter()
+                // The text of an answer that sends no work back stays with the answer.
+                .filter(|(part, _)| {
+                    sent_back.is_some() || *part != yunta_domain::document::Part::Decision
+                })
+                .map(|(part, passage)| {
+                    let (route_plan, route_spec_writer, route_unstarted) = match part {
                         yunta_domain::document::Part::QualifiedShown { index, .. }
                             if !shown_slots.is_empty() =>
                         {
@@ -2344,9 +2574,9 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                         _ => (plan.as_ref(), spec_writer_node.as_ref(), &unstarted_tasks),
                     };
                     let mut dest = route_note_for_option(
-                        &k.part,
-                        k.passage,
-                        opt.to.as_ref(),
+                        part,
+                        *passage,
+                        sent_back,
                         wf,
                         route_plan,
                         route_spec_writer,
@@ -2365,7 +2595,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                     // report `no_session` (`ReachedNoSession`) rather than falsely
                                     // advertising delivery to unrelated sessions inside the call.
                                     let note_export: Option<(&NodePath, &yunta_domain::id::OutputName)> =
-                                        match &k.part {
+                                        match part {
                                             yunta_domain::document::Part::QualifiedShown {
                                                 index,
                                                 ..
@@ -2439,22 +2669,28 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 .find(|go| go.id == opt.id)
                 .and_then(|go| go.max)
         });
-        let intervention = matches!(kind, DecisionKind::Scope | DecisionKind::Contest);
         // A recovery option acts on the failed visit before any downstream dependency can run.
         let recovery = kind == DecisionKind::Failure;
-        let next_nodes = if recovery {
-            if opt.id.as_str() == "retry" {
-                vec![node.clone()]
-            } else {
-                Vec::new()
-            }
-        } else if intervention {
-            vec![node.clone()]
-        } else if opt.to.is_none() {
-            downstream_next_nodes.clone()
-        } else {
-            Vec::new()
+        let next_nodes = match (kind, opt.id.as_str()) {
+            (DecisionKind::Gate | DecisionKind::Reopen, _) => next_steps
+                .as_ref()
+                .map_or_else(Vec::new, |steps| steps.after(&opt.id)),
+            (DecisionKind::Failure | DecisionKind::Cap, "stop" | "treat_done") => Vec::new(),
+            // The option names the step it sends the work to.
+            _ if opt.to.is_some() => Vec::new(),
+            // The step that waits for the answer goes on with it.
+            _ => vec![node.clone()],
         };
+        // A step may build another plan than the one the gate shows, or write its own.
+        let builds_the_plan = next_nodes.iter().any(|next| {
+            let builds = plan_binding_for_task_start(target_opened_seq, next);
+            kind == DecisionKind::Gate
+                && next.parent() == call_parent
+                && builds.is_some_and(|(source, plan)| {
+                    latest_plan_source.as_ref() == Some(&source)
+                        && latest_plan_digest.as_ref() == Some(&plan)
+                })
+        });
         let settles_findings = if !recovery && opt.to.is_none() {
             open_finding_counts.clone()
         } else {
@@ -2467,11 +2703,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             .then(|| caps.get(&node))
             .flatten()
             .map(|(cap, used, allowed)| GrantProposal::for_cap(*cap, *used, *allowed, &node));
-        let label = match opt.id.as_str() {
-            "grant" => grant.as_ref().map(GrantProposal::label),
-            "rebind" => Some(yunta_domain::drift::REBIND_LABEL.to_string()),
-            _ => None,
-        };
+        let label = grant.as_ref().map(GrantProposal::label);
+        let label = option_name(kind, label.as_deref().unwrap_or(&opt.label));
         menu_entries.push(DecisionMenuEntry {
             option: opt.id.clone(),
             offered: opt.offered,
@@ -2482,7 +2715,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             next_nodes,
             next_task_count: plan
                 .as_ref()
-                .filter(|_| !intervention && !recovery)
+                .filter(|_| builds_the_plan)
                 .map(|p| p.tasks.len()),
             settles_findings,
             note_routing: routing,
@@ -2531,6 +2764,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             NoteView {
                 index: idx + 1,
                 author: k.author.clone(),
+                mine: false,
                 part: k.part.clone(),
                 passage: k.passage,
                 quoted_lines,
@@ -2639,7 +2873,10 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             }
             let prev_shown_slots = resolve_shown_slots_at(prev_opened_seq);
             let prev_diff_files = decision_diff_files(&prev_id, events, blobs);
-            let prev_raw = notes_by_decision.get(&prev_id).cloned().unwrap_or_default();
+            let prev_raw = decision_notes.on(&prev_id).cloned().unwrap_or_default();
+            let text_is_a_note = prev_raw
+                .keys()
+                .any(|k| k.part == yunta_domain::document::Part::Decision);
             let prev_notes: Vec<NoteView> = prev_raw
                 .iter()
                 .enumerate()
@@ -2688,6 +2925,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                     NoteView {
                         index: idx + 1,
                         author: k.author.clone(),
+                        mine: false,
                         part: k.part.clone(),
                         passage: k.passage,
                         quoted_lines: old_lines,
@@ -2700,11 +2938,11 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 .collect();
             RoundComparisonView {
                 option_taken: opt_taken,
-                answer_text: ans_text,
+                answer_text: ans_text.filter(|_| !text_is_a_note),
                 notes: prev_notes,
                 part_changes: match (&effective_prev_plan, &plan) {
                     (Some(before), Some(after)) => {
-                        let impacted = after.impacted_tasks(before);
+                        let changed = after.changed_tasks(before);
                         let mut diffs: BTreeMap<_, _> = before
                             .tasks
                             .iter()
@@ -2714,7 +2952,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                             let key = format!("task:{}", t.id);
                             let diff = if !diffs.contains_key(&key) {
                                 PartDiffState::New
-                            } else if impacted.contains(&t.id) {
+                            } else if changed.contains(&t.id) {
                                 PartDiffState::Changed
                             } else {
                                 PartDiffState::Stands
@@ -2734,6 +2972,10 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         None
     };
 
+    let red_checks = (kind == DecisionKind::Failure)
+        .then(|| red_checks(events, &node, target_opened_seq))
+        .flatten();
+
     let mut question = if let Some(request) = request_question {
         request
     } else if let Some(qdoc) = &questions {
@@ -2746,26 +2988,23 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             format!("{} questions on {node}", qdoc.questions.len())
         }
     } else if kind == DecisionKind::Failure {
-        format!("How should Yunta recover from the failure in `{node}`?")
+        failure_asks(
+            &red_checks.map_or_else(|| yunta_domain::outline::step_name(&node), checks_label),
+        )
     } else {
         yunta_domain::outline::gate_question(gate_node_def, &node)
     };
 
-    if let Some(round) = &previous_round {
-        for (part, change) in &round.part_changes {
-            let label = match change {
-                PartDiffState::New => "added",
-                PartDiffState::Gone => "removed",
-                PartDiffState::Changed => "requires revalidation",
-                PartDiffState::Stands | PartDiffState::Settled => continue,
-            };
-            question.push_str(&format!(" {part} {label}."));
+    if !diff_files.is_empty() {
+        if let Some(includes) = yunta_domain::event::included_change(events) {
+            question.push_str(&format!(" {includes}."));
         }
     }
     Ok((
         DecisionView {
             id: decision_id.clone(),
             run: run_id.clone(),
+            revision: events.last().map_or(0, |event| event.seq.get()),
             kind,
             node: node.clone(),
             open,
@@ -2778,12 +3017,13 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             base_criteria,
             proof_files,
             diff_files,
-            findings,
+            findings: findings.listed(),
             notes,
             previous_round,
             resolved_option,
             resolved_text,
             operation_inputs: BTreeMap::new(),
+            about_the_checks: red_checks.is_some(),
             launch_issues,
             config_drift: None,
             stopped_on: None,
@@ -2846,40 +3086,61 @@ pub(crate) fn load_questions_document_for_decision<B: BlobStore>(
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Decodes the stored per-file diff lines captured when `decision_id`'s gate opened.
-pub fn decision_diff_files<B: BlobStore>(
-    decision_id: &DecisionId,
-    events: &[Event],
-    blobs: &B,
-) -> BTreeMap<String, Vec<(usize, String)>> {
-    let mut node_diff_digests: BTreeMap<NodePath, Digest> = BTreeMap::new();
-    let mut target_digest: Option<Digest> = None;
+/// What a gate stored when it opened: the diff between the run's base and `commit`, its head then.
+pub(crate) struct GateDiff<'a> {
+    decision: &'a DecisionId,
+    pub(crate) commit: Option<&'a str>,
+    pub(crate) diff: &'a Digest,
+}
+
+pub(crate) fn gate_diffs(events: &[Event]) -> Vec<GateDiff<'_>> {
+    let mut opening: BTreeMap<&NodePath, &Digest> = BTreeMap::new();
+    let mut stored = Vec::new();
     for ev in events {
         match &ev.body {
             EventBody::CallEntered { node, .. } => {
-                node_diff_digests.retain(|p, _| p != node && p.strip_prefix(node).is_none());
+                opening.retain(|path, _| *path != node && path.strip_prefix(node).is_none());
             }
             EventBody::NodeStarted {
                 node,
                 run_changed_digest,
                 ..
             } => {
-                if let Some(d) = run_changed_digest {
-                    node_diff_digests.insert(node.clone(), d.clone());
-                } else {
-                    node_diff_digests.remove(node);
+                opening.remove(node);
+                if let Some(diff) = run_changed_digest {
+                    opening.insert(node, diff);
                 }
             }
-            EventBody::DecisionOpened { decision, node, .. } if decision == decision_id => {
-                target_digest = node_diff_digests.get(node).cloned();
+            EventBody::DecisionOpened {
+                decision,
+                node,
+                commit,
+                ..
+            } => {
+                if let Some(diff) = opening.get(node) {
+                    stored.push(GateDiff {
+                        decision,
+                        commit: commit.as_deref(),
+                        diff,
+                    });
+                }
             }
             _ => {}
         }
     }
-    target_digest
-        .as_ref()
-        .and_then(|d| blobs.get(d).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
+    stored
+}
+
+pub fn decision_diff_files<B: BlobStore>(
+    decision_id: &DecisionId,
+    events: &[Event],
+    blobs: &B,
+) -> BTreeMap<String, Vec<(usize, String)>> {
+    gate_diffs(events)
+        .iter()
+        .find(|gate| gate.decision == decision_id)
+        .and_then(|gate| blobs.get(gate.diff).ok())
+        .map(|unified| parse_unified_diff_lines(&String::from_utf8_lossy(&unified)))
         .unwrap_or_default()
 }
 
@@ -3010,10 +3271,7 @@ pub fn verify_run_receipt<B: BlobStore>(
                 });
                 if let Some(results) = latest_delivery {
                     for r in results {
-                        if !matches!(
-                            r.verdict,
-                            CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
-                        ) {
+                        if !r.verdict.passed() {
                             reasons.push(format!(
                                 "delivery judgment `{}` for commit `{delivered}` was not green",
                                 r.name
@@ -3089,7 +3347,7 @@ pub fn compute_stats(runs: &[RunView]) -> StatsView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yunta_domain::document::TaskCriterion;
+    use yunta_domain::document::{FindingLocation, TaskCriterion};
     use yunta_domain::event::{Actor, DecisionOption};
     use yunta_domain::id::{OptionId, OutputName, Seq, Timestamp};
     use yunta_domain::workflow::parse_workflow;
@@ -3114,7 +3372,8 @@ mod tests {
             },
         };
         let events = [failed(1, Some(Timestamp(2))), failed(2, None)];
-        let read = serde_json::to_value(project_run_view(&id, &events, None, None)).unwrap();
+        let read =
+            serde_json::to_value(project_run_view(&id, &events, None, None, &|_| None)).unwrap();
         assert_eq!(
             read["failures"],
             serde_json::json!([
@@ -3125,6 +3384,174 @@ mod tests {
         assert!(!read
             .to_string()
             .contains(&Digest::of_bytes(b"private test detail").to_string()));
+    }
+
+    fn log_of(bodies: Vec<serde_json::Value>) -> Vec<Event> {
+        bodies
+            .into_iter()
+            .zip(1..)
+            .map(|(body, seq)| Event {
+                run: RunId::example(),
+                seq: Seq::new(seq).unwrap(),
+                at: Timestamp::from_millis(0),
+                actor: Actor::engine(),
+                body: serde_json::from_value(body).unwrap(),
+            })
+            .collect()
+    }
+
+    #[derive(Default)]
+    struct Documents(BTreeMap<Digest, Vec<u8>>);
+
+    impl Documents {
+        fn keep(&mut self, document: serde_json::Value) -> Digest {
+            let bytes = serde_json::to_vec(&document).unwrap();
+            let digest = Digest::of_bytes(&bytes);
+            self.0.insert(digest.clone(), bytes);
+            digest
+        }
+
+        fn plan(&mut self, summary: &str) -> Digest {
+            self.keep(serde_json::json!({
+                "summary": summary,
+                "tasks": [{
+                    "id": "cap", "title": "Cap the wait", "scope": ["src/**", "tests/**"],
+                    "criteria": [{ "cmd": "test cap", "proves": "the wait has a cap" }],
+                }],
+            }))
+        }
+
+        fn proof(&mut self) -> Digest {
+            self.keep(serde_json::json!({ "tasks": { "cap": {
+                "files": [{ "path": "tests/cap.rs", "content": "assert!(cap() < 60);" }],
+                "tests": [{ "cmd": "test overflow", "proves": "it never overflows" }],
+            }}}))
+        }
+
+        fn read(&self) -> impl Fn(&Digest) -> Option<Vec<u8>> + '_ {
+            |digest| self.0.get(digest).cloned()
+        }
+    }
+
+    fn accepted(node: &str, kind: &str, digest: &Digest) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "document_accepted", "node": node, "visit": 1, "output": kind,
+            "doc_kind": kind, "digest": digest,
+        })
+    }
+
+    #[test]
+    fn a_plan_says_what_each_check_said_of_the_base_once_its_task_ends() {
+        let mut documents = Documents::default();
+        let (plan, proof) = (documents.plan("Cap it"), documents.proof());
+        let judged = |name: &str, verdict: serde_json::Value| {
+            serde_json::json!({
+                "name": name, "verdict": verdict, "duration_ms": 1, "reused": false,
+                "phase": "proof",
+            })
+        };
+        let proof_check = crate::exec_loop::closing::proof_checks(
+            &TaskId::parse("cap").unwrap(),
+            &serde_json::from_slice::<SpecDocument>(&documents.0[&proof])
+                .unwrap()
+                .tasks[&TaskId::parse("cap").unwrap()],
+        )
+        .next()
+        .unwrap()
+        .id;
+        let events = log_of(vec![
+            accepted("plan", "tasks", &plan),
+            accepted("spec", "spec", &proof),
+            serde_json::json!({
+                "kind": "criteria_judged", "step": "01J00000000000000000000021", "node": "build", "task": "cap",
+                "results": [
+                    judged("task:cap:c1", serde_json::json!({ "status": "red", "exit_code": 1 })),
+                    judged(&proof_check, serde_json::json!({ "status": "green" })),
+                ],
+            }),
+            serde_json::json!({
+                "kind": "task_closed", "node": "build", "task": "cap", "passed": true,
+                "plan_digest": plan, "spec_digest": proof,
+            }),
+        ]);
+        let read = documents.read();
+        let said = |events: &[Event]| -> Vec<(String, BaseStatus)> {
+            let shown = project_run_plan(&plan, events, &read).unwrap();
+            assert_eq!(
+                shown.proof_files.keys().collect::<Vec<_>>(),
+                ["tests/cap.rs"]
+            );
+            let checks = shown.base_criteria.into_iter();
+            checks
+                .map(|check| (check.proves, check.base_status))
+                .collect()
+        };
+        let rows = |cap: BaseStatus, overflow: BaseStatus| {
+            [
+                ("the wait has a cap".to_string(), cap),
+                ("it never overflows".to_string(), overflow),
+            ]
+        };
+        assert_eq!(
+            said(&events[..3]),
+            rows(BaseStatus::Pending, BaseStatus::Pending)
+        );
+        assert_eq!(said(&events), rows(BaseStatus::Red, BaseStatus::Green));
+    }
+
+    #[test]
+    fn a_plan_keeps_the_proofs_its_author_wrote_for_it_and_no_later_ones() {
+        let mut documents = Documents::default();
+        let (first, second) = (documents.plan("Cap it"), documents.plan("Cap it at 60 s"));
+        let proof = documents.proof();
+        let other = documents.keep(serde_json::json!({ "summary": "No plan of this run" }));
+        let events = log_of(vec![
+            accepted("plan", "tasks", &first),
+            accepted("plan", "tasks", &second),
+            accepted("spec", "spec", &proof),
+        ]);
+        let read = documents.read();
+        let shown = |digest: &Digest| project_run_plan(digest, &events, &read);
+        let replaced = shown(&first).unwrap();
+        assert_eq!(replaced.plan.summary, "Cap it");
+        assert!(replaced.proof_files.is_empty());
+        assert_eq!(shown(&second).unwrap().proof_files.len(), 1);
+        assert_eq!(shown(&proof), None, "a proof is not a plan");
+        assert_eq!(shown(&other), None, "no step of the run wrote it");
+    }
+
+    #[test]
+    fn a_run_names_its_tasks_and_where_each_finding_is() {
+        let mut documents = Documents::default();
+        let plan = documents.plan("Cap it");
+        let answer = Digest::of_bytes(b"Capped at a minute.");
+        documents
+            .0
+            .insert(answer.clone(), b"Capped at a minute.".to_vec());
+        let events = log_of(vec![
+            accepted("plan", "tasks", &plan),
+            serde_json::json!({
+                "kind": "task_started", "node": "build", "task": "cap", "attempt": 1,
+                "base_commit": "abc1234",
+            }),
+            serde_json::json!({
+                "kind": "finding_posted", "id": FindingId::example(), "node": "review", "severity": "major",
+                "title": "The wait has no cap",
+                "location": FindingLocation::Tree { path: "src/retry.rs".into(), line: Some(8) },
+            }),
+            serde_json::json!({
+                "kind": "finding_answered", "id": FindingId::example(), "session": SessionId::example(),
+                "answer": answer,
+            }),
+        ]);
+        let view = project_run_view(&RunId::example(), &events, None, None, &documents.read());
+        let titles: Vec<_> = view.tasks.iter().map(|task| task.title.as_str()).collect();
+        assert_eq!(titles, ["Cap the wait"]);
+        let [finding] = view.findings.as_slice() else {
+            panic!("{:?}", view.findings);
+        };
+        assert_eq!(finding.location.as_deref(), Some("src/retry.rs:8"));
+        assert_eq!(finding.answer.as_deref(), Some("Capped at a minute."));
     }
 
     #[test]
@@ -4207,8 +4634,15 @@ nodes:
             ),
         ];
 
-        let (view, slot_ctx) =
-            project_decision_view_with_slots(&run_id, &dec_id, &events, Some(&wf), &blobs).unwrap();
+        let (view, slot_ctx) = project_decision_view_with_slots(
+            &run_id,
+            &dec_id,
+            &events,
+            Some(&wf),
+            &blobs,
+            &AnswerDraft::default(),
+        )
+        .unwrap();
 
         // 1. Mismatched `(beta, tests/shared.rs)` on slot 1 must be rejected with NotFound.
         let (part_plan, part_proofs, part_task_proofs) = resolve_part_docs(
@@ -4500,6 +4934,7 @@ nodes:
             &events_unqual,
             Some(&root_wf),
             &blobs,
+            &AnswerDraft::default(),
         )
         .unwrap();
         let approve = view_unqual
@@ -4616,6 +5051,7 @@ nodes:
             &events_sub,
             Some(&root_wf),
             &blobs,
+            &AnswerDraft::default(),
         )
         .unwrap();
         let revise = view_sub
@@ -4731,9 +5167,15 @@ nodes:
             ),
         ];
 
-        let (view, slot_ctx) =
-            project_decision_view_with_slots(&run_id, &dec_id, &events, Some(&root_wf), &blobs)
-                .unwrap();
+        let (view, slot_ctx) = project_decision_view_with_slots(
+            &run_id,
+            &dec_id,
+            &events,
+            Some(&root_wf),
+            &blobs,
+            &AnswerDraft::default(),
+        )
+        .unwrap();
         assert!(
             slot_ctx.shown_slots.is_empty(),
             "missing child workflow blob must NOT inherit colliding root gate's `shows:` slots"

@@ -26,9 +26,12 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta check <workflow> [--profile untrusted-safe]` | Validate workflow references, routes, permissions, and expressions statically |
 | `yunta check --config [path] [--scope project\|person]` | Validate configuration YAML layers without starting a run |
 | `yunta graph <workflow\|--run <id>> [--format mermaid]` | Render a workflow dependency graph (`diagram`, `mermaid`, `dot`, `json`) |
-| `yunta run <workflow> [request]` | Start a run and follow it until it finishes, stops, or waits for a decision (`--input KEY=VAL`, `--gate GATE=OPT`, `--ask always`, `--base REF`, `--with-changes`, `--model PICK`, `--runner PATH=RUNNER`); it follows from the start's answer, given as soon as the run exists, so a terminal shows the run's progress while its nodes run, and `Ctrl+C` stops following (exit `130`) while the daemon drives the run on; `--detach` prints that answer, usually `running`, and returns. Unless `--json` or `--tsv` is set, the command asks the preflight first, with `--detach` too, to report warnings and, in a terminal, the model of each step. A followed run the engine failed to drive and stopped exits `1` in every output mode; the run's text view names the stop (`engine fault`) and `--json` carries `stop_reason` |
+| `yunta run <workflow> [request]` | Start a run and follow it until it finishes, stops, or waits for a decision (`--input KEY=VAL`, `--gate GATE=OPT`, `--ask always`, `--base REF`, `--with-changes`, `--model PICK`, `--runner PATH=RUNNER`, `--follows RUN` to [start after a stopped or finished run](../guides/cli.md#follow-a-finished-run)); it follows from the start's answer, given as soon as the run exists, so a terminal shows the run's progress while its nodes run, and `Ctrl+C` stops following (exit `130`) while the daemon drives the run on; `--detach` prints that answer, usually `running`, and returns. Unless `--json` or `--tsv` is set, the command asks the preflight first, with `--detach` too, to report warnings and, in a terminal, the model of each step. A followed run the engine failed to drive and stopped exits `1` in every output mode; the run's text view names the stop (`engine fault`) and `--json` carries `stop_reason` |
 | `yunta status <run-id> [--follow] [--node <path>]` | Show run status, live map, or a specific node; `--follow` waits until the run settles and exits as `yunta run` does: `3` when it waits for a decision, `1` when the engine failed to drive it |
-| `yunta decide <run-id> [option]` | Inspect a waiting gate, attach inline notes (`--note PART TEXT`), or resolve an option (`--text`). `retry --model PICK` repeats a failed step with another model |
+| `yunta read <run-id> [--step <node>\|--plan] [--visit <n>]` | Read a run from top to bottom: what was asked, what each agent did, the plans, checks, decisions and the change. `--step` reads what the agents of one step said and did in its last visit, and `--plan` the plan the run follows with its proofs. `--visit` reads an earlier visit of the step, or the plan written in it, counted from 1 |
+| `yunta changes <run-id> [path]` | List the files a run changed with how many lines each, or show the changed lines of one file |
+| `yunta ask <run-id> [question]` | Ask what a run is doing, why, or what comes next, without touching it. The answer grows on a terminal and names what it read. Ctrl-C stops it and exits `130`, and an answer that failed exits `1`. Without a question, show what you asked before and what you could ask |
+| `yunta decide <run-id> [option]` | Inspect a waiting gate, attach inline notes (`--note PART TEXT`), or resolve an option (`--text`). With an option, the notes are recorded with the answer or not at all, and the command says where the text and each note go. `retry --model PICK` repeats a failed step with another model |
 | `yunta say <run-id> [message] [--interrupt]` | Steer or interrupt a live provider session |
 | `yunta open [run-id]` | Open the local web workspace (or a specific run) in a browser |
 | `yunta tui` | Open the interactive Ratatui terminal workspace |
@@ -43,7 +46,7 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta events <run-id>` / `yunta events --public --reader <name>` | Inspect raw run events or poll the public event stream (`yunta events ack <reader> <cursor>`) |
 | `yunta stop <run-id>` / `yunta resume <run-id> [--model PICK \| --runner <name>]` | Pause a live run or resume a stopped run over its intact worktree, with another model or another configured runner when you say so |
 | `yunta grant <run-id> <amount> [--cap <cap>] [--node <path>]` | Raise a cap on a live or stopped run: `tokens` (the default, the run's budget, which takes no node), `session_tokens`, `wall_time`, `visits`, `memory`, `processes`, or `disk`, at the node `--node` names or, without it, at every node. The amount takes the notation the configuration takes for that limit (`20000`, `10m`, `512MiB`) |
-| `yunta sync <run-id>` | Refresh external forge state for a run |
+| `yunta sync <run-id>` | Ask the forge about a run's pull request. The answer settles the gate that waits for it, and the command then waits until the run finishes, stops, or needs a decision. A finished run shows what became of its pull request |
 | `yunta close <run-id>` / `yunta delete <run-id> [--force]` | End a run and drop its worktree (`close`) or permanently delete its record (`delete`) |
 | `yunta prune --dry-run \| --apply [--finished]` | Bulk-delete closed (and optionally finished) runs and unreferenced worktrees |
 | `yunta gc [--dry-run]` | Reclaim orphaned worktrees and unreferenced content-addressed blobs |
@@ -93,7 +96,7 @@ Yunta merges up to four YAML layers from highest trust to lowest. Lower layers c
 4. **Project layer** (`.yunta/config.yaml`, committed in Git) — shared `runners`, `commands`, `workspace` paths/templates, and project-narrowed limits.
 
 > [!WARNING]
-> Project-scope `.yunta/config.yaml` is untrusted repository content. Yunta rejects `pricing:`, `providers.<id>.gateway`, `providers.<id>.loads`, `secrets:` source bindings (`env`, `file`, `exec`), `forge.token`, `network.upstream_proxy`, `network.ca_bundle`, `sandbox: external`, and `knowledge.sources` with `kind: local` inside project YAML fail-closed.
+> Project-scope `.yunta/config.yaml` is untrusted repository content. Yunta rejects `pricing:`, `providers.<id>.gateway`, `providers.<id>.loads`, `secrets:` source bindings (`env`, `file`, `exec`), `forge.token`, `network.upstream_proxy`, `network.ca_bundle`, `side_chat.runner`, `sandbox: external`, and `knowledge.sources` with `kind: local` inside project YAML fail-closed.
 
 ### Common `.yunta/config.yaml` keys
 
@@ -114,6 +117,16 @@ limits:
   judgment_timeout: 10m
   downstream_tokens: 100000
 ```
+
+### Side chat keys
+
+`side_chat` sets whether questions about a run are answered and what they may cost. No run freezes these keys, so a change applies to the next question.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `side_chat.enabled` | `true` | Whether questions are answered. A layer that says `false` decides for every layer under it. |
+| `side_chat.runner` | the provider the run already uses, on its light choice | The runner that answers. A project file cannot set it, because it would send what a run holds to a provider of its choice. |
+| `side_chat.weighted_tokens_per_day` | `1000000` | What one person may spend on questions in any 24 hours, in all runs. A question counts as 60,000, or as what is left of the day, until its cost is known. It keeps that count when the provider never tells the cost. Deleting a run gives nothing back. A lower layer can only reduce the ceiling. `0` sets none. |
 
 ### Pick the models of one run
 

@@ -19,6 +19,7 @@ directories = "6"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 notify-rust = { version = "4.19", default-features = false, features = ["z"] }
 nucleo-matcher = "0.3"
 serde = { version = "1", features = ["derive"] }

@@ -1,7 +1,8 @@
-//! Bounded in-memory voice ring buffer (`run:<id>/voice`).
+//! The last frames of `run:<id>/voice`, in memory and bounded, for a client that starts to follow
+//! a run in the middle of a turn.
 //!
-//! Agent voice and live tool-activity frames never enter the persistent SQLite
-//! event log; they stream through this ring and are discarded when a session ends.
+//! This is not the record of what an agent said: the engine keeps that in the store, and
+//! `run.voice` reads it. A frame older than the ring, or older than the daemon, is only there.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -9,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use yunta_domain::id::RunId;
 use yunta_protocol::views::VoiceMessage;
 
-/// Maximum ephemeral voice messages retained per run in memory before evicting oldest entries.
+/// Maximum voice messages retained per run in memory before evicting oldest entries.
 pub const VOICE_RING_CAPACITY: usize = 512;
 
 /// Maximum distinct runs tracked concurrently in the in-memory voice ring before evicting oldest runs.
@@ -21,7 +22,7 @@ struct VoiceRingState {
     order: VecDeque<RunId>,
 }
 
-/// Thread-safe bounded ring buffer of ephemeral [`VoiceMessage`] entries per run.
+/// Thread-safe bounded ring buffer of [`VoiceMessage`] entries per run.
 #[derive(Debug, Default, Clone)]
 pub struct VoiceRing {
     inner: Arc<Mutex<VoiceRingState>>,
@@ -33,7 +34,7 @@ impl VoiceRing {
         Self::default()
     }
 
-    /// Appends one ephemeral voice frame for `msg.run_id`, evicting the oldest frame past capacity.
+    /// Appends one voice frame for `msg.run_id`, evicting the oldest frame past capacity.
     pub fn push(&self, msg: VoiceMessage) {
         if let Ok(mut state) = self.inner.lock() {
             let run_id = msg.run_id.clone();

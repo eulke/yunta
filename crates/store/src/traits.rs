@@ -19,13 +19,6 @@ pub(crate) fn check_deletable(
     }
 }
 
-pub(crate) fn check_run_admission(active: usize, limit: u32) -> Result<(), StoreError> {
-    if active >= usize::try_from(limit).unwrap_or(usize::MAX) {
-        return Err(StoreError::ParallelRuns);
-    }
-    Ok(())
-}
-
 /// The worker protocol carries one final external usage receipt per session.
 /// It cannot authorize provider turns or settle allocations held by the driver.
 /// Both stores check the receipt under the lease and run lock, including prior
@@ -411,4 +404,43 @@ pub trait BlobStore {
 
     /// Lists all stored object digests.
     fn list(&self) -> Result<Vec<Digest>, StoreError>;
+}
+
+/// Checks a store's deletion list against `with_run_id`, the tables of its live schema that have
+/// a `run_id` column.
+#[cfg(test)]
+pub(crate) fn assert_every_table_of_a_run_is_deleted(with_run_id: &[String], deleted: &[&str]) {
+    /// Tables that keep naming a run after it is gone, each with what still reads it.
+    const OUTLIVES_ITS_RUN: &[(&str, &str)] = &[
+        (
+            "public_events",
+            "a feed subscribers read by position, where the deletion of a run is itself an entry",
+        ),
+        (
+            "schedule_firings",
+            "says that a schedule fired at its hour; the deletion clears the run it names",
+        ),
+        (
+            "side_chat_spending",
+            "what a person was charged for asking, which counts in their day after the run is gone",
+        ),
+        (
+            "tracked_prs",
+            "follows a pull request, which goes on in the forge without its run",
+        ),
+    ];
+    for table in with_run_id {
+        let outlives = OUTLIVES_ITS_RUN.iter().any(|(name, _)| name == table);
+        assert!(
+            deleted.contains(&table.as_str()) != outlives,
+            "`{table}` has a run_id: add it to DELETED_WITH_RUN of its store, or say in \
+             OUTLIVES_ITS_RUN what reads it once the run is gone, never both"
+        );
+    }
+    for table in deleted {
+        assert!(
+            with_run_id.iter().any(|name| name == table),
+            "DELETED_WITH_RUN names `{table}`, which the schema does not have"
+        );
+    }
 }

@@ -276,7 +276,7 @@ export function InitiativesTab({ initiativeId }: { initiativeId?: string | undef
                         <Link
                           to="/runs/$runId"
                           params={{ runId: stage.run_id }}
-                          search={{ tab: "receipt" }}
+                          search={{ record: "receipt" }}
                           className="text-ink-muted hover:text-ink-primary hover:underline"
                         >
                           Receipt →

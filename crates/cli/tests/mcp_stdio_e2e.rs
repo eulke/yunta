@@ -144,6 +144,7 @@ nodes:
         async fn spawn(cwd: &Path, args: &[&str]) -> Self {
             let mut cmd = TokioCommand::new(env!("CARGO_BIN_EXE_yunta"));
             cmd.current_dir(cwd)
+                .env("HOME", cwd.with_file_name("home"))
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -667,6 +668,7 @@ nodes:
 
         let cli_json_out = Command::new(env!("CARGO_BIN_EXE_yunta"))
             .current_dir(&proj)
+            .env("HOME", tmp.path().join("home"))
             .args([
                 "--socket", &sock, "--json", "graph", "gated", "--run", &run_id,
             ])
@@ -681,6 +683,7 @@ nodes:
 
         let cli_mermaid_out = Command::new(env!("CARGO_BIN_EXE_yunta"))
             .current_dir(&proj)
+            .env("HOME", tmp.path().join("home"))
             .args([
                 "--socket", &sock, "graph", "gated", "--run", &run_id, "--format", "mermaid",
             ])

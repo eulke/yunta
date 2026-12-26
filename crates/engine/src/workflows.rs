@@ -206,16 +206,16 @@ pub fn ensure_no_symlink_escape_relpath(base: &Path, rel: &str) -> Result<PathBu
 /// hostile repositories from triggering unbounded daemon memory allocation.
 pub(crate) const MAX_CONFINED_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-fn open_confined_regular_file(base: &Path, rel: &str) -> Result<std::fs::File, ProtocolError> {
-    let safe_path = ensure_no_symlink_escape_relpath(base, rel)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
-    }
-    let file = opts.open(&safe_path).map_err(|e| {
+/// Opens the regular file `rel` leads to inside `base`, following no link: neither one that is
+/// there nor one an agent puts there while this looks.
+pub(crate) fn open_confined_regular_file(
+    base: &Path,
+    rel: &str,
+) -> Result<std::fs::File, ProtocolError> {
+    let segments = parse_lexical_relative_segments(base, rel)?;
+    let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+    ensure_no_symlink_escape_under(base, &names)?;
+    let file = open_name_by_name(base, &names).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ProtocolError::not_found("file", rel)
         } else {
@@ -237,6 +237,35 @@ fn open_confined_regular_file(base: &Path, rel: &str) -> Result<std::fs::File, P
         return Err(ProtocolError::not_found("file", rel));
     }
     Ok(file)
+}
+
+/// Each of `names` is opened in the directory opened before it, so a directory swapped for a link
+/// after it was checked leads nowhere.
+#[cfg(unix)]
+fn open_name_by_name(base: &Path, names: &[&str]) -> std::io::Result<std::fs::File> {
+    use nix::fcntl::{open, openat, OFlag};
+    use nix::sys::stat::Mode;
+
+    let Some((file, directories)) = names.split_last() else {
+        return Err(std::io::ErrorKind::NotFound.into());
+    };
+    let directory = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let mut at = open(base, directory, Mode::empty())?;
+    for name in directories {
+        at = openat(&at, *name, directory | OFlag::O_NOFOLLOW, Mode::empty())?;
+    }
+    // A FIFO would keep whoever opens it waiting for a writer.
+    let regular = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    Ok(openat(&at, *file, regular, Mode::empty())?.into())
+}
+
+#[cfg(not(unix))]
+fn open_name_by_name(base: &Path, names: &[&str]) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(
+        names
+            .iter()
+            .fold(base.to_path_buf(), |at, name| at.join(name)),
+    )
 }
 
 /// Safely reads a UTF-8 text file located at relative path `rel` strictly inside `base`,
@@ -2009,6 +2038,25 @@ mod tests {
         let (second_view, wf2, _) = store.get_with_path("demo", None).unwrap();
         assert_ne!(first_view.revision, second_view.revision);
         assert_eq!(wf2.description.as_deref(), Some("second"));
+    }
+
+    /// An agent can change its tree between the look at a path and the opening of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_swapped_for_a_link_after_it_was_checked_opens_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("tree");
+        let hidden = dir.path().join("hidden");
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(base.join("src/a.rs"), "code").unwrap();
+        std::fs::write(hidden.join("a.rs"), "secret").unwrap();
+        assert!(open_name_by_name(&base, &["src", "a.rs"]).is_ok());
+
+        std::os::unix::fs::symlink(&hidden, base.join("swapped")).unwrap();
+        std::os::unix::fs::symlink(hidden.join("a.rs"), base.join("src/b.rs")).unwrap();
+        assert!(open_name_by_name(&base, &["swapped", "a.rs"]).is_err());
+        assert!(open_name_by_name(&base, &["src", "b.rs"]).is_err());
     }
 
     #[test]

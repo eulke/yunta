@@ -274,17 +274,19 @@ impl ControlStore {
         dispatch_store!(self, ingest_incident_and_create_run_batch(items))
     }
 
-    /// Serializes admission with starts, resumes and each accepted incident.
+    /// Serializes admission with starts, resumes and each accepted incident, on the revision the
+    /// caller looked at, which is `0` for a run that is created. A batch takes a place when it
+    /// sets its run going, so not for a run that goes on already or that goes back to a question.
     /// A failed resume leaves its optional token grant unapplied.
     pub fn append_admitted_batch(
         &self,
         run: &RunId,
+        expected_last_seq: u64,
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
         parallel_runs: u32,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        let expected =
-            matches!(items.first(), Some((_, EventBody::RunCreated { .. }))).then_some(0);
+        let expected = Some(expected_last_seq);
         dispatch_store!(
             self,
             append_batch_internal(run, expected, at, items, None, Some(parallel_runs), None)
@@ -323,7 +325,7 @@ impl ControlStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
         enqueue: Option<WorkerQueueRow>,
-        parallel_runs: Option<u32>,
+        parallel_runs: u32,
         relay_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         dispatch_store!(
@@ -334,7 +336,7 @@ impl ControlStore {
                 at,
                 items,
                 enqueue,
-                parallel_runs,
+                Some(parallel_runs),
                 relay_key
             )
         )
@@ -1390,6 +1392,77 @@ impl ControlStore {
         decision_id: &str,
     ) -> Result<Vec<String>, StoreError> {
         dispatch_store!(self, opened_places_for_actor(actor_key, decision_id))
+    }
+
+    pub fn keep_voice(&self, records: &[crate::voice::VoiceRecord]) -> Result<(), StoreError> {
+        dispatch_store!(self, keep_voice(records))
+    }
+
+    pub fn voice_before(
+        &self,
+        run: &RunId,
+        session: &yunta_domain::id::SessionId,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<crate::voice::VoiceRecord>, StoreError> {
+        dispatch_store!(self, voice_before(run, session, before, limit))
+    }
+
+    pub fn open_side_exchange(
+        &self,
+        question: &crate::side_chat::SideQuestion,
+    ) -> Result<crate::side_chat::SideChatOpening, StoreError> {
+        dispatch_store!(self, open_side_exchange(question))
+    }
+
+    pub fn write_side_exchange(
+        &self,
+        chat: &crate::side_chat::SideChatKey,
+        id: u64,
+        body: &str,
+        open: bool,
+        lost_before: Timestamp,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, write_side_exchange(chat, id, body, open, lost_before))
+    }
+
+    pub fn charge_side_exchange(
+        &self,
+        chat: &crate::side_chat::SideChatKey,
+        id: u64,
+        charge: crate::side_chat::SideChatCharge,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, charge_side_exchange(chat, id, charge))
+    }
+
+    pub fn side_exchanges(
+        &self,
+        chat: &crate::side_chat::SideChatKey,
+    ) -> Result<Vec<crate::side_chat::SideChatRecord>, StoreError> {
+        dispatch_store!(self, side_exchanges(chat))
+    }
+
+    pub fn open_side_chats(
+        &self,
+        run: &RunId,
+    ) -> Result<Vec<crate::side_chat::SideChatKey>, StoreError> {
+        dispatch_store!(self, open_side_chats(run))
+    }
+
+    pub fn side_chat_charges(
+        &self,
+        person: &str,
+        day_start: Timestamp,
+    ) -> Result<Vec<(Timestamp, u64)>, StoreError> {
+        dispatch_store!(self, side_chat_charges(person, day_start))
+    }
+
+    pub fn side_ledger_is_open(
+        &self,
+        ledger: &RunId,
+        lost_before: Timestamp,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, side_ledger_is_open(ledger, lost_before))
     }
 
     pub fn upsert_web_sessions(

@@ -1,0 +1,34 @@
+ yunta / Runs / ECB43W                                                                              Connected
+      Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
+      Delivered  Pull request #1 is open                                           r Record  a Side chat
+      ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Record 1 of 5                                                                            Esc Close
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+     ▸The run’s own record, in order. The thread is drawn from it. Side chat questions never enter it.
+
+      [Events]  Receipt  Usage  Steps  Details
+
+      Of every step ▾
+      Of every kind ▾
+
+      Show earlier events
+      90    run_created
+            engine · 2026-08-07 10:00:00 UTC
+      91    node_started                                                                            plan
+            engine · 2026-08-07 10:00:00 UTC
+      92    node_started                                                                            spec
+            engine · 2026-08-07 10:00:23 UTC
+      93    evidence_added
+            engine · 2026-08-07 10:00:33 UTC
+      94    decision_requested                                                              approve-plan
+            engine · 2026-08-07 10:00:33 UTC
+      95    node_started visit 2                                                                    plan
+            engine · 2026-08-07 10:01:33 UTC
+      96    node_started visit 2                                                                    spec
+            engine · 2026-08-07 10:01:47 UTC
+      97    decision_requested                                                              approve-plan
+            engine · 2026-08-07 10:01:57 UTC
+      98    evidence_added
+      21 more below
+  ↑↓ Move  ] → Next  Esc Close  ? Keys

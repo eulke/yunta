@@ -203,7 +203,7 @@ impl KnowledgeRegistry {
             let doc_count = docs.len();
             let fp = pinned_sha
                 .clone()
-                .unwrap_or_else(|| dir_mtime_fingerprint(&root));
+                .unwrap_or_else(|| yunta_blocking::run(|| dir_mtime_fingerprint(&root)));
             if let Ok(mut cache) = self.cache.lock() {
                 cache.insert(
                     id.clone(),
@@ -506,7 +506,7 @@ impl KnowledgeRegistry {
 
             let fp = pinned_sha
                 .clone()
-                .unwrap_or_else(|| dir_mtime_fingerprint(&root));
+                .unwrap_or_else(|| yunta_blocking::run(|| dir_mtime_fingerprint(&root)));
 
             let cached_docs = {
                 let cache = self.cache.lock().map_err(|_| lock_err())?;
@@ -607,7 +607,7 @@ fn scan_source_dir(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    walk_knowledge_dir(root, spec, &mut out)?;
+    yunta_blocking::run(|| walk_knowledge_dir(root, spec, &mut out))?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }

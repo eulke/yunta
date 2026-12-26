@@ -110,6 +110,9 @@ impl RemoteGitAuth {
     }
 }
 
+/// How the file that holds a token while one `git` runs is named, before its random part.
+const TOKEN_FILE_PREFIX: &str = ".yunta-askpass-tok-";
+
 /// Hermetic `git` runner bound to an isolated scratch config directory.
 #[derive(Debug, Clone)]
 pub struct HermeticGit {
@@ -135,6 +138,22 @@ impl HermeticGit {
             askpass_path,
             path_env: path_var.to_string(),
         })
+    }
+
+    /// Removes the token files a daemon left when it ended with a `git` under way: the guard that
+    /// removes each one never dropped. The daemon calls it once at start, before it runs any `git`
+    /// with a token.
+    pub fn remove_tokens_left_by_a_crash(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.scratch_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(TOKEN_FILE_PREFIX) {
+                // best-effort: a file another process removed first has nothing left to remove.
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Runs `git <args>` in `cwd` with zero ambient git configuration or hooks.
@@ -188,7 +207,7 @@ impl HermeticGit {
             "-z",
             &range,
         ]);
-        let output = cmd.output()?;
+        let output = yunta_blocking::run(|| cmd.output())?;
         if !output.status.success() {
             return Err(WorkspaceError::GitFailed {
                 args: format!("diff --no-renames --name-only -z {range}"),
@@ -295,7 +314,7 @@ impl HermeticGit {
         ])
         .args(args);
 
-        let output = cmd.output()?;
+        let output = yunta_blocking::run(|| cmd.output())?;
         drop(_token_file_guard);
         let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -333,6 +352,32 @@ impl HermeticGit {
         match out.stdout.trim() {
             "" => Err(WorkspaceError::UnknownRevision(rev.to_string())),
             sha => Ok(sha.to_string()),
+        }
+    }
+
+    /// Whether `repo` holds `commit`, which `rev-parse` alone does not say: a full SHA passes it
+    /// whether or not the object exists.
+    pub fn commit_exists(&self, repo: &Path, commit: &str) -> Result<bool, WorkspaceError> {
+        match self.rev_parse(repo, &format!("{commit}^{{commit}}")) {
+            Ok(_) => Ok(true),
+            Err(WorkspaceError::UnknownRevision(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Both commits have to exist.
+    pub fn is_ancestor(
+        &self,
+        repo: &Path,
+        commit: &str,
+        descendant: &str,
+    ) -> Result<bool, WorkspaceError> {
+        validate_git_rev_arg(commit)?;
+        validate_git_rev_arg(descendant)?;
+        match self.run(repo, &["merge-base", "--is-ancestor", commit, descendant]) {
+            Ok(_) => Ok(true),
+            Err(WorkspaceError::GitFailed { code: Some(1), .. }) => Ok(false),
+            Err(err) => Err(err),
         }
     }
 
@@ -463,7 +508,18 @@ impl HermeticGit {
     /// Lists strictly non-ignored untracked repository-relative file paths using NUL delimiters
     /// (`git ls-files --others --exclude-standard -z`).
     pub fn untracked_non_ignored(&self, repo: &Path) -> Result<Vec<String>, WorkspaceError> {
-        let out = self.run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+        self.listed(repo, &["--others"])
+    }
+
+    /// Lists every file of `tree` that git does not ignore, tracked or not. One that is tracked
+    /// stays in the list after somebody deletes it.
+    pub fn files(&self, tree: &Path) -> Result<Vec<String>, WorkspaceError> {
+        self.listed(tree, &["--cached", "--others"])
+    }
+
+    fn listed(&self, repo: &Path, which: &[&str]) -> Result<Vec<String>, WorkspaceError> {
+        let args = [&["ls-files"], which, &["--exclude-standard", "-z"]].concat();
+        let out = self.run(repo, &args)?;
         let mut paths: Vec<String> = out
             .stdout
             .split('\0')
@@ -578,7 +634,7 @@ impl HermeticGit {
         let _ = self.run(repo, &["worktree", "remove", "--force", &target_s]);
         if target.exists() {
             // best-effort: clean up residual directory after worktree removal.
-            let _ = std::fs::remove_dir_all(target);
+            let _ = yunta_blocking::run(|| std::fs::remove_dir_all(target));
         }
         // best-effort: prune stale git worktree administrative entries.
         let _ = self.run(repo, &["worktree", "prune"]);
@@ -1020,6 +1076,22 @@ impl HermeticGit {
         Ok(())
     }
 
+    /// Fetches `branch` of `remote` into its remote-tracking branch, whose name it returns. The
+    /// branches a person works on stay where they are.
+    pub fn fetch_branch_with_auth(
+        &self,
+        repo: &Path,
+        remote: &str,
+        branch: &str,
+        auth: &RemoteGitAuth,
+    ) -> Result<String, WorkspaceError> {
+        validate_branch_name(branch)?;
+        let tracking = tracking_branch(remote, branch);
+        let refspec = format!("+refs/heads/{branch}:{tracking}");
+        self.fetch_with_auth(repo, remote, &refspec, auth)?;
+        Ok(tracking)
+    }
+
     /// Resolves the remote's default branch from `refs/remotes/<remote>/HEAD` when available.
     #[must_use]
     pub fn default_remote_branch(&self, repo: &Path, remote: &str) -> Option<String> {
@@ -1156,6 +1228,10 @@ impl HermeticGit {
 
     /// Clones or copies a warm cache directory or file from `src` to `dst` using CoW/reflinks when supported.
     pub fn link_warm_cache(src: &Path, dst: &Path) -> Result<usize, WorkspaceError> {
+        yunta_blocking::run(|| Self::replace_with_a_copy(src, dst))
+    }
+
+    fn replace_with_a_copy(src: &Path, dst: &Path) -> Result<usize, WorkspaceError> {
         if !src.exists() {
             return Ok(0);
         }
@@ -1443,7 +1519,7 @@ fn write_ephemeral_token_file(
     token: &str,
 ) -> Result<tempfile::TempPath, WorkspaceError> {
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".yunta-askpass-tok-");
+    builder.prefix(TOKEN_FILE_PREFIX);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1454,6 +1530,12 @@ fn write_ephemeral_token_file(
     tmp.write_all(b"\n")?;
     tmp.flush()?;
     Ok(tmp.into_temp_path())
+}
+
+/// Where a repository keeps `branch` as it last read it from `remote`.
+#[must_use]
+pub fn tracking_branch(remote: &str, branch: &str) -> String {
+    format!("refs/remotes/{remote}/{branch}")
 }
 
 /// Validates a short local git branch name via [`yunta_domain::naming::is_valid_git_branch_ref`].
@@ -1618,6 +1700,29 @@ fn count_files(path: &Path) -> usize {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// One thread serves both tasks, and `git` ends when the second has run.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn others_go_on_while_git_works() {
+        use std::os::unix::fs::PermissionsExt;
+        const ENDS_WHEN_TOLD: &str =
+            "#!/bin/sh\nfor _ in $(seq 100); do test -e told && exit 0; sleep 0.05; done; exit 1\n";
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, bin) = (tmp.path().join("repo"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("git");
+        std::fs::write(&program, ENDS_WHEN_TOLD).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_var = format!("{}:{}", bin.display(), yunta_testkit::host::path_var());
+        let git = HermeticGit::new(tmp.path().join("scratch"), &path_var).unwrap();
+
+        let told = repo.join("told");
+        let working = tokio::spawn(async move { git.run(&repo, &["status"]) });
+        tokio::spawn(async move { std::fs::write(told, "") });
+        working.await.unwrap().unwrap();
+    }
 
     #[test]
     fn incremental_bundle_succeeds_and_is_strictly_smaller_than_full_bundle() {
@@ -1937,7 +2042,7 @@ mod tests {
             .filter(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with(".yunta-askpass-tok-")
+                    .starts_with(TOKEN_FILE_PREFIX)
             })
             .collect();
         assert!(

@@ -330,7 +330,7 @@ nodes:
         },
     );
     let view = |events: &[Event]| {
-        yunta_engine::projection::project_run_view(&run, events, Some(&wf), None)
+        yunta_engine::projection::project_run_view(&run, events, Some(&wf), None, &|_| None)
     };
     assert_eq!(
         view(&events)

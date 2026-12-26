@@ -10,6 +10,8 @@
 //! - `new_run`: The [`new_run::NewRunScript`] every New run screen runs, step by step.
 //! - `parity`: Canonical event-log normalizer and byte-equality assertions for cross-surface parity tests.
 //! - `personal`: What a compiled double loads of the person's own content, from where the real CLI loads it.
+//! - `run_thread`: A run in every state a person can find it in, as [`run_thread::RecordedRun`]s every screen draws.
+//! - `run_window`: The [`run_window::RunWindowScript`] every screen of a run runs, step by step.
 //! - `script`: Scripted [`script::DoubleScript`] and [`script::TurnAction`] scenarios plus `session-bridge` invocation helper.
 //! - `tool_server`: Minimal Unix-domain-socket MCP JSON-RPC [`tool_server::TestToolServer`].
 
@@ -20,5 +22,7 @@ pub mod models;
 pub mod new_run;
 pub mod parity;
 pub mod personal;
+pub mod run_thread;
+pub mod run_window;
 pub mod script;
 pub mod tool_server;

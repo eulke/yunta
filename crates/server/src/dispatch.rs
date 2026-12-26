@@ -28,6 +28,7 @@ mod workspaces;
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -42,8 +44,9 @@ use tokio::sync::broadcast;
 use yunta_domain::check::CheckProfile;
 use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
-use yunta_domain::id::{DecisionId, RunId, RunRef};
+use yunta_domain::id::{DecisionId, Digest, RunId, RunRef};
 use yunta_engine::engine::Admission;
+use yunta_engine::follow::FollowedRun;
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -58,15 +61,17 @@ use yunta_protocol::methods::{
     LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
     MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
-    ProjectParams, RunActionParams, RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams,
-    RunListParams, RunPreflightParams, RunPruneParams, RunRequest, RunResumeParams, RunStartParams,
-    RunStatsParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
-    ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
-    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
-    WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
-    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
-    WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
+    ProjectParams, ResumeSubmission, RunActionParams, RunChangesParams, RunDeleteParams,
+    RunEventsParams, RunGrantParams, RunIdParams, RunListParams, RunPlanParams, RunPreflightParams,
+    RunPruneParams, RunRequest, RunStartParams, RunStatsParams, RunSyncParams, RunVoiceParams,
+    ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
+    ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SideChatAskParams,
+    SideChatGetParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
+    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
+    WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
+    WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
+    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
+    PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -95,9 +100,10 @@ use crate::maintenance::{
     sanitize_items_for_remote, sanitize_plan_for_remote, DaemonService, SharedDaemonState,
 };
 use crate::oidc::OidcVerifier;
-use crate::outbox::{OutboxHub, WebhookWorkerConfig};
+use crate::outbox::{redact_json_value, OutboxHub, WebhookWorkerConfig};
 use crate::policy::PolicyManager;
 use crate::schedules::ScheduleStore;
+use crate::topic::Topic;
 use crate::voice::VoiceRing;
 
 /// Default poll interval in seconds for the background cron scheduler worker.
@@ -120,27 +126,71 @@ const MAX_EPHEMERAL_REDACTION_SECRETS: usize = 1_024;
 /// Fallback TTL in milliseconds (`24` hours) for ephemeral redaction secrets without explicit expiry.
 const DEFAULT_EPHEMERAL_SECRET_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 
-/// Maximum finished-run revision entries retained in `last_published_rev` before oldest-first eviction.
+/// Maximum finished runs remembered in `last_published_rev`, and in `checks_put`, before
+/// oldest-first eviction.
 const MAX_FINISHED_PUBLISHED_RUNS: usize = 256;
+
+/// The receipts whose check was put on a pull request, one for each run, the last put at the end.
+#[derive(Debug, Default)]
+struct ChecksPut(VecDeque<(RunId, Digest)>);
+
+impl ChecksPut {
+    /// Whether the check of `receipt` is yet to be put for `run`. It counts as put from here on.
+    fn is_new(&mut self, run: &RunId, receipt: &Digest) -> bool {
+        if self.0.iter().any(|(of, put)| of == run && put == receipt) {
+            return false;
+        }
+        self.forget(run);
+        self.0.push_back((run.clone(), receipt.clone()));
+        if self.0.len() > MAX_FINISHED_PUBLISHED_RUNS {
+            self.0.pop_front();
+        }
+        true
+    }
+
+    fn forget(&mut self, run: &RunId) {
+        self.0.retain(|(of, _)| of != run);
+    }
+}
 
 #[derive(Debug, Clone)]
 struct PublishedRunEntry {
     run_rev: u64,
+    /// The only part of a view that can change at the revision told: the forge goes on answering
+    /// about the pull request of a run whose log is closed.
+    pull_request: Option<yunta_protocol::views::PullRequestView>,
     decisions_rev: Option<u64>,
     open_decisions: Vec<yunta_protocol::views::DecisionSummaryView>,
     is_final: bool,
     order_seq: u64,
 }
 
+impl PublishedRunEntry {
+    /// Whether `run` was read before what was told.
+    fn is_newer_than(&self, run: &yunta_protocol::views::RunView) -> bool {
+        yunta_protocol::views::RunProgress::of(self.run_rev, self.pull_request.as_ref())
+            > run.progress()
+    }
+}
+
 #[derive(Debug, Default)]
 struct PublishedRunState {
     entries: BTreeMap<RunId, PublishedRunEntry>,
+    /// The runs that were deleted, for as long as the daemon lives. Whoever read one before may
+    /// still come with that view, and a subscriber would put the run back on their list.
+    deleted: BTreeSet<RunId>,
     next_seq: u64,
 }
 
 impl PublishedRunState {
     fn remove(&mut self, run_id: &RunId) {
         self.entries.remove(run_id);
+    }
+
+    /// Lets nothing more be told of a run that was deleted.
+    fn bury(&mut self, run_id: &RunId) {
+        self.entries.remove(run_id);
+        self.deleted.insert(run_id.clone());
     }
 
     fn evict_finished_if_over_cap(&mut self) {
@@ -310,7 +360,7 @@ pub struct Dispatcher {
     other_project_stores: Mutex<BTreeMap<String, Arc<yunta_engine::workflows::WorkflowStore>>>,
     project_engines: Arc<Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>>,
     local_root_engines: Arc<Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>>,
-    project_register_lock: Mutex<()>,
+    project_register_lock: yunta_blocking::Mutex<()>,
     has_non_default_projects: AtomicBool,
     default_engine_stale: AtomicBool,
     last_forge_poll_ms: Mutex<BTreeMap<String, i64>>,
@@ -330,6 +380,9 @@ pub struct Dispatcher {
     socket_path: PathBuf,
     actor_id: String,
     last_published_rev: Arc<Mutex<PublishedRunState>>,
+    checks_put: Arc<Mutex<ChecksPut>>,
+    /// Held from the reading of a merge queue until it is told, so none told later was read before.
+    tells_of_a_queue: yunta_blocking::Mutex<()>,
 }
 
 impl Dispatcher {
@@ -592,6 +645,7 @@ impl Dispatcher {
             let _ = yunta_sandbox::bwrap::sweep_stale_markers(engine.data_dir());
         }
         yunta_providers::launch::remove_private_files_left_by_a_crash(engine.data_dir());
+        engine.workspace().git().remove_tokens_left_by_a_crash();
         // Warm the process-wide sandbox backend probe once at dispatcher startup so the
         // first `daemon.status` RPC never blocks an async worker spawning OS probe commands.
         // best-effort: report unavailability lazily on preflight/status if the host cannot sandbox.
@@ -618,7 +672,7 @@ impl Dispatcher {
             other_project_stores: Mutex::new(BTreeMap::new()),
             project_engines,
             local_root_engines,
-            project_register_lock: Mutex::new(()),
+            project_register_lock: yunta_blocking::Mutex::new(()),
             has_non_default_projects: AtomicBool::new(has_non_default_projects),
             default_engine_stale: AtomicBool::new(false),
             last_forge_poll_ms: Mutex::new(BTreeMap::new()),
@@ -636,6 +690,8 @@ impl Dispatcher {
             socket_path,
             actor_id,
             last_published_rev,
+            checks_put: Arc::default(),
+            tells_of_a_queue: yunta_blocking::Mutex::default(),
         })
     }
 
@@ -666,23 +722,34 @@ impl Dispatcher {
         self.is_remote_server.load(Ordering::Acquire)
     }
 
-    /// Gracefully shuts down all live sessions, Compose/K8s environments, forge workers,
-    /// and SQLite WAL across the default engine and all cached peer/local-root engines.
-    pub async fn shutdown_async(&self) {
-        let mut engines: Vec<Arc<yunta_engine::engine::Engine>> = vec![Arc::clone(&self.engine)];
-        if let Ok(mut map) = self.project_engines.lock() {
-            engines.extend(std::mem::take(&mut *map).into_values());
+    /// Every engine this dispatcher built, each once: the default one, and one for each project
+    /// and each local repository somebody asked about.
+    fn engines(&self) -> Vec<Arc<yunta_engine::engine::Engine>> {
+        let mut engines = BTreeMap::new();
+        let mut add = |engine: &Arc<yunta_engine::engine::Engine>| {
+            engines.insert(Arc::as_ptr(engine) as usize, Arc::clone(engine));
+        };
+        add(&self.engine);
+        if let Ok(of_projects) = self.project_engines.lock() {
+            of_projects.values().for_each(&mut add);
         }
-        if let Ok(mut map) = self.local_root_engines.lock() {
-            engines.extend(std::mem::take(&mut *map).into_values());
+        if let Ok(of_roots) = self.local_root_engines.lock() {
+            of_roots.values().for_each(&mut add);
         }
-        let mut seen = std::collections::BTreeSet::new();
-        for eng in engines {
-            let ptr = Arc::as_ptr(&eng) as usize;
-            if seen.insert(ptr) {
-                eng.shutdown_async().await;
-            }
-        }
+        engines.into_values().collect()
+    }
+
+    /// Lets go of the runs of every engine at the same time, so whoever waits for one is answered.
+    pub async fn let_go_of_the_runs(&self) {
+        let engines = self.engines();
+        join_all(engines.iter().map(|engine| engine.let_go_of_the_runs())).await;
+    }
+
+    /// Takes down what every engine holds outside this process, at the same time. The runs are
+    /// let go before ([`Self::let_go_of_the_runs`]).
+    pub async fn tear_down(&self) {
+        let engines = self.engines();
+        join_all(engines.iter().map(|engine| engine.tear_down())).await;
     }
 
     /// Attaches the live model-gateway session token hook to the engine using `server_base_url`
@@ -1186,8 +1253,8 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Stores an ephemeral voice frame in the ring buffer, broadcasts it to local
-    /// `run:<id>/voice` subscribers, and forwards it across PostgreSQL pods via `NOTIFY`.
+    /// Shows a frame to whoever follows the run live: it goes in the ring, to the subscribers of
+    /// `run:<id>/voice`, and to the other PostgreSQL pods via `NOTIFY`. The engine keeps it.
     pub fn publish_voice(&self, mut msg: VoiceMessage) {
         let redactor = self.redactor();
         redact_voice(&mut msg, &redactor);
@@ -1274,7 +1341,10 @@ impl Dispatcher {
         self.voice.clear(run_id);
         self.gateway.evict_run(run_id.as_str());
         if let Ok(mut tracker) = self.last_published_rev.lock() {
-            tracker.remove(run_id);
+            tracker.bury(run_id);
+        }
+        if let Ok(mut checks) = self.checks_put.lock() {
+            checks.forget(run_id);
         }
         let notif = yunta_protocol::views::SubscriptionEvent::RunDeleted {
             topic: format!("run:{run_id}"),
@@ -1772,13 +1842,14 @@ impl Dispatcher {
                 surface,
                 &req.method,
             );
+            let audited = audit_row.is_some();
             match Box::pin(
                 self.dispatch_ingestion_submit(req.params, surface, auth, local_ctx, audit_row),
             )
             .await
             {
-                Ok((val, audit_committed)) => {
-                    if !audit_committed {
+                Ok(val) => {
+                    if !audited {
                         self.record_audit(
                             now_ms,
                             &auth.actor_id,
@@ -1873,6 +1944,13 @@ impl Dispatcher {
                 | "run.receipt"
                 | "run.stats"
                 | "run.verify"
+                | "run.thread"
+                | "run.voice"
+                | "run.plan"
+                | "run.changes"
+                | "side_chat.get"
+                | "side_chat.ask"
+                | "side_chat.stop"
                 | "decision.list"
                 | "decision.get"
                 | "decision.note"
@@ -1894,9 +1972,11 @@ impl Dispatcher {
         params: &mut Value,
         auth: &AuthContext,
     ) -> Result<(), ProtocolError> {
-        if !Self::method_accepts_run_ref(method) {
-            return Ok(());
-        }
+        let field = match method {
+            "run.start" | "run.preflight" => "follows",
+            _ if Self::method_accepts_run_ref(method) => "run_id",
+            _ => return Ok(()),
+        };
         let Some(obj) = params.as_object_mut() else {
             return Ok(());
         };
@@ -1915,7 +1995,7 @@ impl Dispatcher {
                 self.engine.resolve_run_ref(&run_ref)
             }
         };
-        if let Some(val) = obj.get_mut("run_id") {
+        if let Some(val) = obj.get_mut(field) {
             if let Some(raw) = val.as_str() {
                 let resolved = resolve_one(raw)?;
                 *val = Value::String(resolved.as_str().to_string());
@@ -2081,8 +2161,9 @@ impl Dispatcher {
             }
             "subscribe" => {
                 let p: SubscribeParams = parse_params(params)?;
-                authorize_subscription_topic(auth, &p.topic)?;
-                self.authorize_subscription_project_scope(auth, &p.topic)?;
+                let topic = Topic::parse(&p.topic)?;
+                auth.authorize(topic.read_by())?;
+                self.authorize_topic_run(auth, &topic)?;
                 to_val(SubscribeResult {
                     subscription_id: format!("sub-{}", p.topic),
                     topic: p.topic,
@@ -2632,8 +2713,24 @@ impl Dispatcher {
                 )?;
                 catalog.check_launch(auth, &project_id, &mut p.run)?;
                 p.run.project = Some(project_id.clone());
+                self.check_followed_run(p.follows.as_ref(), &project_id)?;
+                let followed = match &p.follows {
+                    Some(earlier) => Some(
+                        target_engine
+                            .followed_run(earlier, &p.run, &project_id)
+                            .await?,
+                    ),
+                    None => None,
+                };
                 let report = self
-                    .preflight_report(&project_id, &target_engine, &p.run, p.mode, auth)
+                    .preflight_report(
+                        &project_id,
+                        &target_engine,
+                        &p.run,
+                        followed.as_ref(),
+                        p.mode,
+                        auth,
+                    )
                     .await?;
                 to_val(report)
             }
@@ -2648,14 +2745,9 @@ impl Dispatcher {
                 )?;
                 catalog.check_launch(auth, &project_id, &mut p.run)?;
                 p.run.project = Some(project_id.clone());
-                if let Some(original) = &p.corrects {
-                    // A mismatched source must reveal neither its project nor its existence.
-                    if !self.run_belongs_to_project(original, &project_id) {
-                        return Err(ProtocolError::not_found("run", original.as_str()));
-                    }
-                }
+                self.check_followed_run(p.follows.as_ref(), &project_id)?;
                 let reserved = self.reserve_workspace_run(&catalog, &actor.id, &mut p)?;
-                let launch_report = async {
+                let launch_report = async |followed: Option<FollowedRun>| {
                     target_engine
                         .ask_for_models_of(
                             &p.run,
@@ -2669,6 +2761,7 @@ impl Dispatcher {
                             &project_id,
                             &target_engine,
                             &p.run,
+                            followed.as_ref(),
                             PreflightMode::Launch,
                             auth,
                         )
@@ -2685,40 +2778,26 @@ impl Dispatcher {
                         launch_report,
                     )
                     .await?;
-                let run = match admission {
-                    Admission::AlreadyStarted(run) => *run,
-                    Admission::Created(run_id) => {
-                        let dispatcher = self
-                            .self_weak
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref()?.upgrade());
-                        if p.return_after_commit && (!auth.remote || dispatcher.is_some()) {
-                            drive_detached(
-                                dispatcher,
-                                Arc::clone(&target_engine),
-                                run_id.clone(),
-                                actor,
-                                auth.remote,
-                            );
-                            return to_val(target_engine.get_run(&run_id)?);
-                        }
-                        target_engine.drive_run(&run_id, actor).await?;
-                        target_engine.get_run(&run_id)?
+                match admission {
+                    Admission::AlreadyStarted(run) => {
+                        self.tell_after_a_drive(&run, auth.remote);
+                        to_val(*run)
                     }
-                };
-                if auth.remote {
-                    self.maybe_publish_verified_check(&run);
+                    Admission::Created(run_id) => {
+                        let early = p.return_after_commit;
+                        let run = self
+                            .drive_on(&target_engine, &run_id, actor, auth.remote, early)
+                            .await?;
+                        to_val(run)
+                    }
                 }
-                self.outbox.notify_deliveries();
-                self.publish_run_change(&run);
-                to_val(run)
             }
             "run.get" => {
                 let p: RunIdParams = parse_params(params)?;
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
                 let mut run = eng.get_run(&p.run_id)?;
+                eng.follow_pull_request(&run);
                 self.show_decision_permissions(&catalog, auth, &mut run);
                 to_val(run)
             }
@@ -2779,7 +2858,10 @@ impl Dispatcher {
                 to_val(run)
             }
             "run.resume" => {
-                let p: RunResumeParams = parse_params(params)?;
+                let ResumeSubmission {
+                    resume: p,
+                    return_after_commit,
+                } = parse_params(params)?;
                 let (effective_actor, approver_id, replay) =
                     self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "resume run")?;
@@ -2810,9 +2892,16 @@ impl Dispatcher {
                     eng.validate_resume_run(&p)?;
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
-                let run = eng.resume_run(&p, effective_actor).await?;
-                self.outbox.notify_deliveries();
-                self.publish_run_change(&run);
+                eng.commit_resume(&p, effective_actor.clone())?;
+                let run = self
+                    .drive_on(
+                        &eng,
+                        &p.run_id,
+                        effective_actor,
+                        auth.remote,
+                        return_after_commit,
+                    )
+                    .await?;
                 to_val(run)
             }
             "run.close" => {
@@ -2859,18 +2948,20 @@ impl Dispatcher {
                 let atomic_outbox = !p.dry_run && self.outbox.is_persistent();
                 // Capture the owner while filtering the exact candidates held under
                 // the prune lock. Missing ownership never implies default access.
-                let res = self.engine.prune_runs_with_resolver(
-                    &p,
-                    auth.project.as_deref(),
-                    |rid| {
-                        Ok(self.resolve_run_spend_project(rid).map(|project| {
-                            let owner = self.prune_owner_for_project(&project);
-                            (project, owner)
-                        }))
-                    },
-                    atomic_outbox.then_some("RunsPruned"),
-                    |rid, project| self.publish_run_deleted(rid, Some(project)),
-                )?;
+                let res = yunta_blocking::run(|| {
+                    self.engine.prune_runs_with_resolver(
+                        &p,
+                        auth.project.as_deref(),
+                        |rid| {
+                            Ok(self.resolve_run_spend_project(rid).map(|project| {
+                                let owner = self.prune_owner_for_project(&project);
+                                (project, owner)
+                            }))
+                        },
+                        atomic_outbox.then_some("RunsPruned"),
+                        |rid, project| self.publish_run_deleted(rid, Some(project)),
+                    )
+                })?;
                 if !p.dry_run {
                     if atomic_outbox {
                         self.outbox.notify_deliveries();
@@ -2915,14 +3006,18 @@ impl Dispatcher {
                 to_val(granted)
             }
             "run.sync" => {
-                let p: RunIdParams = parse_params(params)?;
+                let p: RunSyncParams = parse_params(params)?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "sync run")?;
-                let run = eng.sync_run(&p.run_id, actor).await?;
-                if auth.remote {
-                    self.maybe_publish_verified_check(&run);
-                }
-                self.outbox.notify_deliveries();
-                self.publish_run_change(&run);
+                let run = if eng.hear_from_the_forge(&p.run_id).await? {
+                    self.publish_decisions_change(&eng.get_run(&p.run_id)?);
+                    let early = p.return_after_commit;
+                    self.drive_on(&eng, &p.run_id, actor, auth.remote, early)
+                        .await?
+                } else {
+                    let run = eng.get_run(&p.run_id)?;
+                    self.tell_after_a_drive(&run, auth.remote);
+                    run
+                };
                 to_val(run)
             }
             "run.events" => {
@@ -2969,6 +3064,91 @@ impl Dispatcher {
                     None
                 };
                 to_val(Page { items, next_cursor })
+            }
+            "run.voice" => {
+                let p: RunVoiceParams = parse_params(params)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read what the agents of run said in",
+                )?;
+                let mut page = eng.run_voice(&p)?;
+                let redactor = self.redactor();
+                for message in &mut page.items {
+                    redact_voice(message, &redactor);
+                }
+                to_val(page)
+            }
+            "run.plan" => {
+                let p: RunPlanParams = parse_params(params)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read plan of run",
+                )?;
+                let mut plan = to_val(eng.run_plan(&p.run_id, &p.document)?)?;
+                redact_json_value(&mut plan, &self.redactor());
+                Ok(plan)
+            }
+            "run.changes" => {
+                let p: RunChangesParams = parse_params(params)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read changes of run",
+                )?;
+                let mut changes = tokio::task::spawn_blocking(move || {
+                    eng.run_changes(&p.run_id, p.path.as_deref())
+                })
+                .await
+                .map_err(|e| ProtocolError::internal(e.to_string()))??;
+                let redactor = self.redactor();
+                for line in changes.files.iter_mut().flat_map(|file| &mut file.lines) {
+                    line.text = redactor.redact(&line.text);
+                }
+                to_val(changes)
+            }
+            "run.thread" => {
+                let p: RunIdParams = parse_params(params)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
+                let reader = self.run_reader(&catalog, auth, &p.run_id);
+                let thread =
+                    tokio::task::spawn_blocking(move || eng.run_thread(&p.run_id, &reader))
+                        .await
+                        .map_err(|e| ProtocolError::internal(e.to_string()))??;
+                to_val(thread)
+            }
+            "side_chat.get" => {
+                let p: SideChatGetParams = parse_params(params)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
+                let reader = self.side_chat_reader(&catalog, auth, &p.run_id);
+                // Who waits for news reads the chat as it is once the daemon stops.
+                let mut stops = self.subscribe_shutdown();
+                let after = p.after.as_deref().filter(|_| !self.is_shutting_down());
+                let chat = tokio::select! {
+                    chat = eng.side_chat(&p.run_id, &reader, after) => chat,
+                    _ = stops.recv() => eng.side_chat(&p.run_id, &reader, None).await,
+                };
+                to_val(chat?)
+            }
+            "side_chat.ask" => {
+                let p: SideChatAskParams = parse_params(params)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
+                let reader = self.side_chat_reader(&catalog, auth, &p.run_id);
+                to_val(
+                    eng.ask_side_chat(&p.run_id, &reader, &p.question, p.about)
+                        .await?,
+                )
+            }
+            "side_chat.stop" => {
+                let p: RunIdParams = parse_params(params)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
+                let reader = self.side_chat_reader(&catalog, auth, &p.run_id);
+                to_val(eng.stop_side_chat(&p.run_id, &reader).await?)
             }
             "run.receipt" => {
                 let p: RunIdParams = parse_params(params)?;
@@ -3062,8 +3242,12 @@ impl Dispatcher {
                     &p.run_id,
                     "read decision for run",
                 )?;
+                let draft = yunta_engine::notes::AnswerDraft {
+                    text: p.text,
+                    notes: p.notes,
+                };
                 let mut decision =
-                    eng.get_decision_for_reader(&p.run_id, &p.decision_id, auth.remote)?;
+                    eng.get_decision_for_reader(&p.run_id, &p.decision_id, &draft, auth.remote)?;
                 self.project_handoff_entry_gate_decision(
                     &catalog,
                     auth,
@@ -3071,6 +3255,7 @@ impl Dispatcher {
                     &p.run_id,
                     &mut decision,
                 )?;
+                self.mark_own_notes(auth, &mut decision);
                 to_val(decision)
             }
             "decision.note" => {
@@ -3122,7 +3307,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&first.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(decision_for_reader(&eng, dec, auth.remote)?)
+                        to_val(self.decision_for_reader(auth, &eng, dec)?)
                     }
                     DecisionNoteRequest::Single(p) => {
                         let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
@@ -3144,7 +3329,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&p.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(decision_for_reader(&eng, dec, auth.remote)?)
+                        to_val(self.decision_for_reader(auth, &eng, dec)?)
                     }
                 }
             }
@@ -3230,39 +3415,21 @@ impl Dispatcher {
                     auth.remote,
                 )?;
                 let applied = eng.decision_applied(&p.run_id, &p.decision_id)?;
-                let mut run = eng.get_run(&p.run_id)?;
-                if continue_run {
-                    let remote = auth.remote;
-                    let dispatcher = self
-                        .self_weak
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.as_ref()?.upgrade());
-                    if request.return_after_commit && (!remote || dispatcher.is_some()) {
-                        let id = p.run_id.clone();
-                        tokio::spawn(async move {
-                            if let Err(error) = eng.drive_run(&id, effective_actor).await {
-                                tracing::warn!(run = %id, ?error, "Cannot continue after recording a decision");
-                            }
-                            if let (Some(dispatcher), Ok(current)) = (dispatcher, eng.get_run(&id))
-                            {
-                                if remote {
-                                    dispatcher.maybe_publish_verified_check(&current);
-                                }
-                                dispatcher.outbox.notify_deliveries();
-                                dispatcher.publish_decisions_change(&current);
-                            }
-                        });
-                    } else {
-                        eng.drive_run(&p.run_id, effective_actor).await?;
-                        run = eng.get_run(&p.run_id)?;
-                        if remote {
-                            self.maybe_publish_verified_check(&run);
-                        }
-                    }
-                }
+                let answered = eng.get_run(&p.run_id)?;
                 self.outbox.notify_deliveries();
-                self.publish_decisions_change(&run);
+                self.publish_decisions_change(&answered);
+                let run = if continue_run {
+                    self.drive_on(
+                        &eng,
+                        &p.run_id,
+                        effective_actor,
+                        auth.remote,
+                        request.return_after_commit,
+                    )
+                    .await?
+                } else {
+                    answered
+                };
                 to_val(yunta_protocol::methods::DecisionResolveResult {
                     run,
                     rebound: applied.rebound,
@@ -4736,7 +4903,7 @@ impl Dispatcher {
                 let p: GcParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
-                let report = target_engine.gc(p.dry_run)?;
+                let report = yunta_blocking::run(|| target_engine.gc(p.dry_run))?;
                 let trees = report.removed_trees.len();
                 let blobs = report.removed_blobs.len();
                 to_val(AckResult {
@@ -4745,7 +4912,7 @@ impl Dispatcher {
                 })
             }
             "daemon.rebuild" => {
-                self.engine.rebuild_projections()?;
+                yunta_blocking::run(|| self.engine.rebuild_projections())?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some("projections rebuilt from event log".to_string()),
@@ -4754,7 +4921,7 @@ impl Dispatcher {
             "daemon.backup" => {
                 let p: BackupParams = parse_params(params)?;
                 self.audit.flush_async().await;
-                let dest = self.engine.backup(Path::new(&p.destination))?;
+                let dest = yunta_blocking::run(|| self.engine.backup(Path::new(&p.destination)))?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(dest.display().to_string()),
@@ -4811,15 +4978,17 @@ impl Dispatcher {
             }
             "daemon.stop" => {
                 let p: DaemonStopParams = parse_params(params)?;
+                // The runs are counted last. A request that starts one is under way until the run
+                // is there to count, so at least one of the two is seen.
                 if p.only_if_idle
-                    && (self.live_running_count() != 0
-                        || self.active_clients() > 1
-                        || self.has_active_web_sessions())
+                    && (self.shared.is_in_use(self.has_active_web_sessions())
+                        || self.live_running_count() != 0)
                 {
                     return Err(ProtocolError::new(
                         ErrorCode::Conflict,
                         Some("daemon_busy"),
-                        "daemon has active runs, connected clients, or an active local web session",
+                        "daemon has active runs, connected clients, requests under way or an \
+                         active local web session",
                     ));
                 }
                 self.request_shutdown();
@@ -5418,11 +5587,8 @@ impl Dispatcher {
                 to_val(target_engine.sync_knowledge(&p)?)
             }
             "ingestion.submit" => {
-                let (val, _) = Box::pin(
-                    self.dispatch_ingestion_submit(params, surface, auth, local_ctx, None),
-                )
-                .await?;
-                Ok(val)
+                Box::pin(self.dispatch_ingestion_submit(params, surface, auth, local_ctx, None))
+                    .await
             }
             "adoption.status" => {
                 let mut p: AdoptionStatusParams = parse_params(params)?;
@@ -5724,7 +5890,6 @@ impl Dispatcher {
                         p.work_item.as_deref(),
                     )
                     .await?;
-                self.publish_initiative_change(&view.id, view.state);
                 to_val(view)
             }
             "initiative.get" => {
@@ -5759,6 +5924,8 @@ impl Dispatcher {
                     &p.id,
                     "pause initiative for project",
                 )?;
+                let lock = self.initiative_mutex(&p.id);
+                let _guard = lock.lock().await;
                 let view = self.engine.initiative_pause(&p.id)?;
                 self.publish_initiative_change(&view.id, view.state);
                 to_val(view)
@@ -5772,21 +5939,13 @@ impl Dispatcher {
                 )?;
                 let lock = self.initiative_mutex(&p.id);
                 let _guard = lock.lock().await;
-                let (spec, current) = self
+                let (spec, _) = self
                     .engine
                     .store_arc()
                     .get_initiative(&p.id)
                     .map_err(store_err)?
                     .ok_or_else(|| ProtocolError::not_found("initiative", &p.id))?;
-                if current.state == yunta_domain::initiative::InitiativeState::Failed {
-                    self.prepare_initiative_resume(&spec, &current, auth)?;
-                }
-                let view = self.engine.initiative_resume(&p.id)?;
-                let view = self
-                    .spawn_running_initiative_stage_runs(&spec, view, actor, auth.remote)
-                    .await?;
-                self.publish_initiative_change(&view.id, view.state);
-                to_val(view)
+                to_val(self.set_initiative_going(&spec, auth, actor).await?)
             }
             "initiative.abort" => {
                 let p: InitiativeIdParams = parse_params(params)?;
@@ -5795,6 +5954,9 @@ impl Dispatcher {
                     &p.id,
                     "abort initiative for project",
                 )?;
+                // The answer names the runs that go on, so a start under way finishes first.
+                let lock = self.initiative_mutex(&p.id);
+                let _guard = lock.lock().await;
                 let view = self.engine.initiative_abort(&p.id)?;
                 self.publish_initiative_change(&view.initiative.id, view.initiative.state);
                 to_val(view)
@@ -6228,52 +6390,42 @@ impl Dispatcher {
         )))
     }
 
-    fn maybe_publish_verified_check(&self, run: &yunta_protocol::views::RunView) {
-        if run.status != RunStatus::Finished {
+    /// Puts the `yunta/verified` check of a finished run on its pull request, once for each
+    /// receipt. The forge answers when it can, so this is done on a thread of its own: neither
+    /// the call that drove the run nor any other request waits for it. A check the forge did not
+    /// take is put again the next time the run is told of.
+    fn publish_verified_check(&self, run: &yunta_protocol::views::RunView) {
+        if run.status != RunStatus::Finished || run.head_commit.is_empty() {
             return;
         }
-        let Some(pr) = &run.pull_request else {
+        let (Some(pull_request), Some(receipt)) = (&run.pull_request, &run.receipt) else {
             return;
         };
-        let Some(receipt_digest) = &run.receipt else {
+        let Ok(engine) = self.engine_for_run(&run.id) else {
             return;
         };
-        let Ok(eng) = self.engine_for_run(&run.id) else {
-            return;
-        };
-        let workflow_digest = eng
-            .events_for_run(&run.id)
-            .ok()
-            .and_then(|events| {
-                events.into_iter().find_map(|ev| match ev.body {
-                    EventBody::RunCreated {
-                        workflow_digest, ..
-                    } => Some(workflow_digest.as_str().to_string()),
-                    _ => None,
-                })
-            })
-            .unwrap_or_default();
-        let head_sha = run.head_commit.clone();
-        if head_sha.is_empty()
-            || !eng
-                .forge()
-                .get_pull_request(pr.number)
-                .is_ok_and(|pr| pr.head_sha == head_sha)
-        {
+        let checks = self.checks_put.lock();
+        if !checks.is_ok_and(|mut checks| checks.is_new(&run.id, receipt)) {
             return;
         }
-        // best-effort: publish `yunta/verified` status check tied to exact commit, workflow, and receipt.
-        let _ = eng.forge().publish_commit_check(
-            pr.number,
-            &CommitCheckSpec {
-                sha: head_sha,
-                context: "yunta/verified".to_string(),
-                state: "success".to_string(),
-                description: format!("Verified receipt {} for {}", receipt_digest, run.workflow),
-                workflow_digest,
-                receipt_digest: receipt_digest.as_str().to_string(),
-            },
-        );
+        let (run_id, number) = (run.id.clone(), pull_request.number);
+        let check = CommitCheckSpec {
+            sha: run.head_commit.clone(),
+            context: "yunta/verified".to_string(),
+            state: "success".to_string(),
+            description: format!("Verified receipt {receipt} for {}", run.workflow),
+            workflow_digest: String::new(),
+            receipt_digest: receipt.as_str().to_string(),
+        };
+        let checks_put = Arc::clone(&self.checks_put);
+        tokio::task::spawn_blocking(move || {
+            if put_verified_check(&engine, &run_id, number, check) {
+                return;
+            }
+            if let Ok(mut checks) = checks_put.lock() {
+                checks.forget(&run_id);
+            }
+        });
     }
 
     async fn try_load_remote_workflow_draft_view(
@@ -6663,7 +6815,8 @@ impl Dispatcher {
     }
 
     /// Handles `ingestion.submit`, folding the allowed audit record into the atomic ingestion
-    /// transaction when possible to avoid a second serial SQLite/PostgreSQL commit round-trip.
+    /// transaction to avoid a second serial SQLite/PostgreSQL commit round-trip. It answers once
+    /// the run exists: whoever sends a work item, such as a webhook, does not wait for an agent.
     async fn dispatch_ingestion_submit(
         &self,
         params: serde_json::Value,
@@ -6671,7 +6824,7 @@ impl Dispatcher {
         auth: &AuthContext,
         local_ctx: Option<&LocalProjectContext>,
         audit_row: Option<(i64, String, String, String)>,
-    ) -> Result<(serde_json::Value, bool), ProtocolError> {
+    ) -> Result<serde_json::Value, ProtocolError> {
         let mut p: IngestionSubmitParams = parse_params(params)?;
         let actor = Actor::person(&auth.actor_id, surface);
         let active_policy = self.policy.active_policy();
@@ -6719,17 +6872,12 @@ impl Dispatcher {
             || scoped_project.is_some()
             || explicit_non_default
             || local_routed;
-        let (res, audit_committed) = if !needs_routing_or_policy {
-            self.active_default_engine()
-                .ingest_work_item_with_config_scoped(
-                    &p,
-                    None,
-                    ingest_actor,
-                    None,
-                    audit_row,
-                    !auth.remote,
-                )
-                .await?
+        let (engine, admitted) = if !needs_routing_or_policy {
+            let engine = self.active_default_engine();
+            let admitted = engine
+                .admit_work_item(&p, None, &ingest_actor, None, None, audit_row, !auth.remote)
+                .await?;
+            (engine, admitted)
         } else {
             let (base_project_id, root_engine) = if let Some(scoped) = scoped_project {
                 (scoped.to_string(), self.engine_for_project(scoped)?)
@@ -6861,25 +7009,31 @@ impl Dispatcher {
                 workflow: resolved_wf,
                 inputs: resolved_inputs,
             };
-            target_engine
-                .ingest_work_item_with_resolved_route(
+            let admitted = target_engine
+                .admit_work_item(
                     &p,
                     live_policy.as_ref(),
-                    ingest_actor,
+                    &ingest_actor,
                     preloaded,
                     Some(resolved_route),
                     audit_row,
                     !auth.remote,
                 )
-                .await?
+                .await?;
+            (target_engine, admitted)
         };
-        if let Some(id) = &res.run_id {
+        if let Some(run_id) = &admitted.to_drive {
+            self.drive_on(&engine, run_id, ingest_actor, auth.remote, true)
+                .await?;
+        }
+        let answer = admitted.answer;
+        if let Some(id) = &answer.run_id {
             self.link_ingestion(&catalog, &p.envelope, id)?;
         }
-        if res.accepted {
+        if answer.accepted {
             self.outbox.notify_deliveries();
         }
-        Ok((to_val(res)?, audit_committed))
+        to_val(answer)
     }
 
     /// Resolves the initiating [`Actor`] for `ingestion.submit` when submitted by a
@@ -7204,6 +7358,7 @@ impl Dispatcher {
         project_id: &str,
         engine: &yunta_engine::engine::Engine,
         req: &RunRequest,
+        followed: Option<&FollowedRun>,
         mode: PreflightMode,
         auth: &AuthContext,
     ) -> Result<PreflightReport, ProtocolError> {
@@ -7212,7 +7367,14 @@ impl Dispatcher {
             config,
             launches,
         } = engine
-            .preflight_dialing_gateways(req, mode, !auth.remote, auth.remote, Some(project_id))
+            .preflight_dialing_gateways(
+                req,
+                followed,
+                mode,
+                !auth.remote,
+                auth.remote,
+                Some(project_id),
+            )
             .await?;
         let Some(cfg) = config else {
             return Ok(report);
@@ -7268,8 +7430,9 @@ impl Dispatcher {
         )
     }
 
-    /// Claims `(name, fire_at_ms)` idempotently and executes or queues the scheduled run
-    /// honoring `ScheduleOverlap` (`skip`, `queue`, `allow`) and active organization policy.
+    /// Claims `(name, fire_at_ms)` idempotently and starts or queues the scheduled run honoring
+    /// `ScheduleOverlap` (`skip`, `queue`, `allow`) and active organization policy. The daemon
+    /// drives a run it started in a task of its own.
     pub async fn fire_schedule_slot(
         &self,
         name: &str,
@@ -7370,9 +7533,7 @@ impl Dispatcher {
             .filter(|s| !s.is_empty())
             .unwrap_or("default");
         let finish_err = |err: ProtocolError| -> ProtocolError {
-            let transient_refusal = err.code == ErrorCode::Refused
-                && matches!(err.rule.as_deref(), Some("parallel_runs" | "rate_limited"));
-            let permanent = !transient_refusal
+            let permanent = !finds_no_place_yet(&err)
                 && matches!(
                     err.code,
                     ErrorCode::NotFound
@@ -7425,35 +7586,40 @@ impl Dispatcher {
         {
             return Err(finish_err(err));
         }
-        match target_eng
-            .start_scheduled_run_with_reserved_id(
+        let admission = target_eng
+            .admit_scheduled_run(
                 &req,
                 Some(project_id),
-                actor,
+                actor.clone(),
                 !remote,
                 reserved_run_id,
             )
             .await
-        {
-            Ok(run) => {
-                // best-effort: atomically mark firing started and prune its recovery queue slot.
-                let _ = self.schedules.complete_firing_atomic(
-                    &entry.name,
-                    fire_at_ms,
-                    Some(run.id.as_str()),
-                    "started",
-                    queue_slot_id,
-                );
-                self.outbox.notify_deliveries();
-                self.publish_run_change(&run);
-                Ok(ScheduleFireResult {
-                    fired: true,
-                    skipped_reason: None,
-                    run_id: Some(run.id),
-                })
+            .map_err(finish_err)?;
+        let run_id = match &admission {
+            Admission::Created(run_id) => run_id.clone(),
+            Admission::AlreadyStarted(run) => run.id.clone(),
+        };
+        // best-effort: atomically mark firing started and prune its recovery queue slot.
+        let _ = self.schedules.complete_firing_atomic(
+            &entry.name,
+            fire_at_ms,
+            Some(run_id.as_str()),
+            "started",
+            queue_slot_id,
+        );
+        match admission {
+            Admission::Created(_) => {
+                self.drive_on(&target_eng, &run_id, actor, remote, true)
+                    .await?;
             }
-            Err(err) => Err(finish_err(err)),
+            Admission::AlreadyStarted(run) => self.tell_after_a_drive(&run, remote),
         }
+        Ok(ScheduleFireResult {
+            fired: true,
+            skipped_reason: None,
+            run_id: Some(run_id),
+        })
     }
 
     /// Evaluates queued overlap slots and due cron schedules at `now_ms`, starting runs
@@ -7582,10 +7748,12 @@ impl Dispatcher {
         started
     }
 
-    /// Spawns the daemon's background HTTP webhook delivery worker, cron scheduler loop,
-    /// PR-only merge queue reconciler, and multi-repository initiative coordinator, all bound
-    /// cleanly to [`Self::subscribe_shutdown`] and gated on [`Self::is_active_leader`] so
-    /// Standby Control Plane replicas never duplicate side effects.
+    /// Spawns the daemon's background work: the HTTP webhook delivery worker, and each kind of
+    /// round in a task of its own, so one that waits holds up none of the others. The rounds are
+    /// the cron schedules, the deadlines of open gates, the forge's answers, the PR-only merge
+    /// queue and the multi-repository initiatives. All of it is bound cleanly to
+    /// [`Self::subscribe_shutdown`] and gated on [`Self::is_active_leader`] so Standby Control
+    /// Plane replicas never duplicate side effects.
     pub fn spawn_background_workers(
         self: &Arc<Self>,
         webhook_cfg: WebhookWorkerConfig,
@@ -7606,30 +7774,53 @@ impl Dispatcher {
         )?;
         handles.push(wh_handle);
 
-        let disp = Arc::clone(self);
+        let every = schedule_poll.max(Duration::from_millis(50));
+        handles.extend([
+            self.spawn_rounds(every, |daemon| async move {
+                daemon.tick_schedules_at(now_epoch_ms()).await;
+            }),
+            self.spawn_rounds(every, |daemon| async move {
+                daemon.tick_expired_decisions_at(now_epoch_ms()).await;
+            }),
+            self.spawn_rounds(every, |daemon| async move {
+                daemon.tick_external_forge_gates().await;
+            }),
+            self.spawn_rounds(every, |daemon| async move {
+                daemon.tick_merge_queue_once().await;
+            }),
+            self.spawn_rounds(every, |daemon| async move {
+                daemon.tick_initiatives().await;
+            }),
+        ]);
+        Ok(handles)
+    }
+
+    /// Does `round` once `every` while this daemon leads, in a task of its own that ends with the
+    /// daemon. A round that takes longer puts off only its own next one.
+    fn spawn_rounds<Round>(
+        self: &Arc<Self>,
+        every: Duration,
+        round: impl Fn(Arc<Self>) -> Round + Send + 'static,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        Round: Future<Output = ()> + Send + 'static,
+    {
+        let daemon = Arc::clone(self);
         let mut shutdown_rx = self.subscribe_shutdown();
-        let poll = schedule_poll.max(Duration::from_millis(50));
-        let sched_handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(poll);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(every);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = shutdown_rx.recv() => break,
                     _ = ticker.tick() => {
-                        if disp.is_active_leader() {
-                            let now = now_epoch_ms();
-                            disp.tick_schedules_at(now).await;
-                            disp.tick_expired_decisions_at(now).await;
-                            disp.tick_external_forge_gates().await;
-                            disp.tick_merge_queue_once().await;
-                            disp.tick_initiatives().await;
+                        if daemon.is_active_leader() {
+                            round(Arc::clone(&daemon)).await;
                         }
                     }
                 }
             }
-        });
-        handles.push(sched_handle);
-        Ok(handles)
+        })
     }
 
     /// Broadcasts a live `"merge_queue"` subscription notification locally without
@@ -7639,6 +7830,10 @@ impl Dispatcher {
         let target_engine = project_id
             .and_then(|proj| self.engine_for_project(proj).ok())
             .unwrap_or_else(|| self.active_default_engine());
+        let _turn = self
+            .tells_of_a_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Ok(status) = target_engine.merge_queue_status(&MergeQueueStatusParams {
             project_id: project_id.map(str::to_string),
         }) {
@@ -7733,7 +7928,9 @@ impl Dispatcher {
     }
 
     /// Scans open waiting decisions past their `expires_at` deadline across owning project
-    /// engines, appends `DeadlineReached`, resolves expired gates per `on_expiry`, and broadcasts updates.
+    /// engines, appends `DeadlineReached`, resolves expired gates per `on_expiry`, and broadcasts
+    /// updates. The runs it answered go on in tasks of their own. Returns how many decisions
+    /// expired.
     pub async fn tick_expired_decisions_at(&self, now_ms: i64) -> usize {
         let Ok(runs) = self.engine.list_runs() else {
             return 0;
@@ -7747,30 +7944,32 @@ impl Dispatcher {
                 by_project.entry(proj).or_default().insert(run.id);
             }
         }
-        let mut resolved_total = 0usize;
+        let mut expired_total = 0usize;
         for (proj, run_ids) in by_project {
             let Ok(eng) = self.engine_for_project(&proj) else {
                 continue;
             };
-            if let Ok(resolved) = eng.tick_expired_decisions_at(now_ms, Some(&run_ids)).await {
-                if resolved > 0 {
-                    resolved_total = resolved_total.saturating_add(resolved);
-                    for rid in run_ids {
-                        if let Ok(updated) = eng.get_run(&rid) {
-                            self.publish_decisions_change(&updated);
-                        }
-                    }
-                }
+            let Ok(expired) = eng.expire_decisions_at(now_ms, Some(&run_ids)) else {
+                continue;
+            };
+            expired_total = expired_total.saturating_add(expired.len());
+            let mut runs: BTreeMap<RunId, bool> = BTreeMap::new();
+            for decision in expired {
+                *runs.entry(decision.run).or_default() |= decision.answered;
+            }
+            for (run_id, answered) in runs {
+                self.after_a_round(&eng, &run_id, answered).await;
             }
         }
-        if resolved_total > 0 {
+        if expired_total > 0 {
             self.outbox.notify_deliveries();
         }
-        resolved_total
+        expired_total
     }
 
     /// Polls external forge gates on waiting runs when each owning project's `forge.poll`
-    /// interval has elapsed, advancing runs whose pull requests were approved, merged, or closed.
+    /// interval has elapsed. Runs whose pull requests were approved, merged, or closed go on in
+    /// tasks of their own. Returns how many runs the forge answered about.
     pub async fn tick_external_forge_gates(&self) -> usize {
         let Ok(runs) = self.engine.list_runs() else {
             return 0;
@@ -7808,9 +8007,9 @@ impl Dispatcher {
                 continue;
             }
             for rid in run_ids {
-                if let Ok(updated) = eng.sync_run(&rid, Actor::engine()).await {
+                if let Ok(moved) = eng.hear_from_the_forge(&rid).await {
                     synced += 1;
-                    self.publish_decisions_change(&updated);
+                    self.after_a_round(&eng, &rid, moved).await;
                 }
             }
         }
@@ -7823,7 +8022,7 @@ impl Dispatcher {
     /// Runs one leader-gated PR-only merge queue reconciliation tick routed through the next
     /// available queued item's owning project engine, advancing `Repairing`/`AwaitingReapproval`
     /// items and skipping projects whose root directory is unavailable so one deleted repository
-    /// never stalls the rest of the queue.
+    /// never stalls the rest of the queue. A repair the tick starts goes on in a task of its own.
     pub async fn tick_merge_queue_once(&self) -> Option<yunta_domain::merge_queue::MergeQueueItem> {
         let all_items = self
             .engine
@@ -7865,9 +8064,16 @@ impl Dispatcher {
                     continue;
                 }
             };
-            let (tick_res, watcher_changed) = target_engine
+            let (tick_res, news) = target_engine
                 .merge_queue_reconcile_next_report(Some(proj.as_str()))
                 .await;
+            if let Some(repair) = &news.repair {
+                let remote = self.is_remote_mode();
+                let driven = self.drive_on(&target_engine, repair, Actor::engine(), remote, true);
+                if let Err(error) = driven.await {
+                    tracing::warn!(run = %repair, ?error, "Cannot read a repair after starting it");
+                }
+            }
             match tick_res {
                 Ok(Some(item)) => {
                     self.merge_queue_rr_cursor
@@ -7876,7 +8082,7 @@ impl Dispatcher {
                     return Some(item);
                 }
                 Ok(None) => {
-                    if watcher_changed {
+                    if news.changed {
                         self.outbox.notify_deliveries();
                         self.publish_merge_queue_change(Some(proj.as_str()));
                     }
@@ -7885,7 +8091,7 @@ impl Dispatcher {
                     continue;
                 }
                 Err(_) => {
-                    if watcher_changed {
+                    if news.changed {
                         self.publish_merge_queue_change(Some(proj.as_str()));
                     }
                     // Wake outbox deliveries in case reconciliation recorded an eviction public event before returning an error.
@@ -7972,8 +8178,25 @@ impl Dispatcher {
         let lock = self.initiative_mutex(id);
         let _guard = lock.lock().await;
         self.admit_initiative(&spec, auth, workspace, work_item)?;
-        let view = self.engine.initiative_start(id)?;
-        self.spawn_running_initiative_stage_runs(&spec, view, actor, auth.remote)
+        self.set_initiative_going(&spec, auth, actor).await
+    }
+
+    /// Sets an initiative going, for the first time or again, and starts the stages that are
+    /// ready. One that failed tries its failed stages again, and whoever asks needs the grants
+    /// those take.
+    async fn set_initiative_going(
+        &self,
+        spec: &yunta_domain::initiative::InitiativeSpec,
+        auth: &AuthContext,
+        actor: Actor,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let current = self.engine.initiative_get(&spec.id)?;
+        if current.state == yunta_domain::initiative::InitiativeState::Failed {
+            self.prepare_initiative_resume(spec, &current, auth)?;
+        }
+        let view = self.engine.initiative_set_going(&spec.id)?;
+        self.publish_initiative_change(&view.id, view.state);
+        self.spawn_running_initiative_stage_runs(spec, view, actor, auth.remote)
             .await
     }
 
@@ -8050,28 +8273,8 @@ impl Dispatcher {
                         .await
                     {
                         Ok(Some(updated_view)) => {
-                            let next_view = match self
-                                .spawn_running_initiative_stage_runs(
-                                    &spec,
-                                    updated_view.clone(),
-                                    Actor::engine(),
-                                    is_remote,
-                                )
-                                .await
-                            {
-                                Ok(next) => next,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        initiative = %spec.id,
-                                        stage = %stage_rt.id,
-                                        code = ?err.code,
-                                        error = %err,
-                                        "failed to spawn downstream stages after operation completion"
-                                    );
-                                    updated_view
-                                }
-                            };
-                            self.publish_initiative_change(&next_view.id, next_view.state);
+                            self.start_what_follows(&spec, updated_view, is_remote)
+                                .await;
                             advanced += 1;
                         }
                         Ok(None) => {}
@@ -8101,6 +8304,13 @@ impl Dispatcher {
                     run_state = yunta_domain::fold::fold(run_state, ev);
                 }
 
+                let failure_reason = if events.is_empty() {
+                    Some(format!("run `{run_id}` was deleted"))
+                } else if run_state.status == RunStatus::Closed {
+                    Some(format!("run `{run_id}` was closed"))
+                } else {
+                    None
+                };
                 let finished_outcome = events.iter().rev().find_map(|e| match &e.body {
                     EventBody::RunFinished { outcome, .. } => Some(*outcome),
                     _ => None,
@@ -8111,34 +8321,13 @@ impl Dispatcher {
                     );
                     completion.expected_attempt = Some(stage_attempt);
                     completion.head_sha = Some(run_state.head_commit.clone());
-                    match self.engine.initiative_complete_stage_detailed(
-                        &spec.id,
-                        &stage_rt.id,
-                        completion,
-                    ) {
-                        Ok((updated_view, _)) => {
-                            let next_view = match self
-                                .spawn_running_initiative_stage_runs(
-                                    &spec,
-                                    updated_view.clone(),
-                                    Actor::engine(),
-                                    is_remote,
-                                )
-                                .await
-                            {
-                                Ok(next) => next,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        initiative = %spec.id,
-                                        stage = %stage_rt.id,
-                                        code = ?err.code,
-                                        error = %err,
-                                        "failed to spawn downstream stages after no_changes completion"
-                                    );
-                                    updated_view
-                                }
-                            };
-                            self.publish_initiative_change(&next_view.id, next_view.state);
+                    match self
+                        .engine
+                        .initiative_complete_stage(&spec.id, &stage_rt.id, completion)
+                    {
+                        Ok(updated_view) => {
+                            self.start_what_follows(&spec, updated_view, is_remote)
+                                .await;
                             advanced += 1;
                         }
                         Err(err) => {
@@ -8214,34 +8403,13 @@ impl Dispatcher {
                     completion.pr_url = pr_opened.map(|(_, url)| url);
                     completion.head_sha = head_sha;
                     completion.merge_sha = tracked_merge;
-                    match self.engine.initiative_complete_stage_detailed(
-                        &spec.id,
-                        &stage_rt.id,
-                        completion,
-                    ) {
-                        Ok((updated_view, _)) => {
-                            let next_view = match self
-                                .spawn_running_initiative_stage_runs(
-                                    &spec,
-                                    updated_view.clone(),
-                                    Actor::engine(),
-                                    is_remote,
-                                )
-                                .await
-                            {
-                                Ok(next) => next,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        initiative = %spec.id,
-                                        stage = %stage_rt.id,
-                                        code = ?err.code,
-                                        error = %err,
-                                        "failed to spawn downstream stages after stage completion"
-                                    );
-                                    updated_view
-                                }
-                            };
-                            self.publish_initiative_change(&next_view.id, next_view.state);
+                    match self
+                        .engine
+                        .initiative_complete_stage(&spec.id, &stage_rt.id, completion)
+                    {
+                        Ok(updated_view) => {
+                            self.start_what_follows(&spec, updated_view, is_remote)
+                                .await;
                             advanced += 1;
                         }
                         Err(err) => {
@@ -8254,18 +8422,18 @@ impl Dispatcher {
                             );
                         }
                     }
-                } else if run_state.status == RunStatus::Closed {
+                } else if failure_reason.is_some() {
                     let mut completion = yunta_engine::engine::StageCompletion::new(
                         yunta_domain::initiative::InitiativeStageStatus::Failed,
                     );
                     completion.expected_attempt = Some(stage_attempt);
                     completion.head_sha = head_sha;
-                    match self.engine.initiative_complete_stage_detailed(
-                        &spec.id,
-                        &stage_rt.id,
-                        completion,
-                    ) {
-                        Ok((updated_view, _)) => {
+                    completion.failure_reason = failure_reason;
+                    match self
+                        .engine
+                        .initiative_complete_stage(&spec.id, &stage_rt.id, completion)
+                    {
+                        Ok(updated_view) => {
                             self.publish_initiative_change(&updated_view.id, updated_view.state);
                             advanced += 1;
                         }
@@ -8275,7 +8443,7 @@ impl Dispatcher {
                                 stage = %stage_rt.id,
                                 code = ?err.code,
                                 error = %err,
-                                "failed to mark closed initiative stage failed"
+                                "failed to mark an initiative stage failed"
                             );
                         }
                     }
@@ -8283,6 +8451,28 @@ impl Dispatcher {
             }
         }
         advanced
+    }
+
+    /// Tells how `view` stands once a stage of `spec` came to its end, and starts what that stage
+    /// held back. What cannot start now is tried again in the next round.
+    async fn start_what_follows(
+        &self,
+        spec: &yunta_domain::initiative::InitiativeSpec,
+        view: yunta_domain::initiative::InitiativeView,
+        remote: bool,
+    ) {
+        self.publish_initiative_change(&view.id, view.state);
+        let started = self
+            .spawn_running_initiative_stage_runs(spec, view, Actor::engine(), remote)
+            .await;
+        if let Err(error) = started {
+            tracing::warn!(
+                initiative = %spec.id,
+                code = ?error.code,
+                %error,
+                "Cannot start the stages that follow the one that ended"
+            );
+        }
     }
 
     fn evict_local_root_cache(&self, root: &Path) {
@@ -8650,30 +8840,31 @@ self.engine.person_root(),
         self.resolve_run_spend_project(run_id).as_deref() == Some(scoped)
     }
 
+    /// Refuses a start that follows a run of another project as if that run did not exist: the
+    /// answer reveals neither its project nor its existence.
+    fn check_followed_run(
+        &self,
+        follows: Option<&RunId>,
+        project_id: &str,
+    ) -> Result<(), ProtocolError> {
+        match follows {
+            Some(earlier) if !self.run_belongs_to_project(earlier, project_id) => {
+                Err(ProtocolError::not_found("run", earlier.as_str()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn show_decision_permissions(
         &self,
         catalog: &workspaces::Catalog,
         auth: &AuthContext,
         run: &mut yunta_protocol::views::RunView,
     ) {
-        use yunta_protocol::methods::Role;
         if !run.decisions.iter().any(|decision| decision.open) {
             return;
         }
-        let eligible = matches!(auth.role, Role::Admin | Role::Approver)
-            && self.run_accessible(
-                catalog,
-                auth,
-                &run.id,
-                yunta_domain::workspaces::Access::Approve,
-            )
-            && self
-                .resolve_run_starter(&run.id)
-                .and_then(|starter| {
-                    self.policy
-                        .check_decision_approver(starter.as_deref(), &auth.actor_id)
-                })
-                .is_ok();
+        let eligible = self.may_answer(catalog, auth, &run.id);
         for decision in run.decisions.iter_mut().filter(|decision| decision.open) {
             decision.can_resolve = Some(
                 eligible
@@ -8765,44 +8956,25 @@ self.engine.person_root(),
         require_initiative_spec_project_access(auth, &spec, action)
     }
 
-    fn authorize_subscription_project_scope(
-        &self,
-        auth: &AuthContext,
-        topic: &str,
-    ) -> Result<(), ProtocolError> {
-        let catalog = self.catalog()?;
-        let raw_id = if let Some(rest) = topic
-            .strip_prefix("run:")
-            .and_then(|r| r.strip_suffix("/voice"))
-        {
-            Some(rest)
-        } else {
-            topic.strip_prefix("run:").filter(|r| !r.contains('/'))
+    fn authorize_topic_run(&self, auth: &AuthContext, topic: &Topic) -> Result<(), ProtocolError> {
+        let Some(run_id) = topic.run() else {
+            return Ok(());
         };
-        if let Some(id_str) = raw_id {
-            let Ok(run_id) = RunId::parse(id_str) else {
-                return Err(ProtocolError::invalid(
-                    "invalid_run_id",
-                    format!("invalid run id `{id_str}` in subscription topic `{topic}`"),
-                ));
-            };
-            if !self.run_visible(&catalog, auth, &run_id) {
-                return Err(workspaces::denied());
-            }
-            let Some(scoped) = auth.project.as_deref() else {
-                return Ok(());
-            };
-            if !self.run_belongs_to_project(&run_id, scoped) {
-                return Err(ProtocolError::new(
+        if !self.run_visible(&self.catalog()?, auth, run_id) {
+            return Err(workspaces::denied());
+        }
+        match auth.project.as_deref() {
+            Some(scoped) if !self.run_belongs_to_project(run_id, scoped) => {
+                Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     Some("project_scope_denied"),
                     format!(
                         "token is scoped to project `{scoped}`; cannot subscribe to run `{run_id}`"
                     ),
-                ));
+                ))
             }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Filters a live subscription push notification against `subscribed` topics and
@@ -8911,6 +9083,11 @@ self.engine.person_root(),
         }
     }
 
+    /// Starts the run of every stage of `view` that is `Running` and has none yet, and answers
+    /// with the initiative that names them. Each run goes on in a task of its own, so the stages
+    /// that depend on nothing pending work at the same time, and one that cannot start holds up no
+    /// other. A stage refused for good fails and keeps the reason, and any other waits for a later
+    /// round. The first refusal is the answer when it leaves nothing of the initiative at work.
     async fn spawn_running_initiative_stage_runs(
         &self,
         spec: &yunta_domain::initiative::InitiativeSpec,
@@ -8935,120 +9112,225 @@ self.engine.person_root(),
             })
             .collect();
 
-        for (stage_id, stage_attempt) in to_spawn {
+        let mut first_refusal = None;
+        for (stage_id, attempt) in to_spawn {
             let Some(stage_spec) = spec.stages.iter().find(|s| s.id == stage_id) else {
                 continue;
             };
-            if stage_spec.operation.is_some() {
-                self.dispatch_initiative_operation_stage(spec, &mut view, stage_spec, remote)?;
-                continue;
+            let started = self
+                .start_initiative_stage(spec, &mut view, stage_spec, attempt, &actor, remote)
+                .await;
+            match started {
+                Ok(()) => {}
+                Err(refusal) if is_refused_for_good(&refusal) => {
+                    let mut completion = yunta_engine::engine::StageCompletion::new(
+                        yunta_domain::initiative::InitiativeStageStatus::Failed,
+                    );
+                    completion.expected_attempt = Some(attempt);
+                    completion.failure_reason = Some(refusal.fix.clone());
+                    view = self
+                        .engine
+                        .initiative_complete_stage(&spec.id, &stage_id, completion)?;
+                    self.publish_initiative_change(&view.id, view.state);
+                    first_refusal.get_or_insert(refusal);
+                }
+                Err(error) if finds_no_place_yet(&error) => {}
+                Err(error) => {
+                    tracing::warn!(initiative = %spec.id, stage = %stage_id, ?error, "Cannot start a stage yet");
+                }
             }
-            let target_engine = if stage_spec.project_id == "default" {
-                let default_eng = self.active_default_engine();
-                if default_eng
-                    .workflows()
-                    .get_with_path_scoped(&stage_spec.workflow, None, !remote)
-                    .is_err()
-                {
-                    continue;
-                }
-                default_eng
-            } else {
-                let Ok(Some(root)) = self.engine.store_arc().get_project(&stage_spec.project_id)
-                else {
-                    // Symbolic unregistered project in dry/unit test fixtures: stay Running until completed.
-                    continue;
-                };
-                if !Path::new(&root).exists() {
-                    continue;
-                }
-                self.engine_for_project(&stage_spec.project_id)?
-            };
+        }
+        match first_refusal {
+            Some(refusal) if view.state == yunta_domain::initiative::InitiativeState::Failed => {
+                Err(refusal)
+            }
+            _ => Ok(view),
+        }
+    }
 
-            let rendered_inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, &view)
-                .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
-            let request_text = rendered_inputs.get("request").cloned();
-            let idem_key = if stage_attempt <= yunta_domain::initiative::INITIAL_STAGE_ATTEMPT {
-                format!("initiative:{}:{}", spec.id, stage_spec.id)
-            } else {
-                format!("initiative:{}:{}:{}", spec.id, stage_spec.id, stage_attempt)
-            };
-            let mut req = RunRequest {
-                workspace: None,
-                work_item: None,
-                workflow: stage_spec.workflow.clone(),
-                request: request_text,
-                inputs: rendered_inputs,
-                gates: BTreeMap::new(),
-                ask_always: false,
-                runners: BTreeMap::new(),
-                models: Vec::new(),
-                base: None,
-                with_changes: false,
-                idempotency_key: Some(idem_key),
-                project: Some(stage_spec.project_id.clone()),
-            };
-            self.check_unattended_start(
-                &stage_spec.project_id,
-                &target_engine,
-                &target_engine.load_config(),
-                &req,
-                !remote,
-                remote,
+    /// Starts `attempt` of the stage `stage_spec`: asks another team for its operation, or sets
+    /// its run going and records it on `view`. Whoever follows the initiatives hears of each.
+    async fn start_initiative_stage(
+        &self,
+        spec: &yunta_domain::initiative::InitiativeSpec,
+        view: &mut yunta_domain::initiative::InitiativeView,
+        stage_spec: &yunta_domain::initiative::InitiativeStageSpec,
+        attempt: u32,
+        actor: &Actor,
+        remote: bool,
+    ) -> Result<(), ProtocolError> {
+        if stage_spec.operation.is_some() {
+            self.dispatch_initiative_operation_stage(spec, view, stage_spec, remote)?;
+            self.publish_initiative_change(&view.id, view.state);
+            return Ok(());
+        }
+        let target_engine = self.engine_for_project(&stage_spec.project_id)?;
+
+        let rendered_inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, view)
+            .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
+        let request_text = rendered_inputs.get("request").cloned();
+        let idem_key = if attempt <= yunta_domain::initiative::INITIAL_STAGE_ATTEMPT {
+            format!("initiative:{}:{}", spec.id, stage_spec.id)
+        } else {
+            format!("initiative:{}:{}:{attempt}", spec.id, stage_spec.id)
+        };
+        let mut req = RunRequest {
+            workspace: None,
+            work_item: None,
+            workflow: stage_spec.workflow.clone(),
+            request: request_text,
+            inputs: rendered_inputs,
+            gates: BTreeMap::new(),
+            ask_always: false,
+            runners: BTreeMap::new(),
+            models: Vec::new(),
+            base: None,
+            with_changes: false,
+            idempotency_key: Some(idem_key),
+            project: Some(stage_spec.project_id.clone()),
+        };
+        self.check_unattended_start(
+            &stage_spec.project_id,
+            &target_engine,
+            &target_engine.load_config(),
+            &req,
+            !remote,
+            remote,
+        )
+        .await?;
+        let mut stage_actor = actor.clone();
+        let reserved =
+            self.stage_admission(spec, &stage_spec.id, attempt, &mut req, &mut stage_actor)?;
+        let params = RunStartParams {
+            run: req,
+            ..RunStartParams::default()
+        };
+        let admission = target_engine
+            .admit_run_for_project_scoped(
+                &params,
+                Some(&stage_spec.project_id),
+                stage_actor.clone(),
+                !remote && reserved.is_none(),
+                reserved,
+                |_| std::future::ready(Ok(())),
             )
             .await?;
-            let mut stage_actor = actor.clone();
-            let reserved =
-                self.stage_admission(spec, &stage_id, stage_attempt, &mut req, &mut stage_actor)?;
-            let child_run = target_engine
-                .start_admitted_run(
-                    &req,
-                    Some(&stage_spec.project_id),
-                    stage_actor,
-                    !remote && reserved.is_none(),
-                    reserved,
-                )
-                .await?;
-            self.publish_run_change(&child_run);
-            let catalog = self.catalog()?;
-            if catalog.revision > 0 {
-                let relation = if stage_attempt > yunta_domain::initiative::INITIAL_STAGE_ATTEMPT {
-                    "retry"
-                } else {
-                    "initiative_stage"
-                };
-                self.append_parent_initiative_event(
-                    &spec.id,
-                    initiative_ops::ParentInitiativeEvent {
-                        status: yunta_domain::workspaces::WorkStatus::Running,
-                        kind: "stage_started",
-                        stage_id: Some(stage_spec.id.clone()),
-                        attempt: Some(stage_attempt),
-                        operation: None,
-                        run_link: Some(work::RelatedRunLink {
-                            run_id: child_run.id.clone(),
-                            project: stage_spec.project_id.clone(),
-                            workflow: stage_spec.workflow.clone(),
-                            relation: relation.to_string(),
-                            stage_id: Some(stage_spec.id.clone()),
-                            attempt: Some(stage_attempt),
-                            audience: work::HistoryAudience::Requester,
-                        }),
-                        summary: Some(format!(
-                            "Started stage `{}` in `{}` (attempt {stage_attempt}).",
-                            stage_spec.id, stage_spec.project_id
-                        )),
-                        catalog_revision: catalog.revision,
-                    },
-                )?;
+        // The run goes on before the initiative records it: when that fails, the next round
+        // finds the run under its key and takes it for one that is under way.
+        let child_run = match admission {
+            Admission::Created(run_id) => {
+                self.drive_on(&target_engine, &run_id, stage_actor, remote, true)
+                    .await?
             }
-            view = self.engine.initiative_set_stage_run(
+            Admission::AlreadyStarted(run) => {
+                self.publish_run_change(&run);
+                *run
+            }
+        };
+        let catalog = self.catalog()?;
+        if catalog.revision > 0 {
+            let relation = if attempt > yunta_domain::initiative::INITIAL_STAGE_ATTEMPT {
+                "retry"
+            } else {
+                "initiative_stage"
+            };
+            self.append_parent_initiative_event(
                 &spec.id,
-                &stage_spec.id,
-                child_run.id.as_str(),
+                initiative_ops::ParentInitiativeEvent {
+                    status: yunta_domain::workspaces::WorkStatus::Running,
+                    kind: "stage_started",
+                    stage_id: Some(stage_spec.id.clone()),
+                    attempt: Some(attempt),
+                    operation: None,
+                    run_link: Some(work::RelatedRunLink {
+                        run_id: child_run.id.clone(),
+                        project: stage_spec.project_id.clone(),
+                        workflow: stage_spec.workflow.clone(),
+                        relation: relation.to_string(),
+                        stage_id: Some(stage_spec.id.clone()),
+                        attempt: Some(attempt),
+                        audience: work::HistoryAudience::Requester,
+                    }),
+                    summary: Some(format!(
+                        "Started stage `{}` in `{}` (attempt {attempt}).",
+                        stage_spec.id, stage_spec.project_id
+                    )),
+                    catalog_revision: catalog.revision,
+                },
             )?;
         }
-        Ok(view)
+        *view = self.engine.initiative_set_stage_run(
+            &spec.id,
+            &stage_spec.id,
+            child_run.id.as_str(),
+        )?;
+        self.publish_initiative_change(&view.id, view.state);
+        Ok(())
+    }
+
+    /// Drives `run_id` on once `engine` recorded what moves it, for a start, a resume, an answer
+    /// and what the forge says alike, and answers with the run: as it settles, or, for an `early`
+    /// answer, as the daemon reads it while a task of its own drives it.
+    async fn drive_on(
+        &self,
+        engine: &Arc<yunta_engine::engine::Engine>,
+        run_id: &RunId,
+        actor: Actor,
+        remote: bool,
+        early: bool,
+    ) -> Result<yunta_protocol::views::RunView, ProtocolError> {
+        let dispatcher = self
+            .self_weak
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref()?.upgrade());
+        if early && (!remote || dispatcher.is_some()) {
+            drive_detached(
+                dispatcher,
+                Arc::clone(engine),
+                run_id.clone(),
+                actor,
+                remote,
+            );
+            return engine.get_run(run_id);
+        }
+        engine.drive_run(run_id, actor).await?;
+        let run = engine.get_run(run_id)?;
+        self.tell_after_a_drive(&run, remote);
+        Ok(run)
+    }
+
+    /// What follows a round of the daemon's own that read or answered a gate of `run_id`: a run it
+    /// `moved` is driven on in a task of its own, and who follows `decisions` hears which ones
+    /// wait.
+    async fn after_a_round(
+        &self,
+        engine: &Arc<yunta_engine::engine::Engine>,
+        run_id: &RunId,
+        moved: bool,
+    ) {
+        let run = if moved {
+            self.drive_on(engine, run_id, Actor::engine(), self.is_remote_mode(), true)
+                .await
+        } else {
+            engine.get_run(run_id)
+        };
+        match run {
+            Ok(run) => self.publish_decisions_change(&run),
+            Err(error) => {
+                tracing::warn!(run = %run_id, ?error, "Cannot read a run after a round of the daemon");
+            }
+        }
+    }
+
+    /// What follows a drive: the verified check of a `remote` caller's run, the deliveries it
+    /// left, and the change every subscriber hears.
+    fn tell_after_a_drive(&self, run: &yunta_protocol::views::RunView, remote: bool) {
+        if remote {
+            self.publish_verified_check(run);
+        }
+        self.outbox.notify_deliveries();
+        self.publish_run_change(run);
     }
 
     pub(crate) fn publish_run_change(&self, run: &yunta_protocol::views::RunView) {
@@ -9060,13 +9342,54 @@ self.engine.person_root(),
     }
 }
 
-/// Drives `run_id`, which a `run.start` with `return_after_commit` admitted, in a task of its
-/// own, and then does what the call does after an inline drive: the verified check for a
-/// `remote` caller, the outbox, the run change, through `dispatcher` when there is one. The call
-/// publishes nothing itself: the engine's sink tells subscribers each event as it is written, so
-/// the view the call answers with has nothing to add. A drive that fails has no caller left to
-/// tell: the run records its own stop, and the task logs the error. A daemon that shuts down ends
-/// the drive as it ends an inline one, with no fault, and the next daemon resumes the run.
+/// Puts `check` on the pull request `number` of `run_id` while the commit it speaks of is the one
+/// there, and says whether that is settled: the forge took it, or it has nothing left to say. The
+/// merge queue judged the commit since, whose check of it says more than the run's, or the run was
+/// deleted, and what the queue found went with it.
+fn put_verified_check(
+    engine: &yunta_engine::engine::Engine,
+    run_id: &RunId,
+    number: u64,
+    mut check: CommitCheckSpec,
+) -> bool {
+    let forge = engine.forge();
+    let there = forge.get_pull_request(number);
+    if !there.is_ok_and(|there| there.head_sha == check.sha) {
+        return false;
+    }
+    match engine.merge_queue_judged(run_id, number, &check.sha) {
+        Ok(false) => {}
+        Ok(true) => return true,
+        Err(_) => return false,
+    }
+    let Ok(events) = engine.events_for_run(run_id) else {
+        return false;
+    };
+    let digest_of = |event: yunta_domain::event::Event| match event.body {
+        EventBody::RunCreated {
+            workflow_digest, ..
+        } => Some(workflow_digest),
+        _ => None,
+    };
+    let Some(digest) = events.into_iter().find_map(digest_of) else {
+        return true;
+    };
+    check.workflow_digest = digest.as_str().to_string();
+    match forge.publish_commit_check(number, &check) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(run = %run_id, %error, "Cannot put a run's check on its pull request");
+            false
+        }
+    }
+}
+
+/// Drives `run_id` in a task of its own, for a call that already answered, and then does what the
+/// call does after an inline drive, through `dispatcher` when there is one. The call publishes
+/// nothing itself: the engine's sink tells subscribers each event as it is written, so the view
+/// the call answers with has nothing to add. A drive that fails has no caller left to tell: the
+/// run records its own stop, and the task logs the error. A daemon that shuts down ends the drive
+/// as it ends an inline one, with no fault, and the next daemon resumes the run.
 fn drive_detached(
     dispatcher: Option<Arc<Dispatcher>>,
     engine: Arc<yunta_engine::engine::Engine>,
@@ -9076,16 +9399,37 @@ fn drive_detached(
 ) {
     tokio::spawn(async move {
         if let Err(error) = engine.drive_run(&run_id, actor).await {
-            tracing::warn!(run = %run_id, ?error, "Cannot drive a run after answering its start");
+            tracing::warn!(run = %run_id, ?error, "Cannot drive a run after answering its caller");
         }
         if let (Some(dispatcher), Ok(run)) = (dispatcher, engine.get_run(&run_id)) {
-            if remote {
-                dispatcher.maybe_publish_verified_check(&run);
-            }
-            dispatcher.outbox.notify_deliveries();
-            dispatcher.publish_run_change(&run);
+            dispatcher.tell_after_a_drive(&run, remote);
         }
     });
+}
+
+/// Whether a start is refused only because it finds no place yet, so a later round tries it again.
+fn finds_no_place_yet(error: &ProtocolError) -> bool {
+    error.code == ErrorCode::Refused
+        && matches!(
+            error.rule.as_deref(),
+            Some("parallel_runs" | "rate_limited")
+        )
+}
+
+/// Whether a stage is refused for what it asks, so that asking again gets the same answer. Not for
+/// a lack of place, nor for a spend ceiling, which counts anew the next day or month, nor for a
+/// policy that expired or a grant that was taken away, which somebody may give back.
+fn is_refused_for_good(error: &ProtocolError) -> bool {
+    let waits = finds_no_place_yet(error)
+        || matches!(
+            error.rule.as_deref(),
+            Some("policy_spend_ceiling" | "policy_expired")
+        );
+    !waits
+        && matches!(
+            error.code,
+            ErrorCode::NotFound | ErrorCode::Invalid | ErrorCode::Refused
+        )
 }
 
 fn sanitize_local_project_slug(path: &Path) -> String {
@@ -9168,13 +9512,14 @@ fn push_and_broadcast_voice_frame(
     let _ = events_tx.send(notif);
 }
 
-/// Tells subscribers of `run`: its snapshot when it is newer than the last one told, and its open
-/// decisions when they differ from the last ones told, or when `force_decisions` asks and nobody
-/// was told them at that revision. A view older than one already told says nothing of its own: a
-/// caller that read the run before a later event was written would otherwise take the decision
-/// that event opened off every subscriber's list. Forced, it tells the newest view's decisions
-/// when nobody was told them. Each notice is sent under the tracker's lock, so notices reach the
-/// channel in the order their revisions were compared.
+/// Tells subscribers of `run`: its snapshot when it is newer than the last one told or its pull
+/// request went on since, and its open decisions when they differ from the last ones told, or
+/// when `force_decisions` asks and nobody was told them at that revision. A view older than one
+/// already told says nothing of its own: a caller that read the run before a later event was
+/// written would otherwise take the decision that event opened off every subscriber's list.
+/// Forced, it tells the newest view's decisions when nobody was told them. Each notice is sent
+/// under the tracker's lock, so notices reach the channel in the order their revisions were
+/// compared.
 fn broadcast_run_change(
     events_tx: &broadcast::Sender<RpcNotification>,
     last_published_rev: &Mutex<PublishedRunState>,
@@ -9190,8 +9535,11 @@ fn broadcast_run_change(
         }
         return;
     };
+    if tracker.deleted.contains(&run.id) {
+        return;
+    }
     let prev = tracker.entries.get(&run.id);
-    if let Some(newest) = prev.filter(|p| p.run_rev > run.revision) {
+    if let Some(newest) = prev.filter(|told| told.is_newer_than(run)) {
         if force_decisions && newest.decisions_rev != Some(newest.run_rev) {
             let (revision, decisions) = (newest.run_rev, newest.open_decisions.clone());
             if let Some(entry) = tracker.entries.get_mut(&run.id) {
@@ -9201,7 +9549,8 @@ fn broadcast_run_change(
         }
         return;
     }
-    let emit_run = prev.is_none_or(|p| p.run_rev < run.revision);
+    let emit_run =
+        prev.is_none_or(|p| p.run_rev < run.revision || p.pull_request != run.pull_request);
     let already_sent_decisions = prev.is_some_and(|p| {
         p.decisions_rev == Some(run.revision) && p.open_decisions == open_decisions
     });
@@ -9224,6 +9573,7 @@ fn broadcast_run_change(
         run.id.clone(),
         PublishedRunEntry {
             run_rev: run.revision,
+            pull_request: run.pull_request.clone(),
             decisions_rev,
             open_decisions: open_decisions.clone(),
             is_final: run.status.is_final(),
@@ -9317,79 +9667,56 @@ fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {
         .map_err(|e| ProtocolError::invalid("invalid_params", format!("invalid parameters: {e}")))
 }
 
-/// Builds initial snapshot notifications emitted right after a client subscribes
-/// to `run:<id>` or `run:<id>/voice` on either Unix sockets or WebSockets,
-/// enforcing `auth.project` tenant scope before returning any snapshot or voice frames.
+/// What a client is told right after it subscribes, on Unix sockets and WebSockets alike: the run
+/// as it is when it is newer than the one the client has, or the last frames of its agents.
+/// Nothing for a run the caller cannot read.
 pub(crate) fn build_initial_subscription_frames(
     dispatcher: &Dispatcher,
     auth: &AuthContext,
     sub: &SubscribeParams,
 ) -> Vec<RpcNotification> {
-    let mut frames = Vec::new();
-    if dispatcher
-        .authorize_subscription_project_scope(auth, &sub.topic)
-        .is_err()
-    {
-        return frames;
+    use yunta_protocol::views::SubscriptionEvent;
+
+    let Ok(topic) = Topic::parse(&sub.topic) else {
+        return Vec::new();
+    };
+    if dispatcher.authorize_topic_run(auth, &topic).is_err() {
+        return Vec::new();
     }
-    if let Some(raw_id) = sub
-        .topic
-        .strip_prefix("run:")
-        .and_then(|rest| rest.strip_suffix("/voice"))
-    {
-        if let Ok(run_id) = RunId::parse(raw_id) {
-            if auth
-                .project
-                .as_deref()
-                .is_some_and(|scoped| !dispatcher.run_belongs_to_project(&run_id, scoped))
-            {
-                return frames;
-            }
-            for msg in dispatcher.voice().snapshot(&run_id) {
-                frames.push(
-                    yunta_protocol::views::SubscriptionEvent::RunVoice {
-                        topic: sub.topic.clone(),
-                        run_id: run_id.clone(),
-                        message: msg,
-                    }
-                    .into_notification(),
-                );
-            }
-        }
-    } else if let Some(raw_id) = sub.topic.strip_prefix("run:") {
-        if !raw_id.contains('/') {
-            if let Ok(run_id) = RunId::parse(raw_id) {
-                if auth
-                    .project
-                    .as_deref()
-                    .is_some_and(|scoped| !dispatcher.run_belongs_to_project(&run_id, scoped))
-                {
-                    return frames;
+    match topic {
+        Topic::Voice(run_id) => dispatcher
+            .voice()
+            .snapshot(&run_id)
+            .into_iter()
+            .map(|message| {
+                SubscriptionEvent::RunVoice {
+                    topic: sub.topic.clone(),
+                    run_id: run_id.clone(),
+                    message,
                 }
-                let run_opt = dispatcher
-                    .engine_for_run_store_backed(&run_id)
-                    .ok()
-                    .and_then(|eng| eng.get_run(&run_id).ok());
-                if let Some(run) = run_opt {
-                    if sub.since_revision.is_none_or(|since| run.revision > since) {
-                        let change = RunChange {
-                            run_id: run.id.clone(),
-                            revision: run.revision,
-                            snapshot: run,
-                        };
-                        frames.push(
-                            yunta_protocol::views::SubscriptionEvent::RunChanged {
-                                topic: sub.topic.clone(),
-                                change: Box::new(change),
-                            }
-                            .into_notification(),
-                        );
-                    }
+                .into_notification()
+            })
+            .collect(),
+        Topic::Run(run_id) => dispatcher
+            .engine_for_run_store_backed(&run_id)
+            .ok()
+            .and_then(|eng| eng.get_run(&run_id).ok())
+            .filter(|run| sub.since_revision.is_none_or(|since| run.revision > since))
+            .map(|run| {
+                SubscriptionEvent::RunChanged {
+                    topic: sub.topic.clone(),
+                    change: Box::new(RunChange {
+                        run_id: run.id.clone(),
+                        revision: run.revision,
+                        snapshot: run,
+                    }),
                 }
-            }
-        }
+                .into_notification()
+            })
+            .into_iter()
+            .collect(),
+        Topic::Runs | Topic::Decisions | Topic::MergeQueue | Topic::Initiatives => Vec::new(),
     }
-    frames
 }
 
 /// Returns `true` when `notif` matches one of the topics currently tracked in `subscribed`.
@@ -9416,8 +9743,8 @@ pub(crate) fn notification_matches(subscribed: &HashSet<String>, notif: &RpcNoti
     if topic == "*" || subscribed.contains(topic) {
         return true;
     }
-    // `runs` receives state changes for every run topic (`run:<id>`, excluding `/voice`).
-    topic.starts_with("run:") && !topic.ends_with("/voice") && subscribed.contains("runs")
+    // Whoever follows `runs` hears of the state of each run, not of what its agents say.
+    subscribed.contains("runs") && matches!(Topic::parse(topic), Ok(Topic::Run(_)))
 }
 
 fn enforce_token_project_scope(
@@ -9440,29 +9767,6 @@ fn enforce_token_project_scope(
         }
     }
     Ok(())
-}
-
-pub(crate) fn authorize_subscription_topic(
-    auth: &AuthContext,
-    topic: &str,
-) -> Result<(), ProtocolError> {
-    use yunta_protocol::methods::Method;
-
-    let required = if topic == "runs" || topic.starts_with("run:") {
-        Method::RunGet
-    } else if topic == "decisions" {
-        Method::DecisionList
-    } else if topic == "merge_queue" {
-        Method::MergeQueueStatus
-    } else if topic == "initiatives" {
-        Method::InitiativeList
-    } else {
-        return Err(ProtocolError::invalid(
-            "unknown_topic",
-            format!("unknown subscription topic `{topic}`"),
-        ));
-    };
-    auth.authorize(required)
 }
 
 pub(crate) fn validate_local_project_root_path(raw: &str) -> Result<PathBuf, ProtocolError> {
@@ -10035,20 +10339,6 @@ fn load_remote_workflow_draft_view_sync(
     }))
 }
 
-/// A decision view as `remote` reads it: a remote reader's view is projected again from events
-/// redacted for a remote reader.
-fn decision_for_reader(
-    eng: &yunta_engine::engine::Engine,
-    view: yunta_protocol::views::DecisionView,
-    remote: bool,
-) -> Result<yunta_protocol::views::DecisionView, ProtocolError> {
-    if remote {
-        eng.get_decision_for_reader(&view.run, &view.id, true)
-    } else {
-        Ok(view)
-    }
-}
-
 /// Takes out of a receipt what a remote reader may not see of each session's launch.
 fn redact_receipt_launches_for_remote(receipt: &mut yunta_domain::document::Receipt) {
     for s in &mut receipt.sessions {
@@ -10203,7 +10493,7 @@ mod run_change_tests {
     use yunta_domain::event::DecisionKind;
     use yunta_domain::id::NodePath;
     use yunta_protocol::views::{
-        DecisionSummaryView, RouteView, RunView, SubscriptionEvent, UsageView,
+        DecisionSummaryView, PullRequestView, RouteView, RunView, SubscriptionEvent, UsageView,
     };
 
     fn run_at(revision: u64, gate_open: bool) -> RunView {
@@ -10212,6 +10502,7 @@ mod run_change_tests {
             kind: DecisionKind::Gate,
             node: NodePath::parse("approve").expect("a node path"),
             open: true,
+            about_the_checks: false,
             can_resolve: None,
             note_count: 0,
             resolved_option: None,
@@ -10232,7 +10523,7 @@ mod run_change_tests {
             tasks: Vec::new(),
             decisions: if gate_open { vec![gate] } else { Vec::new() },
             failures: Vec::new(),
-            corrects: None,
+            follows: None,
             findings: Vec::new(),
             sessions: Vec::new(),
             usage: UsageView::default(),
@@ -10285,6 +10576,83 @@ mod run_change_tests {
         assert_eq!(told(&mut rx), ["run at 4", "0 open at 4"]);
     }
 
+    /// The pull request of a finished run goes on after its last event, so whoever follows the
+    /// run hears that it merged, or that the forge stopped answering, once, at the revision the
+    /// run ended with. A merge is its end: who read the run before it takes nothing back.
+    #[test]
+    fn a_pull_request_that_goes_on_after_the_run_is_told_at_the_same_revision() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let tracker = Mutex::new(PublishedRunState::default());
+        let finished = |state: &str, stale: bool| RunView {
+            status: RunStatus::Finished,
+            pull_request: Some(PullRequestView {
+                number: 212,
+                url: "https://example.com/pull/212".into(),
+                head_branch: "yunta/retry".into(),
+                base_branch: "main".into(),
+                state: state.into(),
+                merge_commit: None,
+                stale,
+            }),
+            ..run_at(9, false)
+        };
+        for (state, stale, tells) in [
+            ("open", false, vec!["run at 9"]),
+            ("open", false, vec![]),
+            ("open", true, vec!["run at 9"]),
+            ("open", true, vec![]),
+            ("open", false, vec!["run at 9"]),
+            ("merged", false, vec!["run at 9"]),
+            ("merged", false, vec![]),
+            ("open", false, vec![]),
+        ] {
+            broadcast_run_change(&tx, &tracker, &finished(state, stale), false);
+            assert_eq!(told(&mut rx), tells, "{state} {stale}");
+        }
+    }
+
+    /// Nothing is told of a deleted run, also when the task that drove it comes with the run as
+    /// it left it, after more deletions than the finished runs the daemon remembers and a while in
+    /// which nobody listened.
+    #[test]
+    fn a_deleted_run_is_not_told_of_again() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let tracker = Mutex::new(PublishedRunState::default());
+        broadcast_run_change(&tx, &tracker, &run_at(3, true), false);
+        assert_eq!(told(&mut rx), ["run at 3", "1 open at 3"]);
+
+        let mut state = tracker.lock().unwrap();
+        state.bury(&RunId::example());
+        for later in 0..MAX_FINISHED_PUBLISHED_RUNS {
+            state.bury(&RunId::from_parts(later as u64, 0));
+        }
+        state.remove(&RunId::example());
+        drop(state);
+        broadcast_run_change(&tx, &tracker, &run_at(4, false), false);
+        broadcast_run_change(&tx, &tracker, &run_at(4, false), true);
+        assert_eq!(told(&mut rx), Vec::<String>::new());
+    }
+
+    /// Whoever asks again about an old run puts its check once, though the daemon put those of as
+    /// many newer runs as it remembers.
+    #[test]
+    fn the_check_of_a_run_older_than_the_rest_is_put_once() {
+        let mut checks = ChecksPut::default();
+        let run = |created_at: usize| RunId::from_parts(created_at as u64, 0);
+        let (receipt, next_receipt) = (Digest::of_bytes(b"receipt"), Digest::of_bytes(b"next"));
+        for newer in 0..MAX_FINISHED_PUBLISHED_RUNS {
+            assert!(checks.is_new(&run(10 + newer), &receipt));
+        }
+        for old in [run(1), run(2)] {
+            assert!(checks.is_new(&old, &receipt));
+        }
+        for old in [run(1), run(2)] {
+            assert!(!checks.is_new(&old, &receipt));
+            assert!(checks.is_new(&old, &next_receipt));
+        }
+        assert_eq!(checks.0.len(), MAX_FINISHED_PUBLISHED_RUNS);
+    }
+
     /// Nobody is told an empty list when a run is first seen, so a forced call tells it. Forced
     /// with an older view, it tells the newest view's list once and never the older view's.
     #[test]
@@ -10315,6 +10683,8 @@ mod voice_preview_tests {
             run_id: RunId::example(),
             session_id: yunta_domain::id::SessionId::example(),
             seq: 2,
+            first_seq: 2,
+            at: yunta_domain::id::Timestamp::example(),
             turn: Some(1),
             kind: "tool_error".into(),
             text: "hidden".into(),

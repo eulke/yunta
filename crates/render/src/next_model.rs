@@ -33,7 +33,7 @@ use yunta_protocol::views::{ProviderModelsView, ProviderStatusView, RunView, Sto
 
 use crate::model_picker::{
     words_of_stops, ModelChoice, ModelLists, ModelRef, ModelsView, Offer, OpenPicker,
-    OtherReviewer, PickerAction, Provider, Starts, Taken,
+    OtherReviewer, PickerAction, Provider, Starts, Taken, CHOOSE_A_MODEL,
 };
 
 /// How far the pick reaches.
@@ -61,6 +61,19 @@ pub fn same_model_button(run: &RunView) -> &'static str {
     } else {
         "Resume"
     }
+}
+
+/// The control that opens the picker, as it reads while the picker is closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPill {
+    /// `GPT 6.2 Sol · Medium`, or [`CHOOSE_A_MODEL`] while nothing says one that can run.
+    pub label: String,
+    /// The provider of that model, to read after the label where a screen draws no mark.
+    pub provider: Option<String>,
+    /// The CLI of the mark before the label. Absent for an agent Yunta knows nothing about.
+    pub cli: Option<KnownCli>,
+    /// What a reader who sees no mark is told: `Model: GPT 6.2 Sol, Medium effort, Codex`.
+    pub spoken: String,
 }
 
 /// The model picker of one stopped session.
@@ -161,6 +174,17 @@ impl NextModel {
         self.lists.unanswered(refresh);
     }
 
+    pub const fn connection_dropped(&mut self) {
+        self.lists.connection_dropped();
+    }
+
+    /// Whether the first answer is on its way. Until it lands nothing says who ran out of quota,
+    /// so the model that stopped may be one that cannot run.
+    #[must_use]
+    pub const fn waits_for_its_lists(&self) -> bool {
+        self.lists.waits_for_the_first()
+    }
+
     /// What `provider.status` says of the providers of this machine.
     pub fn providers_read(&mut self, providers: &[ProviderStatusView]) {
         self.stops = words_of_stops(providers);
@@ -192,11 +216,11 @@ impl NextModel {
         self.goes_on_with().is_none_or(|choice| same(&choice))
     }
 
-    /// What the request to go on carries. `None` when no version is known to ask for: the run
-    /// then goes on with what it has.
+    /// The model the request to go on asks for. `None` while the run keeps the one it has, and
+    /// when no version is known to ask for.
     #[must_use]
     pub fn pick(&self) -> Option<ModelPick> {
-        let choice = self.goes_on_with()?;
+        let choice = self.goes_on_with().filter(|_| !self.keeps_its_model())?;
         // A role is told from the others of its step, and a runner from here on is every step's.
         let step = self
             .stopped
@@ -217,6 +241,25 @@ impl NextModel {
     #[must_use]
     pub fn provider_name(&self, choice: &ModelChoice) -> String {
         self.nothing_picked(Timestamp(0)).provider_name(choice)
+    }
+
+    #[must_use]
+    pub fn pill(&self) -> ModelPill {
+        let Some(choice) = self.goes_on_with() else {
+            return ModelPill {
+                label: CHOOSE_A_MODEL.to_owned(),
+                provider: None,
+                cli: None,
+                spoken: CHOOSE_A_MODEL.to_owned(),
+            };
+        };
+        let provider = self.provider_name(&choice);
+        ModelPill {
+            label: choice.to_string(),
+            spoken: format!("Model: {}", choice.spoken(&provider)),
+            provider: Some(provider),
+            cli: choice.cli,
+        }
     }
 
     /// The picker, or `None` while it is closed.
@@ -452,6 +495,23 @@ mod tests {
         assert!(!model.keeps_its_model());
         model.picked = Some(had);
         assert!(model.keeps_its_model());
+    }
+
+    #[test]
+    fn before_the_first_lists_the_picker_has_the_model_in_use_alone() {
+        let mut model = stopped();
+        assert_eq!(model.open(), Some(ModelRefresh::Never));
+        let view = model.view(Timestamp::example()).expect("it is open");
+        let [claude] = view.sections.as_slice() else {
+            panic!("one provider: {:?}", view.sections);
+        };
+        let rows = claude.rows.iter();
+        let rows: Vec<_> = rows
+            .map(|row| (row.label.as_str(), row.tag.as_deref(), row.picked))
+            .collect();
+        assert_eq!(rows, [("Haiku 5.5", Some(WAS_IN_USE), true)]);
+        assert_eq!(claude.status.as_deref(), Some("Checking…"));
+        assert_eq!(view.footer.checked, "Checking…");
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! Its map:
 //!
 //! - `graph`: Workflow links for editor canvases.
+//! - `code_folds`: What rests folded of a proof and of a change, and what each line of a plan's code is.
 //! - `id`: Validated domain identifiers, sequence numbers, timestamps, durations, and byte sizes.
 //! - `document`: Typed workflow documents (`tasks`, `spec`, `findings`, `questions`, `recommendation`, `text`), `Part`, `Passage`, `split_lines`, pack manifests, lock files, and receipts.
 //! - `yaml`: Span-preserving YAML loader over `saphyr-parser` with strict unknown-key rejection.
@@ -46,6 +47,7 @@
 pub mod check;
 #[cfg(feature = "full")]
 pub mod cluster;
+pub mod code_folds;
 pub mod config;
 pub mod document;
 pub mod drift;

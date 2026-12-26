@@ -15,9 +15,10 @@ const fn mark_words(mark: RouteStopMark) -> Option<&'static str> {
         RouteStopMark::Asks => Some("asks you"),
         RouteStopMark::Answered => Some("decided"),
         RouteStopMark::Running => Some("running"),
-        RouteStopMark::Waiting => Some("waits for you"),
+        RouteStopMark::Waiting => Some("waits for an answer"),
         RouteStopMark::Done => Some("done"),
         RouteStopMark::Failed => Some("failed"),
+        RouteStopMark::Stopped => Some("stopped"),
     }
 }
 
@@ -25,6 +26,7 @@ fn sign(stop: &RouteStop) -> Option<Icon> {
     match (stop.mark, stop.kind) {
         (RouteStopMark::Done | RouteStopMark::Answered, _) => Some(Icon::Check),
         (RouteStopMark::Failed, _) => Some(Icon::Close),
+        (RouteStopMark::Stopped, _) => Some(Icon::Minus),
         (_, RouteStopKind::Undecided) => None,
         (_, RouteStopKind::Agent) => Some(Icon::Agent),
         (_, RouteStopKind::Command) => Some(Icon::Command),
@@ -36,6 +38,27 @@ fn sign(stop: &RouteStop) -> Option<Icon> {
 
 /// The stops, wrapped under one another where they do not fit. `id` prefixes the id of each.
 pub(crate) fn route_rail(id: &str, stops: &[RouteStop], t: &DesktopTheme) -> Stateful<Div> {
+    rail(id, stops, |item, _| item, t).flex_wrap()
+}
+
+/// The same in one row as wide as its stops, where `press` can make a stop a way to somewhere.
+pub(crate) fn pressable_rail(
+    id: &str,
+    stops: &[RouteStop],
+    mut press: impl FnMut(Stateful<Div>, &RouteStop) -> Stateful<Div>,
+    t: &DesktopTheme,
+) -> Stateful<Div> {
+    let press =
+        |item: Stateful<Div>, stop: &_| press(item.flex_shrink_0().whitespace_nowrap(), stop);
+    rail(id, stops, press, t)
+}
+
+fn rail(
+    id: &str,
+    stops: &[RouteStop],
+    mut press: impl FnMut(Stateful<Div>, &RouteStop) -> Stateful<Div>,
+    t: &DesktopTheme,
+) -> Stateful<Div> {
     let last = stops.len().saturating_sub(1);
     let items = stops.iter().enumerate().map(|(at, stop)| {
         let (ink, strong): (Hsla, bool) = match stop.mark {
@@ -45,11 +68,12 @@ pub(crate) fn route_rail(id: &str, stops: &[RouteStop], t: &DesktopTheme) -> Sta
             RouteStopMark::Waiting => (t.tone_warning_fg(), true),
             RouteStopMark::Done => (t.tone_success_fg(), false),
             RouteStopMark::Failed => (t.tone_danger_fg(), true),
+            RouteStopMark::Stopped => (t.ink_muted(), true),
         };
         let undecided = stop.kind == RouteStopKind::Undecided;
         let id = SharedString::from(format!("{id}-stop-{at}"));
         let selector = id.to_string();
-        div()
+        let item = div()
             .id(id)
             .role(Role::ListItem)
             .aria_label(stop.label.clone())
@@ -85,14 +109,16 @@ pub(crate) fn route_rail(id: &str, stops: &[RouteStop], t: &DesktopTheme) -> Sta
                         .ml(t.scaled(2.))
                         .bg(t.border_default()),
                 )
-            })
+            });
+        press(item, stop)
     });
+    let steps = SharedString::from(format!("{id}-steps"));
     div()
-        .id(SharedString::from(format!("{id}-steps")))
+        .id(steps.clone())
+        .debug_selector(move || steps.to_string())
         .role(Role::List)
         .aria_label("Steps")
         .flex()
-        .flex_wrap()
         .items_center()
         .gap_x(t.scaled(8.))
         .gap_y(t.scaled(4.))

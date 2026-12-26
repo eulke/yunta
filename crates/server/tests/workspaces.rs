@@ -5,8 +5,12 @@
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
-use yunta_domain::{event::Surface, id::Timestamp};
+use yunta_domain::{
+    event::{RunStatus, Surface},
+    id::Timestamp,
+};
 use yunta_engine::engine::Engine;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::{
@@ -15,6 +19,12 @@ use yunta_protocol::{
     rpc::{RpcId, RpcRequest},
 };
 use yunta_server::{auth::AuthContext, dispatch::Dispatcher};
+use yunta_testkit::agent_double::OpenHold;
+use yunta_testkit::parity::until;
+
+/// How long a test waits for a call to answer, a held agent to open its session or a run to settle
+/// before it fails.
+const WAIT_BOUND: Duration = Duration::from_secs(30);
 
 fn open(tmp: &TempDir) -> Dispatcher {
     let data = tmp.path().join("data");
@@ -67,6 +77,15 @@ fn assert_no_leaks(payload: &str, secrets: &[&str]) {
     for secret in secrets {
         assert!(!payload.contains(secret), "leaked `{secret}`: {payload}");
     }
+}
+
+/// Waits until the runs the daemon drives by itself have ended or wait for a person.
+async fn runs_settle(d: &Dispatcher) {
+    until("every run settling", || {
+        let runs = d.engine().list_runs().unwrap();
+        runs.iter().all(|run| run.status != RunStatus::Running)
+    })
+    .await;
 }
 
 async fn registered_repos() -> (TempDir, Dispatcher) {
@@ -156,6 +175,41 @@ async fn fixture() -> (TempDir, Dispatcher, Value) {
         {"subject":"pay","project":"vault","access":"approve"}],
         "operations":[{"name":"reconcile","project":"vault","workflow":"review","consumers":["checkout"]}]}})).await;
     (tmp, d, consumer)
+}
+
+/// Gives the project `shop`, which takes one run at a time, the workflow `held`, which needs the
+/// text `input` and whose agent opens its session once the test releases it, and makes `d` own
+/// itself as a daemon's does.
+fn with_a_held_agent(tmp: &TempDir, d: Dispatcher, input: &str) -> (Arc<Dispatcher>, OpenHold) {
+    let shop_root = tmp.path().join("shop");
+    std::fs::write(
+        shop_root.join(".yunta/config.yaml"),
+        "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+    )
+    .unwrap();
+    let held = r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+inputs:
+  ticket: { type: text, required: true }
+nodes:
+  work:
+    kind: agent
+    prompt: "Check ${inputs.ticket}"
+    outputs:
+      summary: text
+"#;
+    std::fs::write(
+        shop_root.join(".yunta/workflows/held.yaml"),
+        held.replace("ticket", input),
+    )
+    .unwrap();
+    let hold = OpenHold::default();
+    d.engine().set_provider_factory(hold.factory());
+    let d = Arc::new(d);
+    d.attach_self(&d);
+    (d, hold)
 }
 
 /// Runs `git` in `root` as a person whose commits carry `date`, so the order of branches does not
@@ -604,8 +658,9 @@ async fn studio_reads_and_saves_the_selected_project_for_multi_project_members()
 }
 
 /// A correction starts fresh work at the original destination. Retrying a key cannot
-/// swap or drop its source, even after restart.
-/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`.
+/// swap or drop its source, even after restart, and the end of the source's ID names it as well
+/// as the whole.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/follow.rs`.
 #[tokio::test]
 async fn workspace_correction_preserves_route_and_request_identity() {
     let (tmp, d, _) = fixture().await;
@@ -616,7 +671,7 @@ async fn workspace_correction_preserves_route_and_request_identity() {
     ).await;
     assert_eq!(original["status"], "waiting");
     let correction = json!({
-        "project":"shop", "workspace":"checkout", "workflow":"review", "corrects":original["id"],
+        "project":"shop", "workspace":"checkout", "workflow":"review", "follows":original["id"],
         "request":"Recheck the totals", "idempotency_key":"correct-totals"
     });
     assert_eq!(
@@ -625,9 +680,14 @@ async fn workspace_correction_preserves_route_and_request_identity() {
     );
     let stopped = rpc_ok(&d, &alice, "run.stop", json!({"run_id":original["id"]})).await;
     assert_eq!(stopped["status"], "stopped");
+    let source = original["id"].as_str().unwrap();
+    let mut by_short_id = correction.clone();
+    by_short_id["follows"] = json!(source[source.len() - 6..]);
+    let report = rpc_ok(&d, &alice, "run.preflight", by_short_id.clone()).await;
+    assert_eq!(report["follows"], json!({"run":source}));
     let corrected = rpc_ok(&d, &alice, "run.start", correction.clone()).await;
     assert_ne!(corrected["id"], original["id"]);
-    assert_eq!(corrected["corrects"], original["id"]);
+    assert_eq!(corrected["follows"], json!({"run":original["id"]}));
     assert_eq!(corrected["project"], "shop");
     assert_eq!(corrected["target"]["workspace"], "checkout");
     assert_ne!(
@@ -636,19 +696,16 @@ async fn workspace_correction_preserves_route_and_request_identity() {
     );
     drop(d);
     let d = open(&tmp);
-    let replay = rpc_ok(&d, &alice, "run.start", correction.clone()).await;
+    let replay = rpc_ok(&d, &alice, "run.start", by_short_id).await;
     assert_eq!(replay["id"], corrected["id"]);
-    assert_eq!(replay["corrects"], original["id"]);
+    assert_eq!(replay["follows"]["run"], original["id"]);
     let detail = rpc_ok(&d, &alice, "work.list", json!({"target":corrected["id"]})).await;
     let history = detail["items"][0]["history"].as_array().unwrap();
-    assert!(
-        history
-            .iter()
-            .any(|event| event["kind"] == "run_correction_linked"
-                && event["run_id"] == original["id"])
-    );
+    assert!(history
+        .iter()
+        .any(|event| event["kind"] == "run_follows" && event["run_id"] == original["id"]));
     let mut unlinked = correction.clone();
-    unlinked.as_object_mut().unwrap().remove("corrects");
+    unlinked.as_object_mut().unwrap().remove("follows");
     assert_eq!(
         rpc(&d, &alice, "run.start", unlinked).await,
         Err(ErrorCode::Conflict)
@@ -701,7 +758,7 @@ async fn workspace_correction_preserves_route_and_request_identity() {
         .await
         .error
         .unwrap();
-    assert_eq!(refusal.data.rule.as_deref(), Some("correction_source"));
+    assert_eq!(refusal.data.rule.as_deref(), Some("followed_run"));
     let items = rpc_ok(&d, &alice, "work.list", json!({})).await;
     assert_eq!(items["items"].as_array().unwrap().len(), 2);
     let original = rpc_ok(&d, &alice, "run.get", json!({"run_id":original["id"]})).await;
@@ -720,6 +777,11 @@ async fn workspace_decision_permissions_follow_live_project_grants() {
     })).await;
     let action =
         json!({"run_id":run["id"],"decision_id":run["decisions"][0]["id"],"option":"approve"});
+    let stranger = user("mallory", Role::Approver);
+    for method in ["run.get", "run.thread"] {
+        let refused = rpc(&d, &stranger, method, json!({"run_id":run["id"]})).await;
+        assert_eq!(refused, Err(ErrorCode::Forbidden), "{method}");
+    }
     for allowed in [false, true] {
         if allowed {
             workspace["members"][0]["access"] = json!("approve");
@@ -731,12 +793,81 @@ async fn workspace_decision_permissions_follow_live_project_grants() {
         assert_eq!(get["decisions"][0]["can_resolve"], allowed);
         assert_eq!(runs["items"][0]["decisions"][0]["can_resolve"], allowed);
         assert_eq!(decisions["items"][0]["can_resolve"], allowed);
+        let thread = rpc_ok(&d, &alice, "run.thread", json!({"run_id":run["id"]})).await;
+        let takes = thread["addressees"].as_array().unwrap();
+        let answers = takes.iter().any(|takes| takes["to"]["kind"] == "decision");
+        assert_eq!(answers, allowed, "{takes:?}");
         let result = rpc(&d, &alice, "decision.resolve", action.clone()).await;
         if allowed {
             assert!(result.is_ok());
         } else {
             assert_eq!(result, Err(ErrorCode::Forbidden));
         }
+    }
+}
+
+/// Whoever reads a decision is told which of its notes are theirs, by whatever name the log holds
+/// them, in the round that waits and in the one before.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/projection.rs`.
+#[tokio::test]
+async fn a_decision_tells_each_reader_which_notes_are_theirs() {
+    let (tmp, d) = registered_repos().await;
+    let shop = tmp.path().join("shop");
+    std::fs::write(
+        shop.join(".yunta/workflows/rounds.yaml"),
+        r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  build: {kind: command, script: "true"}
+  approve:
+    kind: gate
+    after: [build]
+    ask: always
+    options: [{id: approve, label: Approve}, {id: again, label: Again, to: build}]
+"#,
+    )
+    .unwrap();
+    git_at("2040-01-01T00:00:00Z", &shop, &["add", "."]);
+    git_at("2040-01-01T00:00:00Z", &shop, &["commit", "-m", "rounds"]);
+    let start = json!({"project": "shop", "workflow": "rounds"});
+    let run = admin(&d, "run.start", start).await;
+    let open = &run["decisions"][0]["id"];
+    let note = |part: &str| json!({"run_id": run["id"], "decision_id": open, "part": {"kind": part}, "text": part});
+    let theirs = |notes: &Value| -> Vec<String> {
+        let notes = notes.as_array().unwrap().iter();
+        let theirs = notes.filter(|note| note["mine"] == true);
+        theirs
+            .map(|note| note["text"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let (ana, ben) = (user("ana", Role::Approver), user("ben", Role::Approver));
+    // The person of this machine writes under the name the daemon has for them.
+    let here = AuthContext::local_admin("whoever".to_owned());
+    let of_ana = rpc_ok(&d, &ana, "decision.note", note("plan")).await;
+    assert_eq!(theirs(&of_ana["notes"]), ["plan"]);
+    let two = json!({"batch": [note("risks"), note("findings")]});
+    let of_ben = rpc_ok(&d, &ben, "decision.note", two).await;
+    assert_eq!(theirs(&of_ben["notes"]), ["risks", "findings"]);
+    rpc_ok(&d, &here, "decision.note", note("choices")).await;
+
+    let again = json!({"run_id": run["id"], "decision_id": open, "option": "again"});
+    let second = rpc_ok(&d, &ana, "decision.resolve", again).await;
+    let second = second["run"]["decisions"].as_array().unwrap();
+    let second = &second.iter().find(|round| round["open"] == true).unwrap()["id"];
+    for (reader, wrote) in [
+        (&ana, vec!["plan"]),
+        (&ben, vec!["risks", "findings"]),
+        (&here, vec!["choices"]),
+        (&user("vera", Role::Viewer), vec![]),
+    ] {
+        let read = |decision: &Value| {
+            let which = json!({"run_id": run["id"], "decision_id": decision});
+            rpc_ok(&d, reader, "decision.get", which)
+        };
+        let (first, second) = (read(open).await, read(second).await);
+        assert_eq!(theirs(&first["notes"]), wrote);
+        assert_eq!(theirs(&second["previous_round"]["notes"]), wrote);
     }
 }
 
@@ -1068,6 +1199,7 @@ async fn enterprise_workspace_journey_from_team_grants_through_operation_initiat
     )
     .await;
     d.tick_initiatives().await;
+    runs_settle(&d).await;
 
     drop(d);
     let d = open(&tmp);
@@ -1215,84 +1347,12 @@ async fn enterprise_workspace_journey_from_team_grants_through_operation_initiat
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`.
 #[tokio::test]
 async fn workspace_detached_start_preserves_target_idempotency_and_launch_refusals() {
-    use futures_util::future::BoxFuture;
-    use std::time::Duration;
-    use tokio::sync::{broadcast, Notify};
-    use yunta_domain::event::RunStatus;
+    use tokio::sync::broadcast;
     use yunta_domain::id::RunId;
     use yunta_protocol::views::{PreflightIssueKind, PreflightReport, SubscriptionEvent};
-    use yunta_providers::declaration::ProviderKind;
-    use yunta_providers::port::{ProviderError, ProviderRuntime, Session, SessionSpec};
-    use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
-
-    /// Upper bound on waiting for a held provider session or detached run settlement.
-    const WAIT_BOUND: Duration = Duration::from_secs(30);
-
-    #[derive(Clone, Default)]
-    struct Hold {
-        opening: Arc<Notify>,
-        release: Arc<Notify>,
-    }
-
-    struct HeldProvider {
-        hold: Hold,
-        inner: ProtocolTestProvider,
-    }
-
-    impl ProviderRuntime for HeldProvider {
-        fn kind(&self) -> ProviderKind {
-            self.inner.kind()
-        }
-
-        fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
-            Box::pin(async move {
-                self.hold.opening.notify_one();
-                self.hold.release.notified().await;
-                self.inner.open(spec).await
-            })
-        }
-    }
 
     let (tmp, d, _) = fixture().await;
-    let shop_root = tmp.path().join("shop");
-    std::fs::write(
-        shop_root.join(".yunta/config.yaml"),
-        "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
-    )
-    .unwrap();
-    std::fs::write(
-        shop_root.join(".yunta/workflows/held.yaml"),
-        r#"version: 1
-defaults:
-  runner: builder
-  on_failure: { "*": ask }
-inputs:
-  ticket: { type: text, required: true }
-nodes:
-  work:
-    kind: agent
-    prompt: "Check ${inputs.ticket}"
-    outputs:
-      summary: text
-"#,
-    )
-    .unwrap();
-
-    let hold = Hold::default();
-    let trace = TestProviderTrace::new();
-    let provider_hold = hold.clone();
-    d.engine().set_provider_factory(Arc::new(move |kind| {
-        Box::new(HeldProvider {
-            hold: provider_hold.clone(),
-            inner: ProtocolTestProvider::new(
-                kind,
-                ProtocolTestMode::AutoFulfill,
-                Arc::clone(&trace),
-            ),
-        })
-    }));
-    let d = Arc::new(d);
-    d.attach_self(&d);
+    let (d, hold) = with_a_held_agent(&tmp, d, "ticket");
 
     let alice = user("alice", Role::Runner);
     let bob = user("bob", Role::Runner);
@@ -1477,4 +1537,33 @@ nodes:
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["run_id"], first["id"]);
     assert_eq!(items[0]["status"], "finished");
+}
+
+/// Whoever starts a team's request is answered while the agent of its run is held, and the
+/// request shows that run at work.
+/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`.
+#[tokio::test]
+async fn a_team_request_is_answered_without_waiting_for_its_run() {
+    let (tmp, d, _) = fixture().await;
+    let (d, hold) = with_a_held_agent(&tmp, d, "request");
+    let alice = user("alice", Role::Runner);
+    let request = json!({
+        "workspace": "checkout",
+        "project": "shop",
+        "workflow": "held",
+        "request": "Check the totals",
+        "idempotency_key": "totals-1"
+    });
+    let asked = rpc_ok(&d, &alice, "work.submit", request).await;
+    let start = json!({"id": asked["id"], "action": "start"});
+    let started = tokio::time::timeout(WAIT_BOUND, rpc_ok(&d, &alice, "work.respond", start)).await;
+    let started = started.expect("the request is answered while its agent is held");
+    assert!(started["run_id"].is_string(), "{started:#}");
+    assert_eq!(started["status"], "running", "{started:#}");
+
+    hold.release.notify_one();
+    runs_settle(&d).await;
+    let ended = rpc_ok(&d, &alice, "work.list", json!({"target": asked["id"]})).await;
+    assert_eq!(ended["items"][0]["run_id"], started["run_id"]);
+    assert_eq!(ended["items"][0]["status"], "finished", "{ended:#}");
 }

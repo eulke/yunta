@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, Notify};
 use yunta_client::http::HttpClient;
 use yunta_domain::config::Config;
 use yunta_domain::event::{Actor, Event, EventBody, RunStatus, Surface};
-use yunta_domain::id::{Digest, ProjectId, RunId, Seq, Timestamp, WorkflowName};
+use yunta_domain::id::{Digest, ProjectId, RunId, Seq, SessionId, Timestamp, WorkflowName};
 use yunta_domain::launch::SandboxBackend;
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
@@ -34,7 +34,8 @@ use yunta_protocol::methods::{
     RunPruneResult, RunRequest, TokenCreateParams, TokenPurpose,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::{Page, RunView, WorkflowGraphView};
+use yunta_protocol::thread::RunChanges;
+use yunta_protocol::views::{Page, RunView, VoiceMessage, WorkflowGraphView};
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
     ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent, SessionSpec,
@@ -44,6 +45,7 @@ use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_store::traits::{BlobStore as _, EventStore as _, ObjectRefOwner};
+use yunta_store::voice::VoiceRecord;
 
 const CONFIG_YAML: &str = r#"commands:
   ok: "printf ok"
@@ -955,6 +957,50 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
     let still_b: RunView = rpc_ok(&disp, &admin, "run.get", json!({ "run_id": run_b })).await;
     assert_eq!(still_a.status, RunStatus::Running);
     assert_eq!(still_b.status, RunStatus::Running);
+
+    // Everything a person opens to read a run takes the suffix too, from whoever may read it.
+    let session = SessionId::example();
+    let said = |seq, text: &str| VoiceRecord {
+        run: run_u.clone(),
+        session: session.clone(),
+        first_seq: seq,
+        seq,
+        at: Timestamp::from_millis(1_700_000_000_000),
+        kind: "agent".into(),
+        body: json!({ "text": text }).to_string(),
+    };
+    let kept = [said(1, "Reading the parser."), said(2, "It has no cap.")];
+    engine.store_arc().keep_voice(&kept).unwrap();
+    let viewer = AuthContext::remote_principal("reader".into(), Role::Viewer, None);
+    let voice = |before: Option<String>| json!({ "run_id": unique_lower, "session_id": session, "limit": 1, "before": before });
+    let last: Page<VoiceMessage> = rpc_ok(&disp, &viewer, "run.voice", voice(None)).await;
+    assert_eq!(last.items[0].text, "It has no cap.");
+    let first: Page<VoiceMessage> =
+        rpc_ok(&disp, &viewer, "run.voice", voice(last.next_cursor)).await;
+    assert_eq!(first.items[0].text, "Reading the parser.");
+    assert_eq!(first.next_cursor, None);
+
+    let changes: RunChanges = rpc_ok(
+        &disp,
+        &viewer,
+        "run.changes",
+        json!({ "run_id": unique_lower }),
+    )
+    .await;
+    assert_eq!((changes.files, changes.unavailable), (Vec::new(), None));
+    let no_plan = json!({ "run_id": unique_lower, "document": wf_digest });
+    let err = rpc_raw(&disp, &viewer, "run.plan", no_plan)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+
+    // The workflow of this run is nowhere to be read, and the thread names every step with it.
+    let read = json!({ "run_id": unique_lower });
+    let err = rpc_raw(&disp, &viewer, "run.thread", read)
+        .await
+        .unwrap_err();
+    assert_eq!(err.rule.as_deref(), Some("run_workflow_gone"));
+    assert!(err.fix.contains("yunta status"), "{}", err.fix);
 
     // Close and delete the unique run via its 6-char suffix.
     let closed_u: RunView = rpc_ok(

@@ -738,7 +738,8 @@ pub(crate) fn redact_json_payload(payload: &str, redactor: &SecretRedactor) -> S
         .unwrap_or_else(|_| "\"[REDACTED]\"".to_string())
 }
 
-fn redact_json_value(value: &mut serde_json::Value, redactor: &SecretRedactor) {
+/// Redacts every text of `value`, the names of its fields included.
+pub(crate) fn redact_json_value(value: &mut serde_json::Value, redactor: &SecretRedactor) {
     match value {
         serde_json::Value::String(s) => {
             *s = redactor.redact(s);

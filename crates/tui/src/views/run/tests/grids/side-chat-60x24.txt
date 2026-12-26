@@ -1,0 +1,24 @@
+ yunta / Runs / ECB43W                            Connected
+ Cap webhook retry backoff at 30 seconds and cover the att…
+ Needs you  Nothing is written until you answer    r Record
+ ✓ plan ── ✓ spec ── ◆ approve-plan ── implement ──
+────────────────────────────────────────────────────────────
+ Side chat                                        Esc Close
+────────────────────────────────────────────────────────────
+ Ask what it's doing, why, or what comes next. This chat
+ reads the run and can't change it. Only you see it.
+
+ › Why 30 seconds and not 60?
+ The request says so. Nothing in the repository asks for
+ another limit, and the provider gives up after a minute.
+ [src/retry.rs]
+ [Add to my note]  Copy
+
+
+ · What did it decide on its own?
+ · What should I look at first?
+┌──────────────────────────────────────────────────────────┐
+│ Ask about this run…                                      │
+└──────────────────────────────────────────────────────────┘
+ haiku · about $0.01, outside the run's budget
+  ↑ Suggestions  Tab To the run  Esc Back to the run

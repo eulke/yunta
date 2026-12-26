@@ -1,6 +1,6 @@
 # Diagnose Merge Conflict or Integration Guard Regression
 
-Inspect the conflict or failing integration guard on branch `${inputs.branch-name}` against baseline commit `${inputs.guard-baseline-sha}` in read-only mode (no edits, no network).
+Inspect the conflict or failing integration guard of the pull request of branch `${inputs.branch-name}` against baseline commit `${inputs.guard-baseline-sha}` in read-only mode (no edits, no network). The checkout this step starts in holds the pull request's commit.
 
 ## Procedure
 

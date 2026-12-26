@@ -1,17 +1,16 @@
 //! Native GPUI desktop workstation contract suite:
 //! - Verifies `TestAppContext` multi-window creation (`MainWindow` + `TearOffWindow`)
 //!   sharing ONE `Entity<DaemonConnection>` and `Entity<DesktopStore>`
-//! - Verifies `Cmd+K` continuity (open file, scroll offset, cursor, steer draft, and
-//!   passage-keyed note drafts survive session switches and live daemon pushes)
+//! - Verifies `Cmd+K` continuity (open file, scroll offset and cursor survive session switches
+//!   and live daemon pushes)
 //! - Verifies canonical tear-off toggle (`Cmd+Shift+O` and click) returning tabs cleanly
-//!   and immediately disarming tear-off confirmations on close
-//! - Verifies all 4 Layer 2 confirmation safety gates (`source_window`, dialog focus,
-//!   non-repeat, `>= 400ms` arm lock, unopened acknowledgment, `review_rev` & daemon fencing)
 //! - Verifies `cfg(unix)` embedded PTY (`portable-pty` + `vt100`) worktree I/O, resize,
 //!   and teardown, and remote/fallback zero-PTY safety
 //! - Verifies live Unix socket push streaming, epoch-fenced `EpochNotification` delivery,
 //!   and concurrent RPC safety across runtime multi-daemon switching
 //! - Verifies atomic `PersistedWorkspaceGeometry` roundtrip and OS menu/keybinding build.
+//!
+//! The window of a run has a suite of its own, `run_window_desktop`.
 
 #![allow(
     clippy::unwrap_used,
@@ -91,8 +90,6 @@ fn menus_keybindings_and_atomic_geometry_roundtrip_hold() {
         },
         left_dock_open: true,
         left_dock_px: 280.0,
-        right_dock_open: true,
-        right_dock_px: 400.0,
         bottom_dock_open: true,
         bottom_dock_px: 240.0,
         zoom: 1.1,
@@ -106,9 +103,7 @@ fn menus_keybindings_and_atomic_geometry_roundtrip_hold() {
 }
 
 #[gpui::test]
-async fn gpui_multi_window_tearoff_continuity_and_confirmation_safety_hold(
-    cx: &mut TestAppContext,
-) {
+async fn gpui_multi_window_tearoff_continuity_holds(cx: &mut TestAppContext) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -156,14 +151,13 @@ async fn gpui_multi_window_tearoff_continuity_and_confirmation_safety_hold(
         "MainWindow must render at least one frame"
     );
 
-    // Verify all 7 operational states render cleanly in MainWindow.
+    // Verify every operational state renders cleanly in MainWindow.
     let states = [
         OperationalState::Normal,
         OperationalState::Empty,
         OperationalState::Loading,
         OperationalState::Error("daemon disconnected".to_string()),
         OperationalState::ReadOnly("viewer role".to_string()),
-        OperationalState::Round3("round 3 revision".to_string()),
         OperationalState::PolicyOff("policy disabled".to_string()),
     ];
     for state in states {
@@ -190,11 +184,6 @@ async fn gpui_multi_window_tearoff_continuity_and_confirmation_safety_hold(
         s.switch_session(run_a.as_str());
         s.open_file_tab("src/retry.rs".to_string(), Some(42));
         s.set_scroll_and_cursor(180, 42, 7);
-        s.set_steer_draft(&run_a, "Keep retry cap under 30s".to_string());
-        s.set_note_draft(
-            "42@src/retry.rs".to_string(),
-            "Check 429 header".to_string(),
-        );
         s.switch_session(run_b.as_str());
         let mut updated = s.runs[0].clone();
         updated.revision += 1;
@@ -209,73 +198,27 @@ async fn gpui_multi_window_tearoff_continuity_and_confirmation_safety_hold(
         assert_eq!(sess.open_file.as_deref(), Some("src/retry.rs"));
         assert_eq!(sess.scroll_offset, 180);
         assert_eq!(sess.cursor_line, 42);
-        assert_eq!(sess.steer_draft, "Keep retry cap under 30s");
-        assert_eq!(
-            sess.note_drafts.get("42@src/retry.rs").map(String::as_str),
-            Some("Check 429 header")
-        );
     });
 
-    // Tear off the Plan Review tab into a real second GPUI OS window subscribed to the SAME store!
-    store.update(&mut main_cx, |s, cx| {
-        s.open_decision_tab(&run_a, &dec_a);
-        cx.notify();
+    // Tear off the run's window into a real second GPUI OS window on the same store.
+    connection.update(&mut main_cx, |c, cx| {
+        c.open_run(&run_a, Some(&dec_a), None, cx);
     });
+    main_cx.run_until_parked();
     main_cx.update(|_window, cx| {
         execute_canonical_tear_off(None, WindowOrigin::Main, &store, &connection, cx);
     });
     main_cx.run_until_parked();
-
     let tear_off_id = store.read_with(&main_cx, |s, _| {
         assert_eq!(s.torn_off_tabs.len(), 1);
-        *s.torn_off_tabs.keys().next().unwrap()
-    });
-
-    // Arm a confirmation strictly from the torn-off window and verify all safety gates.
-    let t0 = Instant::now();
-    store.update(&mut main_cx, |s, cx| {
-        s.arm_confirmation(
-            run_a.clone(),
-            dec_a.clone(),
-            OptionId::parse("approve").unwrap(),
-            WindowOrigin::TearOff(tear_off_id),
-            t0,
-        );
-        cx.notify();
-    });
-    main_cx.run_until_parked();
-
-    let after_lock = t0 + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 20);
-    store.read_with(&main_cx, |s, _| {
+        let id = *s.torn_off_tabs.keys().next().unwrap();
         assert_eq!(
-            s.can_submit_confirmation(WindowOrigin::Main, true, false, after_lock),
-            Err(ConfirmationBlockReason::WrongSourceWindow)
+            s.runs_shown_in(WindowOrigin::TearOff(id)),
+            std::slice::from_ref(&run_a)
         );
-        assert_eq!(
-            s.can_submit_confirmation(WindowOrigin::TearOff(tear_off_id), false, false, after_lock),
-            Err(ConfirmationBlockReason::FocusOutsideDialog)
-        );
-        assert_eq!(
-            s.can_submit_confirmation(WindowOrigin::TearOff(tear_off_id), true, true, after_lock),
-            Err(ConfirmationBlockReason::KeyRepeatIgnored)
-        );
-        assert_eq!(
-            s.can_submit_confirmation(WindowOrigin::TearOff(tear_off_id), true, false, t0),
-            Err(ConfirmationBlockReason::ArmLockActive)
-        );
+        assert!(s.runs_shown_in(WindowOrigin::Main).is_empty());
+        id
     });
-
-    // Verify DismissOverlay in MainWindow does NOT disarm a TearOff-scoped confirmation.
-    main_cx.dispatch_action(yunta_desktop::actions::DismissOverlay);
-    main_cx.run_until_parked();
-    store.read_with(&main_cx, |s, _| {
-        assert!(
-            s.armed_confirmation.is_some(),
-            "MainWindow DismissOverlay must never disarm a TearOff confirmation"
-        );
-    });
-
-    // Closing the tear-off via the canonical toggle path immediately disarms the tear-off confirmation!
     main_cx.update(|_window, cx| {
         execute_canonical_tear_off(
             None,
@@ -286,34 +229,12 @@ async fn gpui_multi_window_tearoff_continuity_and_confirmation_safety_hold(
         );
     });
     main_cx.run_until_parked();
-
     store.read_with(&main_cx, |s, _| {
         assert!(s.torn_off_tabs.is_empty());
-        assert!(
-            s.armed_confirmation.is_none(),
-            "closing tear-off must immediately disarm tear-off confirmation"
-        );
-    });
-
-    // Verify double-submit guard (AlreadySubmitting) and deduplicated unopened_places.
-    store.update(&mut main_cx, |s, _| {
-        s.arm_confirmation(
-            run_a.clone(),
-            dec_a.clone(),
-            OptionId::parse("approve").unwrap(),
-            WindowOrigin::Main,
-            t0,
-        );
-        let arm = s.armed_confirmation.as_ref().unwrap();
-        let unique: std::collections::BTreeSet<&String> = arm.unopened_places.iter().collect();
-        assert_eq!(unique.len(), arm.unopened_places.len());
-        assert!(s.begin_submit_confirmation());
         assert_eq!(
-            s.can_submit_confirmation(WindowOrigin::Main, true, false, after_lock),
-            Err(ConfirmationBlockReason::AlreadySubmitting)
+            s.runs_shown_in(WindowOrigin::Main),
+            std::slice::from_ref(&run_a)
         );
-        s.cancel_submit_confirmation();
-        s.disarm_confirmation();
     });
 
     // Verify TextInput inserts printable characters once (zero Windows double-typing) via GPUI IME.
@@ -524,6 +445,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                                         node: NodePath::parse("plan-gate").unwrap(),
                                         kind: yunta_domain::event::DecisionKind::Gate,
                                         open: true,
+                                        about_the_checks: false,
                                         resolved_option: None,
                                         note_count: 0,
                                         expires_at: None,
@@ -660,16 +582,12 @@ fn embedded_pty_runs_inside_worktree_and_remote_never_spawns_local_pty() {
 }
 
 #[gpui::test]
-async fn gpui_plan_review_canvas_and_all_six_factory_views_render_and_enforce_contracts(
-    cx: &mut TestAppContext,
-) {
-    use yunta_desktop::actions::{OpenSettings, ToggleDiffMode, ToggleProofFold};
+async fn gpui_canvas_and_every_factory_view_render_and_enforce_contracts(cx: &mut TestAppContext) {
+    use yunta_desktop::actions::{OpenSettings, ToggleDiffMode};
     use yunta_desktop::{
-        ConfigScope, DiffViewMode, FactorySection, NotificationService, PlanPlace, WorkSubtab,
+        ConfigScope, DiffViewMode, FactorySection, NotificationService, WorkSubtab,
     };
-    use yunta_domain::document::{QuestionItem, QuestionType};
     use yunta_domain::edit::WorkflowEdit;
-    use yunta_domain::id::TaskId;
     use yunta_protocol::views::WorkflowPlace;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -714,87 +632,16 @@ async fn gpui_plan_review_canvas_and_all_six_factory_views_render_and_enforce_co
         (s.runs[0].id.clone(), s.runs[0].decisions[0].id.clone())
     });
 
-    // 1. Exercise all 7 Plan Review Desk places, Unified <-> Split diff toggle, and Proof fold.
-    store.update(&mut main_cx, |s, cx| {
-        s.open_decision_tab(&run_id, &dec_id);
-        cx.notify();
+    // 1. A run opens on its decision, and the diff of what it shows goes from one column to two.
+    connection.update(&mut main_cx, |c, cx| {
+        c.open_run(&run_id, Some(&dec_id), None, cx);
     });
     main_cx.run_until_parked();
-
-    for place in PlanPlace::ALL {
-        store.update(&mut main_cx, |s, cx| {
-            s.plan_review_ui.active_place = place;
-            s.mark_place_opened_for_decision(&run_id, &dec_id, place.place_key());
-            cx.notify();
-        });
-        main_cx.run_until_parked();
-    }
-
-    assert_eq!(
-        store.read_with(&main_cx, |s, _| s.plan_review_ui.diff_mode),
-        DiffViewMode::Unified
-    );
+    let diff_mode = |cx: &VisualTestContext| store.read_with(cx, |s: &DesktopStore, _| s.diff_mode);
+    assert_eq!(diff_mode(&main_cx), DiffViewMode::Unified);
     main_cx.dispatch_action(ToggleDiffMode);
     main_cx.run_until_parked();
-    assert_eq!(
-        store.read_with(&main_cx, |s, _| s.plan_review_ui.diff_mode),
-        DiffViewMode::Split
-    );
-
-    main_cx.dispatch_action(ToggleProofFold);
-    main_cx.run_until_parked();
-    assert!(!store.read_with(&main_cx, |s, _| s.plan_review_ui.show_proof));
-
-    // Verify required question without `assumes` blocks approval until explicitly answered.
-    let t0 = Instant::now();
-    let after_lock = t0 + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 25);
-    store.update(&mut main_cx, |s, _| {
-        let dec = s.loaded_decisions.get_mut(&dec_id).unwrap();
-        dec.questions
-            .as_mut()
-            .unwrap()
-            .questions
-            .push(QuestionItem {
-                id: TaskId::parse("rollback-window").unwrap(),
-                text: "Confirm rollback window duration".to_string(),
-                kind: QuestionType::Text,
-                values: Vec::new(),
-                required: true,
-                assumes: None,
-            });
-        s.arm_confirmation(
-            run_id.clone(),
-            dec_id.clone(),
-            OptionId::parse("approve").unwrap(),
-            WindowOrigin::Main,
-            t0,
-        );
-        s.toggle_unopened_acknowledged();
-        assert_eq!(
-            s.can_submit_confirmation(WindowOrigin::Main, true, false, after_lock),
-            Err(ConfirmationBlockReason::UnansweredRequiredQuestions)
-        );
-        s.set_question_answer_for_run_decision(
-            &run_id,
-            &dec_id,
-            "rollback-window",
-            "15m".to_string(),
-        );
-        // Answering invalidates the prior arm (review_rev bump); re-arming now permits approval.
-        assert!(s.armed_confirmation.is_none());
-        s.arm_confirmation(
-            run_id.clone(),
-            dec_id.clone(),
-            OptionId::parse("approve").unwrap(),
-            WindowOrigin::Main,
-            t0,
-        );
-        s.toggle_unopened_acknowledged();
-        assert!(s
-            .can_submit_confirmation(WindowOrigin::Main, true, false, after_lock)
-            .is_ok());
-        s.disarm_confirmation();
-    });
+    assert_eq!(diff_mode(&main_cx), DiffViewMode::Split);
 
     // 2. Open the GPU Workflow Canvas tab and apply lossless comment-preserving edits.
     store.update(&mut main_cx, |s, cx| {
@@ -916,19 +763,14 @@ async fn gpui_plan_review_canvas_and_all_six_factory_views_render_and_enforce_co
 }
 
 #[gpui::test]
-async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_input_safety(
+async fn audit_regressions_menu_readonly_guard_live_staleness_and_input_safety(
     cx: &mut TestAppContext,
 ) {
-    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use yunta_desktop::syntax::{build_diff_rows_from_decision_lines, DiffLineKind};
     use yunta_desktop::workspace::{PaletteCommand, PaletteTarget};
-    use yunta_domain::document::{QuestionItem, QuestionType, QuestionsDocument};
     use yunta_domain::event::DecisionKind;
-    use yunta_domain::id::{DecisionId, NodePath, RunId, TaskId};
-    use yunta_protocol::views::{
-        DecisionMenuEntry, DecisionSummaryView, DecisionView, SubscriptionEvent,
-    };
+    use yunta_domain::id::{DecisionId, NodePath, RunId};
+    use yunta_protocol::views::{DecisionSummaryView, SubscriptionEvent};
 
     struct CountingTransport {
         mutations: Arc<AtomicUsize>,
@@ -946,6 +788,9 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
                     Method::RunList | Method::WorkflowList | Method::ProjectList => {
                         Ok(json!({ "items": [], "next_cursor": null }))
                     }
+                    method if method.min_role() == yunta_protocol::methods::Role::Viewer => {
+                        Err(ProtocolError::not_found("run", "nothing to read here"))
+                    }
                     _ => {
                         mutations.fetch_add(1, Ordering::SeqCst);
                         Ok(json!({ "ok": true }))
@@ -955,23 +800,7 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
         }
     }
 
-    // 1. Raw daemon diff_files lines starting with '-'/'+' must be preserved verbatim (not stripped).
-    let raw_rows = build_diff_rows_from_decision_lines(
-        "workflow.yaml",
-        &[
-            (1, "- name: build".to_string()),
-            (2, "-- sql comment".to_string()),
-            (3, "+ keep literal plus".to_string()),
-        ],
-    );
-    assert_eq!(raw_rows.len(), 3);
-    assert!(raw_rows.iter().all(|r| r.kind == DiffLineKind::Context));
-    assert_eq!(raw_rows[0].raw_text, "- name: build");
-    assert_eq!(raw_rows[0].new_line, Some(1));
-    assert_eq!(raw_rows[1].raw_text, "-- sql comment");
-    assert_eq!(raw_rows[2].raw_text, "+ keep literal plus");
-
-    // 2. Non-preview daemons must never expose SetState* demo palette commands.
+    // 1. Non-preview daemons must never expose SetState* demo palette commands.
     let live_opt = DaemonOption {
         id: "local:/tmp/live.sock".to_string(),
         label: "local".to_string(),
@@ -994,14 +823,13 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
                     | PaletteCommand::SetStateLoading
                     | PaletteCommand::SetStateError
                     | PaletteCommand::SetStateReadOnly
-                    | PaletteCommand::SetStateRound3
                     | PaletteCommand::SetStatePolicyOff
             )
         )),
         "production daemons must never expose preview-only SetState commands"
     );
 
-    // 3. Error recovery via apply_runs_snapshot & health_policy_off isolation.
+    // 2. Error recovery via apply_runs_snapshot & health_policy_off isolation.
     live_store.operational_state = OperationalState::Error("socket lost".to_string());
     live_store.apply_runs_snapshot(Vec::new());
     assert_eq!(live_store.operational_state, OperationalState::Empty);
@@ -1011,135 +839,34 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
         "Health policy refusal must not lock out non-Health tabs"
     );
 
-    // 4. DecisionKind::Questions ("answer" option) + decision-scoped question isolation + DecisionsChanged staleness.
+    // 3. A decision answered elsewhere is read again before it says anything.
     let run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
     let dec_q = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB2").unwrap();
-    let dec_other = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB3").unwrap();
-    live_store.switch_session(run_id.as_str());
-
-    let q_view = DecisionView {
-        id: dec_q.clone(),
-        run: run_id.clone(),
-        node: NodePath::parse("clarify").unwrap(),
-        kind: DecisionKind::Questions,
-        open: true,
-        resolved_option: None,
-        resolved_text: None,
-        launch_issues: Vec::new(),
-        config_drift: None,
-        stopped_on: None,
-        question: "Answer deployment questions".to_string(),
-        menu: vec![DecisionMenuEntry {
-            option: OptionId::parse("answer").unwrap(),
-            to_node: None,
-            next_round: None,
-            max_rounds: None,
-            next_nodes: Vec::new(),
-            next_task_count: None,
-            settles_findings: BTreeMap::new(),
-            note_routing: Vec::new(),
-            recommended: true,
-            offered: true,
-            not_offered_reason: None,
-            label: None,
-            grant: None,
-        }],
-        recommendation: None,
-        plan: None,
-        document_deliverers: BTreeMap::new(),
-        base_criteria: Vec::new(),
-        previous_round: None,
-        findings: Vec::new(),
-        diff_files: BTreeMap::new(),
-        proof_files: BTreeMap::new(),
-        notes: Vec::new(),
-        operation_inputs: BTreeMap::new(),
-        questions: Some(QuestionsDocument {
-            questions: vec![QuestionItem {
-                id: TaskId::parse("target-env").unwrap(),
-                text: "Which environment?".to_string(),
-                kind: QuestionType::Text,
-                values: Vec::new(),
-                required: true,
-                assumes: None,
-            }],
-        }),
-    };
     live_store.connection_state = yunta_desktop::workspace::ConnectionState::Connected;
     live_store.connected_role = Some(yunta_protocol::methods::Role::Approver);
-    live_store.apply_decision_loaded(q_view);
-    assert_eq!(
-        live_store.preferred_arm_option(&dec_q, false),
-        Some(OptionId::parse("answer").unwrap())
-    );
-    assert!(live_store.option_requires_questions(&dec_q, &OptionId::parse("answer").unwrap()));
-
-    let t0 = Instant::now();
-    let after_lock = t0 + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 20);
-    live_store.arm_confirmation(
-        run_id.clone(),
-        dec_q.clone(),
-        OptionId::parse("answer").unwrap(),
-        WindowOrigin::Main,
-        t0,
-    );
-    live_store.toggle_unopened_acknowledged();
-    assert_eq!(
-        live_store.can_submit_confirmation(WindowOrigin::Main, true, false, after_lock),
-        Err(ConfirmationBlockReason::UnansweredRequiredQuestions)
-    );
-
-    // Answer scoped strictly to dec_q must never leak into dec_other.
-    live_store.set_question_answer_for_run_decision(
-        &run_id,
-        &dec_q,
-        "target-env",
-        "staging".to_string(),
-    );
-    assert!(live_store.armed_confirmation.is_none());
-    let ans_q = live_store.answers_for_decision(&run_id, &dec_q);
-    assert_eq!(
-        ans_q.get("target-env").and_then(Value::as_str),
-        Some("staging")
-    );
-    assert!(live_store
-        .answers_for_decision(&run_id, &dec_other)
-        .is_empty());
-
-    // Live DecisionsChanged resolution marks dec_q stale and disarms any armed confirmation.
-    live_store.arm_confirmation(
-        run_id.clone(),
-        dec_q.clone(),
-        OptionId::parse("answer").unwrap(),
-        WindowOrigin::Main,
-        t0,
-    );
-    live_store.toggle_unopened_acknowledged();
-    assert!(live_store
-        .can_submit_confirmation(WindowOrigin::Main, true, false, after_lock)
-        .is_ok());
-
-    live_store.apply_subscription_event(SubscriptionEvent::DecisionsChanged {
-        topic: "decisions".to_string(),
-        run_id: run_id.clone(),
-        revision: 2,
-        decisions: vec![DecisionSummaryView {
-            can_resolve: None,
-            id: dec_q.clone(),
-            node: NodePath::parse("clarify").unwrap(),
-            kind: DecisionKind::Questions,
-            open: false,
-            resolved_option: Some(OptionId::parse("answer").unwrap()),
-            note_count: 0,
-            expires_at: None,
-        }],
-    });
-    assert!(live_store.armed_confirmation.is_none());
+    for (revision, answer) in [(1, None), (2, Some("answer"))] {
+        live_store.apply_subscription_event(SubscriptionEvent::DecisionsChanged {
+            topic: "decisions".to_string(),
+            run_id: run_id.clone(),
+            revision,
+            decisions: vec![DecisionSummaryView {
+                can_resolve: None,
+                id: dec_q.clone(),
+                node: NodePath::parse("clarify").unwrap(),
+                kind: DecisionKind::Questions,
+                open: answer.is_none(),
+                about_the_checks: false,
+                resolved_option: answer.map(|answer| OptionId::parse(answer).unwrap()),
+                note_count: 0,
+                expires_at: None,
+            }],
+        });
+    }
     assert!(live_store.stale_decisions.contains(&dec_q));
 
-    // 5. ReadOnly blocks both arming and mutating DaemonConnection RPCs (zero transport calls).
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    // 4. Read-only, no act reaches the daemon.
+    // Its calls run on this thread, when it is their turn: the test's scheduler takes no other.
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
@@ -1173,23 +900,12 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
         (store, conn)
     });
 
-    cx.update(|cx| {
-        ro_store.update(cx, |s, _| {
-            s.arm_confirmation(
-                run_id.clone(),
-                dec_q.clone(),
-                OptionId::parse("answer").unwrap(),
-                WindowOrigin::Main,
-                t0,
-            );
-            assert!(s.armed_confirmation.is_none());
-        });
-        ro_conn.update(cx, |c, cx| {
-            c.steer_session(run_id.clone(), "blocked".to_string(), cx);
-            c.interrupt_session(run_id.clone(), cx);
-            c.run_lifecycle_action(Method::RunStop, run_id.clone(), cx);
-            c.sync_knowledge(None, cx);
-        });
+    cx.update(|cx| ro_conn.update(cx, |c, cx| c.sync_knowledge(None, cx)));
+    cx.run_until_parked();
+    rt.block_on(async {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
     });
     cx.run_until_parked();
     assert_eq!(
@@ -1198,7 +914,7 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
         "ReadOnly operational state must prevent mutating RPCs from reaching transport"
     );
 
-    // 6. Multiline TextInput with submit_on_enter=false inserts '\n' on Enter instead of submitting.
+    // 5. Multiline TextInput with submit_on_enter=false inserts '\n' on Enter instead of submitting.
     let editor_handle = cx.add_window(|window, cx| {
         let theme = ro_store.read(cx).theme;
         let inp = yunta_desktop::views::text_input::TextInput::new("YAML", true, theme, cx)
@@ -1557,9 +1273,7 @@ async fn desktop_transport_coalesces_concurrent_connects_handoff_and_nonblocking
 }
 
 #[gpui::test]
-async fn gpui_focus_restoration_tearoff_palette_and_confirmation_details_hold(
-    cx: &mut TestAppContext,
-) {
+async fn gpui_focus_restoration_and_tearoff_palette_hold(cx: &mut TestAppContext) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1593,13 +1307,15 @@ async fn gpui_focus_restoration_tearoff_palette_and_confirmation_details_hold(
 
     // 1. Focus the MainWindow root explicitly, open Cmd+K palette, verify focus moves into
     //    palette input, then Esc closes palette and restores the prior focus handle cleanly!
-    let prior_focus = main_handle
+    let root = main_handle
         .read_with(&main_cx, gpui::Focusable::focus_handle)
         .unwrap();
-    main_cx.update(|window, cx| window.focus(&prior_focus, cx));
+    main_cx.update(|window, cx| window.focus(&root, cx));
     main_cx.run_until_parked();
-    let focused_before = main_cx.update(|window, cx| window.focused(cx));
-    assert_eq!(focused_before, Some(prior_focus.clone()));
+    // The run on show takes the focus of its window, so its keys work.
+    let prior_focus = main_cx
+        .update(|window, cx| window.focused(cx))
+        .expect("the run has the focus");
 
     main_cx.dispatch_action(yunta_desktop::actions::OpenPalette);
     main_cx.run_until_parked();
@@ -1625,66 +1341,11 @@ async fn gpui_focus_restoration_tearoff_palette_and_confirmation_details_hold(
         "dismissing palette must restore the prior window focus handle"
     );
 
-    // 2. Arm confirmation sheet with rich projection fields (next_round, max_rounds, next_nodes,
-    //    settles_findings, proof-file note_routing) and verify focus restoration on Esc disarm!
-    let (run_id, dec_id) = store.read_with(&main_cx, |s, _| {
-        let r = s.runs.first().expect("waiting run");
-        let d = r.decisions.first().expect("open decision");
-        (r.id.clone(), d.id.clone())
-    });
-    store.update(&mut main_cx, |s, cx| {
-        if let Some(dec) = s.loaded_decisions.get_mut(&dec_id) {
-            if let Some(adjust) = dec.menu.iter_mut().find(|m| m.option.as_str() == "adjust") {
-                adjust.settles_findings.insert("blocking".to_string(), 1);
-                adjust
-                    .note_routing
-                    .push(yunta_protocol::views::NoteDestination {
-                        part: yunta_domain::document::Part::ProofFile {
-                            task: yunta_domain::id::TaskId::parse("retry-backoff").unwrap(),
-                            path: "tests/retry_backoff.rs".to_string(),
-                        },
-                        passage: Some(yunta_domain::document::Passage { start: 12, end: 14 }),
-                        target_kind: "node".to_string(),
-                        target_name: Some("plan".to_string()),
-                        builder_cannot_edit_proof: true,
-                    });
-            }
-        }
-        s.open_decision_tab(&run_id, &dec_id);
-        cx.notify();
-    });
-    main_cx.run_until_parked();
-
-    main_cx.update(|window, cx| window.focus(&prior_focus, cx));
-    main_cx.run_until_parked();
-    main_cx.dispatch_action(yunta_desktop::actions::ArmAdjust);
-    main_cx.run_until_parked();
-
-    store.read_with(&main_cx, |s, _| {
-        let arm = s.armed_confirmation.as_ref().expect("adjust armed");
-        assert_eq!(arm.next_round, Some(3));
-        assert_eq!(arm.max_rounds, Some(3));
-        assert_eq!(arm.settles_findings.get("blocking"), Some(&1));
-        assert!(arm
-            .note_routing
-            .iter()
-            .any(|nr| nr.builder_cannot_edit_proof && nr.passage.is_some()));
-    });
-
-    main_cx.dispatch_action(yunta_desktop::actions::DismissOverlay);
-    main_cx.run_until_parked();
-    store.read_with(&main_cx, |s, _| {
-        assert!(s.armed_confirmation.is_none());
-    });
-    let focused_after_confirm = main_cx.update(|window, cx| window.focused(cx));
-    assert_eq!(
-        focused_after_confirm,
-        Some(prior_focus),
-        "dismissing ConfirmationSheet must restore the prior window focus handle"
-    );
-
-    // 3. Tear off active tab: verify it detaches from main tab strip, Cmd+K opens scoped strictly
+    // 2. Tear off the active tab: verify it detaches from main tab strip, Cmd+K opens scoped strictly
     //    to the tear-off window, and closing the tear-off re-docks the tab cleanly.
+    let run_id = store.read_with(&main_cx, |s, _| s.runs[0].id.clone());
+    connection.update(&mut main_cx, |c, cx| c.open_run(&run_id, None, None, cx));
+    main_cx.run_until_parked();
     let detached_tab_id = store.read_with(&main_cx, |s, _| {
         s.active_session()
             .and_then(|sess| sess.active_tab())
@@ -1760,184 +1421,6 @@ async fn gpui_focus_restoration_tearoff_palette_and_confirmation_details_hold(
     });
 }
 
-#[gpui::test]
-async fn gpui_daemon_connection_routes_all_mutations_exclusively_via_protocol_methods(
-    cx: &mut TestAppContext,
-) {
-    use std::collections::BTreeMap;
-    use yunta_domain::document::Part;
-    use yunta_domain::id::{DecisionId, RunId};
-    use yunta_protocol::methods::DecisionNoteParams;
-
-    struct RecordingTransport {
-        calls: Arc<std::sync::Mutex<Vec<(Method, Value)>>>,
-        notify: Arc<tokio::sync::Notify>,
-        run_id: RunId,
-        dec_id: DecisionId,
-    }
-
-    impl DesktopTransport for RecordingTransport {
-        fn invoke<'a>(
-            &'a self,
-            method: Method,
-            params: Value,
-        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
-            let calls = Arc::clone(&self.calls);
-            let notify = Arc::clone(&self.notify);
-            let r_id = self.run_id.as_str().to_string();
-            let d_id = self.dec_id.as_str().to_string();
-            Box::pin(async move {
-                calls.lock().unwrap().push((method, params));
-                notify.notify_waiters();
-                let result = match method {
-                    Method::DecisionNote => json!({
-                        "id": d_id,
-                        "run": r_id,
-                        "kind": "gate",
-                        "node": "approve",
-                        "open": true,
-                        "question": "Approve?",
-                        "menu": [],
-                        "document_deliverers": {},
-                        "base_criteria": [],
-                        "proof_files": {},
-                        "diff_files": {},
-                        "findings": [],
-                        "notes": []
-                    }),
-                    Method::DecisionResolve => json!({
-                        "run": {
-                            "id": r_id,
-                            "revision": 4,
-                            "workflow": "parity",
-                            "status": "finished",
-                            "request": "Ship parity",
-                            "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                            "head_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                            "route": { "nodes": [] },
-                            "tasks": [],
-                            "decisions": [],
-                            "findings": [],
-                            "sessions": [],
-                            "usage": { "input": 0, "output": 0, "cached": 0, "cost_usd": 0.0 },
-                            "trees": [],
-                            "delivery": []
-                        }
-                    }),
-                    _ => json!({ "items": [], "next_cursor": null }),
-                };
-                Ok(result)
-            })
-        }
-    }
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let run_id = RunId::example();
-    let dec_id = DecisionId::example();
-    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let notify = Arc::new(tokio::sync::Notify::new());
-    let transport: Arc<dyn DesktopTransport> = Arc::new(RecordingTransport {
-        calls: Arc::clone(&recorded),
-        notify: Arc::clone(&notify),
-        run_id: run_id.clone(),
-        dec_id: dec_id.clone(),
-    });
-    let live_opt = DaemonOption {
-        id: "local:/tmp/parity.sock".to_string(),
-        label: "parity-local".to_string(),
-        is_remote: false,
-        is_preview: false,
-    };
-
-    let (store, connection) = cx.update(|cx| {
-        cx.bind_keys(build_keybindings());
-        let store = cx.new(|_| {
-            DesktopStore::new(
-                live_opt.clone(),
-                vec![live_opt],
-                PersistedWorkspaceGeometry::default(),
-                None,
-            )
-        });
-        let connection =
-            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
-        (store, connection)
-    });
-
-    cx.update(|cx| {
-        connection.update(cx, |conn, cx| {
-            conn.add_decision_note(
-                DecisionNoteParams {
-                    run_id: run_id.clone(),
-                    decision_id: dec_id.clone(),
-                    part: Part::Plan,
-                    passage: None,
-                    text: "Looks sharp".into(),
-                    delegated_actor: None,
-                },
-                None,
-                cx,
-            );
-            conn.resolve_decision(
-                run_id.clone(),
-                dec_id.clone(),
-                OptionId::parse("go").unwrap(),
-                Some("Ship it".into()),
-                BTreeMap::new(),
-                None,
-                Some(2),
-                cx,
-            );
-        });
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        cx.run_until_parked();
-        let has_all = {
-            let g = recorded.lock().unwrap();
-            g.iter().any(|(m, _)| *m == Method::DecisionNote)
-                && g.iter().any(|(m, _)| *m == Method::DecisionResolve)
-        };
-        if has_all {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "GPUI DaemonConnection RPCs should execute; saw {:?}",
-            recorded.lock().unwrap()
-        );
-        let wait_notify = Arc::clone(&notify);
-        let _ = rt.block_on(async move {
-            tokio::time::timeout(Duration::from_millis(50), wait_notify.notified()).await
-        });
-    }
-    cx.run_until_parked();
-
-    let calls = recorded.lock().unwrap().clone();
-    let note_params = calls
-        .iter()
-        .find(|(m, _)| *m == Method::DecisionNote)
-        .map(|(_, p)| p.clone())
-        .expect("decision.note recorded");
-    assert_eq!(note_params["part"], json!({ "kind": "plan" }));
-    assert_eq!(note_params["text"], json!("Looks sharp"));
-
-    let resolve_params = calls
-        .iter()
-        .find(|(m, _)| *m == Method::DecisionResolve)
-        .map(|(_, p)| p.clone())
-        .expect("decision.resolve recorded");
-    assert_eq!(resolve_params["option"], json!("go"));
-    assert_eq!(resolve_params["text"], json!("Ship it"));
-    assert_eq!(resolve_params["expected_revision"], json!(2));
-
-    let _ = store;
-}
-
 #[test]
 fn session_continuity_close_tab_preserves_active_tab_when_closing_left_tab() {
     use yunta_desktop::{EditorTab, SessionContinuity};
@@ -1961,123 +1444,6 @@ fn session_continuity_close_tab_preserves_active_tab_when_closing_left_tab() {
     assert!(sess.select_tab_by_id(&id1));
     assert_eq!(sess.active_tab().map(|t| t.id.as_str()), Some(id1.as_str()));
     assert!(!sess.select_tab_by_id("missing-tab"));
-}
-
-#[gpui::test]
-async fn gpui_confirmation_sheet_sends_expected_revision_on_resolve(cx: &mut TestAppContext) {
-    use yunta_desktop::views::confirmation::ConfirmationSheet;
-    use yunta_desktop::workspace::CONFIRMATION_ARM_LOCK_MS;
-
-    struct RecordingResolveTransport {
-        calls: Arc<std::sync::Mutex<Vec<(Method, Value)>>>,
-        notify: Arc<tokio::sync::Notify>,
-    }
-
-    impl DesktopTransport for RecordingResolveTransport {
-        fn invoke<'a>(
-            &'a self,
-            method: Method,
-            params: Value,
-        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
-            let calls = Arc::clone(&self.calls);
-            let notify = Arc::clone(&self.notify);
-            Box::pin(async move {
-                calls.lock().unwrap().push((method, params));
-                notify.notify_waiters();
-                Ok(json!({ "ok": true }))
-            })
-        }
-    }
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let notify = Arc::new(tokio::sync::Notify::new());
-    let transport: Arc<dyn DesktopTransport> = Arc::new(RecordingResolveTransport {
-        calls: Arc::clone(&recorded),
-        notify: Arc::clone(&notify),
-    });
-    let preview_opt = DaemonOption {
-        id: "preview".to_string(),
-        label: "preview".to_string(),
-        is_remote: false,
-        is_preview: true,
-    };
-
-    let (store, sheet) = cx.update(|cx| {
-        let mut s = DesktopStore::new(
-            preview_opt.clone(),
-            vec![preview_opt],
-            PersistedWorkspaceGeometry::default(),
-            None,
-        );
-        s.active_daemon.is_preview = false;
-        let run_id = s.runs[0].id.clone();
-        s.runs[0].revision = 7;
-        let dec_id = s.runs[0].decisions[0].id.clone();
-        let opt = s
-            .loaded_decisions
-            .get(&dec_id)
-            .and_then(|d| d.menu.iter().find(|m| m.offered).map(|m| m.option.clone()))
-            .expect("offered option in preview decision");
-        s.open_decision_tab(&run_id, &dec_id);
-        let armed_past = Instant::now() - Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 50);
-        s.arm_confirmation(run_id, dec_id, opt, WindowOrigin::Main, armed_past);
-        assert!(
-            s.armed_confirmation.is_some(),
-            "arm_confirmation must succeed for an offered option"
-        );
-        s.toggle_unopened_acknowledged();
-        let store = cx.new(|_| s);
-        let connection =
-            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
-        let sheet =
-            cx.new(|cx| ConfirmationSheet::new(store.clone(), connection, WindowOrigin::Main, cx));
-        (store, sheet)
-    });
-
-    cx.update(|cx| {
-        sheet.update(cx, |sh, cx| {
-            sh.try_submit(true, false, cx)
-                .expect("submit passes all gates");
-        });
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        cx.run_until_parked();
-        if recorded
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(m, _)| *m == Method::DecisionResolve)
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "decision.resolve should dispatch"
-        );
-        let wait_notify = Arc::clone(&notify);
-        let _ = rt.block_on(async move {
-            tokio::time::timeout(Duration::from_millis(50), wait_notify.notified()).await
-        });
-    }
-
-    let calls = recorded.lock().unwrap().clone();
-    let resolve_params = calls
-        .iter()
-        .find(|(m, _)| *m == Method::DecisionResolve)
-        .map(|(_, p)| p.clone())
-        .expect("decision.resolve sent");
-    assert_eq!(
-        resolve_params["expected_revision"],
-        json!(7),
-        "ConfirmationSheet must forward run.revision (7) as expected_revision, not local review_rev"
-    );
-    let _ = store;
 }
 
 #[gpui::test]
@@ -2129,7 +1495,7 @@ async fn gpui_destructive_inline_confirmations_enforce_arm_lock_and_auto_disarm(
     };
 
     let blank = cx.add_window(|_, _| gpui::Empty);
-    let (store, factory, canvas, run_id) = cx.update(|cx| {
+    let (store, factory, canvas) = cx.update(|cx| {
         let mut s = DesktopStore::new(
             preview_opt.clone(),
             vec![preview_opt],
@@ -2137,7 +1503,6 @@ async fn gpui_destructive_inline_confirmations_enforce_arm_lock_and_auto_disarm(
             None,
         );
         s.active_daemon.is_preview = false;
-        let run_id = s.runs[0].id.clone();
         let mut cfg = ConfigScopeEditorState::from_source_view(
             ConfigScope::Project,
             ConfigSourceView {
@@ -2174,27 +1539,33 @@ async fn gpui_destructive_inline_confirmations_enforce_arm_lock_and_auto_disarm(
             view.bind_workflow("feature", cx);
             view
         });
-        (store, factory, canvas, run_id)
+        (store, factory, canvas)
     });
 
-    // 1. Factory StopRun arm-lock: double-click (<400ms) blocked; >=400ms succeeds.
-    let stop_action = PendingDestructiveAction::StopRun(run_id.clone());
+    // 1. A double click never confirms what it armed: the lock takes 400 ms.
+    let initiative = store.update(cx, |s, _| {
+        s.work_subtab = yunta_desktop::workspace::WorkSubtab::Initiatives;
+        let first = s.initiatives.first().expect("an initiative of the preview");
+        first.id.to_string()
+    });
+    let abort = PendingDestructiveAction::AbortInitiative(initiative);
     cx.update(|cx| {
         factory.update(cx, |fv, cx| {
-            fv.arm_destructive(stop_action.clone(), cx);
+            fv.bind_section(FactorySection::Delivery, cx);
+            fv.arm_destructive(abort.clone(), cx);
             let armed_at = fv.armed_destructive_at().expect("armed");
             assert!(
                 !fv.try_confirm_destructive(
-                    &stop_action,
+                    &abort,
                     armed_at + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS - 50),
                     cx
                 ),
                 "double-click before arm lock must be blocked"
             );
-            assert_eq!(fv.armed_destructive(), Some(&stop_action));
+            assert_eq!(fv.armed_destructive(), Some(&abort));
             assert!(
                 fv.try_confirm_destructive(
-                    &stop_action,
+                    &abort,
                     armed_at + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS),
                     cx
                 ),
@@ -2891,7 +2262,7 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
         .filter(|(m, _)| *m == Method::MigrationPlan)
         .count();
     sheet.update(&mut main_cx, |sh, cx| {
-        sh.try_submit_migration(true, false, cx)
+        sh.try_submit(true, false, cx)
             .expect("submit passes gates before server Conflict");
     });
     let deadline_conflict = Instant::now() + Duration::from_secs(5);
@@ -2927,7 +2298,7 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
         cx.notify();
     });
     sheet.update(&mut main_cx, |sh, cx| {
-        sh.try_submit_migration(true, false, cx)
+        sh.try_submit(true, false, cx)
             .expect("partial blocking migration passes gates");
     });
     let deadline_partial = Instant::now() + Duration::from_secs(5);
@@ -3770,6 +3141,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                             target: None,
                             workflow: params["workflow"].as_str().unwrap_or("").to_string(),
                             base_sha: Some("abc1234".to_string()),
+                            follows: None,
                             warnings: Vec::new(),
                             issues: Vec::new(),
                             project_initialized: true,
@@ -4042,7 +3414,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
         .read_with(&main_cx, |view, _| view.confirmation.clone())
         .unwrap();
     sheet.update(&mut main_cx, |sh, cx| {
-        sh.try_submit_migration(true, false, cx)
+        sh.try_submit(true, false, cx)
             .expect("advisory migration submit passes");
     });
 
@@ -4298,8 +3670,8 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
     use yunta_desktop::{ConfigScope, FactorySection};
     use yunta_protocol::methods::Role;
     use yunta_protocol::views::{
-        ConfigSourceView, DaemonStatusView, MigrationPlanView, PreflightReport, SubscriptionEvent,
-        VoiceMessage, WorkflowPlace, WorkflowSummaryView,
+        ConfigSourceView, DaemonStatusView, MigrationPlanView, PreflightReport, RunChange,
+        SubscriptionEvent, VoiceMessage, WorkflowPlace, WorkflowSummaryView,
     };
 
     struct PushTransport {
@@ -4384,6 +3756,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                             .unwrap_or("yunta/fix")
                             .to_string(),
                         base_sha: Some("abc1234".to_string()),
+                        follows: None,
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -4493,33 +3866,49 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
         .filter(|m| **m == Method::ConfigGet)
         .count();
 
-    let sample_run_id = yunta_desktop::preview::build_preview_dataset()
-        .runs
-        .into_iter()
-        .next()
-        .unwrap()
-        .id;
-    for (seq, text) in [(1, "Running te"), (2, "st suite..."), (1, "Running te")] {
-        let voice_event = SubscriptionEvent::RunVoice {
-            topic: format!("run:{}/voice", sample_run_id.as_str()),
-            run_id: sample_run_id.clone(),
+    let mut spoken = make_test_run(
+        yunta_domain::id::RunId::example(),
+        yunta_domain::event::RunStatus::Running,
+        "ship",
+    );
+    let send = |event: SubscriptionEvent| {
+        tx.send(EpochNotification {
+            generation: 0,
+            notification: event.into_notification(),
+        })
+        .unwrap();
+    };
+    // What an agent says comes many times a second. The change of its run comes after it, on the
+    // same channel, so a window that took the change took the words.
+    let mut speaks = |seq: u64| {
+        send(SubscriptionEvent::RunVoice {
+            topic: format!("run:{}/voice", spoken.id),
+            run_id: spoken.id.clone(),
             message: VoiceMessage {
-                run_id: sample_run_id.clone(),
-                session_id: yunta_domain::id::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3")
-                    .unwrap(),
+                run_id: spoken.id.clone(),
+                session_id: yunta_domain::id::SessionId::example(),
                 seq,
+                first_seq: seq,
+                at: yunta_domain::id::Timestamp::example(),
                 tool_call: None,
                 turn: Some(1),
                 kind: "voice".to_string(),
-                text: text.to_string(),
+                text: "Running the suite".to_string(),
             },
-        };
-        tx.send(EpochNotification {
-            generation: 0,
-            notification: voice_event.into_notification(),
-        })
-        .unwrap();
-    }
+        });
+        spoken.revision += 1;
+        send(SubscriptionEvent::RunChanged {
+            topic: "runs".to_string(),
+            change: Box::new(RunChange {
+                run_id: spoken.id.clone(),
+                revision: spoken.revision,
+                snapshot: spoken.clone(),
+            }),
+        });
+        spoken.revision
+    };
+    let took = |s: &DesktopStore, revision: u64| s.runs.iter().any(|r| r.revision == revision);
+    let first = speaks(1);
     // Also verify explicit hydrate_factory_section(Settings) preserves dirty draft.
     connection.update(&mut main_cx, |c, cx| {
         c.hydrate_factory_section(FactorySection::Settings, cx);
@@ -4527,11 +3916,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
     let deadline_voice = Instant::now() + Duration::from_secs(5);
     loop {
         main_cx.run_until_parked();
-        if store.read_with(&main_cx, |s, _| {
-            s.voice_streams
-                .get(&sample_run_id)
-                .is_some_and(|v| !v.is_empty())
-        }) {
+        if store.read_with(&main_cx, |s, _| took(s, first)) {
             break;
         }
         assert!(
@@ -4590,31 +3975,11 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
         .iter()
         .filter(|m| **m == Method::RunPreflight)
         .count();
-    let voice_event_2 = SubscriptionEvent::RunVoice {
-        topic: format!("run:{}/voice", sample_run_id.as_str()),
-        run_id: sample_run_id.clone(),
-        message: VoiceMessage {
-            run_id: sample_run_id.clone(),
-            session_id: yunta_domain::id::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3").unwrap(),
-            seq: 3,
-            tool_call: None,
-            turn: Some(2),
-            kind: "voice".to_string(),
-            text: "Still streaming...".to_string(),
-        },
-    };
-    let _ = tx.send(EpochNotification {
-        generation: 0,
-        notification: voice_event_2.into_notification(),
-    });
+    let second = speaks(2);
     let deadline_voice2 = Instant::now() + Duration::from_secs(5);
     loop {
         main_cx.run_until_parked();
-        if store.read_with(&main_cx, |s, _| {
-            s.voice_streams
-                .get(&sample_run_id)
-                .is_some_and(|v| v.len() >= 2)
-        }) {
+        if store.read_with(&main_cx, |s, _| took(s, second)) {
             break;
         }
         assert!(
@@ -4624,12 +3989,6 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
         rt.block_on(async { tokio::task::yield_now().await });
     }
     main_cx.run_until_parked();
-    store.read_with(&main_cx, |s, _| {
-        let rows = &s.voice_streams[&sample_run_id];
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].text, "Running test suite...");
-        assert_eq!(rows[1].text, "Still streaming...");
-    });
     assert_eq!(
         recorded
             .lock()
@@ -4759,6 +4118,7 @@ async fn gpui_maintenance_recovery_checks_new_run_again_and_hydrates_background_
                             .unwrap_or("yunta/fix")
                             .to_string(),
                         base_sha: Some("abc1234".to_string()),
+                        follows: None,
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -4873,7 +4233,7 @@ async fn gpui_maintenance_recovery_checks_new_run_again_and_hydrates_background_
         .read_with(&main_cx, |view, _| view.confirmation.clone())
         .unwrap();
     sheet.update(&mut main_cx, |sh, cx| {
-        sh.try_submit_migration(true, false, cx)
+        sh.try_submit(true, false, cx)
             .expect("submit blocking migration");
     });
 
@@ -5419,25 +4779,19 @@ fn make_test_run(
 }
 
 #[gpui::test]
-fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut TestAppContext) {
+fn gpui_knowledge_packs_access_and_resync_hold(cx: &mut TestAppContext) {
     use futures_util::future::BoxFuture;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use yunta_desktop::connection::EpochNotification;
-    use yunta_domain::document::{PackManifest, Part};
+    use yunta_domain::document::PackManifest;
     use yunta_domain::event::RunStatus;
-    use yunta_domain::id::{DecisionId, RunId};
+    use yunta_domain::id::RunId;
     use yunta_protocol::error::ErrorCode;
-    use yunta_protocol::methods::DecisionNoteParams;
     use yunta_protocol::views::{RunView, SubscriptionEvent};
 
     struct HardeningTransport {
-        calls: Mutex<Vec<(Method, Value)>>,
         runs: Mutex<Vec<RunView>>,
-        steer_should_fail: AtomicBool,
-        note_should_fail: AtomicBool,
-        note_malformed: AtomicBool,
-        note_mismatch: AtomicBool,
         knowledge_should_fail: AtomicBool,
         resync_run_list_calls: AtomicUsize,
         notify_tx: tokio::sync::broadcast::Sender<EpochNotification>,
@@ -5455,95 +4809,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
             params: Value,
         ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
             Box::pin(async move {
-                self.calls.lock().unwrap().push((method, params.clone()));
                 let out = match method {
-                    Method::SessionSteer => {
-                        if self.steer_should_fail.load(Ordering::SeqCst) {
-                            Err(ProtocolError::new(
-                                ErrorCode::Unavailable,
-                                Some("session_busy"),
-                                "session unavailable",
-                            ))
-                        } else {
-                            Ok(json!(yunta_protocol::methods::AckResult {
-                                ok: true,
-                                detail: None,
-                            }))
-                        }
-                    }
-                    Method::RunDelete => {
-                        let p: yunta_protocol::methods::RunDeleteParams =
-                            serde_json::from_value(params).unwrap();
-                        self.runs.lock().unwrap().retain(|r| r.id != p.run_id);
-                        Ok(json!(yunta_protocol::methods::RunDeleteResult {
-                            run_id: p.run_id,
-                            deleted: true,
-                            removed_trees: Vec::new(),
-                            removed_branch: None,
-                            removed_blobs: 0,
-                            reclaimed_bytes: 0,
-                        }))
-                    }
-                    Method::DecisionMarkOpened => Ok(json!(yunta_protocol::methods::AckResult {
-                        ok: true,
-                        detail: None,
-                    })),
-                    Method::DecisionNote => {
-                        if self.note_should_fail.load(Ordering::SeqCst) {
-                            Err(ProtocolError::new(
-                                ErrorCode::Conflict,
-                                Some("note_rejected"),
-                                "note rejected",
-                            ))
-                        } else if self.note_malformed.load(Ordering::SeqCst) {
-                            Ok(json!(yunta_protocol::methods::AckResult {
-                                ok: true,
-                                detail: None,
-                            }))
-                        } else {
-                            let p: DecisionNoteParams = serde_json::from_value(params).unwrap();
-                            let resp_id = if self.note_mismatch.load(Ordering::SeqCst) {
-                                DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap()
-                            } else {
-                                p.decision_id
-                            };
-                            Ok(json!(yunta_protocol::views::DecisionView {
-                                id: resp_id,
-                                run: p.run_id,
-                                node: yunta_domain::id::NodePath::parse("review").unwrap(),
-                                kind: yunta_domain::event::DecisionKind::Questions,
-                                open: true,
-                                resolved_option: None,
-                                resolved_text: None,
-                                launch_issues: Vec::new(),
-                                config_drift: None,
-                                stopped_on: None,
-                                question: "Review plan".to_string(),
-                                menu: Vec::new(),
-                                recommendation: None,
-                                plan: None,
-                                document_deliverers: std::collections::BTreeMap::new(),
-                                base_criteria: Vec::new(),
-                                previous_round: None,
-                                findings: Vec::new(),
-                                diff_files: std::collections::BTreeMap::new(),
-                                proof_files: std::collections::BTreeMap::new(),
-                                notes: vec![yunta_protocol::views::NoteView {
-                                    index: 1,
-                                    author: "operator".to_string(),
-                                    part: p.part,
-                                    passage: p.passage,
-                                    quoted_lines: Vec::new(),
-                                    text: p.text,
-                                    state: yunta_protocol::views::NoteState::Pending,
-                                    answers: Vec::new(),
-                                    passage_status: None,
-                                }],
-                                questions: None,
-                                operation_inputs: std::collections::BTreeMap::new(),
-                            }))
-                        }
-                    }
                     Method::KnowledgeSources => {
                         if self.knowledge_should_fail.load(Ordering::SeqCst) {
                             Err(ProtocolError::new(
@@ -5642,30 +4908,9 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         }
     }
 
-    let run_stopped_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
     let run_live_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap();
-    let dec_id = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FCX").unwrap();
-
-    let mut stopped_seed = make_test_run(run_stopped_id.clone(), RunStatus::Stopped, "ship");
-    stopped_seed.revision = 3;
     let mut live_seed = make_test_run(run_live_id.clone(), RunStatus::Running, "ship");
     live_seed.revision = 4;
-    live_seed.sessions.push(yunta_protocol::views::SessionView {
-        id: yunta_domain::id::SessionId::example(),
-        node: yunta_domain::id::NodePath::parse("ship").unwrap(),
-        visit: 1,
-        runner: "test".into(),
-        provider: "test".into(),
-        cli: None,
-        model: "test".into(),
-        model_name: "test".into(),
-        effort: None,
-        took_over: None,
-        active: true,
-        parked: false,
-        accounting: None,
-        backend: yunta_domain::launch::SandboxBackend::External,
-    });
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -5674,12 +4919,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
     let (notify_tx, _) = tokio::sync::broadcast::channel(32);
     let done = Arc::new(tokio::sync::Notify::new());
     let tx = Arc::new(HardeningTransport {
-        calls: Mutex::new(Vec::new()),
-        runs: Mutex::new(vec![stopped_seed.clone(), live_seed.clone()]),
-        steer_should_fail: AtomicBool::new(true),
-        note_should_fail: AtomicBool::new(true),
-        note_malformed: AtomicBool::new(false),
-        note_mismatch: AtomicBool::new(false),
+        runs: Mutex::new(vec![live_seed.clone()]),
         knowledge_should_fail: AtomicBool::new(true),
         resync_run_list_calls: AtomicUsize::new(0),
         notify_tx: notify_tx.clone(),
@@ -5701,7 +4941,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                 PersistedWorkspaceGeometry::default(),
                 None,
             );
-            s.apply_runs_snapshot(vec![stopped_seed, live_seed]);
+            s.apply_runs_snapshot(vec![live_seed]);
             s.switch_session(run_live_id.as_str());
             s
         });
@@ -5732,195 +4972,14 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
     };
 
     wait_until(cx, &|s| s.is_admin());
-    // 1. Failing steer rolls back optimistic turn and restores steer_draft cleanly.
-    conn.update(cx, |c, cx| {
-        c.steer_session(run_live_id.clone(), "Check edge cases".to_string(), cx);
-    });
-    wait_until(cx, &|s| {
-        s.status_notice.as_ref().is_some_and(|n| n.is_error)
-    });
-    store.read_with(cx, |s, _| {
-        assert!(
-            s.voice_streams
-                .get(&run_live_id)
-                .is_none_or(|v| v.is_empty()),
-            "optimistic steer turn must roll back on RPC failure"
-        );
-        assert_eq!(
-            s.sessions
-                .get(run_live_id.as_str())
-                .map(|se| se.steer_draft.as_str()),
-            Some("Check edge cases")
-        );
-    });
-
-    // 2. Stopped run delete sends `force: true`, decodes RunDeleteResult, and removes the run.
-    conn.update(cx, |c, cx| {
-        c.run_lifecycle_action(Method::RunDelete, run_stopped_id.clone(), cx);
-    });
-    wait_until(cx, &|s| !s.runs.iter().any(|r| r.id == run_stopped_id));
-    {
-        let calls = tx.calls.lock().unwrap();
-        let delete_call = calls
-            .iter()
-            .find(|(m, _)| *m == Method::RunDelete)
-            .expect("run.delete RPC");
-        assert_eq!(delete_call.1["force"], json!(true));
-    }
-
-    // 3. DecisionMarkOpened emits the exact protocol method.
-    conn.update(cx, |c, cx| {
-        c.mark_decision_place_opened(run_live_id.clone(), dec_id.clone(), "diff".to_string(), cx);
-    });
-    {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            cx.run_until_parked();
-            if tx
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(m, _)| *m == Method::DecisionMarkOpened)
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "decision.mark_opened timed out");
-            let n = Arc::clone(&done);
-            drop(rt.block_on(async move {
-                tokio::time::timeout(Duration::from_millis(20), n.notified()).await
-            }));
-        }
-    }
-
-    // 4. Inline note draft survives RPC failure and clears strictly on RPC success.
-    let draft_key = format!("{dec_id}:12@src/lib.rs");
-    store.update(cx, |s, _| {
-        s.set_note_draft_for_run(&run_live_id, draft_key.clone(), "Fix race".to_string());
-    });
-    let note_params = DecisionNoteParams {
-        run_id: run_live_id.clone(),
-        decision_id: dec_id.clone(),
-        part: Part::Plan,
-        passage: None,
-        text: "Fix race".to_string(),
-        delegated_actor: None,
-    };
-    conn.update(cx, |c, cx| {
-        c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
-    });
-    wait_until(cx, &|s| {
-        s.status_notice
-            .as_ref()
-            .is_some_and(|n| n.is_error && n.message.contains("note rejected"))
-    });
-    store.read_with(cx, |s, _| {
-        assert_eq!(
-            s.sessions
-                .get(run_live_id.as_str())
-                .and_then(|se| se.note_drafts.get(&draft_key))
-                .map(String::as_str),
-            Some("Fix race"),
-            "draft must remain intact when decision.note fails"
-        );
-        assert!(s.last_committed_note.is_none());
-    });
-
-    // 4b. Malformed decision.note payload (AckResult instead of DecisionView) must NOT clear draft.
-    tx.note_should_fail.store(false, Ordering::SeqCst);
-    tx.note_malformed.store(true, Ordering::SeqCst);
-    conn.update(cx, |c, cx| {
-        c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
-    });
-    wait_until(cx, &|s| {
-        s.status_notice
-            .as_ref()
-            .is_some_and(|n| n.is_error && !n.message.contains("note rejected"))
-    });
-    store.read_with(cx, |s, _| {
-        assert_eq!(
-            s.sessions
-                .get(run_live_id.as_str())
-                .and_then(|se| se.note_drafts.get(&draft_key))
-                .map(String::as_str),
-            Some("Fix race"),
-            "malformed decision.note response must never clear the draft"
-        );
-        assert!(s.last_committed_note.is_none());
-    });
-
-    // 4b-2. Mismatched decision.note payload (different decision_id) must NOT clear draft.
-    tx.note_malformed.store(false, Ordering::SeqCst);
-    tx.note_mismatch.store(true, Ordering::SeqCst);
-    conn.update(cx, |c, cx| {
-        c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
-    });
-    wait_until(cx, &|s| {
-        s.status_notice
-            .as_ref()
-            .is_some_and(|n| n.is_error && n.message.contains("mismatched"))
-    });
-    store.read_with(cx, |s, _| {
-        assert_eq!(
-            s.sessions
-                .get(run_live_id.as_str())
-                .and_then(|se| se.note_drafts.get(&draft_key))
-                .map(String::as_str),
-            Some("Fix race"),
-            "mismatched decision.note response must never clear the draft"
-        );
-        assert!(s.last_committed_note.is_none());
-    });
-
-    // 4c. Newer edits (including whitespace-only edits) typed while decision.note is in flight
-    // must not be clobbered on RPC success.
-    tx.note_mismatch.store(false, Ordering::SeqCst);
-    conn.update(cx, |c, cx| {
-        c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
-    });
-    store.update(cx, |s, _| {
-        s.set_note_draft_for_run(&run_live_id, draft_key.clone(), "Fix race\n  ".to_string());
-    });
-    wait_until(cx, &|s| s.last_committed_note.is_some());
-    store.read_with(cx, |s, _| {
-        assert_eq!(
-            s.sessions
-                .get(run_live_id.as_str())
-                .and_then(|se| se.note_drafts.get(&draft_key))
-                .map(String::as_str),
-            Some("Fix race\n  "),
-            "whitespace-only edits must survive completion of an earlier submitted note"
-        );
-    });
-
-    // 4d. Unchanged draft clears strictly on decoded matching DecisionView success.
-    let updated_note_params = DecisionNoteParams {
-        text: "Fix race".to_string(),
-        ..note_params
-    };
-    let prev_seq = store.read_with(cx, |s, _| s.committed_note_seq);
-    conn.update(cx, |c, cx| {
-        c.add_decision_note(updated_note_params, Some(draft_key.clone()), cx);
-    });
-    wait_until(cx, &|s| s.committed_note_seq > prev_seq);
-    store.read_with(cx, |s, _| {
-        assert!(
-            s.sessions
-                .get(run_live_id.as_str())
-                .and_then(|se| se.note_drafts.get(&draft_key))
-                .is_none(),
-            "matching draft must clear after decision.note succeeds"
-        );
-    });
-
-    // 5. Knowledge load error surfaces into `knowledge_error` and clears on recovery.
+    // 1. Knowledge load error surfaces into `knowledge_error` and clears on recovery.
     conn.update(cx, |c, cx| c.load_knowledge_data(cx));
     wait_until(cx, &|s| s.knowledge_error.is_some());
     tx.knowledge_should_fail.store(false, Ordering::SeqCst);
     conn.update(cx, |c, cx| c.load_knowledge_data(cx));
     wait_until(cx, &|s| s.knowledge_error.is_none());
 
-    // 6. Local daemon loads both project and global packs via PackParams { global }.
+    // 2. Local daemon loads both project and global packs via PackParams { global }.
     conn.update(cx, |c, cx| c.load_packs(cx));
     wait_until(cx, &|s| !s.packs.is_empty() && !s.global_packs.is_empty());
     store.read_with(cx, |s, _| {
@@ -5928,6 +4987,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         assert_eq!(s.global_packs[0].name, "global-pack");
     });
 
+    // 3. A push that says nothing of the person's access keeps what the daemon last said of it.
     let (decision_id, revision, mut decisions) = {
         let mut rows = tx.runs.lock().unwrap();
         let run = rows.iter_mut().find(|run| run.id == run_live_id).unwrap();
@@ -5964,7 +5024,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
             .any(|r| r.id == run_live_id && r.revision == revision));
     });
 
-    // 7. SubscriptionEvent::RunDeleted removes the run; ResyncRequired triggers full refresh.
+    // 4. SubscriptionEvent::RunDeleted removes the run; ResyncRequired triggers full refresh.
     assert!(
         notify_tx
             .send(EpochNotification {
@@ -6086,9 +5146,9 @@ fn gpui_text_input_undo_reset_multiline_nav_and_tab_hold(cx: &mut TestAppContext
 }
 
 #[test]
-fn multi_window_isolation_opened_places_canvas_server_check_and_project_grouping_hold() {
+fn multi_window_isolation_canvas_server_check_and_project_grouping_hold() {
     use yunta_domain::event::RunStatus;
-    use yunta_domain::id::{DecisionId, RunId};
+    use yunta_domain::id::RunId;
 
     let preview = DaemonOption {
         id: "preview".to_string(),
@@ -6104,8 +5164,6 @@ fn multi_window_isolation_opened_places_canvas_server_check_and_project_grouping
     );
     let run_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
     let run_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap();
-    let dec_a = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FCX").unwrap();
-    let dec_b = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap();
     store.apply_runs_snapshot(vec![
         make_test_run(run_a.clone(), RunStatus::Waiting, "ship"),
         make_test_run(run_b.clone(), RunStatus::Running, "ship"),
@@ -6113,21 +5171,7 @@ fn multi_window_isolation_opened_places_canvas_server_check_and_project_grouping
     // Main window is focused on run_b while tear-off operates on run_a.
     store.switch_session(run_b.as_str());
 
-    // 1. opened_places are keyed by DecisionId inside the targeted run.
-    assert!(store.mark_place_opened_for_decision(&run_a, &dec_a, "diff"));
-    assert!(store
-        .opened_places_for_decision(&run_a, &dec_a)
-        .contains("diff"));
-    assert!(!store
-        .opened_places_for_decision(&run_a, &dec_b)
-        .contains("diff"));
-    assert!(!store
-        .opened_places_for_decision(&run_b, &dec_a)
-        .contains("diff"));
-
-    // 2. Scoped note drafts, question answers, and file cursor never mutate the active session.
-    store.set_note_draft_for_run(&run_a, "k1".to_string(), "draft-a".to_string());
-    store.set_question_answer_for_run_decision(&run_a, &dec_a, "q1", "yes".to_string());
+    // 1. The scroll and the cursor of a run never move those of the one on screen.
     store.set_scroll_and_cursor_for_session(
         run_a.as_str(),
         Some("src/a.rs".to_string()),
@@ -6135,18 +5179,10 @@ fn multi_window_isolation_opened_places_canvas_server_check_and_project_grouping
         11,
         1,
     );
-    assert!(store
-        .sessions
-        .get(run_b.as_str())
-        .unwrap()
-        .note_drafts
-        .is_empty());
-    assert_eq!(store.question_answer(&run_a, &dec_a, "q1"), Some("yes"));
-    assert_eq!(store.question_answer(&run_b, &dec_a, "q1"), None);
     assert_eq!(store.sessions.get(run_a.as_str()).unwrap().cursor_line, 11);
     assert_eq!(store.sessions.get(run_b.as_str()).unwrap().cursor_line, 1);
 
-    // 3. Canvas preserves server diagnostics across subsequent local checks and supports `call` nodes.
+    // 2. Canvas preserves server diagnostics across subsequent local checks and supports `call` nodes.
     let base_yaml = "version: 1\nnodes:\n  work:\n    kind: agent\n    prompt: hi\n";
     let mut ed = yunta_desktop::workspace::WorkflowEditorState::from_source_view(
         yunta_protocol::views::WorkflowSourceView {
@@ -6261,7 +5297,6 @@ fn multi_window_isolation_opened_places_canvas_server_check_and_project_grouping
     assert!(store.global_packs.is_empty());
     assert!(store.work_status_filter.is_none());
     assert!(store.pending_terminal_launch.is_none());
-    assert!(store.last_committed_note.is_none());
     assert!(!store.needs_project_picker);
     assert!(!store.bottom_dock_maximized);
     assert_eq!(
@@ -6353,17 +5388,9 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
     );
 
     // Exhaustive authoritative resync snapshot missing run_a (without prior local RunDeleted)
-    // cleans up its session and voice stream cleanly.
-    store.voice_streams.insert(
-        run_a.clone(),
-        vec![yunta_desktop::workspace::VoiceEntry::steer(
-            1,
-            "queued steer",
-        )],
-    );
+    // cleans up its session.
     let _closed = store.apply_runs_snapshot(vec![r_b_updated.clone()]);
     assert!(!store.sessions.contains_key(run_a.as_str()));
-    assert!(!store.voice_streams.contains_key(&run_a));
 
     // Independently verify a late full refresh captured before a RunDeleted push never resurrects
     // the deleted run or regresses a newer local revision.
@@ -6390,24 +5417,6 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
         "late full refresh must never regress a newer local run revision"
     );
 
-    // Late failed steer rollback and late existing-run update for deleted run_a must NOT resurrect it.
-    store.rollback_optimistic_steer(
-        &run_a,
-        &(yunta_domain::id::SessionId::example(), 1),
-        1,
-        "queued steer",
-    );
-    let late_deleted = make_test_run(run_a.clone(), RunStatus::Stopped, "ship");
-    store.apply_existing_run_update(late_deleted);
-    assert!(
-        !store.sessions.contains_key(run_a.as_str()),
-        "late steer rollback or lifecycle update must not recreate a deleted session"
-    );
-    assert!(
-        !store.runs.iter().any(|r| r.id == run_a),
-        "apply_existing_run_update must never re-insert a deleted run"
-    );
-
     // Out-of-order older revision update must be rejected BEFORE mutating worktree metadata.
     let mut stale_rev = r_b;
     stale_rev.revision = 1;
@@ -6416,7 +5425,7 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
         mode: "worktree".to_string(),
         path: alpha_dir.display().to_string(),
     }];
-    store.apply_existing_run_update(stale_rev);
+    store.apply_run_update(stale_rev);
     assert_eq!(
         store
             .sessions
@@ -6849,9 +5858,6 @@ fn inbox_counts_actionable_cases_and_orders_real_deadlines() {
     assert_eq!(store.pending_decision_count(), 0);
     assert_eq!(store.all_open_decisions().len(), 1);
     assert!(!store.can_answer_decision(&second.id));
-    assert!(store
-        .can_arm_confirmation(&second.id, &OptionId::parse("accept").unwrap())
-        .is_err());
 }
 
 /// The Inbox spans the daemon. Existing runs use grants on their own project,
@@ -6926,42 +5932,16 @@ fn inbox_counts_only_project_actions_even_when_the_picker_targets_another_projec
     assert_eq!(store.pending_decision_count(), 0);
 }
 
-/// A private note and a last-known badge survive a disconnect. A confirmation does not.
 #[test]
-fn inbox_interruption_keeps_private_text_and_blocks_stale_confirmation() {
+fn the_inbox_keeps_its_last_known_count_while_it_is_offline() {
     use yunta_desktop::workspace::ConnectionState;
-    use yunta_protocol::methods::Role;
-    let option = DaemonOption {
-        id: "preview".into(),
-        label: "preview".into(),
-        is_remote: false,
-        is_preview: true,
-    };
+    let option = DaemonTarget::OfflinePreview.to_option();
     let mut store = DesktopStore::new(option.clone(), vec![option], Default::default(), None);
     keep_two_runs(&mut store);
-    let (run, decision) = store.all_open_decisions().remove(0);
-    let approve = OptionId::parse("approve").unwrap();
-    store.open_decision_tab(&run, &decision.id);
-    store.set_note_draft("line".into(), "private".into());
+    let before = store.pending_decision_count();
+    assert_ne!(before, 0);
     store.connection_state = ConnectionState::Disconnected("offline".into());
-    assert_eq!(store.pending_decision_count(), 1);
-    assert!(store.can_arm_confirmation(&decision.id, &approve).is_err());
-    store.connection_state = ConnectionState::Connected;
-    store.connected_role = Some(Role::Runner);
-    assert!(store.can_arm_confirmation(&decision.id, &approve).is_err());
-    store.connected_role = Some(Role::Approver);
-    let mut update = store.active_run().unwrap().clone();
-    store.mark_place_opened_for_decision(&run, &decision.id, "summary");
-    update.decisions[0].note_count += 1;
-    update.revision += 1;
-    store.apply_run_update(update);
-    assert!(store
-        .opened_places_for_decision(&run, &decision.id)
-        .is_empty());
-    assert_eq!(
-        store.active_session().unwrap().note_drafts["line"],
-        "private"
-    );
+    assert_eq!(store.pending_decision_count(), before);
 }
 
 /// A request that never returns a verdict stays retryable without reporting a bad receipt.
@@ -7238,11 +6218,21 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     assert!(!editor(&ui).is_dirty());
 }
 
-/// Reading the Inbox never acknowledges evidence. A link opens only its own review,
-/// and a private draft stays scoped when another decision or a global tab takes focus.
-/// Reached by: `crates/desktop/src/views/inbox.rs`, `crates/desktop/src/views/diff_and_plan.rs`, `crates/desktop/src/windows/main_window.rs`, `crates/desktop/src/windows/main_window/navigation.rs`, `crates/desktop/src/workspace.rs`
+fn box_text(store: &DesktopStore, run: &yunta_domain::id::RunId) -> String {
+    use yunta_render::run_window::WritingBox;
+    let screen = store.run_screen(run).expect("a person came to the run");
+    match screen.window.writing_box(store.clock.now()) {
+        WritingBox::Writing(writing) => writing.text,
+        other => panic!("nobody writes in the run's window: {other:?}"),
+    }
+}
+
+/// A case of the Inbox opens the window of its run. What the person wrote there and did not send
+/// counts on the case, and is in the box when they come back: from the Inbox and from the list of
+/// runs. A person who may not answer still finds it, and types nothing over it.
+/// Reached by: `crates/desktop/src/views/inbox.rs`, `crates/desktop/src/run_window.rs`, `crates/desktop/src/connection/run_window.rs`, `crates/desktop/src/windows/main_window.rs`, `crates/desktop/src/windows/main_window/navigation.rs`, `crates/desktop/src/workspace.rs`
 #[gpui::test]
-fn inbox_links_and_open_runs_restore_the_right_review_and_unsent_passage(cx: &mut TestAppContext) {
+fn the_inbox_and_the_runs_go_back_to_what_was_written(cx: &mut TestAppContext) {
     use yunta_desktop::workspace::{FactorySection, TabKind};
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -7281,30 +6271,23 @@ fn inbox_links_and_open_runs_restore_the_right_review_and_unsent_passage(cx: &mu
         ui.simulate_click(bounds.center(), gpui::Modifiers::none());
         ui.run_until_parked();
     };
-    store.read_with(&ui, |s, _| {
-        assert!(!s
-            .opened_places_for_decision(&run, &decision)
-            .contains("diff"));
-    });
+    let shows_the_run = |ui: &VisualTestContext| {
+        store.read_with(ui, |s, _| {
+            assert_eq!(
+                s.runs_shown_in(WindowOrigin::Main),
+                std::slice::from_ref(&run)
+            );
+        });
+    };
+    let cases = store.read_with(&ui, |s, _| s.pending_decision_count());
     click(&mut ui, "inbox-review");
-    store.read_with(&ui, |s, _| {
-        assert_eq!(s.active_run().unwrap().id, run);
-        assert!(s
-            .opened_places_for_decision(&run, &decision)
-            .contains("diff"));
-        assert!(s.armed_confirmation.is_none());
-    });
-    ui.simulate_keystrokes("n");
+    shows_the_run(&ui);
+    click(&mut ui, "run-text");
     ui.simulate_input("Follow up");
     ui.run_until_parked();
-    let key = store.read_with(&ui, |s, _| {
-        s.active_session()
-            .unwrap()
-            .note_drafts
-            .keys()
-            .next()
-            .cloned()
-            .unwrap()
+    store.read_with(&ui, |s, _| {
+        assert_eq!(box_text(s, &run), "Follow up");
+        assert_eq!(s.unsent_for(&run, &decision), 1);
     });
     click(&mut ui, "nav-runs");
     store.read_with(&ui, |s, _| {
@@ -7314,41 +6297,36 @@ fn inbox_links_and_open_runs_restore_the_right_review_and_unsent_passage(cx: &mu
                 section: FactorySection::Runs
             }
         ));
+        assert!(s.runs_shown_in(WindowOrigin::Main).is_empty());
     });
     click(
         &mut ui,
         Box::leak(format!("sidebar-run-{run}").into_boxed_str()),
     );
-    store.read_with(&ui, |s, _| {
-        assert!(matches!(&s.active_session().unwrap().active_tab().unwrap().kind, TabKind::PlanReview { decision_id, .. } if *decision_id == decision));
-    });
+    shows_the_run(&ui);
     click(&mut ui, "nav-inbox");
     click(&mut ui, "inbox-unsent");
-    click(&mut ui, "resume-draft-0");
+    shows_the_run(&ui);
+    click(&mut ui, "run-text");
     ui.simulate_input(" here");
     ui.run_until_parked();
     store.read_with(&ui, |s, _| {
-        assert_eq!(
-            s.active_session().unwrap().note_drafts[&key],
-            "Follow up here"
-        );
-        assert!(s.armed_confirmation.is_none());
-        assert_eq!(s.pending_decision_count(), 1);
+        assert_eq!(box_text(s, &run), "Follow up here");
+        assert_eq!(s.pending_decision_count(), cases, "a draft answers nothing");
     });
     store.update(&mut ui, |s, cx| {
         s.connected_role = Some(yunta_protocol::methods::Role::Viewer);
         cx.notify();
     });
     ui.run_until_parked();
-    assert!(ui.debug_bounds("diff-note-attach").is_none());
-    ui.simulate_input(" blocked");
+    store.update(&mut ui, |s, cx| {
+        assert_eq!(s.pending_decision_count(), 0);
+        s.connected_role = Some(yunta_protocol::methods::Role::Approver);
+        cx.notify();
+    });
     ui.run_until_parked();
     store.read_with(&ui, |s, _| {
-        assert_eq!(s.pending_decision_count(), 0);
-        assert_eq!(
-            s.active_session().unwrap().note_drafts[&key],
-            "Follow up here"
-        );
+        assert_eq!(box_text(s, &run), "Follow up here");
     });
 }
 
@@ -7395,9 +6373,9 @@ fn inbox_uses_one_order_for_open_decisions_progress_and_history() {
     assert_eq!(s.pending_decision_count(), 0);
 }
 
+/// The keys go from the text of one run to the Inbox and back, and find it as it was left.
 #[gpui::test]
-fn inbox_keyboard_handoff_returns_to_selected_private_text(cx: &mut TestAppContext) {
-    use yunta_domain::id::DecisionId;
+fn the_keys_go_to_the_inbox_and_back_to_what_was_written(cx: &mut TestAppContext) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -7405,12 +6383,7 @@ fn inbox_keyboard_handoff_returns_to_selected_private_text(cx: &mut TestAppConte
         .unwrap();
     let (store, connection) = cx.update(|cx| {
         cx.bind_keys(build_keybindings());
-        let preview = DaemonOption {
-            id: "preview".into(),
-            label: "Preview".into(),
-            is_remote: false,
-            is_preview: true,
-        };
+        let preview = DaemonTarget::OfflinePreview.to_option();
         let mut state = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
         keep_two_runs(&mut state);
         let store = cx.new(|_| state);
@@ -7431,54 +6404,32 @@ fn inbox_keyboard_handoff_returns_to_selected_private_text(cx: &mut TestAppConte
     });
     let mut ui = VisualTestContext::from_window(main.into(), cx);
     ui.run_until_parked();
-    ui.simulate_keystrokes("d n");
+    let (run, decision) = store.read_with(&ui, |s, _| s.all_open_decisions().remove(0));
+    connection.update(&mut ui, |c, cx| {
+        c.open_run(&run, Some(&decision.id), None, cx);
+        c.open_run_to_write(&run, cx);
+    });
+    ui.run_until_parked();
     ui.simulate_input("keep this");
-    ui.simulate_keystrokes("shift-left shift-left shift-left shift-left");
-    let added = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap();
-    store.update(&mut ui, |s, cx| {
-        let mut run = s.active_run().unwrap().clone();
-        let mut summary = run.decisions[0].clone();
-        let mut new = s.loaded_decisions[&summary.id].clone();
-        assert_eq!(
-            s.active_session()
-                .unwrap()
-                .note_drafts
-                .values()
-                .next()
-                .map(String::as_str),
-            Some("keep this")
-        );
-        summary.id = added.clone();
-        new.id = added.clone();
-        run.decisions.push(summary);
-        run.revision += 1;
-        s.apply_run_update(run);
-        s.apply_decision_loaded(new);
-        cx.notify();
-    });
     ui.run_until_parked();
-    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
-        "cmd-i down enter"
+    let (inbox, back) = if cfg!(target_os = "macos") {
+        ("cmd-i", "cmd-shift-i")
     } else {
-        "ctrl-i down enter"
-    });
-    ui.run_until_parked();
-    store.read_with(&ui,|s,_| {
-        assert!(matches!(&s.active_session().unwrap().active_tab().unwrap().kind,yunta_desktop::TabKind::PlanReview{decision_id,..} if *decision_id==added));
-        assert_eq!(s.pending_decision_count(),2);
-    });
-    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
-        "cmd-shift-i"
-    } else {
-        "ctrl-shift-i"
-    });
-    ui.run_until_parked();
-    ui.simulate_input("selection");
+        ("ctrl-i", "ctrl-shift-i")
+    };
+    ui.simulate_keystrokes(inbox);
     ui.run_until_parked();
     store.read_with(&ui, |s, _| {
-        let notes = &s.active_session().unwrap().note_drafts;
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes.values().next().unwrap(), "keep selection");
+        assert!(s.runs_shown_in(WindowOrigin::Main).is_empty());
+    });
+    ui.simulate_keystrokes(back);
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        assert_eq!(
+            s.runs_shown_in(WindowOrigin::Main),
+            std::slice::from_ref(&run)
+        );
+        assert_eq!(box_text(s, &run), "keep this");
     });
 }
 
@@ -8131,1101 +7082,245 @@ fn daemon_section_says_each_warning_and_the_trust_store_state(cx: &mut TestAppCo
     main_cx.run_until_parked();
 }
 
-/// The live-change decisions every screen paints, with the lines a person must read.
-fn live_change_fixture() -> Value {
-    serde_json::from_str(include_str!(
-        "../../testkit/data/live_change_decisions.json"
-    ))
-    .expect("the live-change fixture parses")
-}
+/// The daemon answers the questions of one connection in any order. A list that is asked for again
+/// while its first question waits shows what the last question was told, whichever answer comes
+/// last.
+#[gpui::test]
+fn a_list_answered_late_takes_back_nothing_told_since(cx: &mut TestAppContext) {
+    use tokio::sync::oneshot;
 
-fn live_change_view(case: &str) -> yunta_protocol::views::DecisionView {
-    serde_json::from_value(live_change_fixture()[case]["view"].clone())
-        .expect("the fixture view is a decision view")
-}
-
-fn live_change_lines(case: &str, key: &str) -> Vec<String> {
-    serde_json::from_value(live_change_fixture()[case][key].clone())
-        .expect("the fixture lines are text")
-}
-
-/// A daemon holding one run that waits on a decision: it answers the refresh with that run,
-/// `decision.get` with the decision as it stands now, and each `decision.resolve` with the next
-/// queued answer, and records every call.
-struct LiveChangeDaemon {
-    run: yunta_protocol::views::RunView,
-    decision: std::sync::Mutex<yunta_protocol::views::DecisionView>,
-    answers: std::sync::Mutex<std::collections::VecDeque<Result<Value, ProtocolError>>>,
-    calls: std::sync::Mutex<Vec<(Method, Value)>>,
-    notify: Arc<tokio::sync::Notify>,
-}
-
-impl LiveChangeDaemon {
-    fn sent(&self, method: Method) -> Vec<Value> {
-        self.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(m, _)| *m == method)
-            .map(|(_, params)| params.clone())
-            .collect()
+    /// Keeps the questions about the merge queue and the initiatives until the test answers them.
+    #[derive(Default)]
+    struct AnsweredByHand {
+        asked: std::sync::Mutex<Vec<(Method, oneshot::Sender<Value>)>>,
     }
 
-    fn answer_next(&self, answer: Result<Value, ProtocolError>) {
-        self.answers.lock().unwrap().push_back(answer);
-    }
-
-    /// The answer of a resolution that applied `rebound` and `granted`.
-    fn resolved(
-        &self,
-        rebound: Vec<yunta_protocol::views::RunnerChangeView>,
-        granted: Option<String>,
-    ) -> Result<Value, ProtocolError> {
-        Ok(json!(yunta_protocol::methods::DecisionResolveResult {
-            run: self.run.clone(),
-            rebound,
-            granted,
-            picked: None,
-        }))
-    }
-}
-
-impl DesktopTransport for LiveChangeDaemon {
-    fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
-        Some(yunta_protocol::methods::Role::Admin)
-    }
-
-    fn invoke<'a>(
-        &'a self,
-        method: Method,
-        params: Value,
-    ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
-        Box::pin(async move {
-            self.calls.lock().unwrap().push((method, params.clone()));
-            let answer = match method {
-                Method::RunList => Ok(json!({ "items": [self.run.clone()], "next_cursor": null })),
-                Method::WorkflowList | Method::ProjectList | Method::DecisionList => {
-                    Ok(json!({ "items": [], "next_cursor": null }))
-                }
-                Method::DecisionGet => Ok(json!(self.decision.lock().unwrap().clone())),
-                Method::DecisionResolve => {
-                    let answer = self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
-                        Err(ProtocolError::new(
-                            yunta_protocol::error::ErrorCode::Internal,
-                            None,
-                            "the test queued no answer for this resolution",
-                        ))
-                    });
-                    if answer.is_ok() {
-                        let mut decision = self.decision.lock().unwrap();
-                        decision.open = false;
-                        decision.resolved_option =
-                            serde_json::from_value(params["option"].clone()).ok();
-                    }
-                    answer
-                }
-                _ => Ok(json!({ "ok": true })),
+    impl AnsweredByHand {
+        /// Answers the question about `method` that has waited the longest, or the newest one.
+        fn answer(&self, method: Method, newest: bool, with: Value) {
+            let mut asked = self.asked.lock().unwrap();
+            let mut waiting = (0..asked.len()).filter(|at| asked[*at].0 == method);
+            let at = if newest {
+                waiting.next_back()
+            } else {
+                waiting.next()
             };
-            self.notify.notify_waiters();
-            answer
-        })
-    }
-}
+            let (_, answer) = asked.remove(at.expect("a question that waits"));
+            answer.send(with).unwrap();
+        }
 
-/// The main window connected to a [`LiveChangeDaemon`], open on the decision its run waits on.
-struct LiveChangeDesk {
-    rt: tokio::runtime::Runtime,
-    daemon: Arc<LiveChangeDaemon>,
-    store: gpui::Entity<DesktopStore>,
-    connection: gpui::Entity<DaemonConnection>,
-    main: gpui::WindowHandle<MainWindow>,
-    cx: VisualTestContext,
-    run_id: yunta_domain::id::RunId,
-    decision_id: yunta_domain::id::DecisionId,
-}
-
-impl LiveChangeDesk {
-    fn open(cx: &mut TestAppContext, view: yunta_protocol::views::DecisionView) -> Self {
-        use yunta_desktop::workspace::ConnectionState;
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut run = make_test_run(
-            view.run.clone(),
-            yunta_domain::event::RunStatus::Waiting,
-            "live-change",
-        );
-        run.decisions = vec![yunta_protocol::views::DecisionSummaryView {
-            can_resolve: Some(true),
-            id: view.id.clone(),
-            kind: view.kind,
-            node: view.node.clone(),
-            open: true,
-            note_count: 0,
-            resolved_option: None,
-            expires_at: None,
-        }];
-        let daemon = Arc::new(LiveChangeDaemon {
-            run,
-            decision: std::sync::Mutex::new(view.clone()),
-            answers: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            calls: std::sync::Mutex::new(Vec::new()),
-            notify: Arc::new(tokio::sync::Notify::new()),
-        });
-        let live = DaemonOption {
-            id: "local:/tmp/live-change.sock".to_string(),
-            label: "local".to_string(),
-            is_remote: false,
-            is_preview: false,
-        };
-        let (store, connection) = cx.update(|cx| {
-            let store = cx.new(|_| {
-                DesktopStore::new(
-                    live.clone(),
-                    vec![live],
-                    PersistedWorkspaceGeometry::default(),
-                    None,
-                )
-            });
-            let transport: Arc<dyn DesktopTransport> = daemon.clone();
-            let connection = cx
-                .new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
-            (store, connection)
-        });
-        let main = cx.add_window(|window, cx| {
-            MainWindow::new(store.clone(), connection.clone(), window, cx)
-        });
-        let cx = VisualTestContext::from_window(main.into(), cx);
-        let mut desk = Self {
-            rt,
-            daemon,
-            store,
-            connection,
-            main,
-            cx,
-            run_id: view.run.clone(),
-            decision_id: view.id.clone(),
-        };
-        desk.wait_until("the run is listed", |s| {
-            s.connection_state == ConnectionState::Connected
-                && s.runs.iter().any(|r| r.id == view.run)
-        });
-        let (run_id, decision_id) = (view.run.clone(), view.id.clone());
-        desk.store.update(&mut desk.cx, |s, cx| {
-            s.open_decision_tab(&run_id, &decision_id);
-            cx.notify();
-        });
-        desk.read_again();
-        desk.wait_until("the decision is loaded", |s| {
-            s.loaded_decisions.get(&view.id) == Some(&view)
-        });
-        desk
-    }
-
-    fn wait_until(&mut self, label: &str, cond: impl Fn(&DesktopStore) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            self.cx.run_until_parked();
-            if self.store.read_with(&self.cx, |s, _| cond(s)) {
-                return;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting until {label}");
-            let notify = Arc::clone(&self.daemon.notify);
-            let _ = self.rt.block_on(async move {
-                tokio::time::timeout(Duration::from_millis(25), notify.notified()).await
-            });
+        fn waiting(&self, method: Method) -> usize {
+            let asked = self.asked.lock().unwrap();
+            asked.iter().filter(|(of, _)| *of == method).count()
         }
     }
 
-    /// Runs what the window queued, then what the daemon's runtime queued, so a read the window
-    /// started is recorded before a test counts the reads.
-    fn settle(&mut self) {
-        self.cx.run_until_parked();
-        self.rt.block_on(async {
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-        });
-        self.cx.run_until_parked();
+    impl DesktopTransport for AnsweredByHand {
+        fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
+            Some(yunta_protocol::methods::Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move {
+                match method {
+                    Method::MergeQueueStatus | Method::InitiativeList => {
+                        let (answer, answered) = oneshot::channel();
+                        self.asked.lock().unwrap().push((method, answer));
+                        Ok(answered.await.expect("the test answers what is asked"))
+                    }
+                    Method::RunList | Method::WorkflowList | Method::ProjectList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
     }
 
-    /// Reads the decision from the daemon, as the window does when it opens a decision.
-    fn read_again(&mut self) {
-        let (run_id, decision_id) = (self.run_id.clone(), self.decision_id.clone());
-        self.connection.update(&mut self.cx, |c, cx| {
-            c.load_decision(run_id, decision_id, cx)
-        });
-    }
-
-    fn decision(&self) -> yunta_protocol::views::DecisionView {
-        self.store.read_with(&self.cx, |s, _| {
-            s.loaded_decisions[&self.decision_id].clone()
-        })
-    }
-
-    fn armed(&self) -> Option<yunta_desktop::workspace::ArmedConfirmation> {
-        self.store
-            .read_with(&self.cx, |s, _| s.armed_confirmation.clone())
-    }
-
-    fn notice(&self) -> Option<String> {
-        self.store.read_with(&self.cx, |s, _| {
-            s.status_notice.as_ref().map(|n| n.message.clone())
-        })
-    }
-
-    /// Every line the decision's place says, as its paint draws them.
-    fn place(&self) -> Vec<yunta_desktop::views::diff_and_plan::PlaceLine> {
-        self.store.read_with(&self.cx, |s, _| {
-            yunta_desktop::views::diff_and_plan::decision_place_lines(
-                &s.loaded_decisions[&self.decision_id],
-                s.decision_words(&self.decision_id),
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let daemon = Arc::new(AnsweredByHand::default());
+    let option = DaemonOption {
+        id: "local:/tmp/answered-by-hand.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                option.clone(),
+                vec![option],
+                PersistedWorkspaceGeometry::default(),
+                None,
             )
-        })
-    }
-
-    /// What the decision's place says about it above its buttons, line by line: what an answer
-    /// applied, or why something the person asked for did not happen.
-    fn message(&self) -> Vec<(yunta_desktop::views::diff_and_plan::PlaceLineKind, String)> {
-        use yunta_desktop::views::diff_and_plan::PlaceLineKind;
-        self.place()
-            .into_iter()
-            .filter(|line| matches!(line.kind, PlaceLineKind::Said | PlaceLineKind::Refused))
-            .map(|line| (line.kind, line.text))
-            .collect()
-    }
-
-    /// What the window says anywhere it can say something about the decision: its place's
-    /// message and the main window's status bar.
-    fn said_anywhere(&self) -> Vec<String> {
-        self.message()
-            .into_iter()
-            .map(|(_, text)| text)
-            .chain(self.notice())
-            .collect()
-    }
-
-    /// Opens the confirmation of `option` as a press on its button does, past its safety lock.
-    fn arm(&mut self, option: &str) {
-        self.arm_in(WindowOrigin::Main, option);
-    }
-
-    /// Opens the confirmation of `option` in `window`, past its safety lock.
-    fn arm_in(&mut self, window: WindowOrigin, option: &str) {
-        let (run_id, decision_id) = (self.run_id.clone(), self.decision_id.clone());
-        let past_lock = Instant::now() - Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 50);
-        self.store.update(&mut self.cx, |s, cx| {
-            s.disarm_confirmation();
-            s.arm_confirmation(
-                run_id,
-                decision_id,
-                OptionId::parse(option).unwrap(),
-                window,
-                past_lock,
-            );
-            if s.armed_confirmation
-                .as_ref()
-                .is_some_and(|a| !a.unopened_places.is_empty())
-            {
-                s.toggle_unopened_acknowledged();
-            }
-            cx.notify();
         });
-        self.cx.run_until_parked();
-        assert!(self.armed().is_some(), "{option} arms");
-    }
-
-    fn field(&self) -> gpui::Entity<yunta_desktop::views::text_input::TextInput> {
-        self.main
-            .read_with(&self.cx, |win, cx| {
-                win.confirmation.read(cx).adjustment_input().clone()
-            })
-            .unwrap()
-    }
-
-    fn field_text(&self) -> String {
-        self.field()
-            .read_with(&self.cx, |input, _| input.text().to_string())
-    }
-
-    /// Replaces what the field holds as a person does: select all, then type.
-    fn type_into_field(&mut self, text: &str) {
-        let field = self.field();
-        self.cx
-            .update_window(self.main.into(), |_, window, cx| {
-                let focus = gpui::Focusable::focus_handle(field.read(cx), cx);
-                window.focus(&focus, cx);
-            })
-            .unwrap();
-        field.update(&mut self.cx, |input, cx| {
-            input.select_all(cx);
-            input.backspace(cx);
-        });
-        if !text.is_empty() {
-            self.cx.simulate_input(text);
+        let transport: Arc<dyn DesktopTransport> = daemon.clone();
+        let shared = store.clone();
+        let connection =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), shared, cx));
+        (store, connection)
+    });
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..8 {
+            cx.run_until_parked();
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
         }
-        self.cx.run_until_parked();
+        cx.run_until_parked();
+    };
+    settle(cx);
+
+    let sample = yunta_desktop::preview::build_preview_dataset();
+    let before = yunta_protocol::methods::MergeQueueStatusView {
+        paused: false,
+        items: Vec::new(),
+        ..sample.merge_queue.clone()
+    };
+    let after = yunta_protocol::methods::MergeQueueStatusView {
+        paused: true,
+        ..sample.merge_queue.clone()
+    };
+    for _ in 0..2 {
+        connection.update(cx, |c, cx| {
+            c.load_merge_queue(cx);
+            c.load_initiatives(cx);
+        });
+        settle(cx);
+    }
+    for list in [Method::MergeQueueStatus, Method::InitiativeList] {
+        assert_eq!(daemon.waiting(list), 2, "{list:?}");
     }
 
-    /// Confirms the armed sheet and returns the `decision.resolve` it sent, after its answer.
-    fn confirm(&mut self, answer: Result<Value, ProtocolError>) -> Value {
-        let sent_before = self.daemon.sent(Method::DecisionResolve).len();
-        self.daemon.answer_next(answer);
-        let sheet = self
-            .main
-            .read_with(&self.cx, |win, _| win.confirmation.clone())
-            .unwrap();
-        sheet.update(&mut self.cx, |sh, cx| {
-            sh.try_submit(true, false, cx)
-                .expect("the confirmation passes every gate");
-        });
-        self.wait_until("the answer is back", |s| {
-            s.armed_confirmation.as_ref().is_none_or(|a| !a.submitting)
-        });
-        let sent = self.daemon.sent(Method::DecisionResolve);
-        assert_eq!(
-            sent.len(),
-            sent_before + 1,
-            "one decision.resolve per confirm"
-        );
-        sent.last().cloned().unwrap()
+    daemon.answer(Method::MergeQueueStatus, true, json!(after));
+    daemon.answer(
+        Method::InitiativeList,
+        true,
+        json!({ "initiatives": sample.initiatives }),
+    );
+    settle(cx);
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.merge_queue.as_ref(), Some(&after));
+        assert_eq!(s.initiatives, sample.initiatives);
+    });
+
+    daemon.answer(Method::MergeQueueStatus, false, json!(before));
+    daemon.answer(Method::InitiativeList, false, json!({ "initiatives": [] }));
+    settle(cx);
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.merge_queue.as_ref(), Some(&after), "the merge queue");
+        assert_eq!(s.initiatives, sample.initiatives, "the initiatives");
+    });
+}
+
+/// A read asked while another read of the same decision is in flight is owed, never dropped: the
+/// read in flight may carry what the daemon held before the ask, so the app reads once more when
+/// it lands.
+#[gpui::test]
+fn a_decision_asked_for_while_it_is_read_is_read_once_more(cx: &mut TestAppContext) {
+    use yunta_domain::event::RunStatus;
+    use yunta_domain::id::RunId;
+
+    /// Answers with one run that waits on a decision, and counts the reads of that decision.
+    struct OneDecision {
+        run: yunta_protocol::views::RunView,
+        decision: yunta_protocol::views::DecisionView,
+        reads: std::sync::atomic::AtomicUsize,
     }
 
-    /// Sends the armed confirmation, from whichever window armed it, as its sheet does once
-    /// every gate passes, and lets the daemon answer `answer`. With `close_first`, the person
-    /// closes the confirmation before the answer arrives.
-    fn send_armed(&mut self, answer: Result<Value, ProtocolError>, close_first: bool) {
-        let sent_before = self.daemon.sent(Method::DecisionResolve).len();
-        self.daemon.answer_next(answer);
-        let arm = self.armed().expect("a confirmation is armed");
-        self.store.update(&mut self.cx, |s, _| {
-            assert!(s.begin_submit_confirmation());
-        });
-        let connection = self.connection.clone();
-        connection.update(&mut self.cx, |conn, cx| {
-            conn.resolve_decision(
-                arm.run_id,
-                arm.decision_id,
-                arm.option,
+    impl DesktopTransport for OneDecision {
+        fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
+            Some(yunta_protocol::methods::Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move {
+                Ok(match method {
+                    Method::RunList => json!({ "items": [self.run], "next_cursor": null }),
+                    Method::WorkflowList | Method::ProjectList | Method::DecisionList => {
+                        json!({ "items": [], "next_cursor": null })
+                    }
+                    Method::DecisionGet => {
+                        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        json!(self.decision)
+                    }
+                    _ => json!({ "ok": true }),
+                })
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run = make_test_run(RunId::example(), RunStatus::Waiting, "ship");
+    let id = run.decisions[0].id.clone();
+    let mut decision = yunta_desktop::preview::build_preview_dataset().decisions[&id].clone();
+    decision.run = run.id.clone();
+    let daemon = Arc::new(OneDecision {
+        run: run.clone(),
+        decision,
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let option = DaemonOption {
+        id: "local:/tmp/one-decision.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let connection = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                option.clone(),
+                vec![option],
+                PersistedWorkspaceGeometry::default(),
                 None,
-                Default::default(),
-                None,
-                arm.expected_run_revision,
-                cx,
-            );
+            )
         });
-        if close_first {
-            self.store
-                .update(&mut self.cx, |s, _| s.disarm_confirmation());
+        let transport: Arc<dyn DesktopTransport> = daemon.clone();
+        cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store, cx))
+    });
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..8 {
+            cx.run_until_parked();
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
         }
-        let daemon = Arc::clone(&self.daemon);
-        self.wait_until("the daemon took the answer", |_| {
-            daemon.sent(Method::DecisionResolve).len() > sent_before
+        cx.run_until_parked();
+        daemon.reads.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let ask = |cx: &mut TestAppContext| {
+        connection.update(cx, |c, cx| {
+            c.load_decision(run.id.clone(), id.clone(), cx);
         });
-        self.settle();
-    }
-
-    /// Presses an option's button on the decision's place.
-    fn press(&mut self, option: &str) {
-        let option = OptionId::parse(option).unwrap();
-        self.main
-            .update(&mut self.cx, |win, window, cx| {
-                win.plan_review
-                    .update(cx, |view, cx| view.press_option(option, window, cx));
-            })
-            .unwrap();
-    }
-
-    fn bounds(&mut self, selector: &'static str) -> gpui::Bounds<gpui::Pixels> {
-        self.cx.run_until_parked();
-        self.cx
-            .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("{selector} is not painted"))
-    }
-}
-
-/// Both fixture views say every line the fixture names on the decision's place, in the order a
-/// person reads them: the question, the drift's heading, its runner rows and what a live run
-/// keeps, then the buttons in the menu's order, or the option a closed decision recorded. The
-/// paint draws the place's lines and no other text of theirs. The drift block stands between
-/// the question and the options, and words the screen has never seen read as the view gives
-/// them.
-///
-/// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/plan.rs`,
-/// `crates/testkit/data/live_change_decisions.json`
-#[gpui::test]
-fn decision_place_paints_the_live_change_fixture_in_the_views_words(cx: &mut TestAppContext) {
-    use yunta_desktop::views::diff_and_plan::{decision_place_lines, PlaceLineKind as Kind};
-
-    let painted = |view: &yunta_protocol::views::DecisionView| -> Vec<String> {
-        let lines = decision_place_lines(view, None).into_iter();
-        let lines = lines.map(|line| line.text);
-        lines
-            .flat_map(|text| text.lines().map(ToString::to_string).collect::<Vec<_>>())
-            .collect()
     };
-    for case in ["failure", "cap"] {
-        let words = painted(&live_change_view(case));
-        let mut from = 0;
-        for line in live_change_lines(case, "lines") {
-            let at = words[from..]
-                .iter()
-                .position(|w| w.contains(&line))
-                .unwrap_or_else(|| {
-                    panic!("{case}: {line:?} is not on the decision's place after line {from}: {words:#?}")
-                });
-            from += at + 1;
-        }
-    }
-    let failure = live_change_view("failure");
-    let fixture = live_change_lines("failure", "lines");
-    let option = |id: &str| Kind::Option(OptionId::parse(id).unwrap());
-    let lines: Vec<(Kind, String)> = decision_place_lines(&failure, None)
-        .into_iter()
-        .map(|line| (line.kind, line.text))
-        .collect();
+    let before = settle(cx);
+    ask(cx);
+    ask(cx);
     assert_eq!(
-        lines,
-        vec![
-            (Kind::Question, fixture[..2].join("\n")),
-            (Kind::DriftHeading, fixture[2].clone()),
-            (Kind::DriftRunner, format!("  {}", fixture[3])),
-            (Kind::DriftKept, fixture[4].clone()),
-            (option("retry"), format!("{}...", fixture[5])),
-            (option("rebind"), format!("{}...", fixture[6])),
-            (option("stop"), "stop...".to_string()),
-        ]
-    );
-    let mut closed = failure.clone();
-    closed.open = false;
-    closed.resolved_option = Some(OptionId::parse("rebind").unwrap());
-    assert_eq!(
-        decision_place_lines(&closed, None)
-            .last()
-            .map(|line| (&line.kind, line.text.as_str())),
-        Some((
-            &Kind::Resolved,
-            "✓ Resolved: apply the new runner from here"
-        )),
-        "a closed decision names the option it recorded by its label, where its buttons stood"
-    );
-
-    let mut unseen = failure.clone();
-    let drift = unseen.config_drift.as_mut().unwrap();
-    drift.heading = "Zq heading no screen holds:".into();
-    drift.kept = Some("Zq sentence no screen holds.".into());
-    drift.runners[0].from = None;
-    unseen.menu[1].label = Some("zq label no screen holds".into());
-    unseen.menu[0].offered = false;
-    unseen.menu[0].not_offered_reason = Some("zq reason no screen holds".into());
-    let words = painted(&unseen);
-    for expected in [
-        "Zq heading no screen holds:",
-        "Zq sentence no screen holds.",
-        "  runners.builder  (not in this run) -> Gemini Neon on Antigravity",
-        "zq label no screen holds...",
-        "retry as it was (zq reason no screen holds)",
-    ] {
-        assert!(
-            words.iter().any(|w| w == expected),
-            "{expected:?} is not on the decision's place: {words:#?}"
-        );
-    }
-
-    let mut desk = LiveChangeDesk::open(cx, failure);
-    let question = desk.bounds("decision-question");
-    let drift = desk.bounds("decision-config-drift");
-    let retry = desk.bounds("decision-option-retry");
-    let rebind = desk.bounds("decision-option-rebind");
-    assert!(
-        question.bottom() <= drift.top(),
-        "the drift stands under the question"
-    );
-    assert!(
-        drift.bottom() <= retry.top(),
-        "the options stand under the drift"
-    );
-    assert!(
-        retry.right() <= rebind.left(),
-        "the options read in the menu's order"
-    );
-}
-
-/// A grant's field starts with the engine's proposal and is sent as the person left it,
-/// trimmed, with no text when empty. A refused amount shows the engine's words at the field and
-/// keeps what was typed; the decision stays open. After the grant, the window says what the
-/// engine granted.
-///
-/// Reached by: `crates/protocol/src/methods.rs`, `crates/testkit/data/live_change_decisions.json`
-#[gpui::test]
-fn a_grant_sends_its_field_as_left_and_a_refused_amount_stays_at_the_field(
-    cx: &mut TestAppContext,
-) {
-    use yunta_desktop::views::diff_and_plan::PlaceLineKind::Said;
-    use yunta_protocol::error::ErrorCode;
-
-    let cap = live_change_view("cap");
-    let mut desk = LiveChangeDesk::open(cx, cap);
-    let refused = |words: &str| -> Result<Value, ProtocolError> {
-        Err(ProtocolError::new(
-            ErrorCode::Invalid,
-            Some("grant_amount"),
-            words,
-        ))
-    };
-
-    for (typed, sent) in [
-        (None, Some("7m 30s")),
-        (Some(" 10m "), Some("10m")),
-        (Some("lots"), Some("lots")),
-        (Some(""), None),
-    ] {
-        desk.arm("grant");
-        let armed = desk.armed().unwrap();
-        assert_eq!(armed.label.as_deref(), Some("grant this node 7m 30s more"));
-        assert_eq!(armed.consequence, "grant this node 7m 30s more");
-        assert_eq!(
-            desk.field_text(),
-            "7m 30s",
-            "the field starts with the proposal"
-        );
-        if let Some(typed) = typed {
-            desk.type_into_field(typed);
-        }
-        let params = desk.confirm(refused("zq not this time"));
-        assert_eq!(
-            params.get("text").and_then(Value::as_str),
-            sent,
-            "typed {typed:?}"
-        );
-        assert_eq!(params["option"], json!("grant"));
-    }
-
-    desk.arm("grant");
-    desk.type_into_field("lots");
-    let words = "zq cannot read `lots` as a wall time, or none to grant the proposed 7m 30s";
-    desk.confirm(refused(words));
-    let back = desk.armed().expect("the refused confirmation stays open");
-    assert_eq!(back.refusal.as_deref(), Some(words));
-    assert_eq!(desk.field_text(), "lots", "the field keeps what was typed");
-    assert!(desk.decision().open);
-    assert!(
-        !desk.said_anywhere().iter().any(|said| said.contains(words)),
-        "the refusal shows at the field alone: {:?}",
-        desk.said_anywhere()
-    );
-    desk.bounds("confirm-refusal");
-
-    desk.type_into_field("10m");
-    let granted = live_change_lines("cap", "after_grant");
-    let answer = desk.daemon.resolved(Vec::new(), granted.first().cloned());
-    let params = desk.confirm(answer);
-    assert_eq!(params.get("text").and_then(Value::as_str), Some("10m"));
-    assert!(desk.armed().is_none());
-    assert!(!desk.decision().open);
-    assert_eq!(desk.message(), [(Said, granted[0].clone())]);
-    desk.bounds("decision-message");
-}
-
-/// A refused `rebind` shows the engine's words in its confirmation and the decision stays
-/// open. After an answer, the decision's place says what the engine applied, which the answer
-/// carries: each `applied` row of a `rebind`, even where the configuration changed again after
-/// the decision was read, then what a grant raised, one row each so a chain reads whole; else
-/// that it signed the answer.
-///
-/// Reached by: `crates/protocol/src/methods.rs`, `crates/render/src/plan.rs`,
-/// `crates/testkit/data/live_change_decisions.json`
-#[gpui::test]
-fn a_refused_rebind_stays_open_and_an_answer_says_what_the_engine_applied(cx: &mut TestAppContext) {
-    use yunta_desktop::views::diff_and_plan::PlaceLineKind::Said;
-    use yunta_protocol::error::ErrorCode;
-    use yunta_protocol::views::RunnerChangeView;
-
-    let failure = live_change_view("failure");
-    let shown = failure.config_drift.clone().unwrap().runners;
-    let mut desk = LiveChangeDesk::open(cx, failure.clone());
-
-    desk.arm("rebind");
-    assert_eq!(
-        desk.armed().unwrap().consequence,
-        "apply the new runner from here"
-    );
-    let words = "zq the organization forbids provider antigravity; ask an administrator";
-    let params = desk.confirm(Err(ProtocolError::new(
-        ErrorCode::Refused,
-        Some("runner_forbidden"),
-        words,
-    )));
-    assert_eq!(params["option"], json!("rebind"));
-    assert_eq!(params.get("text").and_then(Value::as_str), None);
-    let back = desk.armed().expect("the refused rebind stays open");
-    assert_eq!(back.option.as_str(), "rebind");
-    assert_eq!(back.refusal.as_deref(), Some(words));
-    assert!(desk.decision().open);
-    desk.bounds("confirm-refusal");
-
-    let answer = desk.daemon.resolved(shown, None);
-    desk.confirm(answer);
-    assert!(!desk.decision().open);
-    let after_rebind: Vec<_> = live_change_lines("failure", "after_rebind")
-        .into_iter()
-        .map(|line| (Said, line))
-        .collect();
-    assert_eq!(desk.message(), after_rebind);
-    let one_row = f32::from(desk.bounds("decision-message").size.height);
-
-    *desk.daemon.decision.lock().unwrap() = failure.clone();
-    desk.read_again();
-    desk.wait_until("the decision is open again", |s| {
-        s.loaded_decisions[&failure.id].open
-    });
-    desk.arm("rebind");
-    let chain = vec![
-        RunnerChangeView {
-            runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
-            from: Some("claude / opus".into()),
-            to: "zq / a runner the decision never showed".into(),
-        },
-        RunnerChangeView {
-            runner: yunta_domain::id::RunnerName::parse("reviewer").unwrap(),
-            from: Some("codex / gpt-5.3-codex".into()),
-            to: "zq / the second runner of the chain".into(),
-        },
-    ];
-    let granted = "zq granted the run 5 more node visits";
-    let answer = desk.daemon.resolved(chain, Some(granted.into()));
-    desk.confirm(answer);
-    assert_eq!(
-        desk.message(),
-        [
-            (
-                Said,
-                "applied runners.builder  claude / opus -> zq / a runner the decision never showed"
-                    .to_string()
-            ),
-            (
-                Said,
-                "applied runners.reviewer  codex / gpt-5.3-codex -> zq / the second runner of the chain"
-                    .to_string()
-            ),
-            (Said, granted.to_string()),
-        ]
-    );
-    let three_rows = f32::from(desk.bounds("decision-message").size.height);
-    assert!(
-        three_rows > 2.0 * one_row,
-        "three rows stand one under another, none cut: {three_rows} against {one_row} for one"
-    );
-
-    *desk.daemon.decision.lock().unwrap() = failure.clone();
-    desk.read_again();
-    desk.wait_until("the decision is open again", |s| {
-        s.loaded_decisions[&failure.id].open
-    });
-    desk.arm("retry");
-    let answer = desk.daemon.resolved(Vec::new(), None);
-    desk.confirm(answer);
-    let short = failure.run.short_id().to_string();
-    assert_eq!(
-        desk.message(),
-        [(Said, format!("Signed `retry as it was` on r/{short}"))]
-    );
-}
-
-/// The engine refused an answer: the window reads the decision again. When the fresh view still
-/// offers the option, its confirmation stays open with the engine's words at its field and what
-/// the person typed. When it withholds it, the confirmation closes and the words show on the
-/// decision's place beside the withheld button.
-///
-/// Reached by: `crates/protocol/src/methods.rs`, `crates/testkit/data/live_change_decisions.json`
-#[gpui::test]
-fn a_refused_resolution_reads_the_decision_again_and_keeps_only_an_offer_that_holds(
-    cx: &mut TestAppContext,
-) {
-    use yunta_desktop::views::diff_and_plan::PlaceLineKind::Refused;
-    use yunta_protocol::error::ErrorCode;
-
-    let cap = live_change_view("cap");
-    let mut desk = LiveChangeDesk::open(cx, cap.clone());
-    let reads = |desk: &LiveChangeDesk| desk.daemon.sent(Method::DecisionGet).len();
-    let refused = |words: &str| -> Result<Value, ProtocolError> {
-        Err(ProtocolError::new(ErrorCode::Refused, None, words))
-    };
-
-    desk.arm("grant");
-    desk.type_into_field("lots");
-    let before = reads(&desk);
-    desk.confirm(refused("zq cannot read `lots` as a wall time"));
-    desk.settle();
-    assert_eq!(
-        reads(&desk),
-        before + 1,
-        "a refusal reads the decision again"
-    );
-    let back = desk.armed().expect("an offer that still holds stays armed");
-    assert_eq!(
-        back.refusal.as_deref(),
-        Some("zq cannot read `lots` as a wall time")
-    );
-    assert_eq!(desk.field_text(), "lots", "the field keeps what was typed");
-    assert!(desk.message().is_empty());
-
-    // The cap was raised from another screen meanwhile: the fresh view withholds `grant`.
-    let reason = "zq the run already has room under its cap";
-    let mut withheld = cap.clone();
-    withheld.menu[0].offered = false;
-    withheld.menu[0].not_offered_reason = Some(reason.into());
-    *desk.daemon.decision.lock().unwrap() = withheld;
-    desk.type_into_field("10m");
-    desk.confirm(refused("zq nothing to grant"));
-    desk.wait_until("the fresh decision withholds grant", |s| {
-        !s.loaded_decisions[&cap.id].menu[0].offered
-    });
-    assert!(
-        desk.armed().is_none(),
-        "a withheld option's confirmation closes"
-    );
-    assert_eq!(
-        desk.message(),
-        [(Refused, "zq nothing to grant".to_string())]
-    );
-    assert!(desk
-        .place()
-        .iter()
-        .any(|line| line.text == format!("grant this node 7m 30s more ({reason})")));
-    desk.bounds("decision-message");
-}
-
-/// No event tells a screen that a person edited a file: the window reads the decision it shows
-/// again when it regains focus, and paints the change. Pressing a withheld option says why and
-/// reads the decision once; the fresh decision opens the confirmation when it offers the option.
-///
-/// Reached by: `crates/protocol/src/views.rs`, `crates/testkit/data/live_change_decisions.json`
-#[gpui::test]
-fn the_window_reads_the_decision_again_on_activation_and_on_a_withheld_press(
-    cx: &mut TestAppContext,
-) {
-    use yunta_desktop::views::diff_and_plan::PlaceLineKind::Refused;
-    use yunta_desktop::workspace::ConnectionState;
-
-    let offered = live_change_view("failure");
-    let reason = "zq runners.builder still names claude / opus; edit it to apply another";
-    let mut withheld = offered.clone();
-    withheld.config_drift = None;
-    withheld.menu[1].offered = false;
-    withheld.menu[1].not_offered_reason = Some(reason.into());
-    let mut desk = LiveChangeDesk::open(cx, withheld.clone());
-    let reads = |desk: &LiveChangeDesk| desk.daemon.sent(Method::DecisionGet).len();
-
-    // The person edits the configuration in another window and comes back.
-    *desk.daemon.decision.lock().unwrap() = offered.clone();
-    desk.cx.deactivate_window();
-    let before = reads(&desk);
-    desk.cx
-        .update_window(desk.main.into(), |_, window, _| window.activate_window())
-        .unwrap();
-    desk.wait_until("the change is read", |s| {
-        s.loaded_decisions[&offered.id].config_drift.is_some()
-    });
-    assert_eq!(reads(&desk), before + 1, "one read per activation");
-    let lines = live_change_lines("failure", "lines");
-    let rows: Vec<String> = desk.place().into_iter().map(|line| line.text).collect();
-    for line in &lines[1..4] {
-        assert!(
-            rows.iter().any(|row| row.contains(line.as_str())),
-            "{line:?}: {rows:#?}"
-        );
-    }
-    desk.bounds("decision-config-drift");
-
-    // Offline, a window that regains focus reads nothing.
-    desk.store.update(&mut desk.cx, |s, _| {
-        s.connection_state = ConnectionState::Disconnected("daemon stopped".into());
-    });
-    desk.cx.deactivate_window();
-    let before = reads(&desk);
-    desk.cx
-        .update_window(desk.main.into(), |_, window, _| window.activate_window())
-        .unwrap();
-    desk.settle();
-    assert_eq!(reads(&desk), before, "offline, nothing is read");
-    desk.store.update(&mut desk.cx, |s, _| {
-        s.connection_state = ConnectionState::Connected;
-    });
-
-    // Back to withheld; a press on it reads once and arms when the fresh view offers it.
-    *desk.daemon.decision.lock().unwrap() = withheld.clone();
-    desk.read_again();
-    desk.wait_until("the decision withholds rebind again", |s| {
-        !s.loaded_decisions[&offered.id].menu[1].offered
-    });
-    *desk.daemon.decision.lock().unwrap() = offered.clone();
-    let before = reads(&desk);
-    desk.press("rebind");
-    assert_eq!(
-        desk.message(),
-        [(Refused, reason.to_string())],
-        "the press says why"
-    );
-    desk.wait_until("the fresh decision arms rebind", |s| {
-        s.armed_confirmation
-            .as_ref()
-            .is_some_and(|a| a.option.as_str() == "rebind")
-    });
-    assert_eq!(reads(&desk), before + 1, "one read per press");
-    assert_eq!(
-        desk.armed().unwrap().label.as_deref(),
-        Some("apply the new runner from here")
-    );
-    assert!(
-        desk.message().is_empty(),
-        "the reason goes once the option opens"
-    );
-
-    // Still withheld when read again: the reason shows again and nothing arms.
-    desk.store
-        .update(&mut desk.cx, |s, _| s.disarm_confirmation());
-    *desk.daemon.decision.lock().unwrap() = withheld.clone();
-    desk.read_again();
-    desk.wait_until("the decision withholds rebind again", |s| {
-        !s.loaded_decisions[&offered.id].menu[1].offered
-    });
-    let before = reads(&desk);
-    desk.press("rebind");
-    desk.store
-        .update(&mut desk.cx, |s, _| s.decision_message = None);
-    desk.wait_until("the read is back", |s| s.asked_withheld.is_none());
-    assert_eq!(reads(&desk), before + 1, "one read per press");
-    assert!(desk.armed().is_none());
-    assert_eq!(desk.message(), [(Refused, reason.to_string())]);
-
-    // A press, then another option opened before the read is back: the read opens nothing
-    // over the confirmation the person chose since.
-    *desk.daemon.decision.lock().unwrap() = offered.clone();
-    desk.press("rebind");
-    desk.arm("retry");
-    desk.wait_until("the read is back", |s| s.asked_withheld.is_none());
-    assert!(
-        desk.armed()
-            .is_none_or(|armed| armed.option.as_str() != "rebind"),
-        "the earlier press opens nothing: {:?}",
-        desk.armed().map(|armed| armed.option)
-    );
-    desk.store
-        .update(&mut desk.cx, |s, _| s.disarm_confirmation());
-    *desk.daemon.decision.lock().unwrap() = withheld.clone();
-    desk.read_again();
-    desk.wait_until("the decision withholds rebind again", |s| {
-        !s.loaded_decisions[&offered.id].menu[1].offered
-    });
-
-    // Torn off into its own window, the decision is read again when that window regains focus;
-    // the main window no longer shows it and reads nothing.
-    let (store, connection) = (desk.store.clone(), desk.connection.clone());
-    desk.cx.update(|_, cx| {
-        execute_canonical_tear_off(None, WindowOrigin::Main, &store, &connection, cx);
-    });
-    desk.cx.run_until_parked();
-    let torn_off = desk.store.read_with(&desk.cx, |s, _| {
-        s.torn_off_tabs
-            .values()
-            .find_map(|torn| torn.window_handle)
-            .expect("the decision tears off into its own window")
-    });
-    *desk.daemon.decision.lock().unwrap() = offered.clone();
-    desk.cx.deactivate_window();
-    let before = reads(&desk);
-    desk.cx
-        .update_window(desk.main.into(), |_, window, _| window.activate_window())
-        .unwrap();
-    desk.settle();
-    assert_eq!(
-        reads(&desk),
-        before,
-        "the main window no longer shows the decision"
-    );
-    desk.cx
-        .update_window(torn_off, |_, window, _| window.activate_window())
-        .unwrap();
-    desk.wait_until("the torn-off window reads the change", |s| {
-        s.loaded_decisions[&offered.id].menu[1].offered
-    });
-    assert_eq!(reads(&desk), before + 1, "one read per activation");
-}
-
-/// A torn-off decision says its messages in its own window: a press on a withheld option says
-/// why there, an answer confirmed there says what the engine applied there, and a refusal that
-/// arrives after its confirmation closed shows there too. The main window's status bar, out of
-/// sight behind it, says none of them.
-///
-/// Reached by: `crates/render/src/plan.rs`, `crates/testkit/data/live_change_decisions.json`
-#[gpui::test]
-fn a_torn_off_decision_says_its_messages_in_its_own_window(cx: &mut TestAppContext) {
-    use yunta_desktop::views::diff_and_plan::PlaceLineKind::{Refused, Said};
-    use yunta_protocol::error::ErrorCode;
-
-    let offered = live_change_view("failure");
-    let reason = "zq runners.builder still names claude / opus; edit it to apply another";
-    let mut withheld = offered.clone();
-    withheld.config_drift = None;
-    withheld.menu[1].offered = false;
-    withheld.menu[1].not_offered_reason = Some(reason.into());
-    let mut desk = LiveChangeDesk::open(cx, withheld.clone());
-    let (store, connection) = (desk.store.clone(), desk.connection.clone());
-    desk.cx.update(|_, cx| {
-        execute_canonical_tear_off(None, WindowOrigin::Main, &store, &connection, cx);
-    });
-    desk.cx.run_until_parked();
-    let (tear_off_id, torn_off) = desk.store.read_with(&desk.cx, |s, _| {
-        s.torn_off_tabs
-            .iter()
-            .find_map(|(id, torn)| torn.window_handle.map(|handle| (*id, handle)))
-            .expect("the decision tears off into its own window")
-    });
-    let torn = WindowOrigin::TearOff(tear_off_id);
-    let mut torn_cx = VisualTestContext::from_window(torn_off, cx);
-    let mut says_in_torn_window = |label: &str| {
-        torn_cx.run_until_parked();
-        assert!(
-            torn_cx.debug_bounds("decision-message").is_some(),
-            "the torn-off window says {label}"
-        );
-    };
-    let off_the_status_bar = |desk: &LiveChangeDesk, words: &str| {
-        assert!(
-            !desk.notice().is_some_and(|notice| notice.contains(words)),
-            "the main window's status bar says {words:?}"
-        );
-    };
-
-    // A press on the withheld button of the torn-off window.
-    let mut press_cx = VisualTestContext::from_window(torn_off, cx);
-    press_cx.run_until_parked();
-    let rebind = press_cx
-        .debug_bounds("decision-option-rebind")
-        .expect("the torn-off window paints the decision's buttons");
-    press_cx.simulate_click(rebind.center(), gpui::Modifiers::none());
-    desk.wait_until("the read is back", |s| s.asked_withheld.is_none());
-    assert_eq!(desk.message(), [(Refused, reason.to_string())]);
-    says_in_torn_window("why the option is withheld");
-    off_the_status_bar(&desk, reason);
-
-    // An answer confirmed in the torn-off window.
-    *desk.daemon.decision.lock().unwrap() = offered.clone();
-    desk.read_again();
-    desk.wait_until("the decision offers rebind", |s| {
-        s.loaded_decisions[&offered.id].menu[1].offered
-    });
-    desk.arm_in(torn, "rebind");
-    let shown = offered.config_drift.clone().unwrap().runners;
-    let answer = desk.daemon.resolved(shown, None);
-    desk.send_armed(answer, false);
-    let applied = live_change_lines("failure", "after_rebind");
-    let said: Vec<_> = applied.iter().map(|line| (Said, line.clone())).collect();
-    assert_eq!(desk.message(), said);
-    says_in_torn_window("what the engine applied");
-    off_the_status_bar(&desk, &applied[0]);
-
-    // A refusal that arrives after the person closed the confirmation in the torn-off window.
-    *desk.daemon.decision.lock().unwrap() = offered.clone();
-    desk.read_again();
-    desk.wait_until("the decision is open again", |s| {
-        s.loaded_decisions[&offered.id].open
-    });
-    desk.arm_in(torn, "rebind");
-    let words = "zq the organization forbids provider antigravity";
-    let refusal = ProtocolError::new(ErrorCode::Refused, Some("runner_forbidden"), words);
-    desk.send_armed(Err(refusal), true);
-    assert_eq!(desk.message(), [(Refused, words.to_string())]);
-    says_in_torn_window("the late refusal");
-    off_the_status_bar(&desk, words);
-}
-
-/// A read asked while another read of the same decision is in flight is owed, never dropped:
-/// the read in flight may carry what the daemon held before the ask, so the window reads once
-/// more when it lands.
-#[gpui::test]
-fn a_read_asked_while_another_is_in_flight_runs_once_it_lands(cx: &mut TestAppContext) {
-    let mut desk = LiveChangeDesk::open(cx, live_change_view("failure"));
-    let reads = |desk: &LiveChangeDesk| desk.daemon.sent(Method::DecisionGet).len();
-    desk.settle();
-    let before = reads(&desk);
-
-    desk.read_again();
-    desk.read_again();
-    // Two round trips: the read in flight lands, then the one it owes runs.
-    desk.settle();
-    desk.settle();
-    assert_eq!(
-        reads(&desk),
+        settle(cx),
         before + 2,
         "the read in flight, then the one asked while it was"
     );
-
-    desk.read_again();
-    desk.settle();
-    assert_eq!(reads(&desk), before + 3, "a read asked alone runs once");
-}
-
-/// Every line about an option names it as the view does: a withheld option with no reason,
-/// and the line a preview daemon says when it signs an answer, read as the option's label.
-///
-/// Reached by: `crates/render/src/plan.rs`, `crates/testkit/data/live_change_decisions.json`
-#[gpui::test]
-fn an_option_reads_as_its_label_in_every_line_about_it(cx: &mut TestAppContext) {
-    let offered = live_change_view("failure");
-    let mut unexplained = offered.clone();
-    unexplained.menu[1].offered = false;
-    unexplained.menu[1].not_offered_reason = None;
-    let mut desk = LiveChangeDesk::open(cx, unexplained);
-    let (run_id, decision_id) = (desk.run_id.clone(), desk.decision_id.clone());
-    let rebind = OptionId::parse("rebind").unwrap();
-    desk.store.update(&mut desk.cx, |s, cx| {
-        s.arm_confirmation(
-            run_id,
-            decision_id,
-            rebind,
-            WindowOrigin::Main,
-            Instant::now(),
-        );
-        cx.notify();
-    });
-    desk.cx.run_until_parked();
-    let said = desk.said_anywhere();
-    assert!(
-        said.contains(
-            &"Option `apply the new runner from here` is not currently offered.".to_string()
-        ),
-        "{said:?}"
-    );
-
-    *desk.daemon.decision.lock().unwrap() = offered.clone();
-    desk.read_again();
-    desk.wait_until("the decision offers rebind", |s| {
-        s.loaded_decisions[&offered.id].menu[1].offered
-    });
-    desk.store
-        .update(&mut desk.cx, |s, _| s.active_daemon.is_preview = true);
-    desk.arm("rebind");
-    let sheet = desk
-        .main
-        .read_with(&desk.cx, |win, _| win.confirmation.clone())
-        .unwrap();
-    sheet.update(&mut desk.cx, |sh, cx| {
-        sh.try_submit(true, false, cx)
-            .expect("the confirmation passes every gate");
-    });
-    desk.cx.run_until_parked();
-    let short = offered.run.short_id().to_string();
-    let said = desk.said_anywhere();
-    assert!(
-        said.contains(&format!(
-            "Signed `apply the new runner from here` on r/{short}"
-        )),
-        "{said:?}"
-    );
+    ask(cx);
+    assert_eq!(settle(cx), before + 3, "a read asked alone runs once");
 }
 
 /// The New run screen's script run on the desktop's screen, in the main window, with the clicks
@@ -9234,7 +7329,7 @@ fn an_option_reads_as_its_label_in_every_line_about_it(cx: &mut TestAppContext) 
 mod new_run_script {
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::fmt::Debug;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     use gpui::{px, Bounds, Focusable as _, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels};
@@ -9255,9 +7350,9 @@ mod new_run_script {
         RunStartParams, SessionMessageParams,
     };
     use yunta_protocol::views::{
-        DaemonStatusView, DecisionSummaryView, DecisionView, MigrationPlanView, NodeRouteView,
-        ProviderModelsView, ProviderStatusView, RunChange, RunView, SessionView, SubscriptionEvent,
-        TookOverView, WorkflowInputKind, WorkflowInputView,
+        DaemonStatusView, DecisionSummaryView, DecisionView, MigrationPlanView, ProviderModelsView,
+        ProviderStatusView, RunChange, RunView, SessionView, SubscriptionEvent, WorkflowInputKind,
+        WorkflowInputView,
     };
     use yunta_testkit::model_picker::{CaseLists, ListChange};
     use yunta_testkit::new_run::{
@@ -9330,7 +7425,7 @@ mod new_run_script {
         sent: Mutex<VecDeque<Request>>,
         preflights: Mutex<Asked<RunRequest>>,
         starts: Mutex<Asked<RunRequest>>,
-        /// The moment the window paints at.
+        /// The moment the window opens at.
         now: Timestamp,
         lists: Lists,
         /// Whether a step answers each `provider.models`.
@@ -9519,6 +7614,21 @@ mod new_run_script {
             assert!(tx.send(answer(&asked)).is_ok(), "the {what} was dropped");
         }
 
+        fn run_named(&self, params: &Value) -> Result<RunView, ProtocolError> {
+            let runs = self.runs.lock().unwrap();
+            let named = runs.iter().find(|run| params["run_id"] == run.id.as_str());
+            named.cloned().ok_or_else(|| {
+                ProtocolError::new(ErrorCode::NotFound, Some("run"), "the run is not here")
+            })
+        }
+
+        /// Keeps `run` as the daemon has it.
+        fn holds(&self, run: &RunView) {
+            let mut runs = self.runs.lock().unwrap();
+            runs.retain(|held| held.id != run.id);
+            runs.push(run.clone());
+        }
+
         /// Whether a request of `queue` still waits for its answer.
         fn awaits<T>(queue: &Mutex<Asked<T>>) -> bool {
             queue.lock().unwrap().0.iter().any(|(_, tx)| tx.is_some())
@@ -9610,13 +7720,10 @@ mod new_run_script {
                         Ok(json!({ "ok": true }))
                     }
                     Method::RunResume => {
-                        let asked: RunResumeParams =
-                            serde_json::from_value(params).expect("run.resume reads");
-                        let runs = self.runs.lock().unwrap();
-                        let run = runs.iter().find(|run| run.id == asked.run_id);
-                        let answer = json!(run.expect("the daemon has the run"));
+                        let asked = serde_json::from_value(params).expect("run.resume reads");
                         self.sent.lock().unwrap().push_back(Request::Resume(asked));
-                        Ok(answer)
+                        // The run stays stopped, so a case can go on with it again.
+                        Err(ProtocolError::new(ErrorCode::Refused, None, "Not yet."))
                     }
                     Method::DecisionResolve => {
                         let DecisionSubmission { answer, .. } =
@@ -9632,6 +7739,7 @@ mod new_run_script {
                     Method::DecisionGet => Ok(json!({
                         "id": params["decision_id"],
                         "run": params["run_id"],
+                        "revision": 1,
                         "kind": "gate",
                         "node": "review",
                         "open": true,
@@ -9656,6 +7764,8 @@ mod new_run_script {
                         can_manage: true,
                     })),
                     Method::RunList => listed(json!(*self.runs.lock().unwrap())),
+                    Method::RunGet => self.run_named(&params).map(|run| json!(run)),
+                    Method::RunThread => self.run_named(&params).map(|run| thread_of(&run)),
                     Method::ProjectList => listed(json!([self.script.project.name])),
                     Method::DecisionList => listed(json!([])),
                     method => {
@@ -9713,6 +7823,8 @@ mod new_run_script {
         store: gpui::Entity<DesktopStore>,
         connection: gpui::Entity<DaemonConnection>,
         main: gpui::WindowHandle<MainWindow>,
+        /// How long after [`ScriptDaemon::now`] it is, in milliseconds.
+        later: Arc<AtomicI64>,
         starts_with: StartsWith,
         /// The window the person looks at.
         cx: VisualTestContext,
@@ -9753,6 +7865,39 @@ mod new_run_script {
         }
     }
 
+    /// The thread of `run` with nothing in it but who takes the person's words: the run after one
+    /// that stopped, the decision that waits, else the agent at work, else the one that comes first.
+    fn thread_of(run: &RunView) -> Value {
+        let decision = run.decisions.iter().find(|decision| decision.open);
+        let agent = run.sessions.iter().find(|session| session.active);
+        let (to, label) = match (decision, agent) {
+            _ if run.status == RunStatus::Stopped => (
+                json!({ "kind": "next_run" }),
+                "Start over with a change".to_string(),
+            ),
+            (Some(decision), _) => (
+                json!({ "kind": "decision", "decision": decision.id }),
+                format!("Answer {}", decision.node),
+            ),
+            (None, Some(agent)) => (
+                json!({ "kind": "session", "session": agent.id }),
+                format!("To {} · {}", agent.node, agent.runner),
+            ),
+            (None, None) => (
+                json!({ "kind": "next_agent", "node": "plan" }),
+                "To plan · reviewer".to_string(),
+            ),
+        };
+        json!({
+            "run": run.id,
+            "revision": run.revision,
+            "outlook": { "text": "Nothing for you yet" },
+            "moment": "Planning",
+            "entries": [],
+            "addressees": [{ "to": to, "label": label, "prompt": "Message the agent…" }],
+        })
+    }
+
     /// The words a screen paints for `words`, where backticks mark code.
     fn painted_words(words: &str) -> String {
         words.replace('`', "")
@@ -9773,6 +7918,7 @@ mod new_run_script {
                 .build()
                 .unwrap();
             let daemon = Arc::new(daemon);
+            let later = Arc::new(AtomicI64::new(0));
             let (store, connection) = cx.update(|cx| {
                 cx.bind_keys(build_keybindings());
                 let store = cx.new(|_| {
@@ -9782,7 +7928,10 @@ mod new_run_script {
                         PersistedWorkspaceGeometry::default(),
                         None,
                     );
-                    store.clock = Clock::Still(daemon.now);
+                    let (starts, later) = (daemon.now, Arc::clone(&later));
+                    store.clock = Clock::driven_by(move || {
+                        Timestamp::from_millis(starts.as_millis() + later.load(Ordering::SeqCst))
+                    });
                     store
                 });
                 let transport: Arc<dyn DesktopTransport> = daemon.clone();
@@ -9800,6 +7949,7 @@ mod new_run_script {
                 store,
                 connection,
                 main,
+                later,
                 starts_with: StartsWith::Button,
                 cx: VisualTestContext::from_window(main.into(), cx),
                 window: main.into(),
@@ -9863,6 +8013,14 @@ mod new_run_script {
                 }
             }
             panic!("the window and the daemon never settled");
+        }
+
+        fn passes(&mut self, ms: u32) {
+            self.later.fetch_add(i64::from(ms), Ordering::SeqCst);
+            let ms = Duration::from_millis(u64::from(ms));
+            self.cx.executor().advance_clock(ms);
+            self.store.update(&mut self.cx, |_, cx| cx.notify());
+            self.settle();
         }
 
         /// Goes to `window`. A window that is not active reports no blur, and leaving a field is
@@ -10322,10 +8480,12 @@ mod new_run_script {
             }
         }
 
-        /// Goes to the page of `run`, which waits for the person in the Inbox.
-        fn open_run_page(&mut self, run: &RunId) {
-            self.click("nav-inbox");
-            self.click(&format!("inbox-run-{run}"));
+        /// Goes to the correction of `run`, as its window does when the daemon needs more than
+        /// what a person writes there.
+        fn correct(&mut self, run: &RunId) {
+            self.connection
+                .update(&mut self.cx, |c, cx| c.correct_run(Some(run.clone()), cx));
+            self.settle();
         }
 
         /// Puts the screen on `project` of `workspace`, from the pick of its title.
@@ -10505,7 +8665,7 @@ mod new_run_script {
                         start.return_after_commit,
                         "a run.start asks for the answer as soon as the run exists"
                     );
-                    same(&start.corrects, &None, "what it corrects");
+                    same(&start.follows, &None, "what it follows");
                     same(&start.run, &self.request(sent), "what is started");
                 }
                 Step::NothingSent {} => self.nothing_sent(),
@@ -11105,7 +9265,7 @@ mod new_run_script {
         (daemon, id)
     }
 
-    /// A stopped run is corrected from its own page: the screen opens on its project, workflow
+    /// A stopped run is corrected from its own window: the screen opens on its project, workflow
     /// and request, whatever project was selected, and starts a run that names it. Every attempt
     /// at one correction carries one key, so a start whose answer was lost makes no second run.
     /// The draft of the project selected is as the person left it, and one press goes back to it.
@@ -11120,8 +9280,7 @@ mod new_run_script {
         desk.press("tab");
         desk.sent_runs();
 
-        desk.open_run_page(&stopped_id);
-        desk.click("session-prepare-correction");
+        desk.correct(&stopped_id);
         assert_eq!(
             desk.at("new-run-title").label,
             "Run a correction in docs from main"
@@ -11144,7 +9303,7 @@ mod new_run_script {
         assert_eq!(desk.focused().label, "Repeat on the same commit");
         desk.press("enter");
         let first = desk.next_start();
-        assert_eq!(first.corrects.as_ref(), Some(&stopped_id));
+        assert_eq!(first.follows.as_ref(), Some(&stopped_id));
         assert_eq!(
             (
                 first.run.workspace.as_deref(),
@@ -11173,8 +9332,7 @@ mod new_run_script {
         assert_eq!(desk.shown(REQUEST_FIELD), "Unfinished");
         desk.sent_runs();
 
-        desk.open_run_page(&stopped_id);
-        desk.click("session-prepare-correction");
+        desk.correct(&stopped_id);
         assert_eq!(desk.shown(REQUEST_FIELD), "Tidy the docs again");
         desk.sent_runs();
         desk.press(&primary("enter"));
@@ -11194,8 +9352,7 @@ mod new_run_script {
     fn a_correction_never_starts_on_another_daemon(cx: &mut TestAppContext) {
         let (daemon, stopped_id) = with_a_stopped_run(|_| "fed9876".into());
         let mut desk = Desk::on(cx, daemon);
-        desk.open_run_page(&stopped_id);
-        desk.click("session-prepare-correction");
+        desk.correct(&stopped_id);
         desk.write(REQUEST_FIELD, "Tidy the docs again");
         desk.press(&primary("enter"));
         assert!(!desk.sent_runs().is_empty(), "it asks before it starts");
@@ -11211,14 +9368,13 @@ mod new_run_script {
         assert!(said.contains("before the run started"), "{said}");
 
         desk.switch_daemon(HOME_DAEMON);
-        desk.open_run_page(&stopped_id);
-        desk.click("session-prepare-correction");
+        desk.correct(&stopped_id);
         assert_eq!(desk.shown(REQUEST_FIELD), "Tidy the docs again");
         desk.sent_runs();
         desk.press(&primary("enter"));
         assert_eq!(desk.sent_runs().len(), 1);
         desk.report(0, &Verdict::default());
-        assert_eq!(desk.next_start().corrects, Some(stopped_id));
+        assert_eq!(desk.next_start().follows, Some(stopped_id));
     }
 
     /// A person who left a correction while it asked reads why it did not start where they are.
@@ -11228,8 +9384,7 @@ mod new_run_script {
     fn a_correction_that_stops_after_the_person_left_says_why(cx: &mut TestAppContext) {
         let (daemon, stopped_id) = with_a_stopped_run(|base| base);
         let mut desk = Desk::on(cx, daemon);
-        desk.open_run_page(&stopped_id);
-        desk.click("session-prepare-correction");
+        desk.correct(&stopped_id);
         desk.press(&primary("enter"));
         desk.click("nav-inbox");
         desk.report(0, &Verdict::default());
@@ -11783,6 +9938,8 @@ mod new_run_script {
         desk.press(&primary("n"));
         assert_eq!(desk.focused().label, "Request");
         desk.press(&primary("enter"));
+        let run = started("acme/build", Some("Fix the crash"));
+        desk.daemon.holds(&run);
         desk.take(json!([
             started_with("acme/build", "Fix the crash"),
             step("run_started"),
@@ -11794,11 +9951,11 @@ mod new_run_script {
             torn.next().map(|torn| torn.session_id.clone())
         });
         assert_eq!(shown.as_deref(), Some(RunId::example().as_str()));
-        let (text, _) = desk.message_box().expect("the run has its box there");
-        assert!(text.focused, "the person goes on writing");
         let topics = desk.daemon.topics.lock().unwrap().clone();
-        let voice = format!("run:{}/voice", RunId::example());
-        assert!(topics.contains(&voice), "its agents are heard: {topics:?}");
+        let of_the_run = format!("run:{}", RunId::example());
+        assert!(topics.contains(&of_the_run), "it is followed: {topics:?}");
+        desk.push_run(run);
+        assert!(desk.run_box().focused, "the person goes on writing");
     }
 
     impl Desk {
@@ -11806,6 +9963,7 @@ mod new_run_script {
         fn start_becomes(&mut self, run: &RunView) {
             self.start();
             self.daemon.sent.lock().unwrap().clear();
+            self.daemon.holds(run);
             self.answer_start(|_| Ok(json!(run)));
         }
 
@@ -11822,16 +9980,12 @@ mod new_run_script {
             (desk, run)
         }
 
-        /// The message box of the page or of the agent dock, and what it says under the text.
-        /// There is at most one.
-        fn message_box(&mut self) -> Option<(Painted, String)> {
-            let painted = self.painted();
-            let boxes = |at: &&Painted| at.is_text() && at.label == "Message to agent";
-            let mut texts = painted.iter().filter(boxes);
-            let text = texts.next()?.clone();
+        /// The text of the run's box, which is the one text its window holds.
+        fn run_box(&mut self) -> Painted {
+            let mut texts = self.painted().into_iter().filter(Painted::is_text);
+            let text = texts.next().expect("the run has a box");
             assert_eq!(texts.next(), None, "one box shows");
-            let foot = painted.iter().find(|at| at.id == "message-foot")?;
-            Some((text, foot.says().to_string()))
+            text
         }
 
         fn stops_of_run(&mut self) -> Vec<(String, String)> {
@@ -11852,25 +10006,19 @@ mod new_run_script {
     /// The run takes the place of the screen: what the person wrote is its title, its route is
     /// under it, and the person goes on in the box at its foot. What they write before the first
     /// agent is at work stays there, and goes to that agent when they send it. Enter is a new
-    /// line, and what they sent is on the page.
+    /// line.
     ///
-    /// Reached by: `crates/protocol/src/views.rs`, `crates/domain/src/outline.rs`
+    /// Reached by: `crates/protocol/src/views.rs`, `crates/domain/src/outline.rs`,
+    /// `crates/render/src/run_window/writing.rs`
     #[gpui::test]
     fn a_run_takes_the_place_of_the_screen_it_started_from(cx: &mut TestAppContext) {
         let (mut desk, mut run) = Desk::start_a_fix(cx);
         assert!(!desk.on_screen());
         assert_eq!(desk.at("run-title").label, "Fix the crash");
         let stops = desk.stops_of_run();
-        assert_eq!(stops[0], ("plan".to_string(), String::new()));
-        let gate = ("ship".to_string(), String::new());
-        assert_eq!(stops[6], gate, "only where the run is stands out");
-        assert_eq!(desk.at("run-talk-who").says(), "reviewer");
-        let waiting = "Waiting for the first update from this agent.";
-        let waits = |desk: &mut Desk| desk.painted().iter().any(|at| at.says() == waiting);
-        assert!(waits(&mut desk));
-        let (text, foot) = desk.message_box().expect("the run has a box");
-        assert!(text.focused, "the person goes on writing");
-        assert_eq!(foot, "To plan · reviewer");
+        assert_eq!(stops[0].0, "plan");
+        assert_eq!(stops[6].0, "ship");
+        assert!(desk.run_box().focused, "the person goes on writing");
 
         desk.cx.simulate_input("Keep it small");
         desk.press("enter");
@@ -11878,147 +10026,51 @@ mod new_run_script {
         desk.press(&primary("enter"));
         desk.nothing_sent();
         let written = "Keep it small\nand tested";
-        assert_eq!(desk.message_box().unwrap().0.value, written);
+        assert_eq!(desk.run_box().value, written);
 
         run.revision += 1;
         run.sessions.push(agent("plan", "builder", 1));
         run.route.stops[0].mark = RouteStopMark::Running;
+        desk.daemon.holds(&run);
         desk.push_run(run);
-        assert_eq!(desk.stops_of_run()[0].1, "running");
-        assert_eq!(
-            desk.at("run-talk-who").says(),
-            "builder · GPT 6.2 Sol · Medium"
-        );
-        let (text, foot) = desk.message_box().unwrap();
-        assert_eq!(foot, "To plan · builder");
+        let text = desk.run_box();
         assert_eq!((text.value.as_str(), text.focused), (written, true));
         desk.press(&primary("enter"));
         assert_eq!(
             desk.next_message(),
             (Some(SessionId::example()), written.to_string())
         );
-        assert_eq!(desk.message_box().unwrap().0.value, "");
-        assert!(desk.painted().iter().any(|at| at.says() == written));
-        assert!(waits(&mut desk), "the agent said nothing yet");
+        assert_eq!(desk.run_box().value, "");
     }
 
-    /// The map of a run says the model of each step: the one it starts with, then the one its
-    /// agents run, with why it took over from another.
-    ///
-    /// Reached by: `crates/protocol/src/views.rs`
-    #[gpui::test]
-    fn the_map_of_a_run_says_the_models_of_its_steps(cx: &mut TestAppContext) {
-        let (mut desk, mut run) = Desk::start_a_fix(cx);
-        let node: NodeRouteView = serde_json::from_value(json!({
-            "path": "review",
-            "kind": "agent",
-            "in_walk": true,
-            "status": "pending",
-            "visits": 0,
-            "seats": [
-                {"role": "reviewer", "runner": "reviewer", "cli": "claude",
-                    "model": "Opus 5.6 · High", "picked": false},
-                {"role": "reviewer-alt", "runner": "reviewer-alt", "cli": "antigravity",
-                    "model": "Antigravity default", "picked": true},
-            ],
-        }))
-        .unwrap();
-        run.route.nodes.push(node);
-        run.revision += 1;
-        desk.push_run(run.clone());
-        let models = |desk: &mut Desk| {
-            let painted = desk.painted().into_iter();
-            let models = painted.filter(|at| at.id.starts_with("run-model-review-"));
-            models.map(|at| at.says().to_string()).collect::<Vec<_>>()
-        };
-        assert_eq!(
-            models(&mut desk),
-            ["Opus 5.6 · High", "Antigravity default"]
-        );
-
-        run.sessions.push(SessionView {
-            took_over: Some(TookOverView {
-                from: "Opus 5.6".to_string(),
-                because: "ran out of quota".to_string(),
-            }),
-            ..agent("review", "reviewer", 1)
-        });
-        run.revision += 1;
-        desk.push_run(run);
-        let runs = "GPT 6.2 Sol · Medium, because Opus 5.6 ran out of quota";
-        assert_eq!(models(&mut desk), [runs]);
-    }
-
-    /// A run that has no agent has nobody to write to: it opens on the decision that waits for
-    /// the person, with no box on the page or in the agent dock.
+    /// A run that has no agent opens on the decision that waits for the person, and the window
+    /// still hears the keys.
     #[gpui::test]
     fn a_run_without_agents_opens_on_its_decision(cx: &mut TestAppContext) {
         let mut desk = Desk::open(cx, &script());
         desk.take(json!([step("open"), asked("acme/build"), picked("check")]));
-        let decision = DecisionId::example();
         let mut run = started("check", None);
         run.status = RunStatus::Waiting;
         run.route.stops[1].mark = RouteStopMark::Waiting;
         run.decisions.push(DecisionSummaryView {
             can_resolve: Some(true),
-            id: decision.clone(),
+            id: DecisionId::example(),
             kind: DecisionKind::Gate,
             node: NodePath::parse("review").unwrap(),
             open: true,
+            about_the_checks: false,
             note_count: 0,
             resolved_option: None,
             expires_at: None,
         });
         desk.start_becomes(&run);
-        let waits = desk.at(&format!("run-review-{decision}"));
-        assert_eq!(waits.label, "The checks pass. Accept the result?");
-        assert_eq!(desk.stops_of_run()[1].1, "waits for you");
-        assert_eq!(desk.message_box(), None);
-        desk.press(&primary("l"));
-        desk.press(&primary("n"));
-        assert!(desk.on_screen(), "the window still hears the keys");
-    }
-
-    /// One box shows for a run: the one of its page while the page is on screen, and the one of
-    /// the agent dock beside anything else. Both hold what the person wrote, and whoever writes
-    /// in one goes on in the other.
-    #[gpui::test]
-    fn the_page_and_the_agent_dock_share_one_box(cx: &mut TestAppContext) {
-        let (mut desk, mut run) = Desk::start_a_fix(cx);
-        run.revision += 1;
-        run.sessions.push(agent("plan", "builder", 1));
-        desk.push_run(run.clone());
-        desk.cx.simulate_input("Keep it");
-        desk.settle();
-        let page = desk.bounds("message-box").unwrap();
-
-        desk.store.update(&mut desk.cx, |s, cx| {
-            s.right_dock_open = true;
-            s.open_file_tab("README.md".to_string(), None);
-            cx.notify();
-        });
-        desk.settle();
-        let (text, foot) = desk.message_box().expect("the dock has the box");
-        assert_eq!(
-            (text.value.as_str(), foot.as_str()),
-            ("Keep it", "To plan · builder")
+        let asks = desk.at("run-asks");
+        assert!(
+            asks.says().contains("The checks pass. Accept the result?"),
+            "{asks:?}"
         );
-        let dock = desk.bounds("message-box").unwrap();
-        assert!(dock.origin.x > page.origin.x, "it is in the dock");
-        desk.press(&primary("l"));
-        assert!(desk.message_box().unwrap().0.focused);
-        desk.cx.simulate_input(" small");
-
-        desk.store.update(&mut desk.cx, |s, cx| {
-            let session = s.sessions.get_mut(run.id.as_str()).unwrap();
-            assert!(session.select_tab_by_id(&format!("session:{}", run.id)));
-            cx.notify();
-        });
-        desk.settle();
-        let (text, _) = desk.message_box().expect("the page has the box");
-        assert_eq!((text.value.as_str(), text.focused), ("Keep it small", true));
-        let back = desk.bounds("message-box").unwrap();
-        assert_eq!(back.origin.x, page.origin.x);
+        desk.press(&primary("n"));
+        assert!(desk.on_screen());
     }
 
     /// The box and the route go to their places on the page of the run from where the screen had
@@ -12039,9 +10091,11 @@ mod new_run_script {
             desk.daemon.sent.lock().unwrap().clear();
             let boxes = desk.bounds("new-run-box").unwrap();
             let route = desk.bounds("new-run-stop-0").unwrap();
-            desk.answer_start(|_| Ok(json!(started("acme/build", Some("Fix the crash")))));
+            let run = started("acme/build", Some("Fix the crash"));
+            desk.daemon.holds(&run);
+            desk.answer_start(|_| Ok(json!(run)));
             let parts = |desk: &mut Desk| {
-                ["message-box", "run-stop-0"].map(|part| desk.bounds(part).unwrap().origin)
+                ["run-box", "run-stop-0"].map(|part| desk.bounds(part).unwrap().origin)
             };
             let first = parts(&mut desk);
             desk.next_frame(Duration::from_millis(80));
@@ -12311,6 +10365,7 @@ fn workspace_creation_view_syncs_server_enabled_state_and_renders_all_notice_mod
                         target: None,
                         workflow: "yunta/fix".into(),
                         base_sha: Some("abc123".into()),
+                        follows: None,
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,

@@ -36,11 +36,12 @@ fn page(cx: &mut TestAppContext) -> (Entity<TextInput>, &mut VisualTestContext) 
     let theme = DesktopTheme::new(ThemeMode::Light, gpui::WindowAppearance::Light, 1.0);
     let (page, cx) = cx.add_window_view(|window, cx| {
         let field = cx.new(|cx| {
-            TextInput::new("Write", true, theme, cx)
+            let mut field = TextInput::new("Write", true, theme, cx)
                 .with_submit_on_enter(false)
                 .into_form_field("Text")
-                .plain(10., 20.)
-                .growing(20., 80.)
+                .plain(10., 20.);
+            field.set_growing(20., 80.);
+            field
         });
         window.focus(&field.read(cx).focus.clone(), cx);
         Page {

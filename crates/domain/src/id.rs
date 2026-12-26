@@ -688,6 +688,12 @@ impl NodePath {
         &self.0
     }
 
+    /// Where what fails at the end of a run is told. The checks there judge the whole run and
+    /// belong to no step.
+    pub fn delivery() -> Self {
+        Self("delivery".to_string())
+    }
+
     /// Returns a deterministic example path.
     pub fn example() -> Self {
         Self("build/plan".to_string())

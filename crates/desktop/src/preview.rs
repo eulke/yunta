@@ -1,11 +1,13 @@
 //! Offline seeded preview data used strictly when `yunta-desktop --preview` is passed.
 //!
-//! Supplies realistic protocol views (`RunView`, `DecisionView`, voice entries,
-//! projects, and sample worktree files) so the workstation renders every dock,
-//! tab, switcher preview, and confirmation flow without a live daemon.
+//! Supplies realistic protocol views (`RunView`, `DecisionView`, projects,
+//! and sample worktree files) so the workstation renders every dock,
+//! tab, switcher preview, and confirmation flow without a live daemon. The palette has a run in
+//! each state its window can be in: see [`run_window`].
 
 pub(crate) mod models;
 pub(crate) mod new_run;
+pub(crate) mod run_window;
 mod stopped;
 
 use std::collections::BTreeMap;
@@ -26,7 +28,7 @@ use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState, MergeQueueM
 use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView, QualityReworkMetrics,
 };
-use yunta_domain::outline::{RouteStop, RouteStopKind, RouteStopMark};
+use yunta_domain::outline::{BaseStatus, RouteStop, RouteStopKind, RouteStopMark};
 use yunta_domain::routing::{
     AutomationConditions, AutomationRule, AutomationSource, WorkspaceWorkflowEntry,
 };
@@ -43,9 +45,7 @@ use yunta_protocol::views::{
     UsageView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
-use crate::workspace::{
-    ConfigScope, ProjectEntry, VoiceEntry, WorktreeFileEntry, WorktreeFileStatus,
-};
+use crate::workspace::{ConfigScope, ProjectEntry, WorktreeFileEntry, WorktreeFileStatus};
 
 /// Complete offline preview bundle populated when `--preview` is active.
 pub struct PreviewDataset {
@@ -60,7 +60,6 @@ pub struct PreviewDataset {
     pub workflow_sources: Vec<WorkflowSourceView>,
     pub config_sources: BTreeMap<ConfigScope, ConfigSourceView>,
     pub decisions: BTreeMap<DecisionId, DecisionView>,
-    pub voice: BTreeMap<RunId, Vec<VoiceEntry>>,
     pub files: BTreeMap<String, Vec<WorktreeFileEntry>>,
     pub file_contents: BTreeMap<String, String>,
     pub metrics_summary: MetricsSummaryView,
@@ -168,14 +167,12 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 title: "Clamp exponential retry backoff with saturating_pow".to_string(),
                 status: "planned".to_string(),
                 commit: None,
-                carried_notes: Vec::new(),
             },
             TaskView {
                 id: task_webhook.as_str().to_string(),
                 title: "Deduplicate Stripe webhooks by stripe_event_id".to_string(),
                 status: "planned".to_string(),
                 commit: None,
-                carried_notes: Vec::new(),
             },
         ],
         decisions: vec![DecisionSummaryView {
@@ -184,6 +181,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             kind: DecisionKind::Gate,
             node: node_gate.clone(),
             open: true,
+            about_the_checks: false,
             note_count: 1,
             resolved_option: None,
             expires_at: None,
@@ -192,6 +190,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             id: "F-1".to_string(),
             severity: FindingSeverity::Blocking,
             summary: "Duplicate webhooks must preserve idempotency key ordering".to_string(),
+            detail: None,
             location: Some("src/webhooks.rs:42".to_string()),
             settled: true,
             proposed_criterion: Some("cargo test -p payments webhook_dedupe".to_string()),
@@ -234,7 +233,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         pull_request: None,
         receipt: None,
         failures: Vec::new(),
-        corrects: None,
+        follows: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     };
@@ -288,7 +287,6 @@ pub fn build_preview_dataset() -> PreviewDataset {
             title: "Emit histogram buckets per tenant quota".to_string(),
             status: "running".to_string(),
             commit: None,
-            carried_notes: Vec::new(),
         }],
         decisions: Vec::new(),
         findings: Vec::new(),
@@ -332,7 +330,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         pull_request: None,
         receipt: None,
         failures: Vec::new(),
-        corrects: None,
+        follows: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     };
@@ -502,6 +500,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
     let decision_view = DecisionView {
         id: dec_plan.clone(),
         run: run_pay.clone(),
+        revision: 4,
         kind: DecisionKind::Gate,
         node: node_gate,
         open: true,
@@ -511,7 +510,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 option: opt_approve.clone(),
                 offered: true,
                 not_offered_reason: None,
-                label: None,
+                label: "Approve plan".to_string(),
                 grant: None,
                 to_node: Some(node_impl.clone()),
                 next_round: None,
@@ -532,7 +531,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 option: opt_adjust.clone(),
                 offered: true,
                 not_offered_reason: None,
-                label: None,
+                label: "Adjust plan".to_string(),
                 grant: None,
                 to_node: Some(node_plan),
                 next_round: Some(3),
@@ -560,7 +559,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             proves: "Backoff never overflows u64 and caps at 30s".to_string(),
             command: "cargo test -p payments retry_backoff".to_string(),
             is_guard: false,
-            base_status: "failed_as_expected".to_string(),
+            base_status: BaseStatus::Red,
             proof_files: vec!["tests/retry_backoff.rs".to_string()],
         }],
         proof_files,
@@ -570,6 +569,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             severity: FindingSeverity::Major,
             location: Some("src/retry.rs:7".to_string()),
             summary: "Verify HTTP 429 Retry-After header respects the 30s ceiling.".to_string(),
+            detail: None,
             settled: false,
             proposed_criterion: Some("cargo test -p payments retry_429_cap".to_string()),
             answer: None,
@@ -577,6 +577,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         notes: vec![NoteView {
             index: 1,
             author: "operator".to_string(),
+            mine: true,
             part: Part::Plan,
             passage: Some(Passage { start: 42, end: 43 }),
             quoted_lines: vec![
@@ -601,6 +602,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         resolved_option: None,
         resolved_text: None,
         operation_inputs: BTreeMap::new(),
+        about_the_checks: false,
         launch_issues: Vec::new(),
         config_drift: None,
         stopped_on: None,
@@ -610,54 +612,6 @@ pub fn build_preview_dataset() -> PreviewDataset {
     decisions.insert(dec_plan, decision_view);
     let question = stopped::question();
     decisions.insert(question.id.clone(), question);
-
-    let mut voice = BTreeMap::new();
-    let said_by = |agent: &SessionId, entries: Vec<VoiceEntry>| -> Vec<VoiceEntry> {
-        let named = entries.into_iter().map(|entry| VoiceEntry {
-            source: Some(agent.clone()),
-            ..entry
-        });
-        named.collect()
-    };
-    voice.insert(
-        run_pay.clone(),
-        said_by(&sess_plan, vec![
-            VoiceEntry::agent(
-                1,
-                "Read src/retry.rs and the payment timeout suite to verify overflow behavior.",
-            ),
-            VoiceEntry::tool(2, "Read", "src/retry.rs", "done 120ms", "pub fn next_backoff(attempt: u32) -> Duration {\n    let raw = 2u64.saturating_pow(attempt);\n    Duration::from_secs(raw.min(MAX_BACKOFF_SECS))\n}"),
-            VoiceEntry::tool(3, "Edit", "src/webhooks.rs +38 -4", "done 85ms", "Added atomic stripe_event_id deduplication guard before settlement."),
-            VoiceEntry::tool(4, "Bash", "cargo test -p payments", "ok 4.1s", "running 4 tests\ntest idempotency::dup_webhook ... ok\ntest retry::backoff_cap ... ok\ntest result: ok. 4 passed; 0 failed"),
-            VoiceEntry::agent(
-                5,
-                "Plan round 2 is ready for review. Waiting on plan-gate confirmation before implementing tasks.",
-            ),
-        ]),
-    );
-    voice.insert(
-        run_api.clone(),
-        said_by(
-            &sess_impl,
-            vec![
-                VoiceEntry::agent(
-                    1,
-                    "Inspecting middleware/rate_limit.rs and Prometheus registry bindings.",
-                ),
-                VoiceEntry::tool(
-                    2,
-                    "Grep",
-                    "tenant_quota src/",
-                    "done 45ms",
-                    "src/middleware/rate_limit.rs:88: pub fn record_quota_hit(...)",
-                ),
-                VoiceEntry::agent(
-                    3,
-                    "Implementing per-tenant bucket histogram and running integration checks.",
-                ),
-            ],
-        ),
-    );
 
     let mut files = BTreeMap::new();
     files.insert(
@@ -1355,7 +1309,6 @@ nodes:
         }],
         config_sources,
         decisions,
-        voice,
         files,
         file_contents,
         metrics_summary,
@@ -1373,6 +1326,7 @@ fn stop(kind: RouteStopKind, label: &str, mark: RouteStopMark) -> RouteStop {
     RouteStop {
         kind,
         label: label.to_string(),
+        node: NodePath::parse(label).ok(),
         mark,
         runners: Vec::new(),
     }

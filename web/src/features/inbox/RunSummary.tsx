@@ -2,7 +2,6 @@ import { Link } from "@tanstack/react-router";
 import { ArrowRight, ChevronRight, FileDiff, Flag, FolderGit2, MessageSquare } from "lucide-react";
 import { primaryAction } from "../../components/RunAction";
 import { RunStages } from "../../components/RunStages";
-import { useDecisionDraft } from "../../lib/drafts";
 import { formatRelativeExpiry, shortRunId } from "../../lib/format";
 import type { DecisionSummaryView, RunView } from "../../protocol/generated";
 import { useDecision } from "../../protocol/queries";
@@ -13,41 +12,27 @@ export function destinationOf(run: RunView) {
 }
 
 export function ReviewLink({
-  actorId,
   runId,
   decisionId,
   label,
 }: {
-  actorId: string | undefined;
   runId: string;
   decisionId: string;
   label: string;
 }) {
-  const {
-    state: { anchor },
-  } = useDecisionDraft(actorId, runId, decisionId);
   return (
     <Link
       className={primaryAction}
       to="/runs/$runId/decisions/$decisionId"
       params={{ runId, decisionId }}
-      search={anchor ? { place: anchor.place, lines: anchor.lines } : {}}
     >
-      {anchor ? "Resume private note" : label}
+      {label}
       <ArrowRight className="size-4" />
     </Link>
   );
 }
 
-export function RunSummary({
-  actorId,
-  run,
-  decision,
-}: {
-  actorId: string | undefined;
-  run: RunView;
-  decision: DecisionSummaryView;
-}) {
+export function RunSummary({ run, decision }: { run: RunView; decision: DecisionSummaryView }) {
   const detail = useDecision({ run_id: run.id, decision_id: decision.id });
   const current = detail.data;
   const review =
@@ -104,7 +89,7 @@ export function RunSummary({
               className="inbox-row"
               to="/runs/$runId/decisions/$decisionId"
               params={params}
-              search={{ place: files[0] ? `file:${files[0]}` : "overview" }}
+              search={files[0] ? { place: `file:${files[0]}` } : {}}
             >
               <FileDiff aria-hidden="true" />
               <span>
@@ -139,7 +124,6 @@ export function RunSummary({
           <Link
             to="/runs/$runId/decisions/$decisionId"
             params={params}
-            search={{ place: "notes" }}
             className="inline-flex items-center gap-1.5 py-2 text-caption text-ink-muted hover:text-tone-accent-fg"
           >
             <MessageSquare className="size-4" />
@@ -151,7 +135,6 @@ export function RunSummary({
           </span>
         )}
         <ReviewLink
-          actorId={actorId}
           runId={run.id}
           decisionId={decision.id}
           label={changeText ? "Review changes" : "Review"}

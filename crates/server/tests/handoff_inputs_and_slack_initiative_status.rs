@@ -385,6 +385,10 @@ async fn owner_sees_validated_operation_inputs_in_work_list_and_external_decisio
     assert_eq!(menu_entry(&owner_dec, "approve-run")["offered"], true);
     assert!(menu_entry(&owner_dec, "approve-run")["not_offered_reason"].is_null());
     assert_eq!(menu_entry(&owner_dec, "close")["offered"], true);
+    // One starts the run, the other ends it before anything starts.
+    let starts = |option: &str| menu_entry(&owner_dec, option)["next_nodes"].clone();
+    assert!(!starts("approve-run").as_array().unwrap().is_empty());
+    assert_eq!(starts("close"), json!([]));
 
     for actor in [&alice_approver, &vault_reader, &vault_runner] {
         let dec = rpc_ok(

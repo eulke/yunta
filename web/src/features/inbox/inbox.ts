@@ -1,6 +1,7 @@
 import { decodeUlidTimestampMs, formatStopReason } from "../../lib/format";
 import { hasMinimumRole } from "../../protocol/client";
 import type { DecisionSummaryView, Role, RunView } from "../../protocol/generated";
+import { checksFailed } from "../runs/runView";
 
 export type InboxCase = {
   run: RunView;
@@ -8,7 +9,7 @@ export type InboxCase = {
   key: string;
 };
 
-export function failureDetail(run: RunView, node: string) {
+function failureDetail(run: RunView, node: string) {
   const failure = run.failures?.findLast((f) => f.node === node);
   if (!failure) return `${node} · Step failed · Details unavailable`;
   const label =
@@ -17,35 +18,10 @@ export function failureDetail(run: RunView, node: string) {
   return `${node} · ${label} · Attempt ${failure.visit}${exit}`;
 }
 
-export function recoveryEffect(option: string, stopped = false) {
-  if (stopped && option === "retry")
-    return "Retry records your choice. The run stays stopped until you resume on this commit.";
-  switch (option) {
-    case "retry":
-      return "Retry checks this run again with the same base. To include a new commit, stop and start a correction.";
-    case "stop":
-      return "Stop ends this attempt. Commit the fix and start a correction to check the new base.";
-    default:
-      return "This records your choice and continues the workflow.";
-  }
-}
-
-/** What a retry of `step` with the model called `words` does. */
-export function continueEffect(step: string, words: string, stopped = false) {
-  return stopped
-    ? `Records your choice of ${words}. The run stays stopped until you resume on this commit.`
-    : `Runs the ${step} step again with ${words}, on the same base. This run uses it from this step on.`;
-}
-
-/** The first line of a failure's question, which says what happened, and the text under it. */
-export function failureWords(question: string): { heading: string; text: string } {
-  const [heading = "", ...text] = question.split("\n");
-  return { heading, text: text.join("\n") };
-}
-
 export function caseTitle({ run, decision }: InboxCase) {
   if (!decision) return formatStopReason(run.stop_reason) ?? "Run stopped";
-  if (decision.kind === "failure") return failureDetail(run, decision.node);
+  if (decision.kind === "failure")
+    return checksFailed(decision) ?? failureDetail(run, decision.node);
   return run.request?.trim() || `Review ${decision.node}`;
 }
 

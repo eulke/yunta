@@ -1,0 +1,24 @@
+ yunta / Runs / 4K6MM8                            Connected
+ report
+ Needs you  The run waits for your answer
+ ◆ report
+──────────────────────────────────────────── 5 more above ──
+ ✓ Retry step · you chose it
+
+ ✕ report exit 3 · attempt 2                          0 s ▴
+   no such table: deliveries
+
+ ✓ Retry step · you chose it
+
+ ✕ report exit 3 · attempt 3                          0 s ▴
+   no such table: deliveries
+
+ ✓ Retry step · you chose it
+
+┌ ◆ report reached a limit. How should the run go on? ─────┐
+│   3 visits, at its limit of 3.                           │
+│ Amount to add  1                                         │
+│ Add a note to your answer…                               │
+│                     2 [Stop run]  1 [Grant 1 more visit] │
+└──────────────────────────────────────────────────────────┘
+  1 2 Answer  m Write  Tab Next  Esc Back  ? Keys

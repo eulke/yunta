@@ -33,6 +33,9 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     command_base_url_env: None,
     credential_env: &[],
     switch: PersonalSwitch::Flags(&["--include-default-customizations=false"]),
+    // Antigravity saves every conversation under `~/.gemini`, with no option not to.
+    unkept: None,
+    light: None,
     login_file: None,
     login_paths: &[],
     login_service: None,

@@ -14,10 +14,10 @@ export interface StartAccess {
   readonly isAdmin: boolean;
 }
 
-/** The access to the place selected, or to the one of the run a correction corrects. */
-export function useStartAccess(stopped: RunView | undefined): StartAccess {
+/** The access to the place selected, or to the one of the run the next one follows. */
+export function useStartAccess(earlier: RunView | undefined): StartAccess {
   const { initQuery, maintenanceReason } = useMaintenanceState();
-  const access = useWorkspaceAccess(!maintenanceReason, { run: stopped });
+  const access = useWorkspaceAccess(!maintenanceReason, { run: earlier });
   const { activeProject: project, activeWorkspace: workspace, canStart } = access;
   const role = initQuery.data?.role;
   const reading = initQuery.isLoading || (workspace !== null && access.isLoading);

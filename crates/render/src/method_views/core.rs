@@ -121,7 +121,7 @@ pub fn render_run_grant(res: &RunGrantResult) -> Document {
 
 /// Renders `decision.resolve` result (`yunta decide`): the run, with what the answer applied
 /// right under its header and before its details, each runner `rebind` applied
-/// (`applied runners.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex`) and what
+/// (`Applied runners.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex`) and what
 /// `grant` raised.
 #[must_use]
 pub fn render_decision_resolve(res: &DecisionResolveResult) -> Document {

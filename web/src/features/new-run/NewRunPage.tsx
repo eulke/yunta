@@ -10,17 +10,17 @@ import { type StartAccess, useStartAccess } from "./startAccess";
 export interface NewRunSearch {
   /** The workflow to pick on arrival. */
   workflow?: string;
-  /** The id of the stopped run to correct. */
-  corrects?: string;
+  /** The id of the stopped or finished run to follow. */
+  follows?: string;
 }
 
 /** The screen a run begins on. It finds whose draft it shows, and of what. */
-export function NewRunPage({ workflow, corrects }: NewRunSearch) {
+export function NewRunPage({ workflow, follows }: NewRunSearch) {
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const stopped = useRun(corrects ?? "", workspaceReady);
-  const access = useStartAccess(stopped.data);
+  const earlier = useRun(follows ?? "", workspaceReady);
+  const access = useStartAccess(earlier.data);
   const actor = initQuery.data?.actor_id;
-  const unread = [initQuery, stopped].find((query) => query.isLoadingError);
+  const unread = [initQuery, earlier].find((query) => query.isLoadingError);
   if (unread) {
     return (
       <main className="new-run">
@@ -28,7 +28,7 @@ export function NewRunPage({ workflow, corrects }: NewRunSearch) {
       </main>
     );
   }
-  if (!actor || (corrects && !stopped.data)) {
+  if (!actor || (follows && !earlier.data)) {
     return (
       <main className="new-run">
         {maintenanceReason ? (
@@ -42,10 +42,10 @@ export function NewRunPage({ workflow, corrects }: NewRunSearch) {
   const { project, workspace } = access.target;
   return (
     <DraftOnScreen
-      key={JSON.stringify([actor, workspace, project, corrects])}
+      key={JSON.stringify([actor, workspace, project, follows])}
       actor={actor}
       access={access}
-      stopped={stopped.data}
+      earlier={earlier.data}
       workflow={workflow}
     />
   );
@@ -54,26 +54,22 @@ export function NewRunPage({ workflow, corrects }: NewRunSearch) {
 function DraftOnScreen({
   actor,
   access,
-  stopped,
+  earlier,
   workflow,
 }: {
   actor: string;
   access: StartAccess;
-  stopped: RunView | undefined;
+  earlier: RunView | undefined;
   workflow: string | undefined;
 }) {
   const queries = useQueryClient();
-  // Held, since a correction leaves the drafts as its run starts, while it is still on screen.
+  // Held, since a draft that follows a run leaves the others as its own starts, while it is still
+  // on screen.
   const [draft] = useState(() => {
     const drafts = draftsOf(queries, actor);
-    return stopped ? drafts.correcting(stopped, access.target) : drafts.of(access.target);
+    return earlier ? drafts.following(earlier, access.target) : drafts.of(access.target);
   });
   return (
-    <NewRunScreen
-      draft={draft}
-      access={access}
-      corrects={stopped?.id ?? null}
-      workflow={workflow}
-    />
+    <NewRunScreen draft={draft} access={access} follows={earlier?.id ?? null} workflow={workflow} />
   );
 }

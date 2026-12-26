@@ -1,10 +1,9 @@
 // @vitest-environment jsdom
-// Every place that opens the New run screen leads to its one address, with the run to correct when
-// there is one, and shows only to a person who may start a run.
+// Every place that opens the New run screen leads to its one address and shows only to a person who
+// may start a run. The window of a run leads there with the run to follow, and its script proves it.
 //
 // Reached by: `web/src/components/AppShell.tsx`, `web/src/components/CommandPalette.tsx`,
-// `web/src/features/inbox`, `web/src/features/runs/RunDetailPage.tsx`,
-// `web/src/features/work/WorkPage.tsx`.
+// `web/src/features/inbox`, `web/src/features/work/WorkPage.tsx`.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -21,36 +20,11 @@ import { AppShell } from "../../components/AppShell";
 import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { yuntaClient } from "../../protocol/client";
-import type { InitializeResult, RunView } from "../../protocol/generated";
+import type { InitializeResult } from "../../protocol/generated";
 import { RealtimeProvider } from "../../protocol/queries";
-import { CaseDialog } from "../inbox/CaseDialog";
 import { InboxPage } from "../inbox/InboxPage";
-import { RunDetailPage } from "../runs/RunDetailPage";
 import { WorkPage } from "../work/WorkPage";
 import { ADMIN } from "./newRunApp";
-
-const STOPPED = {
-  id: "01JSTOPPED0000000000000001",
-  workflow: "tidy",
-  request: "Round refunds",
-  status: "stopped",
-  revision: 3,
-  base_sha: "abc1234",
-  head_commit: "abc1234",
-  route: { nodes: [], stops: [] },
-  decisions: [],
-  delivery: [],
-  findings: [],
-  sessions: [],
-  tasks: [],
-  trees: [],
-  usage: {
-    cache_hit_rate: 0,
-    cap: 100,
-    weighted_tokens: 1,
-    tokens: { uncached_input: 1, output: 0, cache_read: 0, cache_write: 0, weighted_tokens: 1 },
-  },
-} as unknown as RunView;
 
 class IdleSocket {
   readyState = 1;
@@ -62,18 +36,13 @@ class IdleSocket {
   close() {}
 }
 
-const closed = vi.fn();
-
 /** Opens the app at `at`. `/slow` is a page that never finishes loading. */
-async function open(at: string, person: Partial<InitializeResult> = {}, runs: RunView[] = []) {
+async function open(at: string, person: Partial<InitializeResult> = {}) {
   vi.spyOn(yuntaClient, "initialize").mockResolvedValue({ ...ADMIN, ...person });
   vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
     if (method === "daemon.status") return { version: "0.1.0", live_runs: 0 } as never;
     if (method === "policy.status") return { policy: {} } as never;
     if (method === "provider.status") return [] as never;
-    if (method === "run.get") return STOPPED as never;
-    if (method === "run.list") return { items: runs } as never;
-    if (method === "workflow.graph") return { workflow: "tidy", nodes: [], edges: [] } as never;
     return { items: [] } as never;
   });
   const rootRoute = createRootRoute({
@@ -95,16 +64,6 @@ async function open(at: string, person: Partial<InitializeResult> = {}, runs: Ru
       route("/new", () => <p>New run screen</p>),
       route("/work", () => <WorkPage search={{}} />),
       route("/inbox", () => <InboxPage />),
-      route("/runs/$runId", () => <RunDetailPage runId={STOPPED.id} tab="map" />),
-      route("/case", () => (
-        <CaseDialog
-          item={{ run: STOPPED, key: "case" }}
-          live
-          cases={[]}
-          choose={() => {}}
-          close={closed}
-        />
-      )),
       route(
         "/slow",
         () => null,
@@ -131,9 +90,9 @@ async function open(at: string, person: Partial<InitializeResult> = {}, runs: Ru
 
 type Router = Awaited<ReturnType<typeof open>>;
 
-async function expectScreen(router: Router, search: object = {}) {
+async function expectScreen(router: Router) {
   await waitFor(() => expect(router.state.location.pathname).toBe("/new"));
-  expect(router.state.location.search).toEqual(search);
+  expect(router.state.location.search).toEqual({});
   expect(await screen.findByText("New run screen")).toBeTruthy();
 }
 
@@ -148,7 +107,6 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
-  closed.mockReset();
   vi.restoreAllMocks();
 });
 
@@ -191,21 +149,4 @@ it("opens from the first steps of a person with no run", async () => {
   fireEvent.click(await screen.findByRole("button", { name: /My repository/ }));
   fireEvent.click(await screen.findByRole("button", { name: "Choose a workflow" }));
   await expectScreen(router);
-});
-
-it("opens from a stopped run as its correction", async () => {
-  const router = await open(`/runs/${STOPPED.id}`);
-  fireEvent.click(await screen.findByRole("button", { name: "Prepare correction" }));
-  await expectScreen(router, { corrects: STOPPED.id });
-});
-
-it("opens from the case of a stopped run as its correction, and closes the case", async () => {
-  const router = await open("/case");
-  const prepare = await screen.findByRole<HTMLButtonElement>("button", {
-    name: "Prepare correction",
-  });
-  await waitFor(() => expect(prepare.disabled).toBe(false));
-  fireEvent.click(prepare);
-  await expectScreen(router, { corrects: STOPPED.id });
-  expect(closed).toHaveBeenCalledOnce();
 });

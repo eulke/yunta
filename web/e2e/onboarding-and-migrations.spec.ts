@@ -13,6 +13,7 @@ import {
   WEB_DIST,
   YUNTA_BIN,
 } from "./daemon";
+import { runWindow } from "./runWindow";
 
 function commitAll(repoDir: string, message: string): void {
   execFileSync("git", ["add", "-A"], { cwd: repoDir, stdio: "pipe" });
@@ -114,12 +115,11 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       await expect(page.getByText("Repository", { exact: true })).toBeVisible();
       await page.getByRole("button", { name: "Start run", exact: true }).click();
       await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
-      await expect(
-        page.getByRole("main").getByText("frontend", { exact: true }).filter({ visible: true }),
-      ).toBeVisible();
-      await expect(
-        page.getByRole("main").getByText("shop", { exact: true }).filter({ visible: true }),
-      ).toBeVisible();
+      const { evidence, reads } = runWindow(page);
+      await reads("Details");
+      const fact = (name: RegExp) => evidence.locator(".run-facts > div").filter({ hasText: name });
+      await expect(fact(/^Project/)).toHaveText("Projectfrontend");
+      await expect(fact(/^Workspace/)).toHaveText("Workspaceshop");
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
       ).toBeLessThanOrEqual(1);
@@ -243,13 +243,7 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       await start.click();
       await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
       await expect(page.getByText("onboarding-flow").first()).toBeVisible({ timeout: 10_000 });
-      await expect(
-        page.getByRole("link", {
-          name: /Review changes|Review failure|Review decision|View decision/,
-        }),
-      ).toBeVisible({
-        timeout: 10_000,
-      });
+      await expect(runWindow(page).box.getByRole("heading")).toBeVisible({ timeout: 10_000 });
 
       const overflowRun = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,

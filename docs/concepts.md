@@ -39,7 +39,9 @@ Every transition appends a typed record to the run's **event log** (`node_starte
 
 ![Yunta clients, MCP clients, and optional bridges communicate over JSON-RPC 2.0 with one daemon that coordinates execution, evidence, and the forge.](assets/architecture.svg)
 
-Business logic lives once in the daemon. You can [start a fix from Codex via MCP](guides/mcp.md), inspect the diff and leave line notes in the [web app](guides/web.md), and verify the receipt from the CLI with `yunta verify <run-id>`. All surfaces share one [JSON-RPC 2.0 protocol](reference/protocol.md), one authentication boundary, and one event history.
+Business logic lives once in the daemon. You can [start a fix from Codex via MCP](guides/mcp.md), read the diff and answer in the [web app](guides/web.md), and verify the receipt from the CLI with `yunta verify <run-id>`. All surfaces share one [JSON-RPC 2.0 protocol](reference/protocol.md), one authentication boundary, and one event history.
+
+Every client shows a run as one **thread**: your request, each step with what its agent said, your answers, and the outcome. The [side chat](guides/web.md#ask-about-a-run) stands beside the thread. It answers questions about the run, and nothing said there enters the run or reaches its agents.
 
 A solo developer runs a local daemon on demand. A [team server](guides/server.md) adds TLS, OIDC login, RBAC tokens, and [organization policy](guides/organizations.md). Standalone [workers](guides/cluster-and-initiatives.md) spread confined execution across hosts.
 

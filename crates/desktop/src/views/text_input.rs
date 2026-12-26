@@ -166,12 +166,6 @@ impl TextInput {
 
     /// Makes the field as tall as its text between `least` and `most`, past which the text
     /// scrolls inside it.
-    #[must_use]
-    pub(crate) fn growing(mut self, least: f32, most: f32) -> Self {
-        self.set_growing(least, most);
-        self
-    }
-
     pub(crate) fn set_growing(&mut self, least: f32, most: f32) {
         self.extent = Extent::Text { least, most };
     }

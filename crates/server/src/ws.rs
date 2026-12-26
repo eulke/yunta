@@ -17,6 +17,7 @@ use yunta_protocol::views::SubscriptionEvent;
 
 use crate::auth::{AuthContext, WebSocketSessionGuard};
 use crate::maintenance::DaemonService;
+use crate::requests::{changes_its_connection, Requests};
 
 /// Maximum accepted WebSocket payload length per message (4 MiB).
 pub const MAX_WS_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
@@ -56,6 +57,7 @@ pub async fn serve_axum_ws(
     session_check.tick().await;
     let mut subscribed: HashSet<String> = HashSet::new();
     let mut surface = Surface::Web;
+    let mut requests = Requests::among(service.requests());
 
     let close_policy = |reason: &'static str| {
         Message::Close(Some(CloseFrame {
@@ -81,19 +83,13 @@ pub async fn serve_axum_ws(
         }
     }
 
+    // Once the daemon stops, nothing more is read or told: what was asked is answered, unless the
+    // session ends before, and the connection closes.
+    let mut stops = service.is_shutting_down();
     loop {
-        if service.is_shutting_down() {
-            // best-effort: notify client cleanly on daemon shutdown.
-            let _ = ws_tx.send(Message::Close(None)).await;
-            break;
-        }
         tokio::select! {
             biased;
-            _ = conn_shutdown.recv() => {
-                // best-effort: notify client cleanly on daemon shutdown.
-                let _ = ws_tx.send(Message::Close(None)).await;
-                break;
-            }
+            _ = conn_shutdown.recv(), if !stops => stops = true,
             revoked = revoked_rx.recv(), if session_guard.is_some() => {
                 let Some(ref guard) = session_guard else {
                     continue;
@@ -128,7 +124,18 @@ pub async fn serve_axum_ws(
                     }
                 }
             }
-            incoming = ws_rx.next() => {
+            answer = requests.next_answer(), if stops || !requests.is_empty() => {
+                let Some(answer) = answer else {
+                    // best-effort: notify client cleanly on daemon shutdown.
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                };
+                let encoded = serde_json::to_string(&answer).unwrap_or_default();
+                if ws_tx.send(Message::Text(encoded.into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = ws_rx.next(), if !stops && requests.has_room() => {
                 let Some(frame_res) = incoming else {
                     break;
                 };
@@ -172,6 +179,13 @@ pub async fn serve_axum_ws(
                         }
                         let mut post_subscribe: Option<SubscribeParams> = None;
                         let resp = match parse_frame(trimmed.as_bytes()) {
+                            Ok(RpcFrame::Request(req)) if !changes_its_connection(&req.method) => {
+                                let (service, auth) = (Arc::clone(&service), auth.clone());
+                                requests.start(req, move |req| async move {
+                                    service.handle_with_auth(req, surface, &auth).await
+                                });
+                                continue;
+                            }
                             Ok(RpcFrame::Request(req)) => {
                                 let pending_init = (req.method == "initialize")
                                     .then(|| serde_json::from_value::<InitializeParams>(req.params.clone()).ok())
@@ -222,7 +236,7 @@ pub async fn serve_axum_ws(
                     }
                 }
             }
-            pushed = notif_rx.recv() => {
+            pushed = notif_rx.recv(), if !stops => {
                 match pushed {
                     Ok(notif) => {
                         if let Some(filtered) =
@@ -250,7 +264,7 @@ pub async fn serve_axum_ws(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            voice_pushed = voice_rx.recv() => {
+            voice_pushed = voice_rx.recv(), if !stops => {
                 match voice_pushed {
                     Ok(notif) => {
                         if let Some(filtered) =

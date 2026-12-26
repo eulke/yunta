@@ -218,7 +218,7 @@ impl View<'_> {
     fn paint_box(&self, frame: &mut Frame<'_>, area: Rect) -> Option<Position> {
         let theme = self.theme;
         let title = self.screen.run.title();
-        let picks = !self.screen.corrects() && self.app.new_runs.offers_projects();
+        let picks = !self.screen.follows() && self.app.new_runs.offers_projects();
         let mut spans = vec![Span::styled(format!(" {}", title.lead), theme.primary())];
         let mut focus = None;
         let mut pick = |place: Place, joined: &str, name: &str, opens: bool, style: Style| {
@@ -892,7 +892,7 @@ impl View<'_> {
                     ("Ctrl+N", "new line"),
                     ("Tab", "options"),
                 ];
-                if screen.editor.is_empty() && !screen.corrects() {
+                if screen.editor.is_empty() && !screen.follows() {
                     hints.push(("/", "workflows"));
                 }
                 hints.push(back);

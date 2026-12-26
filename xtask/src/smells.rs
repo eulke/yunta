@@ -106,6 +106,10 @@ pub(crate) fn measure(root: &Path) -> Result<BTreeMap<String, usize>, String> {
         boundaries::sleep_in_tests(root)?,
     );
     counts.insert(
+        "real_home_in_tests".to_string(),
+        boundaries::real_home_in_tests(root)?,
+    );
+    counts.insert(
         "wildcard_in_fold".to_string(),
         boundaries::wildcard_in_fold(root)?,
     );

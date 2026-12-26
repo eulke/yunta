@@ -428,6 +428,7 @@ async fn prepare_canary_session(
             content: "Be concise during canary verification.".to_string(),
             loads: SkillLoadMode::Run,
         }],
+        reading_tools: Vec::new(),
         resume_handle: None,
         policy,
         redactor: SecretRedactor::default(),

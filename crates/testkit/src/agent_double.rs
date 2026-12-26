@@ -78,6 +78,10 @@ pub enum ProtocolTestMode {
     TurnEndedUsageOnly { input: u64, output: u64 },
     /// Block on turn 1 until [`SessionControl::send`] delivers a steer message or [`SessionControl::interrupt`] fires.
     WaitForSteerOrInterrupt,
+    /// Block on turn 1 like [`Self::WaitForSteerOrInterrupt`], and stay at work on the turn after
+    /// it, once it has spoken, until the test raises `read`: a step that ends folds what its agent
+    /// said, so a test that reads the words needs the agent still working.
+    WaitThenTalk { read: Arc<Notify> },
     /// On the first turn of the first session, write `contents` over the login file the
     /// session's built home links, as a CLI does when it logs in as another account or rewrites
     /// its tokens, then fulfill like [`Self::AutoFulfill`].
@@ -120,6 +124,55 @@ impl TestProviderTrace {
 pub struct CloseHold {
     pub closing: Arc<Notify>,
     pub release: Arc<Notify>,
+}
+
+/// Two signals around the opening of each session of the providers [`OpenHold::factory`] makes:
+/// they raise `opening` once a drive opens a session, and open it only after the test raises
+/// `release`, so a test holds a step without a clock. Each signal keeps its permit, so neither
+/// side must be waiting first.
+#[derive(Debug, Clone, Default)]
+pub struct OpenHold {
+    pub opening: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
+impl OpenHold {
+    /// A factory for `Engine::set_provider_factory` whose providers fulfill every node like
+    /// [`ProtocolTestMode::AutoFulfill`], each session once `release` lets it open.
+    #[must_use]
+    pub fn factory(&self) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
+        let hold = self.clone();
+        let trace = TestProviderTrace::new();
+        Arc::new(move |kind| {
+            Box::new(HeldProvider {
+                hold: hold.clone(),
+                inner: ProtocolTestProvider::new(
+                    kind,
+                    ProtocolTestMode::AutoFulfill,
+                    Arc::clone(&trace),
+                ),
+            })
+        })
+    }
+}
+
+struct HeldProvider {
+    hold: OpenHold,
+    inner: ProtocolTestProvider,
+}
+
+impl ProviderRuntime for HeldProvider {
+    fn kind(&self) -> ProviderKind {
+        self.inner.kind()
+    }
+
+    fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
+        Box::pin(async move {
+            self.hold.opening.notify_one();
+            self.hold.release.notified().await;
+            self.inner.open(spec).await
+        })
+    }
 }
 
 /// Protocol-speaking test double implementing [`ProviderRuntime`] over the real `RunToolServer` socket.
@@ -354,7 +407,10 @@ impl ProviderRuntime for ProtocolTestProvider {
                                 .await;
                             continue;
                         }
-                        ProtocolTestMode::WaitForSteerOrInterrupt if turn_num == 1 => {
+                        ProtocolTestMode::WaitForSteerOrInterrupt
+                        | ProtocolTestMode::WaitThenTalk { .. }
+                            if turn_num == 1 =>
+                        {
                             // best-effort: notify receiver if test session is still open.
                             let _ = events_tx
                                 .send(SessionEvent::Voice {
@@ -451,6 +507,9 @@ impl ProviderRuntime for ProtocolTestProvider {
                             delta: format!("executing turn {}\n", turn.id),
                         })
                         .await;
+                    if let ProtocolTestMode::WaitThenTalk { read } = &mode {
+                        read.notified().await;
+                    }
 
                     let contract_prompt = if turn.prompt.contains("### Declared Outputs")
                         || turn.prompt.contains("### Carried Person Notes")

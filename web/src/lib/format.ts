@@ -1,14 +1,8 @@
-import type {
-  DecisionMenuEntry,
-  Part,
-  Passage,
-  RunnerChangeView,
-  RunStatus,
-  RunView,
-  StopReason,
-} from "../protocol/generated";
+import type { Part, RunnerChangeView, RunStatus, RunView, StopReason } from "../protocol/generated";
 
 const CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/** As many letters as git itself shows, which tell the commits of a repository apart. */
+const SHORT_COMMIT = 7;
 
 /** Decodes the UTC epoch millisecond timestamp prefix from a Crockford Base32 ULID. */
 export function decodeUlidTimestampMs(id: string): number | null {
@@ -23,33 +17,13 @@ export function decodeUlidTimestampMs(id: string): number | null {
   return Number.isFinite(ts) && ts > 0 ? ts : null;
 }
 
-/**
- * The words an option reads as: the engine's `label` as given when the view carries one, else
- * its id in sentence case (`changes_requested` reads `Changes requested`).
- */
-export function formatOptionLabel(entry: Pick<DecisionMenuEntry, "option" | "label">): string {
-  if (entry.label) return entry.label;
-  const spaced = entry.option.replaceAll(/[_-]+/g, " ").trim();
-  if (!spaced) return entry.option;
-  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
-}
-
-/**
- * The words the option a decision recorded reads as: the label its menu entry gives, else the id
- * as recorded. Not `formatOptionLabel`, whose sentence-case fallback names an option still to choose.
- */
-export function formatRecordedOption(menu: readonly DecisionMenuEntry[], option: string): string {
-  return menu.find((entry) => entry.option === option)?.label || option;
-}
-
 /** One runner a `rebind` would apply: `runners.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex`. */
 export function formatRunnerChange(change: RunnerChangeView): string {
   return `runners.${change.runner}  ${change.from ?? "(not in this run)"} -> ${change.to}`;
 }
 
-/** One runner a `rebind` applied, as the engine's answer names it. */
-export function formatAppliedRunner(change: RunnerChangeView): string {
-  return `applied ${formatRunnerChange(change)}`;
+export function shortCommit(commit: string): string {
+  return commit.slice(0, SHORT_COMMIT);
 }
 
 export function shortRunId(runId: string): string {
@@ -163,77 +137,9 @@ export function formatStopReason(reason: StopReason | null | undefined): string 
   }
 }
 
-export function formatPassage(passage: Passage | null | undefined): string {
-  if (!passage) {
-    return "";
-  }
-  return passage.start === passage.end ? `L${passage.start}` : `L${passage.start}–${passage.end}`;
-}
-
-export function parseLinesParam(raw: string | number | undefined): Passage | null {
-  if (raw === undefined || raw === null) {
-    return null;
-  }
-  const str = typeof raw === "number" ? String(raw) : typeof raw === "string" ? raw : "";
-  if (!str) {
-    return null;
-  }
-  const match = /^(\d+)(?:-(\d+))?$/.exec(str.trim());
-  if (!match?.[1]) {
-    return null;
-  }
-  const a = Number.parseInt(match[1], 10);
-  const b = match[2] ? Number.parseInt(match[2], 10) : a;
-  if (!Number.isFinite(a) || !Number.isFinite(b) || a < 1 || b < 1) {
-    return null;
-  }
-  return { start: Math.min(a, b), end: Math.max(a, b) };
-}
-
-export function formatLinesParam(passage: Passage | null | undefined): string | undefined {
-  if (!passage) {
-    return undefined;
-  }
-  return passage.start === passage.end ? String(passage.start) : `${passage.start}-${passage.end}`;
-}
-
-export function formatPartLabel(part: Part): string {
-  switch (part.kind) {
-    case "plan":
-      return "Plan overview";
-    case "task":
-      return `Task ${part.task}`;
-    case "change":
-      return `${part.path} (${part.task})`;
-    case "shape":
-      return `Shape ${part.name}`;
-    case "proof":
-      return `Proof (${part.task})`;
-    case "proof_file":
-      return `${part.path} (proof)`;
-    case "choices":
-      return "Decisions made";
-    case "choice":
-      return `Choice ${part.id}`;
-    case "out_of_scope":
-      return "Out of scope";
-    case "risks":
-      return "Risks";
-    case "findings":
-      return "Findings";
-    case "finding":
-      return `Finding ${part.id}`;
-    case "changed_file":
-      return part.path;
-    case "shown":
-      return `Section #${part.index}`;
-    case "qualified_shown":
-      return `Section #${part.index} · ${formatPartLabel(part.inner)}`;
-  }
-}
-
 export function partKey(part: Part): string {
   switch (part.kind) {
+    case "decision":
     case "plan":
     case "choices":
     case "out_of_scope":

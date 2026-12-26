@@ -1033,6 +1033,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
     let dec = DecisionView {
         id: DecisionId::example(),
         run: RunId::example(),
+        revision: 1,
         kind: DecisionKind::Gate,
         node: NodePath::parse("approve").unwrap(),
         open: true,
@@ -1049,7 +1050,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
             settles_findings: BTreeMap::new(),
             note_routing: Vec::new(),
             recommended: false,
-            label: None,
+            label: "Approve".to_string(),
             grant: None,
         }],
         recommendation: None,
@@ -1065,6 +1066,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         resolved_option: None,
         resolved_text: None,
         operation_inputs: BTreeMap::new(),
+        about_the_checks: false,
         launch_issues: Vec::new(),
         config_drift: None,
         stopped_on: None,
@@ -1318,7 +1320,7 @@ async fn jira_bridge_delegated_note_and_decide_match_cli_canonical_event_log_and
         DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, RunRequest,
     };
     use yunta_protocol::views::{DecisionView, ExpectedRevision, RunView, WorkflowPlace};
-    use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
+    use yunta_testkit::parity::{assert_canonical_event_logs_match, until, CanonicalizeOptions};
 
     const GATED_PARITY_WF: &str = r#"version: 1
 description: Jira bridge canonical parity workflow
@@ -1436,6 +1438,7 @@ nodes:
                 answers: BTreeMap::new(),
                 model: None,
                 expected_revision: None,
+                notes: Vec::new(),
                 delegated_actor: None,
             },
         )
@@ -1478,6 +1481,8 @@ nodes:
             &yunta_protocol::methods::DecisionGetParams {
                 run_id: run_b.id.clone(),
                 decision_id: dec_b.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -1576,6 +1581,11 @@ nodes:
         .unwrap();
     assert_eq!(decide_resp["relayed"], serde_json::json!("decide"));
     bridge.stop().await;
+    let of_the_bridge = || disp_b.engine().get_run(&run_b.id).unwrap();
+    until("the approved run finishing", || {
+        of_the_bridge().status.is_final()
+    })
+    .await;
 
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
     let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();

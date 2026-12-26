@@ -1,0 +1,32 @@
+import { createContext, useContext } from "react";
+import type { Chosen, Evidence } from "./evidence/evidence";
+import type { LiveRun } from "./liveRun";
+import type { Quoted } from "./runWindow";
+
+/** What the parts of the run's window do to the screen around them. */
+export interface RunScreen {
+  readonly live: LiveRun;
+  /** Opens a piece of evidence beside the thread. Closing it gives the focus back. */
+  open(evidence: Evidence, chosen?: Chosen | null): void;
+  /** Points at lines, or at an item, of the evidence that is open. */
+  choose(chosen: Chosen | null): void;
+  /** Puts the person in what the box holds, which comes into sight. */
+  goToTheBox(): void;
+  /** Takes `place` to the box, which comes into sight. */
+  quote(place: Quoted): void;
+  openChat(): void;
+  /** Takes `place` to the side chat, which opens. */
+  askAbout(place: Quoted): void;
+  /** Brings an entry of the thread to the reader, and marks it for a moment. */
+  goTo(entry: string): void;
+  /** Opens or closes a row of the thread, under the hand of whoever did it. */
+  fold(id: string, row: Element, open: boolean): void;
+}
+
+export const RunScreenContext = createContext<RunScreen | null>(null);
+
+export function useRunScreen(): RunScreen {
+  const screen = useContext(RunScreenContext);
+  if (!screen) throw new Error("a part of the run's window is outside of it");
+  return screen;
+}

@@ -24,10 +24,10 @@ export function sessionInUse({ cli, model_name, effort, took_over }: SessionView
  */
 export function ModelInUse({ of: { cli, words, tookOver } }: { of: InUse }) {
   return (
-    <span className="inline-flex min-w-0 items-baseline gap-1.5">
+    <span className="inline-flex min-w-0 items-baseline gap-1.5 [&>svg]:relative [&>svg]:top-0.5">
       <ProviderMark cli={cli} size={14} />
       <span className="min-w-0 whitespace-normal">
-        {words}
+        <span className="whitespace-nowrap">{words}</span>
         {tookOver ? `, because ${tookOver.from} ${tookOver.because}` : null}
       </span>
     </span>

@@ -121,9 +121,9 @@ export function renderApp(at = "/work", projects: readonly ProjectChoice[] = [])
   const newRun = createRoute({
     getParentRoute: () => rootRoute,
     path: "/new",
-    validateSearch: ({ workflow, corrects }: Record<string, unknown>): NewRunSearch => ({
+    validateSearch: ({ workflow, follows }: Record<string, unknown>): NewRunSearch => ({
       ...(typeof workflow === "string" ? { workflow } : {}),
-      ...(typeof corrects === "string" ? { corrects } : {}),
+      ...(typeof follows === "string" ? { follows } : {}),
     }),
     component: () => <NewRunPage {...newRun.useSearch()} />,
   });

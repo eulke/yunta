@@ -180,7 +180,11 @@ export function providerModels(handle: DaemonHandle): string {
   return stdout + stderr;
 }
 
-export function mintLocalOpenUrl(handle: DaemonHandle): string {
+/**
+ * The link that opens the web app of a daemon on this machine. It works once and for one minute, so
+ * the walk that uses it asks for it.
+ */
+export function mintLocalOpenUrl(handle: Omit<DaemonHandle, "child" | "logPath">): string {
   const out = execFileSync(YUNTA_BIN, ["--socket", handle.sockPath, "--json", "open"], {
     cwd: handle.repoDir,
     env: buildIsolatedEnv({

@@ -1,7 +1,7 @@
 //! Architectural boundary smells enforced via `syn` AST visitors:
 //! process-spawning ownership, HTTP client ownership, the daemon's one home and `PATH` lookup,
-//! UI domain isolation, Surco type shadowing, sleep in tests, discarded results, and fold
-//! wildcards.
+//! UI domain isolation, Surco type shadowing, sleep in tests, a test on the real home, discarded
+//! results, and fold wildcards.
 
 use std::path::Path;
 
@@ -698,6 +698,35 @@ impl<'ast> Visit<'ast> for SurcoShadowVisitor {
     }
 }
 
+/// Counts the `yunta` programs a test starts without a `HOME` of its own. When the test's daemon
+/// goes away before the program does, the program starts another, which opens and migrates the
+/// store of whoever runs the suite.
+pub(super) fn real_home_in_tests(root: &Path) -> Result<usize, String> {
+    let mut total = 0usize;
+    for crate_dir in entries(&root.join("crates")) {
+        for path in rs_files(&crate_dir.join("tests")) {
+            let text = read_corpus(&path)?;
+            total += ["new(env!(\"CARGO_BIN_EXE_yunta\"))", "new(yunta_bin())"]
+                .iter()
+                .flat_map(|program| text.split(program).skip(1))
+                .filter(|after| !starts_with_a_home(after))
+                .count();
+        }
+    }
+    Ok(total)
+}
+
+/// Whether what follows the name of a program sets `HOME` before it starts it.
+fn starts_with_a_home(after: &str) -> bool {
+    let start = [".output()", ".status()", ".spawn()", "spawn_command("]
+        .iter()
+        .filter_map(|start| after.find(start))
+        .min();
+    after
+        .get(..start.unwrap_or(after.len()))
+        .is_some_and(|until| until.contains("\"HOME\""))
+}
+
 /// Refuses `thread::sleep` and `tokio::time::sleep` in test suites so tests use
 /// an injected clock rather than wall-clock sleeps.
 pub(super) fn sleep_in_tests(root: &Path) -> Result<usize, String> {
@@ -1018,5 +1047,22 @@ mod tests {
         );
         assert_eq!(sleep_in_tests(root.path()).unwrap(), 2);
         assert_eq!(wildcard_in_fold(root.path()).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_program_a_test_starts_on_the_real_home_fires() {
+        let starts = |sets: &str| {
+            format!("fn t() {{ Command::new(env!(\"CARGO_BIN_EXE_yunta\")){sets}.output(); }}\n")
+        };
+        let own = starts(".env(\"HOME\", home)");
+        let real = starts(".arg(\"list\")") + "fn u() { x.env(\"HOME\", home); }\n";
+        let root = scratch_tree(
+            "real-home",
+            &[
+                ("crates/cli/tests/own.rs", own.as_str()),
+                ("crates/cli/tests/real.rs", real.as_str()),
+            ],
+        );
+        assert_eq!(real_home_in_tests(root.path()).unwrap(), 1);
     }
 }

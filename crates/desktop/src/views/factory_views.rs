@@ -18,7 +18,6 @@ use gpui::{
 };
 use surco_tokens::{RadiusStep, Space, Tone, TypeRole};
 use yunta_domain::event::RunStatus;
-use yunta_domain::id::RunId;
 use yunta_domain::initiative::{InitiativeStageStatus, InitiativeState};
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind};
 use yunta_domain::learning::LearningProposalStatus;
@@ -31,13 +30,14 @@ use yunta_protocol::views::{
     DaemonNoticeTone, DaemonStatusView, ExpectedRevision, MigrationSeverity, PendingMigrationView,
 };
 use yunta_render::model_picker::LOOK_FOR_NEW_MODELS;
+use yunta_render::views::checks_failed;
 
 use crate::connection::DaemonConnection;
-use crate::next_model::ResumeReview;
+use crate::run_window::RunAsk;
 use crate::syntax::{build_unified_diff, highlight_lines_for_language, DiffLineKind, LanguageId};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::{agent_mark, heading};
-use crate::views::confirmation::ConfirmationSheet;
+use crate::views::migration_confirmation::MigrationConfirmationSheet;
 use crate::views::project_setup;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
@@ -58,10 +58,6 @@ const MAX_MIGRATION_CARD_PREVIEW_LINES: usize = 80;
 /// Two-step inline confirmation arm for destructive control-plane mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingDestructiveAction {
-    /// Stops an active or waiting run.
-    StopRun(RunId),
-    /// Deletes a stopped, finished, or closed run.
-    DeleteRun(RunId),
     /// Evicts a queued pull request from the merge queue.
     EvictQueueItem(String),
     /// Aborts a multi-repository initiative.
@@ -82,7 +78,7 @@ pub enum PendingDestructiveAction {
 pub struct FactoryWorkspaceView {
     store: Entity<DesktopStore>,
     connection: Entity<DaemonConnection>,
-    confirmation: Option<Entity<ConfirmationSheet>>,
+    confirmation: Option<Entity<MigrationConfirmationSheet>>,
     origin: WindowOrigin,
     active_section: FactorySection,
     pub(crate) inbox_scroll: super::inbox::InboxScroll,
@@ -328,12 +324,12 @@ impl FactoryWorkspaceView {
         }
     }
 
-    /// Attaches the owning window's Layer 2 [`ConfirmationSheet`] so migration actions
+    /// Attaches the owning window's [`MigrationConfirmationSheet`] so migration actions
     /// arm and focus the confirmation dialog directly in the originating window.
     #[must_use]
     pub fn with_confirmation(
         mut self,
-        confirmation: Entity<ConfirmationSheet>,
+        confirmation: Entity<MigrationConfirmationSheet>,
         origin: WindowOrigin,
     ) -> Self {
         self.confirmation = Some(confirmation);
@@ -421,24 +417,6 @@ impl FactoryWorkspaceView {
             return false;
         }
         match action {
-            PendingDestructiveAction::StopRun(rid) => {
-                self.active_section == FactorySection::Runs
-                    && s.can_control_run(rid)
-                    && s.runs.iter().any(|r| {
-                        &r.id == rid && matches!(r.status, RunStatus::Running | RunStatus::Waiting)
-                    })
-            }
-            PendingDestructiveAction::DeleteRun(rid) => {
-                self.active_section == FactorySection::Runs
-                    && s.can_delete_run(rid)
-                    && s.runs.iter().any(|r| {
-                        &r.id == rid
-                            && matches!(
-                                r.status,
-                                RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed
-                            )
-                    })
-            }
             PendingDestructiveAction::EvictQueueItem(item_id) => {
                 self.active_section == FactorySection::Delivery
                     && s.work_subtab == WorkSubtab::MergeQueue
@@ -551,16 +529,6 @@ impl FactoryWorkspaceView {
         let action = expected.clone();
         self.disarm_destructive();
         match action {
-            PendingDestructiveAction::StopRun(run_id) => {
-                self.connection.update(cx, |c, cx| {
-                    c.run_lifecycle_action(Method::RunStop, run_id, cx)
-                });
-            }
-            PendingDestructiveAction::DeleteRun(run_id) => {
-                self.connection.update(cx, |c, cx| {
-                    c.run_lifecycle_action(Method::RunDelete, run_id, cx)
-                });
-            }
             PendingDestructiveAction::EvictQueueItem(item_id) => {
                 self.connection.update(cx, |c, cx| {
                     c.merge_queue_action(Method::MergeQueueEvict, item_id, cx)
@@ -1128,9 +1096,9 @@ impl FactoryWorkspaceView {
         } else {
             for run in filtered {
                 let rid_open = run.id.as_str().to_string();
-                let rid_stop = run.id.clone();
-                let can_control = self.store.read(cx).can_control_run(&run.id);
-                let can_delete = self.store.read(cx).can_delete_run(&run.id);
+                // Closing one is in its window and in the menu of its row, where there is room.
+                let mut asks = self.store.read(cx).asks_of(run);
+                asks.retain(|ask| ask.name != "close");
                 let store = self.store.clone();
                 let conn = self.connection.clone();
                 let decision = run.decisions.iter().find(|d| d.open);
@@ -1139,8 +1107,9 @@ impl FactoryWorkspaceView {
                         d.kind == yunta_domain::event::DecisionKind::Failure && f.node == d.node
                     })
                 });
-                let detail = failure
-                    .map(crate::inbox::attempt_summary)
+                let detail = decision
+                    .and_then(|d| checks_failed(&d.node, d.about_the_checks))
+                    .or_else(|| failure.map(crate::inbox::attempt_summary))
                     .or_else(|| decision.map(|d| format!("Awaiting review · {}", d.node)))
                     .unwrap_or_else(|| crate::workspace::format_run_progress(run));
                 let label = decision.map_or("Open", |d| {
@@ -1155,7 +1124,6 @@ impl FactoryWorkspaceView {
                 let target = decision
                     .map(|d| crate::inbox::InboxTarget::Decision(run.id.clone(), d.id.clone()));
                 let open_id = run.id.to_string();
-                let rid_delete = run.id.clone();
                 use super::components::{
                     badge, heading, plural, run_identity, run_status, stage_name,
                 };
@@ -1184,13 +1152,7 @@ impl FactoryWorkspaceView {
                 } else {
                     format!("{key} · {title}")
                 };
-                let is_running_or_waiting =
-                    matches!(run.status, RunStatus::Running | RunStatus::Waiting);
                 let is_stopped = run.status == RunStatus::Stopped;
-                let is_deletable = matches!(
-                    run.status,
-                    RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed
-                );
 
                 rows = rows.child(
                     div()
@@ -1274,105 +1236,23 @@ impl FactoryWorkspaceView {
                                         },
                                     ))
                                 })
-                                .when(is_running_or_waiting && can_control, |r| {
-                                    let action =
-                                        PendingDestructiveAction::StopRun(rid_stop.clone());
-                                    if let Some(unlocked) = self.armed_state_for(&action) {
-                                        let action_confirm = action.clone();
-                                        r.child(small_btn(
-                                            &format!("work-stop-cancel-{}", run.id),
-                                            "Cancel",
-                                            true,
-                                            theme,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.disarm_destructive();
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(small_btn(
-                                            &format!("work-stop-confirm-{}", run.id),
-                                            if unlocked {
-                                                "Confirm Stop"
-                                            } else {
-                                                "Wait 0.4s..."
-                                            },
-                                            can_control && unlocked,
-                                            theme,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.try_confirm_destructive(
-                                                    &action_confirm,
-                                                    Instant::now(),
-                                                    cx,
-                                                );
-                                            }),
-                                        ))
-                                    } else {
-                                        let action_arm = action;
-                                        r.child(small_btn(
-                                            &format!("work-stop-{}", run.id),
-                                            "Stop",
-                                            can_control,
-                                            theme,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.arm_destructive(action_arm.clone(), cx);
-                                            }),
-                                        ))
-                                    }
-                                })
-                                .when(is_stopped && can_control, |r| {
-                                    r.child(resume_controls(run, &self.store, &self.connection, cx))
-                                })
-                                .when(is_deletable, |r| {
-                                    let action =
-                                        PendingDestructiveAction::DeleteRun(rid_delete.clone());
-                                    if let Some(unlocked) = self.armed_state_for(&action) {
-                                        let action_confirm = action.clone();
-                                        r.child(small_btn(
-                                            &format!("work-delete-cancel-{}", run.id),
-                                            "Cancel",
-                                            true,
-                                            theme,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.disarm_destructive();
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(small_btn(
-                                            &format!("work-delete-confirm-{}", run.id),
-                                            if unlocked {
-                                                "Confirm Delete"
-                                            } else {
-                                                "Wait 0.4s..."
-                                            },
-                                            can_delete && unlocked,
-                                            theme,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.try_confirm_destructive(
-                                                    &action_confirm,
-                                                    Instant::now(),
-                                                    cx,
-                                                );
-                                            }),
-                                        ))
-                                    } else {
-                                        let action_arm = action;
-                                        r.child(small_btn(
-                                            &format!("work-delete-{}", run.id),
-                                            "Delete",
-                                            can_delete,
-                                            theme,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.arm_destructive(action_arm.clone(), cx);
-                                            }),
-                                        ))
-                                    }
-                                }),
+                                .children(asks.into_iter().map(|ask| {
+                                    let connection = self.connection.clone();
+                                    let RunAsk { name, label, act } = ask;
+                                    let id = run.id.clone();
+                                    small_btn(
+                                        &format!("work-{name}-{id}"),
+                                        label.trim_end_matches(" run…"),
+                                        true,
+                                        theme,
+                                        move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            connection.update(cx, |c, cx| {
+                                                c.ask_in_run(&id, act.clone(), cx)
+                                            });
+                                        },
+                                    )
+                                })),
                         ),
                 );
             }
@@ -4183,93 +4063,6 @@ fn section_label(text: &str, theme: &DesktopTheme) -> gpui::Div {
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.ink_muted())
         .child(SharedString::from(text.to_string()))
-}
-
-/// Resumes a stopped run with the model it has, in two presses.
-pub(crate) fn resume_controls(
-    run: &yunta_protocol::views::RunView,
-    store: &Entity<DesktopStore>,
-    connection: &Entity<DaemonConnection>,
-    cx: &App,
-) -> gpui::Div {
-    let s = store.read(cx);
-    let theme = &s.theme;
-    if let Some(review) = s.resume_under_review(run) {
-        return resume_confirmation(review, store, connection, theme);
-    }
-    let enabled = s.can_control_run(&run.id) && s.online();
-    let id = run.id.clone();
-    let store = store.clone();
-    div().flex().child(small_btn(
-        &format!("resume-{id}"),
-        "Resume…",
-        enabled,
-        theme,
-        move |_, _, cx| {
-            cx.stop_propagation();
-            store.update(cx, |s, cx| {
-                s.review_resume(&id, None);
-                cx.notify();
-            });
-        },
-    ))
-}
-
-/// What a resume does, with the press that sends it.
-pub(crate) fn resume_confirmation(
-    review: &ResumeReview,
-    store: &Entity<DesktopStore>,
-    connection: &Entity<DaemonConnection>,
-    theme: &DesktopTheme,
-) -> gpui::Div {
-    let id = review.run.clone();
-    let with = review.with.as_ref();
-    let with = with.map_or_else(String::new, |with| {
-        format!("Goes on with {} · ", with.words)
-    });
-    let cancel = store.clone();
-    let store = store.clone();
-    let connection = connection.clone();
-    div()
-        .flex()
-        .items_center()
-        .flex_wrap()
-        .gap(theme.scaled(6.))
-        .child(div().text_size(theme.scaled(12.)).child(format!(
-            "{with}Keep this base · r{} · may spend tokens",
-            review.revision
-        )))
-        .child(small_btn(
-            &format!("cancel-resume-{id}"),
-            "Cancel",
-            true,
-            theme,
-            move |_, _, cx| {
-                cx.stop_propagation();
-                cancel.update(cx, |s, cx| {
-                    s.resume_review = None;
-                    cx.notify();
-                });
-            },
-        ))
-        .child(small_btn(
-            &format!("resume-{id}"),
-            "Confirm resume",
-            true,
-            theme,
-            move |_, _, cx| {
-                cx.stop_propagation();
-                let confirmed = store.update(cx, |s, cx| {
-                    cx.notify();
-                    s.confirm_resume(&id)
-                });
-                if let Some(ResumeReview { run, with, .. }) = confirmed {
-                    connection.update(cx, |c, cx| {
-                        c.resume_run(run, with.map(|with| with.pick), cx);
-                    });
-                }
-            },
-        ))
 }
 
 pub(crate) fn small_btn(

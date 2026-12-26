@@ -64,17 +64,11 @@ export function sanitizeUntrustedText(
   return { text: out, escapedControlChars };
 }
 
-export function getOperationInputEntries(
+function getOperationInputEntries(
   inputs: Readonly<Record<string, string>> | null | undefined,
 ): Array<[string, string]> {
   if (!inputs) return [];
   return Object.entries(inputs).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-}
-
-export function operationInputsSignature(
-  inputs: Readonly<Record<string, string>> | null | undefined,
-): string {
-  return JSON.stringify(getOperationInputEntries(inputs));
 }
 
 export function OperationInputs({

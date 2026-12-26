@@ -48,9 +48,11 @@ const LOCAL_DAEMON_POLL_ATTEMPTS: usize = 100;
 #[cfg(unix)]
 const LOCAL_DAEMON_POLL_INTERVAL_MS: u64 = 50;
 
-/// Maximum poll iterations waiting for a stopping local daemon to release `<socket>.lock` (`100 * 50 ms = 5.0 s`).
+/// Maximum poll iterations waiting for a stopping local daemon to release `<socket>.lock`
+/// (`400 * 50 ms = 20 s`). One that stops gives its runs 5 s and its rounds, what it was asked,
+/// its forge and the containers of its runs a few seconds more.
 #[cfg(unix)]
-const DAEMON_STOP_POLL_ATTEMPTS: usize = 100;
+const DAEMON_STOP_POLL_ATTEMPTS: usize = 400;
 
 /// Interval in milliseconds between stop-wait polls for a local daemon.
 #[cfg(unix)]
@@ -523,6 +525,11 @@ pub const fn is_read_only_method(method: Method) -> bool {
             | Method::RunList
             | Method::RunEvents
             | Method::RunReceipt
+            | Method::RunThread
+            | Method::RunVoice
+            | Method::RunPlan
+            | Method::RunChanges
+            | Method::SideChatGet
             | Method::RunStats
             | Method::RunVerify
             | Method::DecisionList
@@ -994,7 +1001,8 @@ async fn connect_or_spawn_local_stream_in_dir(
         SpawnLockAttempt::Busy => {
             let mut acquired = None;
             let mut ready_to_spawn = false;
-            for _ in 0..LOCAL_DAEMON_POLL_ATTEMPTS {
+            // Whoever holds the lock starts or stops, and a stop takes longer.
+            for _ in 0..DAEMON_STOP_POLL_ATTEMPTS {
                 if should_abort() {
                     return Err(ProtocolError::new(
                         ErrorCode::Unavailable,

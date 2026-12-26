@@ -154,7 +154,7 @@ fn main() -> ExitCode {
                         return ExitCode::from(6);
                     }
                 }
-                let actions = yunta_testkit::script::with_personal_report(
+                let actions = yunta_testkit::script::with_unasked_acts(
                     script.turns.get(turn_idx).cloned().unwrap_or_default(),
                     yunta_testkit::personal::PersonalCli::Antigravity,
                     &args,
@@ -426,7 +426,8 @@ fn main() -> ExitCode {
                             );
                         }
                         TurnAction::RequestApplyPatch { .. }
-                        | TurnAction::RequestExecCommandArgv { .. } => {}
+                        | TurnAction::RequestExecCommandArgv { .. }
+                        | TurnAction::CallReadingTool { .. } => {}
                         TurnAction::SpawnStderrHolderAndExit { code, stderr } => {
                             #[cfg(unix)]
                             {
@@ -468,8 +469,8 @@ fn main() -> ExitCode {
                                 }),
                             );
                         }
-                        // Answered as voice before the turn runs, by `with_personal_report`.
-                        TurnAction::ReportPersonalContent => {}
+                        // Answered as voice before the turn runs, by `with_unasked_acts`.
+                        TurnAction::ReportPersonalContent | TurnAction::WriteUnasked { .. } => {}
                         TurnAction::PrintEnv => {
                             let mut pairs: Vec<String> =
                                 std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();

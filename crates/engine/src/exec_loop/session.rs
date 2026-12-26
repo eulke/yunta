@@ -213,6 +213,7 @@ fn undelivered_messages(
                 session,
                 text,
                 interrupt,
+                ..
             } if roles.get(session) == Some(&role) => {
                 messages.push((text.clone(), *interrupt));
             }
@@ -1077,6 +1078,9 @@ pub(crate) struct OpenTaskSession {
     session_token_cap: u64,
     requested_effort: Option<String>,
     voice_seq: u64,
+    voice: crate::voice::Voice,
+    /// When what the session said and nobody wrote is due in the store.
+    voice_due: Option<tokio::time::Instant>,
     last_response_text: String,
     last_green_criteria: Vec<String>,
     last_red_criteria: Vec<String>,
@@ -1173,6 +1177,24 @@ impl OpenTaskSession {
                 self.checks.login_changed(),
             )
             .await
+    }
+
+    fn say(&mut self, engine: &Engine, frame: VoiceMessage) {
+        self.voice.hear(&engine.store_arc(), frame.clone());
+        engine.emit_voice(frame);
+        self.await_the_next_write(self.voice_due);
+    }
+
+    fn keep_unwritten_voice(&mut self, engine: &Engine) {
+        self.voice.write(&engine.store_arc());
+        self.await_the_next_write(None);
+    }
+
+    /// What waits is written `due`, or a second from now when nothing was due.
+    fn await_the_next_write(&mut self, due: Option<tokio::time::Instant>) {
+        let in_a_second = || tokio::time::Instant::now() + crate::voice::KEEP_EVERY;
+        let waits = self.voice.has_unwritten();
+        self.voice_due = waits.then(|| due.unwrap_or_else(in_a_second));
     }
 
     /// Drives provider turns starting from `initial_prompt` until closing judgment passes,
@@ -1335,6 +1357,7 @@ impl OpenTaskSession {
             let mut received_total = false;
             let mut turn_stop: Option<ProviderStopReason> = None;
             let mut tools = super::tool_calls::LiveTools::default();
+            let mut stream_error = None;
 
             loop {
                 let ev = if let Some(left) = buffered.as_mut() {
@@ -1377,6 +1400,15 @@ impl OpenTaskSession {
                             });
                             break;
                         }
+                        () = async {
+                            match self.voice_due {
+                                Some(due) => tokio::time::sleep_until(due).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            self.keep_unwritten_voice(engine);
+                            continue;
+                        }
                         incoming = self.session.events.recv() => match incoming {
                             Some(ev) => ev,
                             None => break,
@@ -1386,15 +1418,18 @@ impl OpenTaskSession {
                 match ev {
                     SessionEvent::Voice { delta } => {
                         self.voice_seq = self.voice_seq.saturating_add(1);
-                        engine.emit_voice(VoiceMessage {
+                        let frame = VoiceMessage {
                             run_id: self.inv.run_id.clone(),
                             session_id: self.session_id.clone(),
                             seq: self.voice_seq,
+                            first_seq: self.voice_seq,
+                            at: engine.now(),
                             tool_call: None,
                             turn: Some(self.turn_ordinal),
                             kind: "voice".to_string(),
                             text: self.redactor.redact(&delta),
-                        });
+                        };
+                        self.say(engine, frame);
                     }
                     SessionEvent::ToolActivity {
                         call_id,
@@ -1413,12 +1448,14 @@ impl OpenTaskSession {
                             &mut metrics,
                             tokio::time::Instant::now(),
                         );
-                        engine.emit_voice(update.frame(
+                        let frame = update.frame(
                             &self.inv.run_id,
                             &self.session_id,
                             self.turn_ordinal,
                             self.voice_seq,
-                        ));
+                            engine.now(),
+                        );
+                        self.say(engine, frame);
                     }
                     SessionEvent::Usage(u) => {
                         cost_reported |= u.cost_usd.is_some_and(|cost| cost > 0.0);
@@ -1427,8 +1464,17 @@ impl OpenTaskSession {
                         self.session_usage.weighted_tokens = previous_turns
                             .weighted_tokens
                             .saturating_add(turn_usage.weighted_tokens);
-                        let breach =
-                            self.check_token_caps(engine, &active, turn_usage.weighted_tokens)?;
+                        let breach = match self.check_token_caps(
+                            engine,
+                            &active,
+                            turn_usage.weighted_tokens,
+                        ) {
+                            Ok(breach) => breach,
+                            Err(err) => {
+                                stream_error = Some(err);
+                                break;
+                            }
+                        };
                         if terminal_fail.is_none() {
                             if let Some(cap_fail) = breach {
                                 // best-effort: signal interrupt to provider when token cap is reached.
@@ -1462,14 +1508,17 @@ impl OpenTaskSession {
                                 &[],
                             );
                             if !self.model_resolved_logged || self.recorded_model != trimmed {
-                                engine.append_next_event(
+                                if let Err(err) = engine.append_next_event(
                                     &self.inv.run_id,
                                     Actor::engine(),
                                     EventBody::SessionModelResolved {
                                         session: self.session_id.clone(),
                                         model: trimmed.to_string(),
                                     },
-                                )?;
+                                ) {
+                                    stream_error = Some(err);
+                                    break;
+                                }
                                 self.recorded_model = trimmed.to_string();
                                 self.model_resolved_logged = true;
                             }
@@ -1507,8 +1556,17 @@ impl OpenTaskSession {
                                 .weighted_tokens
                                 .saturating_add(u.weighted_tokens);
                         }
-                        let breach =
-                            self.check_token_caps(engine, &active, turn_usage.weighted_tokens)?;
+                        let breach = match self.check_token_caps(
+                            engine,
+                            &active,
+                            turn_usage.weighted_tokens,
+                        ) {
+                            Ok(breach) => breach,
+                            Err(err) => {
+                                stream_error = Some(err);
+                                break;
+                            }
+                        };
                         if terminal_fail.is_none() {
                             if let Some(cap_fail) = breach {
                                 terminal_fail = Some(cap_fail);
@@ -1531,12 +1589,19 @@ impl OpenTaskSession {
 
             for update in tools.unfinished() {
                 self.voice_seq = self.voice_seq.saturating_add(1);
-                engine.emit_voice(update.frame(
+                let frame = update.frame(
                     &self.inv.run_id,
                     &self.session_id,
                     self.turn_ordinal,
                     self.voice_seq,
-                ));
+                    engine.now(),
+                );
+                self.say(engine, frame);
+            }
+            // Whatever ended the turn, before anything below returns.
+            self.keep_unwritten_voice(engine);
+            if let Some(err) = stream_error {
+                return Err(err);
             }
 
             // A provider can report a refusal as a turn error before the session
@@ -1590,7 +1655,7 @@ impl OpenTaskSession {
             metrics.uncertain = turn_usage.uncertain || !counters_reported || metrics.unsettled;
             metrics.reasoning = turn_usage.reasoning.map(|n| n.min(turn_usage.output));
             // Re-check graceful daemon shutdown right after the turn stream ends so an
-            // in-flight `shutdown_async` interrupt/close never writes `TurnFinished`,
+            // in-flight `let_go_of_the_runs` interrupt/close never writes `TurnFinished`,
             // `NodeFailed`, `SessionLost`, or loops into a steering turn.
             if engine.is_shutting_down() {
                 return Ok(SessionExit::Visit(VisitOutcome::Parked));
@@ -3793,6 +3858,7 @@ async fn run_assigned_session(
                 mcp_socket: Some(tool_server.socket_path().to_path_buf()),
                 yunta_binary: helper_bin,
                 skills: inv.skills.clone(),
+                reading_tools: Vec::new(),
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
                 redactor: session_redactor.clone(),
@@ -3948,12 +4014,14 @@ async fn run_assigned_session(
             }
             // Install the inbox before subscribers can see the opening event.
             let steer_inbox = Arc::new(Mutex::new(saved_instructions));
+            let voice = crate::voice::Voice::new(session_redactor.clone());
             engine.register_live_session(
                 session_id.clone(),
                 LiveSessionHandle {
                     run_id: inv.run_id.clone(),
                     control: Arc::clone(&session.control),
                     steer_inbox: Arc::clone(&steer_inbox),
+                    voice: voice.clone(),
                 },
             );
 
@@ -4042,6 +4110,8 @@ async fn run_assigned_session(
                 recorded_model: opened_model,
                 model_resolved_logged: initial_resolved_model.is_some(),
                 writes_tree,
+                voice,
+                voice_due: None,
                 redactor: session_redactor,
                 session,
                 checks,
@@ -4406,6 +4476,7 @@ mod tests {
                     session: session.clone(),
                     text: message.clone(),
                     interrupt: true,
+                    idempotency_key: None,
                 },
             ),
             event(
@@ -4510,6 +4581,7 @@ mod tests {
                     session: session.clone(),
                     text: instruction.clone(),
                     interrupt: true,
+                    idempotency_key: None,
                 },
             ),
         ];

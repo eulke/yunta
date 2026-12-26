@@ -29,7 +29,7 @@ use yunta_client::http::HttpClient;
 use yunta_domain::environment::{
     EnvResetStrategy, EnvServiceReadiness, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
 };
-use yunta_domain::event::{Actor, ActorKind, Event, EventBody, RunOutcome, Surface};
+use yunta_domain::event::{Actor, ActorKind, Event, EventBody, RunOutcome, RunStatus, Surface};
 use yunta_domain::id::{Digest, PackRef, ProjectId, RunId, Seq, StepId, Timestamp, WorkflowName};
 use yunta_domain::ingestion::{
     AdoptionLevel, ContentTrust, UntrustedMode, WorkItemEnvelope, WorkItemPayload,
@@ -57,6 +57,7 @@ use yunta_sandbox::env::SecretRedactor;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_store::traits::EventStore;
+use yunta_testkit::parity::until;
 
 fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_750_000_000_000))
@@ -1149,7 +1150,7 @@ nodes:
             &broken_sha,
         )
         .unwrap();
-    engine
+    let queued3 = engine
         .merge_queue_enqueue(&MergeQueueEnqueueParams {
             project_id: Some("default".into()),
             run_id: parent_run_3.id.clone(),
@@ -1159,11 +1160,23 @@ nodes:
             pr_head_sha: broken_sha.clone(),
         })
         .unwrap();
-    let real_repaired = engine
+    let repairing = engine
         .merge_queue_reconcile_next(Some("default"))
         .await
         .unwrap()
         .expect("item3 reconciled");
+    assert_eq!(repairing.item_id, queued3.item_id);
+    assert_eq!(repairing.state, MergeQueueItemState::Repairing);
+    // The next round puts what the repair delivered on the pull request.
+    engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap();
+    let real_repaired = engine
+        .store_arc()
+        .get_merge_queue_item(&queued3.item_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(real_repaired.repair_count, 1);
     assert_eq!(real_repaired.state, MergeQueueItemState::AwaitingReapproval);
     assert!(real_repaired.requires_human_reapproval);
@@ -1915,6 +1928,11 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
     let stage_run_id = started["stages"][0]["run_id"]
         .as_str()
         .expect("stage s1 must spawn a real child run in repo-b");
+    let stage_run = RunId::parse(stage_run_id).unwrap();
+    until("the run in repo-b waiting at its gate", || {
+        engine.get_run(&stage_run).unwrap().status == RunStatus::Waiting
+    })
+    .await;
     let run_view: Value = admin_client
         .call("run.get", &json!({ "run_id": stage_run_id }))
         .await

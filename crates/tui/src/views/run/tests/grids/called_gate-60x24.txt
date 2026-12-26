@@ -1,0 +1,24 @@
+ yunta / Runs / 96D98G                            Connected
+ release
+ Needs you  Nothing is written until you answer
+ ✓ build ── ◆ notes ── release
+────────────────────────────────────────────────────────────
+ › Run release
+
+ ✓ build exit 0                                       0 s ▾
+ ✓ notes / read I read the release notes.             6 s ▾
+
+
+
+
+
+
+
+
+
+
+┌ ◆ Publish the release notes? ────────────────────────────┐
+│ Add a note to your answer…                               │
+│          2 [Leave them → release]  1 [Publish → release] │
+└──────────────────────────────────────────────────────────┘
+  1 2 Answer  m Write  Tab Next  Esc Back  ? Keys

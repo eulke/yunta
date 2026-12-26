@@ -1,0 +1,1151 @@
+//! What a window does that the script every screen runs cannot say: where things stand, what moves
+//! under the person who reads, which of several windows answers, and what each run keeps.
+
+use std::cmp::Ordering;
+use std::time::Duration;
+
+use gpui::px;
+use serde_json::json;
+use yunta_desktop::run_window::Evidence;
+use yunta_desktop::WindowOrigin;
+use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::outline::{RouteStop, RouteStopKind, RouteStopMark};
+use yunta_protocol::methods::{Method, Role};
+use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::views::{NodeRouteView, Page, RunView, TookOverView, VoiceMessage};
+use yunta_render::run_window::{Action, Press};
+use yunta_testkit::run_thread::RecordedRun;
+use yunta_testkit::run_window::RunWindowScript;
+
+use crate::daemon::{ScriptDaemon, Sent};
+use crate::desk::{primary, Desk, Outcome, Painted, SHORT, TALL, WIDE};
+
+/// The smallest window the app has, in the width and the height a person can drag it to.
+const SMALLEST: (f32, f32) = (728., 520.);
+
+/// Longer than what a confirmation waits before it can be signed.
+const ARMED: i64 = 500;
+
+/// Enough lines for the thread to be several windows long.
+const MANY: usize = 80;
+
+/// Enough steps for the route to be several times as wide as the window.
+const STEPS: usize = 60;
+
+/// The run, in front of the person, at `moment` of the script.
+struct Seen {
+    desk: Desk,
+    run: RunId,
+}
+
+impl Seen {
+    fn at(moment: &str, height: f32) -> Outcome<Self> {
+        Self::after(moment, height, |_| {})
+    }
+
+    /// The same, once `prepares` changed what the daemon has.
+    fn after(moment: &str, height: f32, prepares: impl FnOnce(&ScriptDaemon)) -> Outcome<Self> {
+        let mut seen = Self::away(moment, height, prepares)?;
+        seen.goes_to_the_run(&seen.run.clone())?;
+        Ok(seen)
+    }
+
+    /// The same, with the person still in the Inbox.
+    fn away(moment: &str, height: f32, prepares: impl FnOnce(&ScriptDaemon)) -> Outcome<Self> {
+        let script = RunWindowScript::load().map_err(|error| error.to_string())?;
+        let daemon = ScriptDaemon::new(script, moment, Role::Approver)?;
+        prepares(&daemon);
+        let run = daemon.served().at.run.id.clone();
+        let desk = Desk::open(daemon, height)?;
+        Ok(Self { desk, run })
+    }
+
+    fn goes_to_the_run(&mut self, run: &RunId) -> Outcome {
+        self.desk.goes_to_the_run(run)?;
+        self.desk.daemon.chat_is_read();
+        self.desk.settle()
+    }
+
+    /// The run moved, and its thread says one thing more at the end.
+    fn something_happens(&mut self, id: &str) -> Outcome {
+        let run = {
+            let mut served = self.desk.daemon.served();
+            served.at.run.revision += 1;
+            served.at.thread.revision += 1;
+            served
+                .at
+                .thread
+                .entries
+                .push(line(id, "Something happened"));
+            served.at.run.clone()
+        };
+        self.desk.daemon.push_run(&run)?;
+        self.desk.settle()
+    }
+
+    /// Where the row of `entry` starts, and how tall it is.
+    fn row(&mut self, entry: &str) -> Option<(f32, f32)> {
+        let row = self.desk.bounds(&format!("row:{entry}"))?;
+        Some((f32::from(row.top()), f32::from(row.size.height)))
+    }
+
+    /// Whether the end of the row of `entry` shows over the box.
+    fn sees(&mut self, entry: &str) -> bool {
+        let Some((top, tall)) = self.row(entry) else {
+            return false;
+        };
+        let thread = self.desk.bounds("run-thread").expect("the thread shows");
+        top + tall > f32::from(thread.top()) && top + tall <= f32::from(thread.bottom()) + 1.
+    }
+
+    fn text(&mut self) -> Painted {
+        self.desk
+            .find(|at| at.role == "MultilineTextInput" && at.is_under("run-box"))
+            .expect("the box has a text")
+    }
+
+    fn sent(&self) -> Vec<Sent> {
+        self.desk.daemon.served().sent.drain(..).collect()
+    }
+}
+
+fn line(id: &str, text: &str) -> ThreadEntry {
+    serde_json::from_value(json!({
+        "id": id,
+        "at": 1_766_569_500_000_i64,
+        "body": { "kind": "fact", "text": text, "tone": "neutral" },
+    }))
+    .expect("a line of the thread reads")
+}
+
+/// Puts [`MANY`] lines before what the thread says: `line-0` first.
+fn many_lines(daemon: &ScriptDaemon) {
+    let mut served = daemon.served();
+    let lines = (0..MANY).map(|at| line(&format!("line-{at}"), &format!("Line {at}")));
+    served.at.thread.entries.splice(0..0, lines);
+}
+
+/// While the person is at the end of the thread they see what comes. Once they go up to read,
+/// nothing moves under them: what comes is counted, and one press goes there.
+#[test]
+fn what_comes_shows_at_the_end_and_waits_for_who_reads() -> Outcome {
+    let mut seen = Seen::after("checking", SHORT, many_lines)?;
+    seen.something_happens("first")?;
+    assert!(seen.sees("first"), "the end of the thread follows");
+    assert!(!seen.desk.shows("run-fresh"));
+
+    seen.desk.turns_the_wheel("run-thread", 600.)?;
+    let read = (0..MANY)
+        .rev()
+        .map(|at| format!("line-{at}"))
+        .find(|line| seen.sees(line))
+        .expect("the person reads a line");
+    let stood = seen.row(&read);
+    seen.something_happens("second")?;
+    seen.something_happens("third")?;
+    assert_eq!(seen.row(&read), stood, "`{read}` stays under the eyes");
+    assert!(!seen.sees("third"));
+    assert_eq!(seen.desk.label("run-fresh"), "2 new");
+
+    seen.desk.click("run-fresh")?;
+    assert!(seen.sees("third"));
+    assert!(!seen.desk.shows("run-fresh"));
+    seen.something_happens("fourth")?;
+    assert!(seen.sees("fourth"), "the person is at the end again");
+    Ok(())
+}
+
+/// What a person sends shows at the end of the thread, with what comes of it, so they go there also
+/// from what they were reading above it.
+#[test]
+fn what_a_person_sends_takes_them_to_the_end() -> Outcome {
+    let mut seen = Seen::after("building", SHORT, many_lines)?;
+    seen.desk.turns_the_wheel("run-thread", 600.)?;
+    seen.something_happens("before")?;
+    assert!(!seen.sees("before"), "the person reads above the end");
+    seen.desk.write("run-text", "Keep the constant private.")?;
+    assert!(!seen.sees("before"), "to write moves nothing");
+    seen.desk.click("run-send")?;
+    assert!(seen.sees("before"));
+    assert!(!seen.desk.shows("run-fresh"));
+    seen.something_happens("after")?;
+    assert!(seen.sees("after"));
+    Ok(())
+}
+
+/// What the agent assumed is the answer until the person gives theirs. Emptying it to write another
+/// does not bring it back under their hand, and leaving it empty does.
+#[test]
+fn what_was_assumed_stays_out_of_an_answer_being_written() -> Outcome {
+    let mut seen = Seen::at("questions", TALL)?;
+    let limit = |desk: &mut Desk| {
+        let field = desk.find(|at| at.is_text() && at.label == "What is the limit?");
+        let field = field.ok_or("the question is asked")?;
+        Ok::<_, String>((field.value, field.placeholder))
+    };
+    let assumed = limit(&mut seen.desk)?;
+    assert_eq!(assumed, ("one minute".into(), "Assumed".into()));
+    let another = seen.desk.find(|at| at.id.contains("/question:"));
+    let another = another.ok_or("another question has its choices")?.id;
+    let (card, _) = another.split_once("/question:").unwrap_or_default();
+    let selector = format!("{card}/question:limit/0");
+    seen.desk.write(&selector, "")?;
+    assert_eq!(limit(&mut seen.desk)?, (String::new(), assumed.0.clone()));
+    seen.desk.cx.simulate_input("two minutes");
+    seen.desk.settle()?;
+    assert_eq!(limit(&mut seen.desk)?.0, "two minutes");
+    seen.desk.write(&selector, "")?;
+    seen.desk.press("tab")?;
+    assert_eq!(limit(&mut seen.desk)?, assumed);
+    Ok(())
+}
+
+/// The box grows with what a person writes in it, and what they read over it stays where it is.
+#[test]
+fn a_box_that_grows_moves_nothing_read() -> Outcome {
+    let mut seen = Seen::after("building", SHORT, many_lines)?;
+    seen.desk.turns_the_wheel("run-thread", 900.)?;
+    let read = (0..MANY)
+        .map(|at| format!("line-{at}"))
+        .find(|line| seen.sees(line))
+        .expect("the person reads a line");
+    let stood = seen.row(&read);
+    let before = seen.desk.bounds("run-box").expect("there is a box");
+    seen.desk.write("run-text", "one\ntwo\nthree\nfour")?;
+    let after = seen.desk.bounds("run-box").expect("there is a box");
+    assert!(after.size.height > before.size.height, "the box grew");
+    assert_eq!(after.bottom(), before.bottom(), "it grows up");
+    assert_eq!(seen.row(&read), stood, "`{read}` stays under the eyes");
+    Ok(())
+}
+
+/// A route that is wider than the window stays one row, so the thread does not move when the run
+/// takes a step nobody knew of. The step the run is at shows, whether it is further on or back.
+#[test]
+fn the_route_is_one_row_that_shows_where_the_run_is() -> Outcome {
+    let goes_to = |at: usize| {
+        let stops = (0..STEPS).map(|step| RouteStop {
+            kind: RouteStopKind::Command,
+            node: None,
+            label: format!("step-{step}"),
+            mark: match step.cmp(&at) {
+                Ordering::Less => RouteStopMark::Done,
+                Ordering::Equal => RouteStopMark::Running,
+                Ordering::Greater => RouteStopMark::Ahead,
+            },
+            runners: Vec::new(),
+        });
+        stops.collect::<Vec<_>>()
+    };
+    let mut seen = Seen::after("plan_gate", TALL, |daemon| {
+        daemon.served().at.run.route.stops = goes_to(0);
+    })?;
+    let thread = seen.desk.bounds("run-thread").expect("the thread shows");
+    for at in [40, STEPS - 1, 20] {
+        seen.desk.daemon.served().at.run.route.stops = goes_to(at);
+        seen.something_happens(&format!("step-{at}"))?;
+        assert_eq!(seen.desk.bounds("run-thread"), Some(thread), "at step {at}");
+        let rail = seen.desk.bounds("run-steps").expect("the route shows");
+        for step in [at - 1, at] {
+            let stop = seen.desk.bounds(&format!("run-stop-{step}"));
+            let stop = stop.ok_or(format!("step {step} is not there"))?;
+            let whole = stop.left() >= rail.left() && stop.right() <= rail.right();
+            assert!(whole, "step {step} of {at}: {stop:?} of {rail:?}");
+        }
+    }
+
+    // What opens beside the thread leaves it less room, and the step stays in it.
+    seen.desk.press("[")?;
+    let rail = seen.desk.bounds("run-steps").expect("the route shows");
+    let stop = seen.desk.bounds("run-stop-20").expect("the step shows");
+    assert!(rail.right() < thread.right(), "the record is beside it");
+    assert!(stop.left() >= rail.left() && stop.right() <= rail.right());
+    Ok(())
+}
+
+/// A run whose steps nobody can tell any more says so where its thread goes. There is nothing to
+/// write about, and its record and its menu stay at hand.
+#[test]
+fn a_run_nobody_can_tell_says_why() -> Outcome {
+    let mut seen = Seen::after("building", TALL, |daemon| daemon.served().holds = true)?;
+    seen.desk.daemon.fail_reads("Its workflow is gone.");
+    seen.desk.settle()?;
+    let says = seen.desk.at("run-line-0")?;
+    assert_eq!(says.label, "Could not read the run. Its workflow is gone.");
+    let under = |desk: &mut Desk, id: &str| desk.bounds(id).ok_or(format!("no `{id}`"));
+    let status = under(&mut seen.desk, "run-status")?;
+    let line = under(&mut seen.desk, "run-line-0")?;
+    assert!(line.top() > status.bottom(), "it is under the header");
+    assert!(!seen.desk.shows("run-box"));
+    for stays in ["run-title", "run-record", "run-menu"] {
+        assert!(seen.desk.shows(stays), "`{stays}` is there");
+    }
+    Ok(())
+}
+
+/// Each section of the record shows when its tab is pressed. The person stays at the tab, so the
+/// keyboard goes on to the next one, and closing the record goes back to what opened it.
+#[test]
+fn a_tab_of_the_record_shows_its_section() -> Outcome {
+    let sections = ["events", "receipt", "usage", "steps", "details"];
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    seen.desk.click("run-record")?;
+    let on_show = |desk: &mut Desk| -> Vec<&str> {
+        let shows = |section: &&str| {
+            let tab = desk.find_id(&format!("run-record-{section}"));
+            tab.is_some_and(|tab| tab.on)
+        };
+        sections.into_iter().filter(shows).collect()
+    };
+    let opens_the_workflow = |at: &Painted| at.label == "Open the workflow";
+    assert_eq!(on_show(&mut seen.desk), ["events"]);
+    for section in sections.into_iter().rev() {
+        let tab = format!("run-record-{section}");
+        seen.desk.click(&tab)?;
+        assert_eq!(on_show(&mut seen.desk), [section]);
+        assert_eq!(seen.desk.focused()?.id, tab);
+        let is_there = seen.desk.find(opens_the_workflow).is_some();
+        assert_eq!(is_there, section == "steps", "in {section}");
+    }
+    for section in &sections[1..] {
+        seen.desk.press("tab")?;
+        assert_eq!(seen.desk.focused()?.id, format!("run-record-{section}"));
+        seen.desk.press("enter")?;
+        assert_eq!(on_show(&mut seen.desk), [*section]);
+    }
+    for (key, section) in [
+        ("right", "details"),
+        ("left", "steps"),
+        ("right", "details"),
+    ] {
+        seen.desk.press(key)?;
+        assert_eq!(on_show(&mut seen.desk), [section]);
+        assert_eq!(seen.desk.focused()?.id, format!("run-record-{section}"));
+    }
+    seen.desk.press("escape")?;
+    assert!(!seen.desk.shows("run-record-steps"));
+    assert_eq!(seen.desk.focused()?.id, "run-record");
+    Ok(())
+}
+
+/// The space bar presses the control that has the focus, and what the person reads stays there. It
+/// goes down a page where no control has it.
+#[test]
+fn the_space_bar_presses_or_scrolls_and_never_both() -> Outcome {
+    let mut seen = Seen::after("building", SHORT, |daemon| {
+        let mut served = daemon.served();
+        let lines = (0..MANY).map(|at| line(&format!("line-{at}"), "Something happened"));
+        served.at.thread.entries.extend(lines);
+    })?;
+    seen.desk.press("home")?;
+    let thread = seen.desk.bounds("run-thread").ok_or("the thread shows")?;
+    let request = |seen: &mut Seen| seen.row("request").map(|(top, _)| top);
+    assert!(request(&mut seen) >= Some(f32::from(thread.top())));
+    seen.desk.press("space")?;
+    assert!(request(&mut seen) < Some(f32::from(thread.top())), "a page");
+    seen.desk.press("home")?;
+
+    let mut row = Painted::default();
+    for _ in 0..40 {
+        if row.is_under("run-thread") && !row.id.is_empty() {
+            break;
+        }
+        seen.desk.press("tab")?;
+        row = seen.desk.focused()?;
+    }
+    assert!(row.is_under("run-thread"), "Tab comes to the thread");
+    let stood = seen.desk.bounds(&row.id).ok_or("the control shows")?;
+    seen.desk.press("space")?;
+    assert_ne!(seen.desk.at(&row.id)?.open, row.open, "it is pressed");
+    let stands = seen.desk.bounds(&row.id).ok_or("the control stays")?;
+    assert_eq!(stands.top(), stood.top(), "nothing scrolls");
+    Ok(())
+}
+
+/// Where there is room, what a person opens lies beside the thread. Where there is none it covers
+/// it, and closing it goes back to the control that opened it.
+#[test]
+fn evidence_lies_beside_the_thread_or_over_it() -> Outcome {
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    let task = seen
+        .desk
+        .find(|at| at.id.ends_with("/task:cap") && at.is_under("run-thread"))
+        .expect("the plan has its tasks")
+        .id;
+    seen.desk.click(&task)?;
+    let thread = seen.desk.bounds("run-thread").expect("the thread stays");
+    let evidence = seen.desk.bounds("run-evidence").expect("the task shows");
+    assert!(thread.right() <= evidence.left(), "one beside the other");
+    seen.desk.press("escape")?;
+    assert!(!seen.desk.shows("run-evidence"));
+    assert_eq!(seen.desk.focused()?.id, task);
+
+    seen.desk.is_this_big(850., TALL)?;
+    seen.desk.click(&task)?;
+    assert!(seen.desk.shows("run-evidence"));
+    assert!(!seen.desk.shows("run-thread"), "the evidence covers it");
+    assert!(seen.desk.shows("run-box"), "the answer stays at hand");
+    seen.desk.click("run-close-evidence")?;
+    assert!(seen.desk.shows("run-thread"));
+    assert_eq!(seen.desk.focused()?.id, task);
+    Ok(())
+}
+
+/// In the smallest window there is height for one thing at a time: what opens has room to be read,
+/// and what the run asks stays whole, buttons included.
+#[test]
+fn the_smallest_window_shows_whole_what_it_shows() -> Outcome {
+    /// Nine lines: enough to read a task and choose a line of it.
+    const READS: f32 = 190.;
+    let mut seen = Seen::at("plan_gate", SMALLEST.1)?;
+    seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+    let whole = |desk: &mut Desk, id: &str| {
+        let at = desk.bounds(id).ok_or(format!("`{id}` does not show"))?;
+        let fits = f32::from(at.bottom()) <= SMALLEST.1 && f32::from(at.right()) <= SMALLEST.0;
+        fits.then_some(f32::from(at.size.height))
+            .ok_or(format!("`{id}` goes past the window: {at:?}"))
+    };
+    whole(&mut seen.desk, "run-option-approve")?;
+
+    seen.desk.press("j")?;
+    let tall = whole(&mut seen.desk, "run-evidence")?;
+    assert!(tall >= READS, "{tall} of evidence");
+    whole(&mut seen.desk, "run-option-approve")?;
+    seen.desk.press("escape")?;
+
+    seen.desk.press("a")?;
+    assert!(whole(&mut seen.desk, "run-side-chat-pane")? >= READS);
+    whole(&mut seen.desk, "run-chat-text")?;
+    seen.desk.press("escape")?;
+    whole(&mut seen.desk, "run-option-approve")?;
+    assert!(seen.desk.shows("run-title"));
+
+    // Words enough for the text of the confirmation to be taller than the window.
+    seen.desk
+        .write("run-text", &["A line of the note"; 30].join("\n"))?;
+    for part in ["run-text", "run-option-approve"] {
+        whole(&mut seen.desk, part)?;
+    }
+    seen.desk.press(&primary("enter"))?;
+    assert!(seen.desk.shows("run-confirmation"));
+    for part in ["run-title", "run-to-sign", "run-back", "run-confirm"] {
+        whole(&mut seen.desk, part)?;
+    }
+    Ok(())
+}
+
+/// In the smallest window the thread keeps room for a question, which is answered in it, and gives
+/// it up to a box that has a value to fill in.
+#[test]
+fn the_smallest_window_shows_what_the_run_asks_for() -> Outcome {
+    /// A question and its answers.
+    const ASKS: f32 = 96.;
+    let mut seen = Seen::at("questions", SMALLEST.1)?;
+    seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+    let thread = seen.desk.bounds("run-thread").ok_or("the thread shows")?;
+    assert!(f32::from(thread.size.height) >= ASKS, "{thread:?}");
+
+    let mut seen = Seen::at("capped", SMALLEST.1)?;
+    seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+    let amount = seen.desk.bounds("run-amount").ok_or("it asks how much")?;
+    let around = seen.desk.bounds("run-box").ok_or("there is a box")?;
+    let words = seen
+        .desk
+        .bounds("run-text")
+        .ok_or("there are words to write")?;
+    assert!(amount.top() >= around.top(), "{amount:?} in {around:?}");
+    assert!(amount.bottom() <= words.top(), "{amount:?} over {words:?}");
+    Ok(())
+}
+
+/// A key that is held down is one press: it does not sign the confirmation it just opened, and
+/// neither does the same key from outside the confirmation's window.
+#[test]
+fn a_key_held_down_signs_nothing() -> Outcome {
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    let enter = primary("enter");
+    seen.desk.press(&enter)?;
+    assert!(seen.desk.shows("run-confirmation"), "it asks once more");
+    seen.desk.holds(&enter)?;
+    seen.desk.holds(&enter)?;
+    assert!(seen.sent().is_empty(), "a held key signs nothing");
+    if seen.desk.shows("run-accept") {
+        seen.desk.click("run-accept")?;
+    }
+    seen.desk.passes(ARMED)?;
+    seen.desk.press(&enter)?;
+    let sent = seen.sent();
+    let methods: Vec<Method> = sent.iter().map(|sent| sent.method).collect();
+    assert_eq!(methods, [Method::DecisionResolve]);
+    Ok(())
+}
+
+/// The key that answers the run sends the question of who is in the side chat, and answers nothing.
+#[test]
+fn the_key_that_sends_asks_in_the_side_chat() -> Outcome {
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    seen.desk.press("a")?;
+    seen.desk.write("run-chat-text", "Why one constant?")?;
+    seen.desk.press(&primary("enter"))?;
+    assert!(!seen.desk.shows("run-confirmation"));
+    let sent = seen.sent();
+    let methods: Vec<Method> = sent.iter().map(|sent| sent.method).collect();
+    assert_eq!(methods, [Method::SideChatAsk]);
+    Ok(())
+}
+
+/// In a narrow window the side chat covers the box, and the key that signs does nothing to what
+/// nobody can read. It signs again once the chat is closed.
+#[test]
+fn the_key_that_signs_leaves_what_the_side_chat_covers() -> Outcome {
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+    let enter = primary("enter");
+    seen.desk.press(&enter)?;
+    seen.desk.click("run-accept")?;
+    seen.desk.passes(ARMED)?;
+    seen.desk.press("a")?;
+    assert!(!seen.desk.shows("run-confirmation"), "the chat covers it");
+    seen.desk.click("run-chat-cost")?;
+    seen.sent();
+    seen.desk.press(&enter)?;
+    let sent = seen.sent();
+    assert!(sent.is_empty(), "nobody saw what this signs: {sent:?}");
+    seen.desk.click("run-close-chat")?;
+    assert!(seen.desk.shows("run-confirmation"));
+    seen.desk.press(&enter)?;
+    let methods: Vec<Method> = seen.sent().iter().map(|sent| sent.method).collect();
+    assert_eq!(methods, [Method::DecisionResolve]);
+    Ok(())
+}
+
+/// A run in a window of its own is answered there. The main window neither shows its confirmation
+/// nor takes it away, and closing the window brings the run back with what was written.
+#[test]
+fn a_run_torn_off_is_answered_in_its_own_window() -> Outcome {
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    let main = seen.desk.window;
+    seen.desk.write("run-text", "Shorter, please")?;
+    seen.desk.press(&primary("shift-o"))?;
+    let own = seen.desk.store.read_with(&seen.desk.cx, |s, _| {
+        let mut torn = s.torn_off_tabs.iter();
+        torn.next()
+            .and_then(|(id, torn)| Some((*id, torn.window_handle?)))
+    });
+    let (id, own) = own.ok_or("the run has no window of its own")?;
+    assert!(!seen.desk.shows("run-window"), "the main window let it go");
+
+    seen.desk.look_at(own)?;
+    assert_eq!(seen.text().value, "Shorter, please");
+    seen.desk.click("run-option-adjust")?;
+    assert!(seen.desk.shows("run-confirmation"));
+    let asks = seen.sent();
+    let only_reads = asks.iter().all(|sent| sent.method == Method::DecisionGet);
+    assert!(only_reads, "it asks what these words would do: {asks:?}");
+
+    seen.desk.look_at(main)?;
+    assert!(!seen.desk.shows("run-confirmation"));
+    seen.desk.press("escape")?;
+    seen.desk.press(&primary("enter"))?;
+    let sent = seen.sent();
+    assert!(sent.is_empty(), "the main window answers nothing: {sent:?}");
+
+    seen.desk.look_at(own)?;
+    assert!(seen.desk.shows("run-confirmation"), "it still asks");
+    seen.desk.press("escape")?;
+    assert!(!seen.desk.shows("run-confirmation"));
+    assert_eq!(seen.text().value, "Shorter, please");
+    seen.desk.press(&primary("shift-o"))?;
+    seen.desk.look_at(main)?;
+    let shown = seen.desk.store.read_with(&seen.desk.cx, |s, _| {
+        assert!(!s.torn_off_tabs.contains_key(&id));
+        s.runs_shown_in(WindowOrigin::Main)
+    });
+    assert_eq!(shown, [seen.run.clone()]);
+    assert_eq!(seen.text().value, "Shorter, please");
+    Ok(())
+}
+
+/// A daemon that goes away says nothing. The window says so at once and keeps what was written, and
+/// when the daemon is there again the window is back by itself.
+///
+/// Reached by: `crates/desktop/src/connection/link.rs`
+#[test]
+fn a_daemon_that_goes_away_is_looked_for_until_it_is_back() -> Outcome {
+    let is_told =
+        |desk: &mut Desk| (desk.find(|at| at.label.starts_with("Disconnected."))).is_some();
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    seen.desk.write("run-text", "Shorter, please")?;
+    assert!(!is_told(&mut seen.desk));
+
+    seen.desk.daemon.goes_away();
+    seen.desk.settle()?;
+    assert!(is_told(&mut seen.desk), "the window says it at once");
+    seen.desk.passes(5_000)?;
+    assert!(is_told(&mut seen.desk), "nobody is there yet");
+    assert_eq!(seen.text().value, "Shorter, please");
+
+    seen.desk.daemon.served().is_there = true;
+    seen.desk.daemon.returns();
+    seen.desk.passes(1_000)?;
+    assert!(!is_told(&mut seen.desk), "it is back by itself");
+    assert_eq!(seen.text().value, "Shorter, please");
+    seen.something_happens("after")?;
+    assert!(seen.sees("after"), "and it goes on with the run");
+    Ok(())
+}
+
+/// A deleted run does not come back while its daemon is there. The daemon that comes after may
+/// have it, when an older store was restored, and then the app shows it.
+///
+/// Reached by: `crates/desktop/src/connection/link.rs`
+#[test]
+fn a_run_deleted_before_the_daemon_went_away_shows_once_the_next_one_has_it() -> Outcome {
+    let is_listed = |seen: &Seen| {
+        let is_it = |run: &RunView| run.id == seen.run;
+        let store = &seen.desk.store;
+        store.read_with(&seen.desk.cx, |s, _| s.runs.iter().any(is_it))
+    };
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    let run = seen.desk.daemon.served().at.run.clone();
+    seen.desk.daemon.push_deletion()?;
+    seen.desk.daemon.push_run(&run)?;
+    seen.desk.settle()?;
+    assert!(!is_listed(&seen));
+
+    seen.desk.daemon.goes_away();
+    seen.desk.settle()?;
+    seen.desk.daemon.served().is_there = true;
+    seen.desk.passes(1_000)?;
+    assert!(is_listed(&seen));
+    Ok(())
+}
+
+/// A lost connection holds the whole window. The title says that it is lost, and what becomes of
+/// the words is said once, where a person writes or signs, which may be all there is in sight.
+#[test]
+fn a_lost_connection_says_once_what_becomes_of_the_words() -> Outcome {
+    let is_lost = |seen: &mut Seen| {
+        seen.desk.daemon.goes_away();
+        seen.desk.settle()
+    };
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    is_lost(&mut seen)?;
+    assert_eq!(seen.desk.label("run-line-0"), "Disconnected");
+    assert_eq!(seen.desk.times_told("Disconnected."), 1, "over the text");
+    let send = seen.desk.at("run-option-approve")?;
+    assert!(send.description.starts_with("Disconnected."), "{send:?}");
+
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    seen.desk.click("run-option-approve")?;
+    seen.desk.passes(ARMED)?;
+    is_lost(&mut seen)?;
+    assert_eq!(
+        seen.desk.times_told("Disconnected."),
+        1,
+        "over what is to sign"
+    );
+    let confirm = seen.desk.at("run-confirm")?;
+    assert!(
+        confirm.description.starts_with("Disconnected."),
+        "{confirm:?}"
+    );
+
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+    seen.desk.press("j")?;
+    assert!(!seen.desk.shows("run-title"), "the plan takes its place");
+    is_lost(&mut seen)?;
+    assert_eq!(seen.desk.times_told("Disconnected."), 1, "with no title");
+    seen.desk.click("run-option-approve")?;
+    assert_eq!(seen.desk.times_told("Disconnected."), 1, "with no title");
+    Ok(())
+}
+
+/// The questions of a decision that waits outside the box are its card, with no other row that
+/// says it waits.
+#[test]
+fn the_questions_of_a_second_decision_are_one_card() -> Outcome {
+    let mut seen = Seen::after("failed", TALL, |daemon| {
+        let script = daemon.script();
+        let asks = script.moment("questions").expect("the run asks questions");
+        let mut served = daemon.served();
+        served.at.decisions.extend(asks.decisions);
+        let asked = asks.run.decisions.into_iter().filter(|held| held.open);
+        served.at.run.decisions.extend(asked);
+        let entries = asks.thread.entries.into_iter();
+        let entries =
+            entries.filter(|entry| matches!(entry.body, ThreadEntryBody::Decision { .. }));
+        served.at.thread.entries.extend(entries);
+        served.at.thread.addressees.extend(asks.thread.addressees);
+    })?;
+    assert_eq!(
+        seen.desk.label("run-asks"),
+        "tests failed. How should the run go on?"
+    );
+    let painted = seen.desk.painted();
+    let cards = painted.iter().filter(|at| at.label == "Questions");
+    assert_eq!(cards.count(), 1, "the questions are asked in the thread");
+    let waits = painted.iter().find(|at| at.id.ends_with("/waits"));
+    let waits = waits.ok_or("nothing leads to the questions")?;
+    let to_the_box = waits.id.clone();
+    seen.desk.click(&to_the_box)?;
+    assert_eq!(seen.desk.label("run-asks"), "builder asks 3 questions");
+    Ok(())
+}
+
+/// Each run keeps what was written for it, while the person writes in another and while both move.
+#[test]
+fn each_run_keeps_what_was_written_for_it() -> Outcome {
+    let mut seen = Seen::at("building", TALL)?;
+    let first = seen.run.clone();
+    let second = RunId::parse("01J00000000000000000SEC0ND").map_err(|error| error.to_string())?;
+    let mut other = seen.desk.daemon.served().at.run.clone();
+    other.id = second.clone();
+    seen.desk.daemon.push_run(&other)?;
+    seen.desk.settle()?;
+
+    seen.desk.write("run-text", "For the first")?;
+    seen.goes_to_the_run(&second)?;
+    assert_eq!(seen.text().value, "", "no words of another run");
+    seen.desk.write("run-text", "For the second")?;
+    seen.something_happens("meanwhile")?;
+    seen.goes_to_the_run(&first)?;
+    assert_eq!(seen.text().value, "For the first");
+    seen.goes_to_the_run(&second)?;
+    assert_eq!(seen.text().value, "For the second");
+    assert!(seen.sent().is_empty());
+    Ok(())
+}
+
+/// The keys alone go through the whole window: into the thread, the box and the side chat, and
+/// out of each, and every control they stop at has a name.
+#[test]
+fn the_keys_reach_everything() -> Outcome {
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    seen.desk.press("c")?;
+    assert!(seen.text().focused, "`c` goes to the box");
+    seen.desk.press("escape")?;
+
+    let first = seen.desk.focused()?.id;
+    let mut stops: Vec<Painted> = Vec::new();
+    for _ in 0..200 {
+        seen.desk.press("tab")?;
+        let stop = seen.desk.focused()?;
+        if stops
+            .iter()
+            .any(|held| held.id == stop.id && !stop.id.is_empty())
+        {
+            break;
+        }
+        stops.push(stop);
+    }
+    let nameless: Vec<_> = stops
+        .iter()
+        .filter(|stop| stop.label.is_empty() && stop.value.is_empty())
+        .collect();
+    assert!(nameless.is_empty(), "from `{first}`: {nameless:#?}");
+    let reached = |id: &str| stops.iter().any(|stop| stop.id == id);
+    let ids: Vec<&str> = stops.iter().map(|stop| stop.id.as_str()).collect();
+    for id in [
+        "run-record",
+        "run-side-chat",
+        "run-menu",
+        "run-option-approve",
+    ] {
+        assert!(reached(id), "Tab never stops at `{id}`: {ids:?}");
+    }
+    assert!(
+        stops.iter().any(|stop| stop.id.ends_with("/task:cap")),
+        "Tab never stops at a task: {ids:?}"
+    );
+    assert!(
+        stops.iter().any(Painted::is_text),
+        "nor at the text: {ids:?}"
+    );
+    Ok(())
+}
+
+const PILL: &str = "run-model-pill";
+
+/// The panel it opens, and the list in it.
+const PICKER: &str = "run-model";
+const MODELS: &str = "model-list";
+
+/// The picker opens over the window and moves nothing of it, and stays put while what it is on
+/// changes the words of its control. Escape closes it before anything else that is open and goes
+/// back to the control. A press elsewhere closes it and does what it does.
+#[test]
+fn the_picker_of_models_opens_over_the_window() -> Outcome {
+    let mut seen = Seen::at("stopped", 900.)?;
+    seen.desk.press("[")?;
+    let parts = ["run-box", "run-thread", "run-evidence", PILL, "run-resume"];
+    let stand = |desk: &mut Desk| parts.map(|part| desk.bounds(part));
+    let stood = stand(&mut seen.desk);
+    assert!(stood.iter().all(Option::is_some), "{stood:?}");
+
+    seen.desk.click(PILL)?;
+    assert!(seen.desk.shows(MODELS));
+    assert_eq!(stand(&mut seen.desk), stood, "nothing moves");
+    let opened = seen.desk.bounds(PICKER).ok_or("the panel shows")?;
+    seen.desk.press("down")?;
+    assert!(seen.desk.shows("run-continue"), "another model is picked");
+    let goes_on = seen.desk.bounds(PICKER).ok_or("the panel stays")?;
+    assert_eq!(goes_on.left(), opened.left(), "it stays under the hand");
+    assert_eq!(goes_on.bottom(), opened.bottom(), "it stays under the hand");
+
+    seen.desk.press("escape")?;
+    assert!(!seen.desk.shows(MODELS));
+    assert_eq!(seen.desk.focused()?.id, PILL);
+    assert!(
+        seen.desk.shows("run-evidence"),
+        "one thing closes at a time"
+    );
+
+    seen.desk.press("enter")?;
+    assert!(seen.desk.shows(MODELS), "a key opens it");
+    seen.desk.click(PILL)?;
+    assert!(!seen.desk.shows(MODELS), "the same press closes it");
+
+    seen.desk.click(PILL)?;
+    seen.desk.click("run-text")?;
+    assert!(!seen.desk.shows(MODELS));
+    assert!(seen.text().focused, "the person writes");
+    Ok(())
+}
+
+/// The letters a person types in the picker are of its search and never the keys of the window, and
+/// the key that sends goes on with the model it shows.
+#[test]
+fn the_picker_of_models_keeps_its_letters() -> Outcome {
+    let mut seen = Seen::at("stopped", TALL)?;
+    seen.desk.click(PILL)?;
+    for key in ["a", "[", "j", "c"] {
+        seen.desk.press(key)?;
+        assert!(seen.desk.shows(MODELS), "`{key}` leaves the picker open");
+        for opens in ["run-side-chat-pane", "run-evidence"] {
+            assert!(!seen.desk.shows(opens), "`{key}` opens `{opens}`");
+        }
+    }
+    seen.desk.press("down")?;
+    seen.desk.press(&primary("enter"))?;
+    let title = seen.desk.label("run-confirmation-title");
+    assert!(title.starts_with("Continue with "), "{title}");
+    for part in [MODELS, PICKER, PILL] {
+        assert!(!seen.desk.shows(part), "`{part}` shows over what is signed");
+    }
+    seen.desk.press("escape")?;
+    assert!(seen.desk.shows(PILL));
+    assert!(!seen.desk.shows(MODELS), "it stays closed");
+    Ok(())
+}
+
+/// In the smallest window the model and its button stand whole, and so does the picker.
+#[test]
+fn the_smallest_window_shows_the_way_on() -> Outcome {
+    for moment in ["stopped", "out_of_quota"] {
+        let mut seen = Seen::at(moment, SMALLEST.1)?;
+        seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+        let whole = |desk: &mut Desk, id: &str| {
+            let at = desk.bounds(id).ok_or(format!("`{id}` does not show"))?;
+            let fits = at.top() >= px(0.)
+                && f32::from(at.bottom()) <= SMALLEST.1
+                && f32::from(at.right()) <= SMALLEST.0;
+            fits.then_some(at)
+                .ok_or(format!("`{id}` goes past the window: {at:?}"))
+        };
+        let pill = whole(&mut seen.desk, PILL)?;
+        let button = match moment {
+            "stopped" => "run-resume",
+            _ => "run-continue",
+        };
+        let button = whole(&mut seen.desk, button)?;
+        assert!(pill.right() < button.left(), "{pill:?} before {button:?}");
+        assert_eq!(pill.center().y, button.center().y, "in one row");
+        seen.desk.click(PILL)?;
+        whole(&mut seen.desk, PICKER)?;
+        whole(&mut seen.desk, MODELS)?;
+        whole(&mut seen.desk, "model-effort")?;
+    }
+    Ok(())
+}
+
+/// What a list asks of a stopped run waits until its window knows which models can run, and what
+/// the person does meanwhile takes its place.
+#[test]
+fn a_list_resumes_a_run_once_its_window_offers_it() -> Outcome {
+    let resumes = |seen: &mut Seen| {
+        let run = seen.run.clone();
+        seen.desk.daemon.served().holds = true;
+        let connection = seen.desk.connection.clone();
+        connection.update(&mut seen.desk.cx, |connection, cx| {
+            let resume = Action::Press(Press::Resume);
+            connection.ask_in_run(&run, resume, cx);
+        });
+        seen.desk.settle()
+    };
+    let answers = |seen: &mut Seen| {
+        for _ in 0..4 {
+            seen.desk.daemon.answer_reads();
+            seen.desk.settle()?;
+        }
+        Ok::<_, String>(())
+    };
+    let mut seen = Seen::away("stopped", TALL, |_| {})?;
+    resumes(&mut seen)?;
+    assert!(!seen.desk.shows("run-confirmation"));
+    answers(&mut seen)?;
+    let title = seen.desk.label("run-confirmation-title");
+    assert!(title.starts_with("Resume"), "{title}");
+
+    let mut seen = Seen::away("stopped", TALL, |_| {})?;
+    resumes(&mut seen)?;
+    seen.desk.daemon.answer_reads();
+    seen.desk.settle()?;
+    seen.desk.write("run-text", "Shorter, please")?;
+    answers(&mut seen)?;
+    assert!(!seen.desk.shows("run-confirmation"), "they went on writing");
+    Ok(())
+}
+
+/// Record › Steps says the models of each step: the ones it starts with, then the one its agents
+/// run, with why it took over from another.
+///
+/// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/views.rs`
+#[test]
+fn the_record_says_the_models_of_the_steps() -> Outcome {
+    let seats = json!([
+        {"role": "reviewer", "runner": "reviewer", "cli": "claude",
+            "model": "Opus 5.6 · High", "picked": false},
+        {"role": "reviewer-alt", "runner": "reviewer-alt", "cli": "antigravity",
+            "model": "Antigravity default", "picked": true},
+    ]);
+    let is_reviewed = |node: &NodeRouteView| node.path.as_str() == "review";
+    let mut seen = Seen::after("building", TALL, |daemon| {
+        let mut served = daemon.served();
+        let nodes = &mut served.at.run.route.nodes;
+        nodes.retain(|node| !is_reviewed(node));
+        let review = json!({
+            "path": "review", "kind": "agent", "in_walk": true, "status": "pending",
+            "visits": 0, "seats": seats,
+        });
+        nodes.push(serde_json::from_value(review).expect("a step reads"));
+    })?;
+    seen.desk.click("run-record")?;
+    seen.desk.click("run-record-steps")?;
+    let models = |desk: &mut Desk| {
+        let painted = desk.painted().into_iter();
+        let models = painted.filter(|at| at.id.contains("step:review/model/"));
+        models.map(|at| at.label).collect::<Vec<_>>()
+    };
+    let starts = [
+        "reviewer: Opus 5.6 · High",
+        "reviewer-alt: Antigravity default",
+    ];
+    assert_eq!(models(&mut seen.desk), starts);
+
+    let run = {
+        let mut served = seen.desk.daemon.served();
+        let run = &mut served.at.run;
+        let mut review = run.sessions[0].clone();
+        review.node = "review".parse().map_err(|_| "a path")?;
+        review.visit = 1;
+        review.model_name = "GPT 6.2 Sol".to_string();
+        review.effort = Some("medium".to_string());
+        review.took_over = Some(TookOverView {
+            from: "Opus 5.6".to_string(),
+            because: "ran out of quota".to_string(),
+        });
+        run.sessions.push(review);
+        let mut nodes = run.route.nodes.iter_mut();
+        let review = nodes.find(|node| is_reviewed(node));
+        let review = review.expect("the step is there");
+        review.visits = 1;
+        review.seats.truncate(1);
+        run.revision += 1;
+        run.clone()
+    };
+    seen.desk.daemon.push_run(&run)?;
+    seen.desk.settle()?;
+    let runs = "GPT 6.2 Sol · Medium, because Opus 5.6 ran out of quota";
+    assert_eq!(models(&mut seen.desk), [runs]);
+    Ok(())
+}
+
+/// `n` goes through what the decision is about and nobody opened yet, one place at a time, and a
+/// place that was opened is told to the daemon once.
+#[test]
+fn a_key_goes_to_the_next_place_nobody_opened() -> Outcome {
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    let run = seen.run.clone();
+    let on_show = |seen: &Seen| -> Option<Evidence> {
+        seen.desk.store.read_with(&seen.desk.cx, |s, _| {
+            s.run_screen(&run)
+                .and_then(|screen| screen.evidence().cloned())
+        })
+    };
+    let mut met = Vec::new();
+    for _ in 0..10 {
+        seen.desk.press("n")?;
+        let Some(place) = on_show(&seen) else { break };
+        if met.last() == Some(&place) {
+            break;
+        }
+        met.push(place);
+    }
+    assert!(met.len() > 1, "{met:?}");
+    let opened = seen.desk.daemon.served().opened.clone();
+    let mut once = opened.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), opened.len(), "told once each: {opened:?}");
+    Ok(())
+}
+
+/// Every state a run can be in, as a daemon answered it, paints whole in both themes and in the
+/// smallest window: its title, the first and the last thing that happened, and a place to write or
+/// why there is none. Nothing in the thread is wider than the thread.
+///
+/// Reached by: `crates/testkit/data/run_thread.json`, `crates/protocol/src/thread.rs`,
+/// `crates/render/src/run_window.rs`, `crates/render/src/run_window/**`
+#[test]
+fn every_recorded_state_paints_whole() -> Outcome {
+    let script = RunWindowScript::load().map_err(|error| error.to_string())?;
+    let recorded = RecordedRun::all().map_err(|error| error.to_string())?;
+    let daemon = ScriptDaemon::new(script, "planning", Role::Approver)?;
+    let mut desk = Desk::preview(daemon, TALL)?;
+    let mut wrong = Vec::new();
+    for state in &recorded {
+        let words = state.state.replace('_', " ");
+        desk.press(&primary("k"))?;
+        desk.cx.simulate_input(&format!("State: {words}"));
+        desk.settle()?;
+        desk.press("enter")?;
+        for (width, height) in [(WIDE, TALL), (SMALLEST.0, SMALLEST.1), (WIDE, TALL)] {
+            desk.is_this_big(width, height)?;
+            let mut fails = |why: &str| wrong.push(format!("{words} at {width}×{height}: {why}"));
+            if desk.label("run-title").is_empty() {
+                fails("no title");
+                continue;
+            }
+            if !desk.shows("run-box") && !desk.shows("run-read-only") {
+                fails("nowhere to write, and no reason");
+            }
+            let Some(thread) = desk.bounds("run-thread") else {
+                fails("no thread");
+                continue;
+            };
+            let foot = desk.bounds("run-box").or(desk.bounds("run-read-only"));
+            if foot.is_some_and(|foot| f32::from(foot.bottom()) > height) {
+                fails("its box goes past the window");
+            }
+            let painted = desk.painted();
+            let rows = painted.iter().filter(|at| at.is_under("run-thread"));
+            let ids: Vec<String> = rows.map(|at| at.id.clone()).collect();
+            if ids.is_empty() {
+                fails("an empty thread");
+            }
+            for id in ids {
+                let Some(row) = desk.bounds(&format!("row:{id}")) else {
+                    continue;
+                };
+                if row.left() < thread.left() || row.right() > thread.right() {
+                    fails(&format!("`{id}` is wider than the thread"));
+                }
+            }
+        }
+        desk.press(&primary("shift-t"))?;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The steps of a long run, and the lines its agent wrote in the one at work.
+const LONG: (usize, u32) = (300, 20_000);
+
+/// The same for a run that has just begun.
+const JUST_BEGUN: (usize, u32) = (2, 40);
+
+/// The rows a window can have in front of it beyond the ones of another: where each one breaks
+/// differs.
+const LEEWAY: usize = 12;
+
+/// How many times the wheel turns while each frame is timed.
+const TURNS: usize = 60;
+
+/// What the window paints of a run with so many lines in its thread and in its step at work, and
+/// how long its frames take while the wheel turns, shortest first.
+fn long_run((lines, said): (usize, u32)) -> Outcome<(usize, Vec<Duration>)> {
+    let mut seen = Seen::after("building", SHORT, |daemon| {
+        let mut served = daemon.served();
+        let before = (0..lines).map(|at| line(&format!("line-{at}"), &format!("Line {at}")));
+        served.at.thread.entries.splice(0..0, before);
+        let run = served.at.run.id.clone();
+        let works = served
+            .at
+            .thread
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.body {
+                ThreadEntryBody::Step {
+                    sessions, state, ..
+                } if *state == StepState::Working => sessions.last().cloned(),
+                _ => None,
+            });
+        let session = works.expect("an agent works");
+        let items = (0..said).map(|at| VoiceMessage {
+            run_id: run.clone(),
+            session_id: session.clone(),
+            seq: u64::from(at) + 1,
+            first_seq: u64::from(at) + 1,
+            at: Timestamp::from_millis(1_766_570_380_000),
+            turn: Some(at + 1),
+            tool_call: None,
+            kind: "voice".to_string(),
+            text: format!("I read line {at} of the policy and it says what it should."),
+        });
+        let page = Page {
+            items: items.collect(),
+            next_cursor: None,
+        };
+        served.said = Some((session, page));
+    })?;
+    let mut took = Vec::with_capacity(TURNS);
+    for turn in 0..TURNS {
+        let by = if turn < TURNS / 2 { 240. } else { -240. };
+        seen.desk.turns_the_wheel("run-thread", by)?;
+        took.push(seen.desk.frame());
+    }
+    took.sort();
+    let painted = seen.desk.painted().into_iter();
+    let rows = painted.filter(|at| at.is_under("run-thread")).count();
+    Ok((rows, took))
+}
+
+/// What a run said for hours costs no more to paint than what it says in its first minute: the
+/// rows on show are painted and the rest is only known to be there. The times go to the test's
+/// output, and no assertion rests on them.
+#[test]
+fn a_long_run_paints_what_shows_and_no_more() -> Outcome {
+    let (few, _) = long_run(JUST_BEGUN)?;
+    let (many, took) = long_run(LONG)?;
+    let at = |part: usize| {
+        took.get(took.len() * part / 100)
+            .copied()
+            .unwrap_or_default()
+    };
+    println!(
+        "{} lines and {} said: {many} rows painted, a frame in {:?}, 95 of 100 under {:?}",
+        LONG.0,
+        LONG.1,
+        at(50),
+        at(95)
+    );
+    assert!(many > 0);
+    assert!(
+        many <= few + LEEWAY,
+        "{many} rows painted of a long run, {few} of one that has just begun"
+    );
+    Ok(())
+}

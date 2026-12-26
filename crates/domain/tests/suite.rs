@@ -1161,7 +1161,9 @@ nodes:
                         id: OptionId::parse("revise").unwrap(),
                         label: "Revise".to_string(),
                         offered: false,
-                        withheld_reason: Some("round cap (1) exhausted".to_string()),
+                        withheld_reason: Some(
+                            "`prep` was sent back once, the most this gate allows".to_string(),
+                        ),
                         to: Some(NodePath::parse("prep").unwrap()),
                     },
                 ],

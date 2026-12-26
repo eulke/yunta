@@ -18,37 +18,33 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use yunta_domain::edit::{apply_edit, WorkflowEdit};
 use yunta_domain::event::RunStatus;
-use yunta_domain::id::{DecisionId, OptionId, RunId};
+use yunta_domain::id::{DecisionId, RunId};
 use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::MetricsSummaryView;
-use yunta_domain::outline::RouteStop;
 use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
 use yunta_protocol::methods::{
     KnowledgeSearchHit, MergeQueueStatusView, Method, ProviderProbeResult, Role,
 };
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, GrantProposalView,
-    MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination,
-    PackSummary, PendingMigrationView, ProjectInitView, ProviderStatusView, RunView, SessionView,
-    SubscriptionEvent, VoiceCursor, VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView,
-    WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, MigrationDomain,
+    MigrationPlanView, MigrationRisk, MigrationSeverity, PackSummary, PendingMigrationView,
+    ProjectInitView, ProviderStatusView, RunView, SubscriptionEvent, WorkflowCheckView,
+    WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 use yunta_render::model_picker::ModelLists;
-use yunta_render::next_model::NextModel;
-use yunta_render::plan::option_label;
 use yunta_render::project_runners::ProjectRunners;
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::clock::Clock;
 use crate::geometry::{
     PersistedWorkspaceGeometry, WindowGeometry, MAX_BOTTOM_DOCK_PX, MAX_LEFT_DOCK_PX,
-    MAX_RIGHT_DOCK_PX, MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX, MIN_RIGHT_DOCK_PX,
+    MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX,
 };
 use crate::new_run::{NewRuns, StartAccess};
-use crate::next_model::{NextPick, ResumeReview, StoppedPlace};
 use crate::preview::build_preview_dataset;
+use crate::run_window::{run_of, RunWindows};
 use crate::theme::DesktopTheme;
 use crate::workspaces_model::{
     effective_project_access, InitiativePanelState, WorkInboxState, WorkspaceAdminState,
@@ -57,9 +53,6 @@ use crate::workspaces_model::{
 /// Minimum delay in milliseconds after arming a Layer 2 confirmation before `Cmd+Enter`
 /// or Confirm can submit, preventing accidental double-keythrough.
 pub const CONFIRMATION_ARM_LOCK_MS: u64 = 400;
-
-/// Maximum retained voice entries per run to keep memory bounded during long sessions.
-const MAX_VOICE_ENTRIES_PER_RUN: usize = 20_000;
 
 /// Maximum preview lines shown in the right-hand preview pane of the `Cmd+K` palette.
 const MAX_PALETTE_PREVIEW_LINES: usize = 20;
@@ -247,77 +240,6 @@ impl DiffViewMode {
         match self {
             Self::Unified => "Unified",
             Self::Split => "Split",
-        }
-    }
-}
-
-/// All seven places inside the Plan Review Desk navigation rail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PlanPlace {
-    Summary,
-    Design,
-    Tasks,
-    Diff,
-    Proof,
-    Questions,
-    FindingsNotes,
-}
-
-impl PlanPlace {
-    /// Complete ordered list of all seven Plan Review Desk places.
-    pub const ALL: [Self; 7] = [
-        Self::Summary,
-        Self::Design,
-        Self::Tasks,
-        Self::Diff,
-        Self::Proof,
-        Self::Questions,
-        Self::FindingsNotes,
-    ];
-
-    /// Display title rendered inside the left place rail.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Summary => "Summary",
-            Self::Design => "Design",
-            Self::Tasks => "Tasks",
-            Self::Diff => "Code Diff",
-            Self::Proof => "Proof",
-            Self::Questions => "Questions",
-            Self::FindingsNotes => "Findings & Notes",
-        }
-    }
-
-    /// Stable key recorded in `SessionContinuity::opened_places`.
-    #[must_use]
-    pub const fn place_key(self) -> &'static str {
-        match self {
-            Self::Summary => "summary",
-            Self::Design => "design",
-            Self::Tasks => "tasks",
-            Self::Diff => "diff",
-            Self::Proof => "proof",
-            Self::Questions => "questions",
-            Self::FindingsNotes => "findings",
-        }
-    }
-}
-
-/// Interactive state for the Plan Review Desk shared between main and tear-off windows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanReviewUiState {
-    pub active_place: PlanPlace,
-    pub diff_mode: DiffViewMode,
-    pub show_proof: bool,
-}
-
-impl Default for PlanReviewUiState {
-    fn default() -> Self {
-        Self {
-            active_place: PlanPlace::Summary,
-            diff_mode: DiffViewMode::Unified,
-            show_proof: true,
         }
     }
 }
@@ -761,7 +683,6 @@ pub enum OperationalState {
     Loading,
     Error(String),
     ReadOnly(String),
-    Round3(String),
     PolicyOff(String),
 }
 
@@ -775,7 +696,6 @@ impl OperationalState {
             Self::Loading => Some("Loading"),
             Self::Error(_) => Some("Error"),
             Self::ReadOnly(_) => Some("Read-only"),
-            Self::Round3(_) => Some("Round 3"),
             Self::PolicyOff(_) => Some("Policy off"),
         }
     }
@@ -788,11 +708,10 @@ pub enum FocusedPane {
     Files,
     #[default]
     Center,
-    Agent,
     Terminal,
 }
 
-/// Identifies which OS window originated an action or armed confirmation.
+/// Which window of the app shows something, or a person acts in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowOrigin {
     Main,
@@ -802,12 +721,9 @@ pub enum WindowOrigin {
 /// Content kind opened inside a center editor tab or torn-off window.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TabKind {
-    Session {
+    /// The window of a run.
+    Run {
         run_id: RunId,
-    },
-    PlanReview {
-        run_id: RunId,
-        decision_id: DecisionId,
     },
     File {
         path: String,
@@ -821,6 +737,21 @@ pub enum TabKind {
     },
 }
 
+/// Characters of a run's name in its tab: what a tab shows of it beside the
+/// run's short id.
+const TAB_TITLE: usize = 38;
+
+/// `text` in at most `longest` characters: cut after a whole word, and an
+/// ellipsis says that more follows.
+fn cut_at_a_word(text: &str, longest: usize) -> String {
+    if text.chars().count() <= longest {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(longest).collect();
+    let whole = kept.rfind(' ').and_then(|at| kept.get(..at));
+    format!("{}…", whole.unwrap_or(&kept).trim_end())
+}
+
 /// One tab open in a session's center pane group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorTab {
@@ -831,39 +762,20 @@ pub struct EditorTab {
 }
 
 impl EditorTab {
-    /// Creates a tab showing the live session overview for `run`.
     #[must_use]
-    pub fn session(run: &RunView) -> Self {
+    pub fn run(run: &RunView) -> Self {
         let short = run.id.short_id();
+        let called = run
+            .target
+            .as_ref()
+            .and_then(|t| t.work_item.as_deref())
+            .or(run.request.as_deref())
+            .unwrap_or(&run.workflow);
         Self {
-            id: format!("session:{}", run.id),
-            title: format!(
-                "{} · r/{short}",
-                run.target
-                    .as_ref()
-                    .and_then(|t| t.work_item.as_deref())
-                    .or(run.request.as_deref())
-                    .unwrap_or(&run.workflow)
-                    .chars()
-                    .take(38)
-                    .collect::<String>()
-            ),
-            kind: TabKind::Session {
+            id: format!("run:{}", run.id),
+            title: format!("{} · r/{short}", cut_at_a_word(called, TAB_TITLE)),
+            kind: TabKind::Run {
                 run_id: run.id.clone(),
-            },
-            dirty: false,
-        }
-    }
-
-    /// Creates a Plan Review tab for `(run_id, decision_id)`.
-    #[must_use]
-    pub fn plan_review(run_id: RunId, decision_id: DecisionId, label: impl Into<String>) -> Self {
-        Self {
-            id: format!("plan:{run_id}:{decision_id}"),
-            title: label.into(),
-            kind: TabKind::PlanReview {
-                run_id,
-                decision_id,
             },
             dirty: false,
         }
@@ -914,8 +826,7 @@ impl EditorTab {
     #[must_use]
     pub const fn glyph(&self) -> &'static str {
         match self.kind {
-            TabKind::PlanReview { .. } => "◆",
-            TabKind::Session { .. } => "●",
+            TabKind::Run { .. } => "●",
             TabKind::File { .. } => "≡",
             TabKind::Workflow { .. } => "◇",
             TabKind::FactoryView { section } => section.glyph(),
@@ -954,172 +865,6 @@ pub struct WorktreeFileEntry {
     pub deletions: usize,
 }
 
-/// One entry in the virtualized agent voice stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VoiceEntryKind {
-    AgentProse,
-    OperatorSteer,
-    ToolCall {
-        tool: String,
-        argument: String,
-        status: String,
-        duration: Option<String>,
-        output: String,
-    },
-    SystemNotice,
-}
-
-/// Single item rendered in the virtualized `uniform_list` agent dock.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VoiceEntry {
-    pub seq: u64,
-    pub kind: VoiceEntryKind,
-    pub text: String,
-    pub expanded: bool,
-    pub source: Option<yunta_domain::id::SessionId>,
-    pub(crate) cursor: Option<VoiceCursor>,
-    pub(crate) group_open: Option<bool>,
-}
-
-impl VoiceEntry {
-    /// Creates an agent prose stream entry.
-    #[must_use]
-    pub fn agent(seq: u64, text: impl Into<String>) -> Self {
-        Self {
-            seq,
-            kind: VoiceEntryKind::AgentProse,
-            text: text.into(),
-            expanded: false,
-            source: None,
-            cursor: None,
-            group_open: None,
-        }
-    }
-
-    /// Creates a left-aligned operator steer entry.
-    #[must_use]
-    pub fn steer(seq: u64, text: impl Into<String>) -> Self {
-        Self {
-            seq,
-            kind: VoiceEntryKind::OperatorSteer,
-            text: text.into(),
-            expanded: false,
-            source: None,
-            cursor: None,
-            group_open: None,
-        }
-    }
-
-    /// Creates a collapsible tool-call pill entry.
-    #[must_use]
-    pub fn tool(
-        seq: u64,
-        tool: impl Into<String>,
-        argument: impl Into<String>,
-        status: impl Into<String>,
-        output: impl Into<String>,
-    ) -> Self {
-        let t = tool.into();
-        let a = argument.into();
-        let text = format!("{t} {a}");
-        Self {
-            seq,
-            kind: VoiceEntryKind::ToolCall {
-                tool: t,
-                argument: a,
-                status: status.into(),
-                duration: None,
-                output: output.into(),
-            },
-            text,
-            expanded: false,
-            source: None,
-            cursor: None,
-            group_open: None,
-        }
-    }
-
-    /// Converts a protocol [`VoiceMessage`] into a structured [`VoiceEntry`].
-    #[must_use]
-    pub fn from_protocol(msg: VoiceMessage) -> Self {
-        let cursor = msg.cursor();
-        let mut entry = if let Some(tool) = msg.tool_call.as_deref() {
-            use yunta_render::voice::{details, duration, preview, status};
-            let state = status(&msg.kind);
-            let mut entry = Self::tool(
-                msg.seq,
-                &tool.name,
-                preview(tool),
-                state,
-                details(tool, state),
-            );
-            if let VoiceEntryKind::ToolCall {
-                duration: elapsed, ..
-            } = &mut entry.kind
-            {
-                *elapsed = tool.duration_ms.map(duration);
-            }
-            entry
-        } else {
-            match msg.kind.as_str() {
-                "steer" | "human" => Self::steer(msg.seq, msg.text),
-                "tool" | "tool_call" | "tool_result" | "tool_error" | "tool_finished"
-                | "tool_started" => {
-                    let (tool, rest) = msg.text.split_once(" (").unwrap_or((&msg.text, ""));
-                    let marker = rest.split_once(')').map(|(phase, _)| phase);
-                    let phase = match msg.kind.as_str() {
-                        "tool_error" => "failed",
-                        "tool_started" => "running",
-                        "tool_finished" => "finished",
-                        "tool_call" => "called",
-                        _ => match marker {
-                            Some("error") => "failed",
-                            Some("started") => "running",
-                            Some("finished") => "finished",
-                            _ => "unknown",
-                        },
-                    };
-                    let arg = rest.split_once("): ").map_or("", |(_, arg)| arg);
-                    Self::tool(msg.seq, tool, arg, phase, msg.text.clone())
-                }
-                "system" | "status" => Self {
-                    seq: msg.seq,
-                    kind: VoiceEntryKind::SystemNotice,
-                    text: msg.text,
-                    expanded: false,
-                    source: None,
-                    cursor: None,
-                    group_open: None,
-                },
-                _ => Self::agent(msg.seq, msg.text),
-            }
-        };
-        entry.source = Some(msg.session_id);
-        entry.cursor = Some(cursor);
-        entry
-    }
-}
-
-/// Whom a message to a run goes to.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Recipient<'a> {
-    /// The agent at work.
-    Live(&'a SessionView),
-    /// The agent that comes next. What a person writes waits for it.
-    Coming(&'a RouteStop),
-    /// Several agents are at work, and the person chose none of them.
-    Unchosen,
-    /// No agent takes messages, or the one the draft was written for is gone.
-    Nobody,
-}
-
-/// The agents of `run` that take messages.
-fn agents_at_work(run: &RunView) -> impl Iterator<Item = &SessionView> + Clone {
-    let running = run.status == RunStatus::Running;
-    let sessions = run.sessions.iter();
-    sessions.filter(move |session| running && session.active && !session.parked)
-}
-
 /// Per-session continuity snapshot preserved across `Cmd+K` switches and live daemon pushes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionContinuity {
@@ -1131,12 +876,6 @@ pub struct SessionContinuity {
     pub scroll_offset: usize,
     pub cursor_line: usize,
     pub cursor_col: usize,
-    pub steer_draft: String,
-    pub live_target: Option<(yunta_domain::id::SessionId, u32)>,
-    pub note_drafts: BTreeMap<String, String>,
-    pub question_answers: BTreeMap<String, String>,
-    pub adjustments: BTreeMap<(DecisionId, OptionId), String>,
-    pub opened_places: BTreeMap<DecisionId, BTreeSet<String>>,
     pub worktree_path: Option<PathBuf>,
 }
 
@@ -1229,60 +968,13 @@ pub enum TearOffToggleOutcome {
         session_id: String,
         tab: EditorTab,
     },
-    /// Existing tear-off window was closed, re-docked, and its armed confirmation disarmed.
+    /// The torn-off window closed and its tab is back in the main one.
     Closed {
         tear_off_id: u64,
         window_handle: Option<AnyWindowHandle>,
     },
     /// No active tab was available to tear off.
     NothingToTearOff,
-}
-
-/// Armed Layer 2 confirmation waiting for explicit signed submission.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArmedConfirmation {
-    pub run_id: RunId,
-    pub decision_id: DecisionId,
-    pub option: OptionId,
-    /// The engine's words for the option, which the sheet says in place of its id.
-    pub label: Option<String>,
-    /// What a `grant` option proposes; the amount field starts with its amount.
-    pub grant: Option<GrantProposalView>,
-    /// The engine's words when it refused this confirmation once sent. Not a gate of this
-    /// screen: those are [`ConfirmationBlockReason`].
-    pub refusal: Option<String>,
-    pub source_window: WindowOrigin,
-    pub review_rev: u64,
-    pub expected_run_revision: Option<u64>,
-    pub daemon_id: String,
-    pub armed_at: Instant,
-    pub unopened_places: Vec<String>,
-    pub unopened_acknowledged: bool,
-    pub note_count: usize,
-    pub consequence: String,
-    pub to_node: Option<String>,
-    pub next_round: Option<u32>,
-    pub max_rounds: Option<u32>,
-    pub next_nodes: Vec<String>,
-    pub next_task_count: Option<usize>,
-    pub settles_findings: BTreeMap<String, usize>,
-    pub note_routing: Vec<NoteDestination>,
-    pub answered_questions: usize,
-    pub total_questions: usize,
-    pub adjustment_text: String,
-    /// The model a `retry` goes on with. Absent to go on with the one the run has.
-    pub with: Option<NextPick>,
-    pub submitting: bool,
-}
-
-/// An option a person pressed while the decision withheld it, waiting for the decision to be
-/// read again: the fresh decision opens its confirmation in `source_window` if it offers it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AskedOption {
-    pub run_id: RunId,
-    pub decision_id: DecisionId,
-    pub option: OptionId,
-    pub source_window: WindowOrigin,
 }
 
 /// Armed Layer 2 confirmation waiting for explicit signed submission before `migration.apply`.
@@ -1332,43 +1024,29 @@ pub(crate) fn role_label(role: Role) -> &'static str {
 pub enum ConfirmationBlockReason {
     NotArmed,
     ReadOnlyAccess,
-    DecisionClosed,
-    OptionNotOffered,
     FocusOutsideDialog,
     WrongSourceWindow,
     KeyRepeatIgnored,
     ArmLockActive,
-    UnopenedNotAcknowledged,
-    StaleReviewRevision,
     DaemonSwitched,
     AlreadySubmitting,
-    UnansweredRequiredQuestions,
 }
 
 impl ConfirmationBlockReason {
-    /// Concise operator-facing explanation shown inside the Layer 2 sheet when blocked.
+    /// What the sheet says when it is blocked.
     #[must_use]
     pub const fn message(self) -> &'static str {
         match self {
-            Self::NotArmed => "No decision option is armed.",
-            Self::ReadOnlyAccess => "Read-only role: signing decisions is disabled.",
-            Self::DecisionClosed => "Decision has already been resolved or closed.",
-            Self::OptionNotOffered => "Selected option is not offered on this decision menu.",
+            Self::NotArmed => "Nothing is waiting to be confirmed.",
+            Self::ReadOnlyAccess => "Applying migrations needs an administrator.",
             Self::FocusOutsideDialog => {
                 "Click inside the confirmation dialog before pressing Cmd/Ctrl+Enter."
             }
-            Self::WrongSourceWindow => "Confirm from the window where this option was armed.",
+            Self::WrongSourceWindow => "Confirm from the window where this was armed.",
             Self::KeyRepeatIgnored => "Release and press Cmd/Ctrl+Enter once to confirm.",
             Self::ArmLockActive => "Safety lock active (400ms) after arming.",
-            Self::UnopenedNotAcknowledged => {
-                "Review or acknowledge all unopened places before confirming."
-            }
-            Self::StaleReviewRevision => {
-                "Review state changed; re-arm to confirm the latest revision."
-            }
             Self::DaemonSwitched => "Active daemon switched; re-arm against the current daemon.",
             Self::AlreadySubmitting => "Submission already in progress.",
-            Self::UnansweredRequiredQuestions => "Answer all required questions before proceeding.",
         }
     }
 }
@@ -1378,28 +1056,6 @@ impl ConfirmationBlockReason {
 pub struct StatusNotice {
     pub message: String,
     pub is_error: bool,
-}
-
-/// What the place of one decision says about it, above its buttons in whichever window holds
-/// the decision, the main one or a torn-off one. Not [`StatusNotice`]: a notice is about no
-/// decision and shows in the main window's status bar, out of sight of a person reading a
-/// torn-off decision.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecisionMessage {
-    pub decision_id: DecisionId,
-    pub words: DecisionWords,
-}
-
-/// The words of a [`DecisionMessage`]. Each line shows whole on its own row: a `rebind` that
-/// applies a chain of runners says every one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DecisionWords {
-    /// What the engine did with an answer: each runner it applied and what it granted, or that
-    /// it signed the answer when it applied neither.
-    Said(Vec<String>),
-    /// Why what the person asked for did not happen: the reason a withheld option gives, or the
-    /// engine's words when it refused an answer whose confirmation is no longer open.
-    Refused(String),
 }
 
 /// Group classification inside the `Cmd+K` Raycast-style palette.
@@ -1439,6 +1095,8 @@ pub enum PaletteTarget {
     OpenFactoryView(FactorySection),
     OpenFile(String),
     OpenWorkflow(String),
+    /// The run of the preview in one state its window can be in.
+    OpenExample(RunId),
     RunCommand(PaletteCommand),
 }
 
@@ -1446,7 +1104,6 @@ pub enum PaletteTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCommand {
     ToggleLeftDock,
-    ToggleRightDock,
     ToggleTerminal,
     ToggleTearOff,
     SplitRight,
@@ -1458,7 +1115,6 @@ pub enum PaletteCommand {
     SetStateLoading,
     SetStateError,
     SetStateReadOnly,
-    SetStateRound3,
     SetStatePolicyOff,
 }
 
@@ -1487,8 +1143,6 @@ pub struct DesktopStore {
     pub last_project_root: Option<String>,
     pub needs_project_picker: bool,
     pub pending_terminal_launch: Option<TerminalLaunchRequest>,
-    pub last_committed_note: Option<(RunId, DecisionId, String, String, u64)>,
-    pub committed_note_seq: u64,
 
     pub active_daemon: DaemonOption,
     pub available_daemons: Vec<DaemonOption>,
@@ -1513,13 +1167,10 @@ pub struct DesktopStore {
     pub workspace_admin: WorkspaceAdminState,
     pub work_inbox: WorkInboxState,
     pub runs: Vec<RunView>,
-    pub resume_review: Option<ResumeReview>,
-    pub(crate) next_models: BTreeMap<StoppedPlace, NextModel>,
     pub receipt_details: Option<RunId>,
     pub workflows: Vec<WorkflowSummaryView>,
     pub open_decisions: BTreeMap<RunId, Vec<DecisionSummaryView>>,
     pub loaded_decisions: BTreeMap<DecisionId, DecisionView>,
-    pub voice_streams: BTreeMap<RunId, Vec<VoiceEntry>>,
     pub file_trees: BTreeMap<String, Vec<WorktreeFileEntry>>,
     pub cached_file_contents: BTreeMap<String, String>,
 
@@ -1529,8 +1180,6 @@ pub struct DesktopStore {
 
     pub left_dock_open: bool,
     pub left_dock_px: f32,
-    pub right_dock_open: bool,
-    pub right_dock_px: f32,
     pub bottom_dock_open: bool,
     pub bottom_dock_px: f32,
     pub bottom_dock_maximized: bool,
@@ -1547,18 +1196,19 @@ pub struct DesktopStore {
 
     pub next_tear_off_id: u64,
     pub torn_off_tabs: BTreeMap<u64, TornOffTab>,
-    pub review_rev: u64,
-    pub armed_confirmation: Option<ArmedConfirmation>,
-    pub asked_withheld: Option<AskedOption>,
-    pub decision_message: Option<DecisionMessage>,
     pub armed_migration_confirmation: Option<ArmedMigrationConfirmation>,
 
-    pub plan_review_ui: PlanReviewUiState,
-    pub pending_plan_jump: Option<(WindowOrigin, DecisionId, PlanPlace, Option<String>)>,
+    pub(crate) run_windows: RunWindows,
+    /// How a diff shows in every window of a run.
+    pub diff_mode: DiffViewMode,
     pub stale_decisions: BTreeSet<DecisionId>,
     pub decision_invalidation_seq: BTreeMap<DecisionId, u64>,
     pub run_mutation_seq: u64,
-    deleted_run_seqs: BTreeMap<RunId, u64>,
+    /// The runs the daemon deleted since the app reached it: nothing it still says of one brings
+    /// it back.
+    deleted_runs: BTreeSet<RunId>,
+    /// When a run left, as `run_mutation_seq` counts: a list asked for before shows it no more.
+    departed_run_seqs: BTreeMap<RunId, u64>,
     created_run_seqs: BTreeMap<RunId, u64>,
     pub health_policy_off: Option<String>,
     pub workflow_editors: BTreeMap<String, WorkflowEditorState>,
@@ -1631,8 +1281,6 @@ impl DesktopStore {
             last_project_root: geom.last_project_root.clone(),
             needs_project_picker: false,
             pending_terminal_launch: None,
-            last_committed_note: None,
-            committed_note_seq: 0,
             active_daemon,
             available_daemons,
             connection_state: if is_preview {
@@ -1665,13 +1313,10 @@ impl DesktopStore {
             workspace_admin: WorkspaceAdminState::default(),
             work_inbox: WorkInboxState::default(),
             runs: Vec::new(),
-            resume_review: None,
-            next_models: BTreeMap::new(),
             receipt_details: None,
             workflows: Vec::new(),
             open_decisions: BTreeMap::new(),
             loaded_decisions: BTreeMap::new(),
-            voice_streams: BTreeMap::new(),
             file_trees: BTreeMap::new(),
             cached_file_contents: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -1679,8 +1324,6 @@ impl DesktopStore {
             active_session_id: OVERVIEW_SESSION_ID.to_string(),
             left_dock_open: geom.left_dock_open,
             left_dock_px: geom.left_dock_px,
-            right_dock_open: geom.right_dock_open,
-            right_dock_px: geom.right_dock_px,
             bottom_dock_open: geom.bottom_dock_open,
             bottom_dock_px: geom.bottom_dock_px,
             bottom_dock_maximized: false,
@@ -1695,17 +1338,14 @@ impl DesktopStore {
             context_menu_run: None,
             next_tear_off_id: 1,
             torn_off_tabs: BTreeMap::new(),
-            review_rev: 1,
-            armed_confirmation: None,
-            asked_withheld: None,
-            decision_message: None,
             armed_migration_confirmation: None,
-            plan_review_ui: PlanReviewUiState::default(),
-            pending_plan_jump: None,
+            run_windows: RunWindows::default(),
+            diff_mode: DiffViewMode::Unified,
             stale_decisions: BTreeSet::new(),
             decision_invalidation_seq: BTreeMap::new(),
             run_mutation_seq: 0,
-            deleted_run_seqs: BTreeMap::new(),
+            deleted_runs: BTreeSet::new(),
+            departed_run_seqs: BTreeMap::new(),
             created_run_seqs: BTreeMap::new(),
             health_policy_off: None,
             workflow_editors: BTreeMap::new(),
@@ -1803,7 +1443,6 @@ impl DesktopStore {
         self.initiative_panel = InitiativePanelState::default();
         self.workflows = data.workflows;
         self.loaded_decisions = data.decisions;
-        self.voice_streams = data.voice;
         self.file_trees = data.files;
         self.cached_file_contents = data.file_contents;
         self.workflow_editors = data
@@ -1830,7 +1469,7 @@ impl DesktopStore {
         self.merge_queue = Some(data.merge_queue);
         self.initiatives = data.initiatives;
         self.packs = data.packs;
-        self.providers_read(data.providers);
+        self.providers = data.providers;
         self.connected_role = Some(Role::Admin);
         self.maintenance_reason = None;
         self.migration_plan = Some(data.migration_plan);
@@ -1988,7 +1627,7 @@ impl DesktopStore {
         let place = self.new_run_place();
         place.project == self.config_project
             && (place.workspace.is_none() || place.project.is_some())
-            && (place.corrects.is_none() || self.corrected_source().is_some())
+            && (place.follows.is_none() || self.corrected_source().is_some())
     }
 
     /// Returns any pending advisory `ConfigYaml` migration items targeting `scope`.
@@ -2046,8 +1685,6 @@ impl DesktopStore {
             tearoff_window: self.tearoff_window_geometry,
             left_dock_open: self.left_dock_open,
             left_dock_px: self.left_dock_px,
-            right_dock_open: self.right_dock_open,
-            right_dock_px: self.right_dock_px,
             bottom_dock_open: self.bottom_dock_open,
             bottom_dock_px: self.bottom_dock_px,
             zoom: self.theme.zoom,
@@ -2203,7 +1840,7 @@ impl DesktopStore {
         if !self.sessions.contains_key(session_id) {
             let mut session = SessionContinuity::new(session_id);
             if let Some(run) = self.runs.iter().find(|r| r.id.as_str() == session_id) {
-                populate_default_session_tabs(&mut session, run);
+                session.open_or_focus_tab(EditorTab::run(run));
             }
             self.sessions.insert(session_id.to_string(), session);
         }
@@ -2211,7 +1848,6 @@ impl DesktopStore {
             self.session_tabs.push(session_id.to_string());
         }
         if self.active_session_id != session_id {
-            self.resume_review = None;
             self.receipt_details = None;
         }
         self.active_session_id = session_id.to_string();
@@ -2222,24 +1858,16 @@ impl DesktopStore {
     /// A run link restores the editor unless a global view covers it.
     pub(crate) fn show_run(&mut self, session_id: &str) {
         self.switch_session(session_id);
-        if self
-            .active_session()
-            .and_then(|s| s.active_tab())
-            .is_none_or(|tab| {
-                matches!(
-                    tab.kind,
-                    TabKind::FactoryView { .. } | TabKind::Workflow { .. }
-                )
-            })
-        {
-            if let Some(id) = self.active_run().map(|r| r.id.clone()) {
-                let target = self
-                    .open_decisions
-                    .get(&id)
-                    .and_then(|list| list.iter().find(|d| d.open))
-                    .map(|d| crate::inbox::InboxTarget::Decision(id.clone(), d.id.clone()))
-                    .unwrap_or(crate::inbox::InboxTarget::Run(id));
-                self.open_case(&target);
+        let covered = |tab: &EditorTab| {
+            matches!(
+                tab.kind,
+                TabKind::FactoryView { .. } | TabKind::Workflow { .. }
+            )
+        };
+        let session = self.active_session();
+        if session.and_then(|s| s.active_tab()).is_none_or(covered) {
+            if let Some(tab) = self.active_run().map(EditorTab::run) {
+                self.active_session_mut().open_or_focus_tab(tab);
             }
         }
     }
@@ -2325,20 +1953,6 @@ impl DesktopStore {
         }
         let session = self.active_session_mut();
         session.open_or_focus_tab(EditorTab::file(path, line));
-    }
-
-    /// Opens a Plan Review tab for `(run_id, decision_id)`, switching to that run's session.
-    pub fn open_decision_tab(&mut self, run_id: &RunId, decision_id: &DecisionId) {
-        let run_key = run_id.as_str().to_string();
-        self.switch_session(&run_key);
-        let label = self
-            .loaded_decisions
-            .get(decision_id)
-            .map(|d| format!("Review · {}", d.node))
-            .unwrap_or_else(|| format!("Review · {}", short_decision_id(decision_id)));
-        let tab = EditorTab::plan_review(run_id.clone(), decision_id.clone(), label);
-        let session = self.active_session_mut();
-        session.open_or_focus_tab(tab);
     }
 
     pub(crate) fn can_create_workflow(&self) -> bool {
@@ -2439,161 +2053,6 @@ impl DesktopStore {
         session.open_or_focus_tab(EditorTab::factory_view(section));
     }
 
-    /// Returns the scoped answer stored for `(decision_id, question_id)`.
-    #[must_use]
-    pub fn question_answer(
-        &self,
-        run_id: &RunId,
-        decision_id: &DecisionId,
-        question_id: &str,
-    ) -> Option<&str> {
-        let map = &self.sessions.get(run_id.as_str())?.question_answers;
-        let scoped = scoped_question_key(decision_id, question_id);
-        map.get(&scoped)
-            .or_else(|| map.get(question_id))
-            .map(String::as_str)
-    }
-
-    /// Returns only the answers belonging to `decision_id`'s declared questions so stale
-    /// answers from previous decisions in the same run never leak into `decision.resolve`.
-    #[must_use]
-    pub fn answers_for_decision(
-        &self,
-        run_id: &RunId,
-        decision_id: &DecisionId,
-    ) -> BTreeMap<String, serde_json::Value> {
-        let Some(dec) = self.loaded_decisions.get(decision_id) else {
-            return BTreeMap::new();
-        };
-        let Some(ref qdoc) = dec.questions else {
-            return BTreeMap::new();
-        };
-        let mut out = BTreeMap::new();
-        for q in &qdoc.questions {
-            let qid = q.id.as_str();
-            if let Some(val) = self.question_answer(run_id, decision_id, qid) {
-                if !val.trim().is_empty() {
-                    out.insert(qid.to_string(), serde_json::Value::String(val.to_string()));
-                }
-            }
-        }
-        out
-    }
-
-    /// Returns any required question IDs on `decision_id` that have neither an explicit
-    /// operator answer nor an `assumes` default.
-    #[must_use]
-    pub fn unanswered_required_questions(
-        &self,
-        run_id: &RunId,
-        decision_id: &DecisionId,
-    ) -> Vec<String> {
-        let Some(dec) = self.loaded_decisions.get(decision_id) else {
-            return Vec::new();
-        };
-        let Some(ref qdoc) = dec.questions else {
-            return Vec::new();
-        };
-        qdoc.questions
-            .iter()
-            .filter(|q| {
-                if !q.required || q.assumes.is_some() {
-                    return false;
-                }
-                let qid = q.id.as_str();
-                self.question_answer(run_id, decision_id, qid)
-                    .is_none_or(|val| val.trim().is_empty())
-            })
-            .map(|q| q.id.to_string())
-            .collect()
-    }
-
-    /// Picks the canonical offered option from `decision_id`'s menu for keyboard shortcuts
-    /// (`want_adjust = false` selects the primary forward/answer option; `want_adjust = true`
-    /// selects the primary adjustment/loopback option).
-    #[must_use]
-    pub fn preferred_arm_option(
-        &self,
-        decision_id: &DecisionId,
-        want_adjust: bool,
-    ) -> Option<OptionId> {
-        let dec = self.loaded_decisions.get(decision_id)?;
-        if !dec.open {
-            return None;
-        }
-        if want_adjust {
-            dec.menu
-                .iter()
-                .find(|m| m.offered && (m.option.as_str() == "adjust" || m.next_round.is_some()))
-                .or_else(|| {
-                    dec.menu
-                        .iter()
-                        .find(|m| m.offered && m.option.as_str().contains("revise"))
-                })
-                .map(|m| m.option.clone())
-        } else {
-            dec.menu
-                .iter()
-                .find(|m| m.offered && m.recommended)
-                .or_else(|| {
-                    dec.menu.iter().find(|m| {
-                        m.offered
-                            && matches!(
-                                m.option.as_str(),
-                                "answer" | "approve" | "ship" | "proceed"
-                            )
-                    })
-                })
-                .or_else(|| {
-                    dec.menu
-                        .iter()
-                        .find(|m| m.offered && m.next_round.is_none())
-                })
-                .or_else(|| dec.menu.iter().find(|m| m.offered))
-                .map(|m| m.option.clone())
-        }
-    }
-
-    /// Validates whether `(run_id, decision_id, option)` may be armed for Layer 2 confirmation.
-    pub fn can_arm_confirmation(
-        &self,
-        decision_id: &DecisionId,
-        option: &OptionId,
-    ) -> Result<(), String> {
-        if !self.online() {
-            return Err("Reconnect and review the current decision before confirming.".to_string());
-        }
-        if !self.can_answer_decision(decision_id) {
-            return Err(
-                "Your role can inspect this decision. An approver can answer it.".to_string(),
-            );
-        }
-        if self.stale_decisions.contains(decision_id) {
-            return Err(
-                "Decision is refreshing; wait for latest state before signing.".to_string(),
-            );
-        }
-        if let Some(dec) = self.loaded_decisions.get(decision_id) {
-            if !dec.open {
-                return Err("Decision is already resolved.".to_string());
-            }
-            if !dec.menu.is_empty() {
-                match dec.menu.iter().find(|m| &m.option == option) {
-                    Some(entry) if entry.offered => {}
-                    Some(entry) => {
-                        return Err(entry.not_offered_reason.clone().unwrap_or_else(|| {
-                            format!("Option `{}` is not currently offered.", option_label(entry))
-                        }));
-                    }
-                    None => {
-                        return Err(format!("Option `{option}` is not on this decision menu."));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Toggles splitting the active tab into the right-hand split pane (`Cmd+\`).
     pub fn toggle_split_right(&mut self) {
         let session = self.active_session_mut();
@@ -2601,251 +2060,6 @@ impl DesktopStore {
             session.split_right_tab = None;
         } else if let Some(tab) = session.active_tab().cloned() {
             session.split_right_tab = Some(tab);
-        }
-    }
-
-    /// Marks `place` as opened/viewed for a specific `(run_id, decision_id)`.
-    ///
-    /// Returns `true` when `place` was newly recorded so callers can emit
-    /// `Method::DecisionMarkOpened` once per `(decision_id, place)`.
-    pub fn mark_place_opened_for_decision(
-        &mut self,
-        run_id: &RunId,
-        decision_id: &DecisionId,
-        place: impl Into<String>,
-    ) -> bool {
-        let key = run_id.as_str().to_string();
-        let sess = self
-            .sessions
-            .entry(key.clone())
-            .or_insert_with(|| SessionContinuity::new(key));
-        sess.opened_places
-            .entry(decision_id.clone())
-            .or_default()
-            .insert(place.into())
-    }
-
-    /// Returns the set of opened places recorded specifically for `(run_id, decision_id)`.
-    #[must_use]
-    pub fn opened_places_for_decision(
-        &self,
-        run_id: &RunId,
-        decision_id: &DecisionId,
-    ) -> BTreeSet<String> {
-        self.sessions
-            .get(run_id.as_str())
-            .and_then(|s| s.opened_places.get(decision_id))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Updates a passage-keyed note draft for `run_id` explicitly (safe in tear-off windows)
-    /// and invalidates any armed confirmation.
-    pub fn set_note_draft_for_run(&mut self, run_id: &RunId, passage_key: String, text: String) {
-        let key = run_id.as_str().to_string();
-        self.sessions
-            .entry(key.clone())
-            .or_insert_with(|| SessionContinuity::new(key))
-            .note_drafts
-            .insert(passage_key, text);
-        self.invalidate_review_arm();
-    }
-
-    /// Removes a passage-keyed note draft for `run_id` after `decision.note` succeeds.
-    pub fn remove_note_draft_for_run(&mut self, run_id: &RunId, passage_key: &str) {
-        if let Some(sess) = self.sessions.get_mut(run_id.as_str()) {
-            sess.note_drafts.remove(passage_key);
-        }
-    }
-
-    /// Updates a passage-keyed note draft on the active session and invalidates any armed confirmation.
-    pub fn set_note_draft(&mut self, passage_key: String, text: String) {
-        self.active_session_mut()
-            .note_drafts
-            .insert(passage_key, text);
-        self.invalidate_review_arm();
-    }
-
-    /// Updates a structured question answer scoped to `(run_id, decision_id)` explicitly
-    /// (safe in multi-window tear-offs) and invalidates any armed confirmation.
-    pub fn set_question_answer_for_run_decision(
-        &mut self,
-        run_id: &RunId,
-        decision_id: &DecisionId,
-        question_id: &str,
-        answer: String,
-    ) {
-        let run_key = run_id.as_str().to_string();
-        let key = scoped_question_key(decision_id, question_id);
-        self.sessions
-            .entry(run_key.clone())
-            .or_insert_with(|| SessionContinuity::new(run_key))
-            .question_answers
-            .insert(key, answer);
-        self.invalidate_review_arm();
-    }
-
-    /// The agent of `run` that takes what the person writes: the one they chose, else the only one
-    /// at work. A draft stays with the visit it was written for, so while there is one no other
-    /// agent takes its place.
-    #[must_use]
-    pub fn live_agent<'a>(&self, run: &'a RunView) -> Option<&'a SessionView> {
-        let mut live = agents_at_work(run);
-        let state = self.sessions.get(run.id.as_str());
-        if let Some((state, (id, visit))) =
-            state.and_then(|state| Some((state, state.live_target.as_ref()?)))
-        {
-            let chosen = live.clone().find(|a| a.id == *id && a.visit == *visit);
-            if chosen.is_some() || !state.steer_draft.is_empty() {
-                return chosen;
-            }
-        }
-        let first = live.next()?;
-        live.next().is_none().then_some(first)
-    }
-
-    /// Whom a message to `run` goes to.
-    #[must_use]
-    pub fn recipient<'a>(&self, run: &'a RunView) -> Recipient<'a> {
-        if let Some(agent) = self.live_agent(run) {
-            return Recipient::Live(agent);
-        }
-        let addressed = self
-            .sessions
-            .get(run.id.as_str())
-            .is_some_and(|state| state.live_target.is_some() && !state.steer_draft.is_empty());
-        if run.status != RunStatus::Running || addressed {
-            return Recipient::Nobody;
-        }
-        if agents_at_work(run).next().is_some() {
-            return Recipient::Unchosen;
-        }
-        let next = run.route.next_agent();
-        next.map_or(Recipient::Nobody, Recipient::Coming)
-    }
-
-    /// What the person has written to the agents of `run` and not sent.
-    #[must_use]
-    pub fn steer_draft(&self, run: &RunId) -> &str {
-        self.sessions
-            .get(run.as_str())
-            .map_or("", |state| state.steer_draft.as_str())
-    }
-
-    /// Whether the page of `run` has a box to write in: an agent takes messages or is to come, or
-    /// the person left something written.
-    #[must_use]
-    pub fn takes_messages(&self, run: &RunView) -> bool {
-        !self.steer_draft(&run.id).is_empty()
-            || (self.can_control_run(&run.id) && self.recipient(run) != Recipient::Nobody)
-    }
-
-    /// The run whose page `tab` shows, when that page has a box to write in.
-    #[must_use]
-    pub(crate) fn run_written_in(&self, tab: &EditorTab) -> Option<&RunView> {
-        let TabKind::Session { run_id } = &tab.kind else {
-            return None;
-        };
-        let run = self.runs.iter().find(|run| run.id == *run_id)?;
-        self.takes_messages(run).then_some(run)
-    }
-
-    /// Whether the main window shows the page of `run`.
-    #[must_use]
-    pub fn main_window_shows_run(&self, run: &RunId) -> bool {
-        let shows =
-            |tab: &EditorTab| matches!(&tab.kind, TabKind::Session { run_id } if run_id == run);
-        self.active_session().is_some_and(|session| {
-            session.active_tab().is_some_and(shows)
-                || session.split_right_tab.as_ref().is_some_and(shows)
-        })
-    }
-
-    /// Gives what was written before a run had an agent to the first one that takes messages.
-    fn address_drafts(&mut self) {
-        for run in &self.runs {
-            let target = self.live_agent(run).map(|a| (a.id.clone(), a.visit));
-            if let Some(state) = self.sessions.get_mut(run.id.as_str()) {
-                if state.live_target.is_none() && !state.steer_draft.is_empty() {
-                    state.live_target = target;
-                }
-            }
-        }
-    }
-
-    /// Selecting a different visit never transfers a draft to another agent.
-    pub fn select_agent(&mut self, id: &RunId, target: (yunta_domain::id::SessionId, u32)) {
-        let Some(state) = self.sessions.get_mut(id.as_str()) else {
-            return;
-        };
-        let other = |held: &(yunta_domain::id::SessionId, u32)| *held != target;
-        if !state.steer_draft.is_empty() && state.live_target.as_ref().is_some_and(other) {
-            self.status_notice = Some(StatusNotice {
-                message: "Copy or clear your draft before changing agents.".into(),
-                is_error: true,
-            });
-            return;
-        }
-        state.live_target = Some(target);
-        self.right_dock_open = true;
-        self.focused_pane = FocusedPane::Agent;
-    }
-
-    /// Keeps `text` as what the person has written to the agents of `run_id`. The first letter
-    /// binds it to the agent that takes messages then.
-    pub fn set_steer_draft(&mut self, run_id: &RunId, text: String) {
-        let run_key = run_id.as_str().to_string();
-        let run = self.runs.iter().find(|run| run.id == *run_id);
-        let target = run
-            .and_then(|run| self.live_agent(run))
-            .map(|agent| (agent.id.clone(), agent.visit));
-        let state = (self.sessions)
-            .entry(run_key.clone())
-            .or_insert_with(|| SessionContinuity::new(run_key));
-        if state.steer_draft.is_empty() && !text.is_empty() {
-            state.live_target = target;
-        }
-        state.steer_draft = text;
-    }
-
-    /// Returns a rejected message to its own empty box. When the operator has
-    /// moved on, the original turn remains readable without changing the new draft.
-    pub fn rollback_optimistic_steer(
-        &mut self,
-        run_id: &RunId,
-        target: &(yunta_domain::id::SessionId, u32),
-        seq: u64,
-        message: &str,
-    ) {
-        if !self.runs.iter().any(|r| r.id == *run_id) {
-            return;
-        }
-        let restore = self
-            .sessions
-            .get_mut(run_id.as_str())
-            .is_some_and(|session| {
-                if session.live_target.as_ref() != Some(target) || !session.steer_draft.is_empty() {
-                    return false;
-                }
-                session.steer_draft = message.to_string();
-                true
-            });
-        let Some(stream) = self.voice_streams.get_mut(run_id) else {
-            return;
-        };
-        let Some(pos) = stream.iter().rposition(|entry| {
-            entry.seq == seq
-                && entry.source.as_ref() == Some(&target.0)
-                && matches!(entry.kind, VoiceEntryKind::OperatorSteer)
-                && entry.text == message
-        }) else {
-            return;
-        };
-        if restore {
-            stream.remove(pos);
-        } else if let Some(entry) = stream.get_mut(pos) {
-            entry.kind = VoiceEntryKind::SystemNotice;
-            entry.text = format!("Send failed · {} · visit {}\n{message}", target.0, target.1);
         }
     }
 
@@ -2892,8 +2106,7 @@ impl DesktopStore {
 
     /// Records that `decision_id` was asked for while its read is in flight: the read that lands
     /// sees a newer sequence than it started with and reads once more, because what it carries
-    /// may predate the ask. Not a stale mark: the view on display is not known to be old, so
-    /// nothing disarms.
+    /// may predate the ask. Not a stale mark: the view on display is not known to be old.
     pub fn owe_decision_read(&mut self, decision_id: &DecisionId) {
         let seq = self
             .decision_invalidation_seq
@@ -2904,16 +2117,12 @@ impl DesktopStore {
 
     pub(crate) fn mark_decision_stale(&mut self, decision_id: DecisionId) {
         self.owe_decision_read(&decision_id);
-        if self.stale_decisions.insert(decision_id.clone()) {
-            for session in self.sessions.values_mut() {
-                session.opened_places.remove(&decision_id);
-            }
-        }
+        self.stale_decisions.insert(decision_id);
     }
 
     /// Applies a full `run.list` snapshot while preserving surviving sessions' continuity state,
-    /// reconciling departed runs (cleaning sessions, voice streams, decisions, and torn-off
-    /// windows), and marking changed reviews stale.
+    /// reconciling departed runs (cleaning sessions, decisions and torn-off windows), and marking
+    /// changed reviews stale.
     pub fn apply_runs_snapshot(&mut self, runs: Vec<RunView>) -> Vec<AnyWindowHandle> {
         self.apply_runs_snapshot_reconciling(runs, true)
     }
@@ -2945,14 +2154,13 @@ impl DesktopStore {
             .map(|r| (r.id.clone(), r.clone()))
             .collect();
 
-        // Filter out runs deleted after this refresh began and keep newer local revisions.
+        // Filter out runs that left after this refresh began and keep newer local revisions.
         let mut normalized_runs: Vec<RunView> = Vec::with_capacity(runs.len());
         let mut seen_incoming: BTreeSet<RunId> = BTreeSet::new();
         for incoming in runs {
-            if self
-                .deleted_run_seqs
-                .get(&incoming.id)
-                .is_some_and(|&del_seq| del_seq > base_mutation_seq)
+            let left = self.departed_run_seqs.get(&incoming.id);
+            if self.deleted_runs.contains(&incoming.id)
+                || left.is_some_and(|&seq| seq > base_mutation_seq)
             {
                 continue;
             }
@@ -2960,7 +2168,7 @@ impl DesktopStore {
                 continue;
             }
             if let Some(prev) = existing_by_id.get(&incoming.id) {
-                if prev.revision > incoming.revision {
+                if prev.progress() > incoming.progress() {
                     normalized_runs.push(prev.clone());
                     continue;
                 }
@@ -2999,18 +2207,13 @@ impl DesktopStore {
                 .filter(|r| !merged_run_ids.contains(&r.id))
                 .map(|r| r.id.clone())
                 .collect();
-            for rid in self.voice_streams.keys() {
-                if !merged_run_ids.contains(rid) {
-                    departed.insert(rid.clone());
-                }
-            }
             for dec in self.loaded_decisions.values() {
                 if !merged_run_ids.contains(&dec.run) {
                     departed.insert(dec.run.clone());
                 }
             }
             for rid in departed {
-                closed_handles.extend(self.apply_run_deleted(&rid));
+                closed_handles.extend(self.forget_run(&rid));
             }
 
             // Sweep persisted orphan sessions that never appeared in the authoritative snapshot.
@@ -3043,13 +2246,6 @@ impl DesktopStore {
                 }
                 let origin = WindowOrigin::TearOff(tid);
                 if self
-                    .armed_confirmation
-                    .as_ref()
-                    .is_some_and(|a| a.source_window == origin)
-                {
-                    self.invalidate_review_arm();
-                }
-                if self
                     .armed_migration_confirmation
                     .as_ref()
                     .is_some_and(|a| a.source_window == origin)
@@ -3068,13 +2264,12 @@ impl DesktopStore {
             self.open_decisions.clone()
         };
         self.runs = normalized_runs;
-        let mut invalidate_arm = false;
+        let torn_off = self.runs_torn_off();
         let mut stale_ids: Vec<DecisionId> = Vec::new();
         for run in &self.runs {
             let open: Vec<DecisionSummaryView> =
                 run.decisions.iter().filter(|d| d.open).cloned().collect();
             let prev_open = prev_open_map.get(&run.id).cloned().unwrap_or_default();
-            let decisions_changed = prev_open != open;
             if open.is_empty() {
                 self.open_decisions.remove(&run.id);
             } else {
@@ -3097,17 +2292,6 @@ impl DesktopStore {
                     stale_ids.push(summary.id.clone());
                 }
             }
-            let armed_stale = self.armed_confirmation.as_ref().is_some_and(|arm| {
-                arm.run_id == run.id
-                    && (decisions_changed
-                        || arm
-                            .expected_run_revision
-                            .is_some_and(|rev| rev != run.revision))
-            });
-            if armed_stale {
-                invalidate_arm = true;
-            }
-
             let key = run.id.as_str().to_string();
             let entry = self
                 .sessions
@@ -3116,19 +2300,15 @@ impl DesktopStore {
             if let Some(tree) = run.trees.first() {
                 entry.worktree_path = Some(PathBuf::from(&tree.path));
             }
-            if entry.open_tabs.is_empty() {
-                populate_default_session_tabs(entry, run);
+            if entry.open_tabs.is_empty() && !torn_off.contains(&run.id) {
+                entry.open_or_focus_tab(EditorTab::run(run));
             }
             if !self.session_tabs.iter().any(|s| s == &key) {
                 self.session_tabs.push(key);
             }
         }
-        self.address_drafts();
         for id in stale_ids {
             self.mark_decision_stale(id);
-        }
-        if invalidate_arm {
-            self.invalidate_review_arm();
         }
 
         if exhaustive {
@@ -3178,22 +2358,9 @@ impl DesktopStore {
     /// Applies a single live `RunView` update without clobbering any local editor/draft continuity,
     /// inserting the run if it is newly created (such as `run.start` or live subscription pushes).
     pub fn apply_run_update(&mut self, run: RunView) {
-        self.apply_run_update_inner(run, true);
-    }
-
-    /// Applies an update strictly to an already-tracked run (used by late lifecycle and resolve
-    /// RPC responses so a response racing with `RunDeleted` can never resurrect a deleted run).
-    pub fn apply_existing_run_update(&mut self, run: RunView) {
-        self.apply_run_update_inner(run, false);
-    }
-
-    fn apply_run_update_inner(&mut self, run: RunView, allow_insert: bool) {
-        if let Some(existing) = self.runs.iter().find(|r| r.id == run.id) {
-            // Reject stale out-of-order updates before mutating any derived state.
-            if run.revision < existing.revision {
-                return;
-            }
-        } else if !allow_insert {
+        // Reject stale out-of-order updates before mutating any derived state.
+        let is_stale = |held: &RunView| held.id == run.id && run.progress() < held.progress();
+        if self.deleted_runs.contains(&run.id) || self.runs.iter().any(is_stale) {
             return;
         }
 
@@ -3204,7 +2371,6 @@ impl DesktopStore {
             .unwrap_or_default();
         let open: Vec<DecisionSummaryView> =
             run.decisions.iter().filter(|d| d.open).cloned().collect();
-        let decisions_changed = prev_open != open;
         if open.is_empty() {
             self.open_decisions.remove(&run.id);
         } else {
@@ -3231,28 +2397,19 @@ impl DesktopStore {
         for id in stale_ids {
             self.mark_decision_stale(id);
         }
-        if self.armed_confirmation.as_ref().is_some_and(|arm| {
-            arm.run_id == run.id
-                && (decisions_changed
-                    || arm
-                        .expected_run_revision
-                        .is_some_and(|rev| rev != run.revision))
-        }) {
-            self.invalidate_review_arm();
-        }
 
         let key = run.id.as_str().to_string();
         if let Some(existing) = self.runs.iter_mut().find(|r| r.id == run.id) {
             *existing = run.clone();
         } else {
             self.run_mutation_seq = self.run_mutation_seq.saturating_add(1);
-            self.deleted_run_seqs.remove(&run.id);
+            self.departed_run_seqs.remove(&run.id);
             self.created_run_seqs
                 .insert(run.id.clone(), self.run_mutation_seq);
             self.runs.insert(0, run.clone());
         }
-        self.address_drafts();
-
+        // One in a window of its own does not come back to this one by itself.
+        let torn_off = self.runs_torn_off().contains(&run.id);
         let session = self
             .sessions
             .entry(key.clone())
@@ -3260,8 +2417,8 @@ impl DesktopStore {
         if let Some(tree) = run.trees.first() {
             session.worktree_path = Some(PathBuf::from(&tree.path));
         }
-        if session.open_tabs.is_empty() {
-            populate_default_session_tabs(session, &run);
+        if session.open_tabs.is_empty() && !torn_off {
+            session.open_or_focus_tab(EditorTab::run(&run));
         }
         if !self.session_tabs.iter().any(|s| s == &key) {
             self.session_tabs.push(key);
@@ -3282,53 +2439,25 @@ impl DesktopStore {
         }
     }
 
-    /// Applies a loaded full [`DecisionView`]. A view that changed closes the armed
-    /// confirmation, and the engine's words that refused it outlive it on the decision's place.
-    /// An option the person pressed while the decision withheld it opens its confirmation when
-    /// this view offers it and no other confirmation was open, and says again why when it still
-    /// withholds it.
+    /// Takes the run a person waits for, or tells them that it was deleted since. Whether it is
+    /// there to show.
+    pub(crate) fn take_awaited_run(&mut self, run: RunView) -> bool {
+        let id = run.id.clone();
+        self.apply_run_update(run);
+        let is_there = self.runs.iter().any(|held| held.id == id);
+        if !is_there {
+            self.status_notice = Some(StatusNotice {
+                message: format!("Deleted run {}.", id.short_id()),
+                is_error: false,
+            });
+        }
+        is_there
+    }
+
+    /// Applies a loaded full [`DecisionView`], which the Inbox shows before a person opens its run.
     pub fn apply_decision_loaded(&mut self, decision: DecisionView) {
-        let asked = self
-            .asked_withheld
-            .take_if(|asked| asked.decision_id == decision.id);
-        let armed_before = self.armed_confirmation.is_some();
         self.stale_decisions.remove(&decision.id);
-        if let Some(prev) = self.loaded_decisions.get(&decision.id) {
-            if prev != &decision {
-                let refusal = self
-                    .armed_confirmation
-                    .as_ref()
-                    .filter(|arm| arm.decision_id == decision.id)
-                    .and_then(|arm| arm.refusal.clone());
-                self.invalidate_review_arm();
-                if let Some(words) = refusal {
-                    self.say_about_decision(decision.id.clone(), DecisionWords::Refused(words));
-                }
-            }
-        }
-        let is_round_3 = decision.open
-            && decision
-                .menu
-                .iter()
-                .any(|m| m.next_round.is_some_and(|r| r >= 3));
-        if is_round_3 && matches!(self.operational_state, OperationalState::Normal) {
-            self.operational_state = OperationalState::Round3(
-                "Final adjustment round available: review changes carefully before signing."
-                    .to_string(),
-            );
-        } else if !decision.open && matches!(self.operational_state, OperationalState::Round3(_)) {
-            self.operational_state = OperationalState::Normal;
-        }
         self.loaded_decisions.insert(decision.id.clone(), decision);
-        if let Some(asked) = asked.filter(|_| !armed_before) {
-            self.arm_confirmation(
-                asked.run_id,
-                asked.decision_id,
-                asked.option,
-                asked.source_window,
-                Instant::now(),
-            );
-        }
     }
 
     /// Moves the pages of the app a person has on screen out of the tabs of `session`, whose run
@@ -3354,15 +2483,27 @@ impl DesktopStore {
         true
     }
 
-    /// Removes a permanently deleted run from all local caches, session tabs, and tear-offs,
-    /// returning any GPUI tear-off window handles that belonged to the deleted run so the caller
-    /// can close those native windows cleanly.
+    /// The daemon deleted a run: it leaves for good. Returns what [`Self::forget_run`] does.
     pub fn apply_run_deleted(&mut self, run_id: &RunId) -> Vec<AnyWindowHandle> {
+        self.deleted_runs.insert(run_id.clone());
+        self.forget_run(run_id)
+    }
+
+    /// The daemon went away and is back. Its store may be an older one, restored, so what it says
+    /// counts again, also of a run that was deleted.
+    pub(crate) fn forget_deletions(&mut self) {
+        self.deleted_runs.clear();
+    }
+
+    /// Removes a run from all local caches, session tabs, and tear-offs, returning any GPUI
+    /// tear-off window handles that belonged to it so the caller can close those native windows
+    /// cleanly. Not a deletion: a run that is out of sight comes back when the daemon shows it.
+    fn forget_run(&mut self, run_id: &RunId) -> Vec<AnyWindowHandle> {
         let id_str = run_id.as_str().to_string();
         self.inbox.forget_run(run_id);
         self.run_mutation_seq = self.run_mutation_seq.saturating_add(1);
         self.created_run_seqs.remove(run_id);
-        self.deleted_run_seqs
+        self.departed_run_seqs
             .insert(run_id.clone(), self.run_mutation_seq);
         self.runs.retain(|r| &r.id != run_id);
         self.open_decisions.remove(run_id);
@@ -3375,7 +2516,7 @@ impl DesktopStore {
             self.loaded_decisions.remove(&did);
             self.stale_decisions.remove(&did);
         }
-        self.voice_streams.remove(run_id);
+        self.forget_run_window(run_id);
         self.file_trees.remove(&id_str);
         self.keep_pages_from(&id_str);
         self.sessions.remove(&id_str);
@@ -3385,13 +2526,7 @@ impl DesktopStore {
             .torn_off_tabs
             .iter()
             .filter_map(|(&tid, entry)| {
-                let matches_run = entry.session_id == id_str
-                    || matches!(
-                        entry.tab.kind,
-                        TabKind::Session { run_id: ref r }
-                            | TabKind::PlanReview { run_id: ref r, .. }
-                            if r == run_id
-                    );
+                let matches_run = entry.session_id == id_str || run_of(&entry.tab) == Some(run_id);
                 matches_run.then_some(tid)
             })
             .collect();
@@ -3399,13 +2534,6 @@ impl DesktopStore {
         for tid in torn_ids {
             if let Some(removed) = self.torn_off_tabs.remove(&tid) {
                 let origin = WindowOrigin::TearOff(tid);
-                if self
-                    .armed_confirmation
-                    .as_ref()
-                    .is_some_and(|arm| arm.source_window == origin)
-                {
-                    self.armed_confirmation = None;
-                }
                 if self
                     .armed_migration_confirmation
                     .as_ref()
@@ -3432,13 +2560,6 @@ impl DesktopStore {
         }
         if self.context_menu_run.as_ref() == Some(run_id) {
             self.context_menu_run = None;
-        }
-        if self
-            .armed_confirmation
-            .as_ref()
-            .is_some_and(|arm| &arm.run_id == run_id)
-        {
-            self.invalidate_review_arm();
         }
         if self.runs.is_empty() && !self.active_daemon.is_preview && !self.is_read_only() {
             self.operational_state = OperationalState::Empty;
@@ -3468,11 +2589,6 @@ impl DesktopStore {
             SubscriptionEvent::RunChanged { mut change, .. } => {
                 self.retain_decision_access(&change.run_id, &mut change.snapshot.decisions);
                 self.apply_run_update(change.snapshot);
-            }
-            SubscriptionEvent::RunVoice {
-                run_id, message, ..
-            } => {
-                self.append_voice_entry(run_id, VoiceEntry::from_protocol(message));
             }
             SubscriptionEvent::DecisionsChanged {
                 run_id,
@@ -3522,84 +2638,21 @@ impl DesktopStore {
                 } else {
                     self.open_decisions.insert(run_id.clone(), open);
                 }
-                if self
-                    .armed_confirmation
-                    .as_ref()
-                    .is_some_and(|arm| arm.run_id == run_id)
-                {
-                    self.invalidate_review_arm();
-                }
             }
             SubscriptionEvent::RunDeleted { run_id, .. } => {
                 // Tear-off handles are closed by the subscription pump caller when present.
                 let _closed = self.apply_run_deleted(&run_id);
             }
-            SubscriptionEvent::MergeQueueChanged { .. }
+            // What an agent says goes to the window that shows its run, with the calls it brings.
+            SubscriptionEvent::RunVoice { .. }
+            | SubscriptionEvent::MergeQueueChanged { .. }
             | SubscriptionEvent::InitiativesChanged { .. }
             | SubscriptionEvent::ResyncRequired { .. } => {}
         }
     }
 
-    /// Appends one voice entry to `run_id`, capping stream length cleanly.
-    pub fn append_voice_entry(&mut self, run_id: RunId, entry: VoiceEntry) {
-        let stream = self.voice_streams.entry(run_id).or_default();
-        if let Some(cursor) = &entry.cursor {
-            if let Some(current) = stream
-                .iter_mut()
-                .rev()
-                .find(|row| row.cursor.as_ref().is_some_and(|c| c.same_call(cursor)))
-            {
-                if current
-                    .cursor
-                    .as_ref()
-                    .is_some_and(|c| c.sequence() < cursor.sequence())
-                {
-                    current.kind = entry.kind;
-                    current.text = entry.text;
-                    current.cursor = entry.cursor;
-                }
-                return;
-            }
-            if stream.iter().rev().any(|row| {
-                row.cursor
-                    .as_ref()
-                    .is_some_and(|end| end.covers(row.seq, cursor))
-            }) {
-                return;
-            }
-            if let Some(last) = stream.last_mut() {
-                if last
-                    .cursor
-                    .as_ref()
-                    .is_some_and(|end| cursor.continues_prose(end))
-                    && entry.seq.saturating_sub(last.seq) < MAX_VOICE_ENTRIES_PER_RUN as u64
-                {
-                    last.text.push_str(&entry.text);
-                    last.cursor = entry.cursor;
-                    return;
-                }
-            }
-        }
-        stream.push(entry);
-        if stream.len() > MAX_VOICE_ENTRIES_PER_RUN {
-            let excess = stream.len() - MAX_VOICE_ENTRIES_PER_RUN;
-            stream.drain(0..excess);
-        }
-    }
-
-    /// Toggles expansion of a tool-call pill at `index` inside `run_id`'s voice stream.
-    pub fn toggle_voice_tool_expanded(&mut self, run_id: &RunId, index: usize) {
-        if let Some(entry) = self
-            .voice_streams
-            .get_mut(run_id)
-            .and_then(|list| list.get_mut(index))
-        {
-            entry.expanded = !entry.expanded;
-        }
-    }
-
     /// Resets daemon-scoped runs, sessions, decisions, and tear-offs cleanly upon switching
-    /// daemons so prior daemon sessions never leak into `Cmd+K` or armed confirmations.
+    /// daemons so prior daemon sessions never leak into `Cmd+K`.
     pub fn apply_daemon_switched(&mut self, daemon: DaemonOption) -> Vec<AnyWindowHandle> {
         let closed_handles: Vec<AnyWindowHandle> = self
             .torn_off_tabs
@@ -3607,12 +2660,11 @@ impl DesktopStore {
             .filter_map(|t| t.window_handle)
             .collect();
         self.torn_off_tabs.clear();
-        self.invalidate_review_arm();
         self.armed_migration_confirmation = None;
         self.leave_new_runs();
+        self.leave_run_windows();
         self.active_daemon = daemon.clone();
         self.inbox = Default::default();
-        self.resume_review = None;
         self.receipt_details = None;
         self.latency_ms = None;
         self.daemon_status = None;
@@ -3627,7 +2679,6 @@ impl DesktopStore {
         self.migration_applying = false;
         self.status_notice = None;
         self.pending_terminal_launch = None;
-        self.last_committed_note = None;
         self.close_palette();
         self.palette_query.clear();
         self.palette_selected_index = 0;
@@ -3641,7 +2692,6 @@ impl DesktopStore {
         self.work_inbox = WorkInboxState::default();
         self.open_decisions.clear();
         self.loaded_decisions.clear();
-        self.voice_streams.clear();
         self.file_trees.clear();
         self.cached_file_contents.clear();
         self.workflow_editors.clear();
@@ -3653,10 +2703,10 @@ impl DesktopStore {
         self.stale_decisions.clear();
         self.decision_invalidation_seq.clear();
         self.run_mutation_seq = 0;
-        self.deleted_run_seqs.clear();
+        self.deleted_runs.clear();
+        self.departed_run_seqs.clear();
         self.created_run_seqs.clear();
         self.health_policy_off = None;
-        self.pending_plan_jump = None;
         self.metrics_summary = None;
         self.knowledge_sources.clear();
         self.knowledge_hits.clear();
@@ -3671,7 +2721,6 @@ impl DesktopStore {
         self.providers.clear();
         self.provider_models = ModelLists::default();
         self.project_runners = None;
-        self.next_models.clear();
         self.provider_probes.clear();
         self.work_status_filter = None;
         self.needs_project_picker = false;
@@ -3904,18 +2953,11 @@ impl DesktopStore {
 
     /// Canonical tear-off close path (invoked by `Cmd+Shift+O`, button click, or native OS close).
     ///
-    /// Returns the tab to its originating session pane at its prior slot and immediately
-    /// disarms any Layer 2 confirmation or palette scoped to `WindowOrigin::TearOff(tear_off_id)`.
+    /// Returns the tab to its originating session pane at its prior slot, and lets go of the
+    /// palette and of the migration that window was confirming.
     pub fn close_tear_off(&mut self, tear_off_id: u64) -> Option<TornOffTab> {
         let removed = self.torn_off_tabs.remove(&tear_off_id)?;
         let origin = WindowOrigin::TearOff(tear_off_id);
-        if self
-            .armed_confirmation
-            .as_ref()
-            .is_some_and(|arm| arm.source_window == origin)
-        {
-            self.armed_confirmation = None;
-        }
         if self
             .armed_migration_confirmation
             .as_ref()
@@ -3944,378 +2986,6 @@ impl DesktopStore {
         Some(removed)
     }
 
-    /// Arms the Layer 2 confirmation modal for `(run_id, decision_id, option)` strictly scoped
-    /// to `source_window`, current `review_rev`, and active daemon.
-    ///
-    /// Enforces `ReadOnly`, `dec.open`, and `dec.menu` offered checks identically across
-    /// buttons, keyboard shortcuts, and OS menus.
-    pub fn arm_confirmation(
-        &mut self,
-        run_id: RunId,
-        decision_id: DecisionId,
-        option: OptionId,
-        source_window: WindowOrigin,
-        now: Instant,
-    ) {
-        if let Err(reason) = self.can_arm_confirmation(&decision_id, &option) {
-            self.say_about_decision(decision_id, DecisionWords::Refused(reason));
-            return;
-        }
-        // What the place said before (a withheld option's reason, a refusal) is answered by the
-        // confirmation the person opens now.
-        self.decision_message
-            .take_if(|message| message.decision_id == decision_id);
-        let opened = self.opened_places_for_decision(&run_id, &decision_id);
-        let (label, grant) = self
-            .loaded_decisions
-            .get(&decision_id)
-            .and_then(|dec| dec.menu.iter().find(|m| m.option == option))
-            .map_or((None, None), |m| (m.label.clone(), m.grant.clone()));
-
-        let (
-            unopened_places,
-            note_count,
-            consequence,
-            to_node,
-            next_round,
-            max_rounds,
-            next_nodes,
-            next_task_count,
-            settles_findings,
-            note_routing,
-            answered_questions,
-            total_questions,
-        ) = if let Some(dec) = self.loaded_decisions.get(&decision_id) {
-            let mut places = vec!["summary".to_string()];
-            if let Some(ref plan) = dec.plan {
-                for t in &plan.tasks {
-                    for ch in &t.changes {
-                        places.push(ch.at.clone());
-                    }
-                }
-            }
-            for proof in dec.proof_files.keys() {
-                places.push(proof.clone());
-            }
-            let mut seen_places = BTreeSet::new();
-            let unopened: Vec<String> = places
-                .into_iter()
-                .filter(|p| !opened.contains(p) && seen_places.insert(p.clone()))
-                .collect();
-
-            let menu_entry = dec.menu.iter().find(|m| m.option == option);
-            let to_node = menu_entry
-                .and_then(|m| m.to_node.as_ref())
-                .map(|n| n.as_str().to_string());
-            let next_round = menu_entry.and_then(|m| m.next_round);
-            let max_rounds = menu_entry.and_then(|m| m.max_rounds);
-            let next_nodes: Vec<String> = menu_entry
-                .map(|m| {
-                    m.next_nodes
-                        .iter()
-                        .map(|n| n.as_str().to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let next_task_count = menu_entry.and_then(|m| m.next_task_count);
-            let settles_findings = menu_entry
-                .map(|m| m.settles_findings.clone())
-                .unwrap_or_default();
-            let note_routing = menu_entry
-                .map(|m| m.note_routing.clone())
-                .unwrap_or_default();
-
-            let entry_desc = match (to_node.as_deref(), next_round, max_rounds, next_task_count) {
-                (Some(to), Some(nr), Some(mr), _) => {
-                    format!("Loops back to `{to}` for round {nr} of {mr}.")
-                }
-                (Some(to), Some(nr), None, _) => {
-                    format!("Loops back to `{to}` for round {nr}.")
-                }
-                (Some(to), None, _, Some(count)) => {
-                    let noun = if count == 1 { "task" } else { "tasks" };
-                    format!("Proceeds to `{to}` with {count} {noun} queued.")
-                }
-                (Some(to), None, _, None) => {
-                    format!("Proceeds to `{to}`.")
-                }
-                (None, _, _, Some(count)) => {
-                    let noun = if count == 1 { "task" } else { "tasks" };
-                    format!(
-                        "Resolves `{}` with option `{}` ({count} {noun} queued).",
-                        dec.node, option
-                    )
-                }
-                (None, _, _, None) => {
-                    format!("Resolves `{}` with option `{}`.", dec.node, option)
-                }
-            };
-
-            let total_q = dec.questions.as_ref().map_or(0, |q| q.questions.len());
-            let answered_q = if let Some(ref qdoc) = dec.questions {
-                qdoc.questions
-                    .iter()
-                    .filter(|q| {
-                        self.question_answer(&run_id, &decision_id, q.id.as_str())
-                            .is_some_and(|v| !v.trim().is_empty())
-                            || q.assumes.is_some()
-                    })
-                    .count()
-            } else {
-                0
-            };
-
-            (
-                unopened,
-                dec.notes.len(),
-                crate::inbox::consequence(dec, option.as_str()).unwrap_or(entry_desc),
-                to_node,
-                next_round,
-                max_rounds,
-                next_nodes,
-                next_task_count,
-                settles_findings,
-                note_routing,
-                answered_q,
-                total_q,
-            )
-        } else {
-            (
-                Vec::new(),
-                0,
-                format!(
-                    "Resolves decision `{}` with option `{}`.",
-                    short_decision_id(&decision_id),
-                    option
-                ),
-                None,
-                None,
-                None,
-                Vec::new(),
-                None,
-                BTreeMap::new(),
-                Vec::new(),
-                0,
-                0,
-            )
-        };
-
-        let expected_run_revision = self
-            .runs
-            .iter()
-            .find(|r| r.id == run_id)
-            .map(|r| r.revision);
-        let consequence = label.clone().unwrap_or(consequence);
-        let adjustment_text = self
-            .sessions
-            .get(run_id.as_str())
-            .and_then(|session| {
-                session
-                    .adjustments
-                    .get(&(decision_id.clone(), option.clone()))
-            })
-            .cloned()
-            .or_else(|| grant.as_ref().map(|proposal| proposal.amount.clone()))
-            .unwrap_or_default();
-        self.armed_migration_confirmation = None;
-        self.armed_confirmation = Some(ArmedConfirmation {
-            run_id,
-            decision_id,
-            option,
-            label,
-            grant,
-            refusal: None,
-            source_window,
-            review_rev: self.review_rev,
-            expected_run_revision,
-            daemon_id: self.active_daemon.id.clone(),
-            armed_at: now,
-            unopened_places,
-            unopened_acknowledged: false,
-            note_count,
-            consequence,
-            to_node,
-            next_round,
-            max_rounds,
-            next_nodes,
-            next_task_count,
-            settles_findings,
-            note_routing,
-            answered_questions,
-            total_questions,
-            adjustment_text,
-            with: None,
-            submitting: false,
-        });
-    }
-
-    /// Records that a person pressed `option`, which `decision_id` withholds, and says why. What
-    /// withholds an option (the configuration `rebind` applies) can change while the decision
-    /// waits and no event says so, so the caller reads the decision again; the fresh decision
-    /// opens the confirmation if it offers the option. Returns whether to read it again.
-    pub fn ask_withheld_option(
-        &mut self,
-        run_id: RunId,
-        decision_id: DecisionId,
-        option: OptionId,
-        source_window: WindowOrigin,
-    ) -> bool {
-        if let Err(reason) = self.can_arm_confirmation(&decision_id, &option) {
-            self.say_about_decision(decision_id.clone(), DecisionWords::Refused(reason));
-        }
-        let withheld = self.loaded_decisions.get(&decision_id).is_some_and(|dec| {
-            dec.open && dec.menu.iter().any(|m| m.option == option && !m.offered)
-        });
-        if !withheld || self.is_read_only() || self.active_daemon.is_preview {
-            return false;
-        }
-        self.asked_withheld = Some(AskedOption {
-            run_id,
-            decision_id,
-            option,
-            source_window,
-        });
-        true
-    }
-
-    /// Drops the press on a withheld option of `decision_id` when reading the decision again
-    /// failed, so a later read opens nothing the person no longer waits for.
-    pub fn forget_withheld_ask(&mut self, decision_id: &DecisionId) {
-        if self
-            .asked_withheld
-            .as_ref()
-            .is_some_and(|asked| &asked.decision_id == decision_id)
-        {
-            self.asked_withheld = None;
-        }
-    }
-
-    /// Says `words` on the place of `decision_id`, in whichever window holds it, in place of
-    /// what it said before.
-    pub fn say_about_decision(&mut self, decision_id: DecisionId, words: DecisionWords) {
-        self.decision_message = Some(DecisionMessage { decision_id, words });
-    }
-
-    /// What the place of `decision_id` says, if anything.
-    #[must_use]
-    pub fn decision_words(&self, decision_id: &DecisionId) -> Option<&DecisionWords> {
-        self.decision_message
-            .as_ref()
-            .filter(|message| &message.decision_id == decision_id)
-            .map(|message| &message.words)
-    }
-
-    /// The open decisions `origin` shows, which it reads again when it regains focus: the active
-    /// tab and the split tab of the main window, or a tear-off's own tab. Empty unless the
-    /// daemon is connected.
-    #[must_use]
-    pub fn open_decisions_shown_in(&self, origin: WindowOrigin) -> Vec<(RunId, DecisionId)> {
-        if self.connection_state != ConnectionState::Connected {
-            return Vec::new();
-        }
-        let tabs: Vec<&EditorTab> = match origin {
-            WindowOrigin::Main => self
-                .active_session()
-                .map(|session| {
-                    session
-                        .active_tab()
-                        .into_iter()
-                        .chain(session.split_right_tab.as_ref())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            WindowOrigin::TearOff(id) => self
-                .torn_off_tabs
-                .get(&id)
-                .map(|torn| &torn.tab)
-                .into_iter()
-                .collect(),
-        };
-        let mut shown: Vec<(RunId, DecisionId)> = Vec::new();
-        for tab in tabs {
-            if let TabKind::PlanReview {
-                run_id,
-                decision_id,
-            } = &tab.kind
-            {
-                let open = self
-                    .loaded_decisions
-                    .get(decision_id)
-                    .is_some_and(|dec| dec.open);
-                let pair = (run_id.clone(), decision_id.clone());
-                if open && !shown.contains(&pair) {
-                    shown.push(pair);
-                }
-            }
-        }
-        shown
-    }
-
-    /// Updates optional adjustment instructions attached to an armed confirmation.
-    pub fn set_confirmation_adjustment_text(&mut self, text: String) {
-        if let Some(ref mut arm) = self.armed_confirmation {
-            // Keep a refused grant on the open form. A fresh grant starts at its own proposal.
-            if let (None, Some(session)) = (&arm.grant, self.sessions.get_mut(arm.run_id.as_str()))
-            {
-                session
-                    .adjustments
-                    .insert((arm.decision_id.clone(), arm.option.clone()), text.clone());
-            }
-            arm.adjustment_text = text;
-        }
-    }
-
-    /// Marks the currently armed confirmation as submitting to prevent duplicate RPCs.
-    pub fn begin_submit_confirmation(&mut self) -> bool {
-        if let Some(ref mut arm) = self.armed_confirmation {
-            if arm.submitting {
-                return false;
-            }
-            arm.submitting = true;
-            arm.refusal = None;
-            return true;
-        }
-        false
-    }
-
-    /// Clears the in-flight submitting guard when a live `decision.resolve` RPC fails.
-    pub fn cancel_submit_confirmation(&mut self) {
-        if let Some(ref mut arm) = self.armed_confirmation {
-            arm.submitting = false;
-        }
-    }
-
-    /// The engine refused the confirmation sent for `decision_id`: it stays armed as the person
-    /// left it, with the engine's `words` at its field, and the decision stays open until the
-    /// caller reads it again. Returns `false` when no confirmation of that decision is armed, so
-    /// the caller says the words on the decision's place.
-    pub fn refuse_submitted_confirmation(
-        &mut self,
-        decision_id: &DecisionId,
-        words: String,
-    ) -> bool {
-        match self.armed_confirmation.as_mut() {
-            Some(arm) if &arm.decision_id == decision_id => {
-                arm.submitting = false;
-                arm.refusal = Some(words);
-                true
-            }
-            Some(_) | None => false,
-        }
-    }
-
-    /// Toggles the unopened-places acknowledgment checkbox on the armed confirmation.
-    pub fn toggle_unopened_acknowledged(&mut self) {
-        if let Some(ref mut arm) = self.armed_confirmation {
-            arm.unopened_acknowledged = !arm.unopened_acknowledged;
-        }
-    }
-
-    /// Dismisses any armed confirmation cleanly.
-    pub fn disarm_confirmation(&mut self) {
-        self.armed_confirmation = None;
-    }
-
     /// Arms Layer 2 confirmation for applying `items` via `migration.apply`, scoped strictly
     /// to `source_window` and the active daemon.
     pub fn arm_migration_confirmation(
@@ -4341,7 +3011,6 @@ impl DesktopStore {
                 expected_revisions.insert(item.id.clone(), rev.clone());
             }
         }
-        self.armed_confirmation = None;
         self.armed_migration_confirmation = Some(ArmedMigrationConfirmation {
             items,
             include_advisory,
@@ -4414,112 +3083,9 @@ impl DesktopStore {
         Ok(arm)
     }
 
-    /// Advances `review_rev` and immediately dismisses any armed confirmation (called on
-    /// note edits, answer edits, decision revisions, or daemon switches).
-    pub fn invalidate_review_arm(&mut self) {
-        self.review_rev = self.review_rev.saturating_add(1);
-        self.armed_confirmation = None;
-    }
-
-    /// Enforces all confirmation safety invariants before allowing `decision.resolve`.
-    pub fn can_submit_confirmation(
-        &self,
-        active_window: WindowOrigin,
-        dialog_focused: bool,
-        is_repeat: bool,
-        now: Instant,
-    ) -> Result<&ArmedConfirmation, ConfirmationBlockReason> {
-        let Some(ref arm) = self.armed_confirmation else {
-            return Err(ConfirmationBlockReason::NotArmed);
-        };
-        if !self.online() || !self.can_answer_decision(&arm.decision_id) {
-            return Err(ConfirmationBlockReason::ReadOnlyAccess);
-        }
-        if arm.submitting || self.migration_applying {
-            return Err(ConfirmationBlockReason::AlreadySubmitting);
-        }
-        if let Some(dec) = self.loaded_decisions.get(&arm.decision_id) {
-            if !dec.open {
-                return Err(ConfirmationBlockReason::DecisionClosed);
-            }
-            if !dec.menu.is_empty() && !dec.menu.iter().any(|m| m.option == arm.option && m.offered)
-            {
-                return Err(ConfirmationBlockReason::OptionNotOffered);
-            }
-        }
-        if arm.daemon_id != self.active_daemon.id {
-            return Err(ConfirmationBlockReason::DaemonSwitched);
-        }
-        if arm.review_rev != self.review_rev {
-            return Err(ConfirmationBlockReason::StaleReviewRevision);
-        }
-        if let Some(expected_rev) = arm.expected_run_revision {
-            if self
-                .runs
-                .iter()
-                .find(|r| r.id == arm.run_id)
-                .is_some_and(|r| r.revision != expected_rev)
-            {
-                return Err(ConfirmationBlockReason::StaleReviewRevision);
-            }
-        }
-        if active_window != arm.source_window {
-            return Err(ConfirmationBlockReason::WrongSourceWindow);
-        }
-        if !dialog_focused {
-            return Err(ConfirmationBlockReason::FocusOutsideDialog);
-        }
-        if is_repeat {
-            return Err(ConfirmationBlockReason::KeyRepeatIgnored);
-        }
-        if now.saturating_duration_since(arm.armed_at)
-            < Duration::from_millis(CONFIRMATION_ARM_LOCK_MS)
-        {
-            return Err(ConfirmationBlockReason::ArmLockActive);
-        }
-        if !arm.unopened_places.is_empty() && !arm.unopened_acknowledged {
-            return Err(ConfirmationBlockReason::UnopenedNotAcknowledged);
-        }
-        if self.option_requires_questions(&arm.decision_id, &arm.option)
-            && !self
-                .unanswered_required_questions(&arm.run_id, &arm.decision_id)
-                .is_empty()
-        {
-            return Err(ConfirmationBlockReason::UnansweredRequiredQuestions);
-        }
-        Ok(arm)
-    }
-
-    /// Returns `true` when submitting `option` on `decision_id` must satisfy all required questions.
-    #[must_use]
-    pub fn option_requires_questions(&self, decision_id: &DecisionId, option: &OptionId) -> bool {
-        let Some(dec) = self.loaded_decisions.get(decision_id) else {
-            return false;
-        };
-        if dec.questions.is_none() {
-            return false;
-        }
-        if dec.kind == yunta_domain::event::DecisionKind::Questions {
-            return true;
-        }
-        let is_loopback = dec
-            .menu
-            .iter()
-            .find(|m| &m.option == option)
-            .is_some_and(|m| m.next_round.is_some())
-            || option.as_str() == "adjust";
-        !is_loopback
-    }
-
     /// Adjusts left dock width within clamped bounds.
     pub fn resize_left_dock(&mut self, width: f32) {
         self.left_dock_px = width.clamp(MIN_LEFT_DOCK_PX, MAX_LEFT_DOCK_PX);
-        self.persist_geometry();
-    }
-
-    /// Adjusts right dock width within clamped bounds.
-    pub fn resize_right_dock(&mut self, width: f32) {
-        self.right_dock_px = width.clamp(MIN_RIGHT_DOCK_PX, MAX_RIGHT_DOCK_PX);
         self.persist_geometry();
     }
 
@@ -4569,6 +3135,19 @@ impl DesktopStore {
         self.file_trees.insert(key, files);
     }
 
+    /// Opens the run of the preview that is `run`, which joins the lists from then on.
+    pub(crate) fn open_example(&mut self, run: &RunId) {
+        let mut examples = crate::preview::run_window::runs().iter();
+        let Some(example) = examples.find(|example| example.run.id == *run) else {
+            return;
+        };
+        self.apply_run_update(example.run.clone());
+        if let Some(decision) = &example.decision {
+            self.apply_decision_loaded(decision.clone());
+        }
+        self.open_run_at(run, None, None);
+    }
+
     /// Performs live `nucleo-matcher` fuzzy matching across Sessions, Decisions, Worktree
     /// Files, Workflows, and Workstation Commands, producing right-pane preview content.
     #[must_use]
@@ -4587,10 +3166,10 @@ impl DesktopStore {
             if let Some(ref br) = run.branch {
                 preview_lines.push(format!("Branch: {br}"));
             }
-            if let Some(stream) = self.voice_streams.get(&run.id) {
-                for entry in stream.iter().rev().take(6).rev() {
-                    preview_lines.push(entry.text.clone());
-                }
+            let known = self.run_screen(&run.id);
+            if let Some(thread) = known.and_then(|screen| screen.window.thread()) {
+                preview_lines.push(thread.moment.clone());
+                preview_lines.push(thread.outlook.text.clone());
             }
             if let Some(files) = self.file_trees.get(run.id.as_str()) {
                 for f in files.iter().take(4) {
@@ -4741,12 +3320,6 @@ impl DesktopStore {
                 PaletteCommand::ToggleLeftDock,
             ),
             (
-                "Toggle Agent Dock",
-                "Show or hide right agent voice stream",
-                format!("Alt+{PRIMARY_MOD_LABEL}+B"),
-                PaletteCommand::ToggleRightDock,
-            ),
-            (
                 "Toggle Embedded Terminal",
                 "Show or hide worktree PTY shell",
                 "Ctrl+`".to_string(),
@@ -4817,18 +3390,29 @@ impl DesktopStore {
                     PaletteCommand::SetStateReadOnly,
                 ),
                 (
-                    "State: Round 3",
-                    "Preview round 3 revision notice state",
-                    "preview".to_string(),
-                    PaletteCommand::SetStateRound3,
-                ),
-                (
                     "State: Policy Off",
                     "Preview organization policy-disabled notice",
                     "preview".to_string(),
                     PaletteCommand::SetStatePolicyOff,
                 ),
             ]);
+            for example in crate::preview::run_window::runs() {
+                let title = format!("State: {}", example.words());
+                candidates.push(PaletteItem {
+                    id: format!("example:{}", example.state),
+                    group: PaletteGroup::Commands,
+                    title: title.clone(),
+                    subtitle: "Open a run in this state".to_string(),
+                    accessory: "preview".to_string(),
+                    match_indices: Vec::new(),
+                    preview_title: title,
+                    preview_lines: vec![
+                        example.thread.moment.clone(),
+                        example.thread.outlook.text.clone(),
+                    ],
+                    target: PaletteTarget::OpenExample(example.run.id.clone()),
+                });
+            }
         }
 
         for (title, subtitle, shortcut, cmd) in commands {
@@ -4870,12 +3454,6 @@ impl DesktopStore {
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
         scored.into_iter().map(|(_, item)| item).collect()
     }
-}
-
-/// Builds a decision-scoped key for structured question answers inside `SessionContinuity`.
-#[must_use]
-pub fn scoped_question_key(decision_id: &DecisionId, question_id: &str) -> String {
-    format!("{decision_id}:{question_id}")
 }
 
 /// Returns the trailing 6 characters of a [`DecisionId`] for compact UI labels.
@@ -4925,20 +3503,6 @@ pub const fn run_status_glyph(status: RunStatus) -> &'static str {
         RunStatus::Stopped => "■",
         RunStatus::Finished => "✓",
         RunStatus::Closed => "×",
-    }
-}
-
-fn populate_default_session_tabs(session: &mut SessionContinuity, run: &RunView) {
-    if let Some(open_dec) = run.decisions.iter().find(|d| d.open) {
-        session.open_or_focus_tab(EditorTab::plan_review(
-            run.id.clone(),
-            open_dec.id.clone(),
-            format!("Review · {}", open_dec.node),
-        ));
-    }
-    session.open_or_focus_tab(EditorTab::session(run));
-    if run.decisions.iter().any(|d| d.open) {
-        session.active_tab_index = 0;
     }
 }
 
@@ -5044,71 +3608,6 @@ pub fn format_migration_risk(risk: MigrationRisk) -> &'static str {
 mod tests {
     use super::*;
 
-    /// Reached by: `crates/render/src/voice.rs`, `crates/protocol/src/views.rs`
-    #[test]
-    fn simultaneous_tool_results_keep_the_open_row_and_do_not_consume_intervening_frames() {
-        let mut store = preview_store();
-        let run_id = RunId::example();
-        let frame = |seq, id, kind: &str| {
-            VoiceEntry::from_protocol(VoiceMessage {
-                run_id: run_id.clone(),
-                session_id: yunta_domain::id::SessionId::example(),
-                seq,
-                turn: Some(1),
-                kind: kind.into(),
-                text: "check".into(),
-                tool_call: Some(Box::new(yunta_protocol::views::ToolCallView {
-                    id,
-                    name: "Bash".into(),
-                    command: Some(format!("test {id}")),
-                    result: Some(format!("output {id}")),
-                    duration_ms: Some(860),
-                    ..Default::default()
-                })),
-            })
-        };
-        store.append_voice_entry(run_id.clone(), frame(1, 1, "tool_started"));
-        store.toggle_voice_tool_expanded(&run_id, 0);
-        for (seq, id, kind) in [
-            (2, 2, "tool_started"),
-            (4, 1, "tool_finished"),
-            (3, 2, "tool_error"),
-            (1, 1, "tool_started"),
-        ] {
-            store.append_voice_entry(run_id.clone(), frame(seq, id, kind));
-        }
-        let entries = store
-            .voice_streams
-            .get(&run_id)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        assert!(matches!(entries,[first,second] if first.expanded
-            && matches!(&first.kind,VoiceEntryKind::ToolCall{status,duration,output,..} if status=="finished" && duration.as_deref()==Some("860 ms") && output.contains("output 1"))
-            && matches!(&second.kind,VoiceEntryKind::ToolCall{status,output,..} if status=="failed" && output.contains("output 2"))));
-    }
-
-    #[test]
-    fn tool_activity_preserves_phase_and_never_assumes_success() {
-        for (kind, text, expected) in [
-            ("tool", "build (error): broken", "failed"),
-            ("tool", "build (started)", "running"),
-            ("tool", "build", "unknown"),
-            ("tool_error", "build (finished)", "failed"),
-            ("tool_finished", "build", "finished"),
-        ] {
-            let row = VoiceEntry::from_protocol(VoiceMessage {
-                run_id: RunId::example(),
-                session_id: yunta_domain::id::SessionId::example(),
-                seq: 1,
-                tool_call: None,
-                turn: Some(1),
-                kind: kind.into(),
-                text: text.into(),
-            });
-            assert!(matches!(row.kind,VoiceEntryKind::ToolCall{status,..} if status==expected));
-        }
-    }
-
     fn preview_store() -> DesktopStore {
         let opt = DaemonOption {
             id: "preview".to_string(),
@@ -5125,110 +3624,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_steer_stays_with_the_original_visit_after_an_agent_switch() {
-        let mut store = preview_store();
-        let run = store.runs[0].id.clone();
-        store.switch_session(run.as_str());
-        let sender = (yunta_domain::id::SessionId::example(), 1);
-        let other = (sender.0.clone(), 2);
-        store.select_agent(&run, sender.clone());
-        let mut sent = VoiceEntry::steer(1, "Check the cap");
-        sent.source = Some(sender.0.clone());
-        store.append_voice_entry(run.clone(), sent);
-        store.select_agent(&run, other.clone());
-        store.rollback_optimistic_steer(&run, &sender, 1, "Check the cap");
-        let active = store.active_session().unwrap();
-        assert_eq!(active.live_target, Some(other));
-        assert!(active.steer_draft.is_empty());
-        let notice = store.voice_streams[&run].last().expect("rejected message");
-        assert!(matches!(notice.kind, VoiceEntryKind::SystemNotice));
-        assert!(notice.text.contains("Check the cap"));
-    }
-
-    /// The first run of the preview while it runs, with `visits` of its first agent at work.
-    fn at_work(store: &DesktopStore, visits: &[u32]) -> RunView {
-        let mut run = store.runs[0].clone();
-        run.status = RunStatus::Running;
-        run.sessions.truncate(1);
-        let agent = run.sessions.remove(0);
-        run.sessions = visits
-            .iter()
-            .map(|visit| SessionView {
-                visit: *visit,
-                active: true,
-                parked: false,
-                ..agent.clone()
-            })
-            .collect();
-        run.route.stops = vec![RouteStop {
-            kind: yunta_domain::outline::RouteStopKind::Agent,
-            label: "fix".into(),
-            mark: yunta_domain::outline::RouteStopMark::Ahead,
-            runners: Vec::new(),
-        }];
-        run.revision += 1;
-        run
-    }
-
-    fn visit_of(recipient: Recipient<'_>) -> u32 {
-        match recipient {
-            Recipient::Live(agent) => agent.visit,
-            other => panic!("no agent takes the message: {other:?}"),
-        }
-    }
-
-    /// Reached by: `crates/protocol/src/views.rs`, `crates/domain/src/outline.rs`
-    #[test]
-    fn a_draft_stays_with_the_visit_it_was_written_to() {
-        let mut store = preview_store();
-        let run = at_work(&store, &[1]);
-        store.apply_run_update(run.clone());
-        store.set_steer_draft(&run.id, "Keep it small".into());
-        let next = RunView {
-            revision: run.revision + 1,
-            ..at_work(&store, &[2])
-        };
-        store.apply_run_update(next.clone());
-        assert_eq!(store.recipient(&next), Recipient::Nobody);
-        assert!(
-            store.takes_messages(&next),
-            "the draft can be copied and cleared"
-        );
-        store.set_steer_draft(&run.id, String::new());
-        assert_eq!(visit_of(store.recipient(&next)), 2);
-    }
-
-    /// What is written before anybody is at work is for the first agent that comes, and when
-    /// several do, for the one the person chooses.
-    #[test]
-    fn a_draft_written_ahead_goes_to_the_agent_that_comes() {
-        let mut store = preview_store();
-        let mut ahead = at_work(&store, &[]);
-        let id = ahead.id.clone();
-        store.apply_run_update(ahead.clone());
-        let coming = Recipient::Coming(&ahead.route.stops[0]);
-        assert_eq!(store.recipient(&ahead), coming);
-        store.set_steer_draft(&id, "Keep it small".into());
-
-        let mut several = ahead.clone();
-        several.sessions = at_work(&preview_store(), &[1, 2]).sessions;
-        several.revision += 1;
-        store.apply_run_update(several.clone());
-        assert_eq!(store.recipient(&several), Recipient::Unchosen);
-        let agent = several.sessions[0].id.clone();
-        store.select_agent(&id, (agent.clone(), 2));
-        assert_eq!(visit_of(store.recipient(&several)), 2);
-        store.select_agent(&id, (agent, 1));
-        assert_eq!(visit_of(store.recipient(&several)), 2, "the draft holds it");
-        assert_eq!(store.steer_draft(&id), "Keep it small");
-
-        ahead.status = RunStatus::Finished;
-        assert_eq!(store.recipient(&ahead), Recipient::Nobody);
-    }
-
-    #[test]
-    fn session_continuity_preserves_open_file_scroll_cursor_and_drafts_across_switches_and_pushes()
-    {
+    fn a_file_stays_as_the_person_left_it_while_they_go_to_another_run_and_the_first_moves() {
         let mut store = preview_store();
         let first_id = store.runs.first().expect("run 1").id.as_str().to_string();
         let second_id = store.runs.get(1).expect("run 2").id.as_str().to_string();
@@ -5236,17 +3632,10 @@ mod tests {
         store.switch_session(&first_id);
         store.open_file_tab("src/retry.rs".to_string(), Some(42));
         store.set_scroll_and_cursor(240, 42, 12);
-        let first = store.runs.first().expect("run 1").id.clone();
-        store.set_steer_draft(&first, "Verify 429 Retry-After cap".to_string());
-        store.set_note_draft(
-            "42-43@src/retry.rs".to_string(),
-            "Does 30s apply to 429?".to_string(),
-        );
 
         store.switch_session(&second_id);
         assert_ne!(store.active_session_id, first_id);
 
-        // Live push updating the first run must never clobber its saved continuity.
         let mut updated = store.runs.first().expect("run 1").clone();
         updated.revision += 1;
         store.apply_run_update(updated);
@@ -5257,135 +3646,118 @@ mod tests {
         assert_eq!(restored.scroll_offset, 240);
         assert_eq!(restored.cursor_line, 42);
         assert_eq!(restored.cursor_col, 12);
-        assert_eq!(restored.steer_draft, "Verify 429 Retry-After cap");
-        assert_eq!(
-            restored
-                .note_drafts
-                .get("42-43@src/retry.rs")
-                .map(String::as_str),
-            Some("Does 30s apply to 429?")
+    }
+
+    /// The forge says a pull request was merged once its run is over, so the run keeps its
+    /// revision, and an answer read before the merge can arrive after it.
+    #[test]
+    fn a_merged_pull_request_stays_merged_whichever_comes_last() {
+        let pull_request = |state: &str| yunta_protocol::views::PullRequestView {
+            number: 7,
+            url: "https://github.com/acme/build/pull/7".to_string(),
+            head_branch: "yunta/retry-backoff".to_string(),
+            base_branch: "main".to_string(),
+            state: state.to_string(),
+            merge_commit: None,
+            stale: false,
+        };
+        let mut store = preview_store();
+        let mut open = store.runs.first().expect("run").clone();
+        open.pull_request = Some(pull_request("open"));
+        let mut merged = open.clone();
+        merged.pull_request = Some(pull_request("merged"));
+        let says = |store: &DesktopStore| {
+            let run = store.runs.iter().find(|run| run.id == open.id);
+            let pull_request = run.and_then(|run| run.pull_request.clone());
+            pull_request.map(|pull_request| pull_request.state)
+        };
+
+        store.apply_run_update(open.clone());
+        assert_eq!(says(&store).as_deref(), Some("open"));
+        store.apply_run_update(merged);
+        store.apply_run_update(open.clone());
+        assert_eq!(says(&store).as_deref(), Some("merged"), "one run read");
+        store.apply_runs_snapshot(vec![open.clone()]);
+        assert_eq!(says(&store).as_deref(), Some("merged"), "a list read");
+    }
+
+    /// What was read before a run was deleted can arrive after the daemon says that it was.
+    #[test]
+    fn a_deleted_run_stays_deleted_and_one_out_of_sight_comes_back() {
+        let mut store = preview_store();
+        let run = store.runs.first().expect("run").clone();
+        let is_there = |store: &DesktopStore| {
+            let has_tab = store.session_tabs.iter().any(|tab| tab == run.id.as_str());
+            let is_listed = store.runs.iter().any(|held| held.id == run.id);
+            assert_eq!(has_tab, is_listed);
+            is_listed
+        };
+
+        store.apply_runs_snapshot(Vec::new());
+        assert!(!is_there(&store));
+        assert!(store.take_awaited_run(run.clone()));
+        assert!(
+            is_there(&store),
+            "a list that has it not says nothing of the next"
         );
+
+        store.apply_run_deleted(&run.id);
+        store.apply_run_update(run.clone());
+        assert!(!is_there(&store), "one run read");
+        store.apply_runs_snapshot(vec![run.clone()]);
+        assert!(!is_there(&store), "a list read");
+
+        assert!(store.status_notice.is_none());
+        assert!(!store.take_awaited_run(run.clone()));
+        let told = store.status_notice.map(|notice| notice.message);
+        assert_eq!(told, Some(format!("Deleted run {}.", run.id.short_id())));
     }
 
     #[test]
-    fn canonical_tearoff_close_disarms_tearoff_confirmation_and_gates_enforce_all_safety_rules() {
+    fn a_torn_off_tab_leaves_the_main_window_and_comes_back_to_it() {
         let mut store = preview_store();
-        let run = store.runs.first().expect("waiting run").clone();
-        let dec = run.decisions.first().expect("open decision").clone();
-        let approve = OptionId::parse("approve").expect("option id");
-
+        let run = store.runs.first().expect("run").id.clone();
+        store.show_run(run.as_str());
         let tab_before = store
             .active_session()
             .and_then(|s| s.active_tab())
             .expect("active tab")
             .id
             .clone();
-        let outcome = store.toggle_tear_off(None, WindowOrigin::Main);
-        let tear_off_id = match outcome {
-            TearOffToggleOutcome::Open { tear_off_id, .. } => tear_off_id,
-            other => panic!("expected tear-off open, got {other:?}"),
+        let in_main = |store: &DesktopStore| {
+            let session = store.active_session().expect("session");
+            session.open_tabs.iter().any(|tab| tab.id == tab_before)
         };
-        assert!(
-            !store
-                .active_session()
-                .expect("session")
-                .open_tabs
-                .iter()
-                .any(|t| t.id == tab_before),
-            "torn-off tab must detach from the main tab strip while torn off"
-        );
+        let outcome = store.toggle_tear_off(None, WindowOrigin::Main);
+        let TearOffToggleOutcome::Open { tear_off_id, .. } = outcome else {
+            panic!("expected tear-off open, got {outcome:?}");
+        };
+        assert!(!in_main(&store));
+        assert!(store.runs_on_show().contains(&run));
 
-        let t0 = Instant::now();
-        store.arm_confirmation(
-            run.id.clone(),
-            dec.id.clone(),
-            approve.clone(),
-            WindowOrigin::TearOff(tear_off_id),
-            t0,
-        );
-        let armed = store.armed_confirmation.as_ref().expect("armed");
-        assert_eq!(armed.next_task_count, Some(2));
-        assert!(!armed.next_nodes.is_empty());
-        assert!(!armed.note_routing.is_empty());
+        let mut moved = store.active_run().expect("run").clone();
+        moved.revision += 1;
+        store.apply_run_update(moved);
+        assert!(!in_main(&store), "a run that moves stays in its window");
+        store.apply_runs_snapshot(store.runs.clone());
+        assert!(!in_main(&store), "a list read again leaves it there");
 
-        // 1. Focus outside dialog or wrong window must fail.
-        let after_lock = t0 + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 10);
-        assert_eq!(
-            store.can_submit_confirmation(WindowOrigin::Main, true, false, after_lock),
-            Err(ConfirmationBlockReason::WrongSourceWindow)
-        );
-        assert_eq!(
-            store.can_submit_confirmation(
-                WindowOrigin::TearOff(tear_off_id),
-                false,
-                false,
-                after_lock
-            ),
-            Err(ConfirmationBlockReason::FocusOutsideDialog)
-        );
-        // 2. Key repeat must fail.
-        assert_eq!(
-            store.can_submit_confirmation(
-                WindowOrigin::TearOff(tear_off_id),
-                true,
-                true,
-                after_lock
-            ),
-            Err(ConfirmationBlockReason::KeyRepeatIgnored)
-        );
-        // 3. Arm lock (< 400ms) must fail.
-        assert_eq!(
-            store.can_submit_confirmation(
-                WindowOrigin::TearOff(tear_off_id),
-                true,
-                false,
-                t0 + Duration::from_millis(100)
-            ),
-            Err(ConfirmationBlockReason::ArmLockActive)
-        );
-        // 4. Unopened places require explicit acknowledgment.
-        assert_eq!(
-            store.can_submit_confirmation(
-                WindowOrigin::TearOff(tear_off_id),
-                true,
-                false,
-                after_lock
-            ),
-            Err(ConfirmationBlockReason::UnopenedNotAcknowledged)
-        );
-        store.toggle_unopened_acknowledged();
-        assert!(store
-            .can_submit_confirmation(WindowOrigin::TearOff(tear_off_id), true, false, after_lock)
-            .is_ok());
-
-        // 5. Closing the tear-off via canonical toggle immediately disarms the tear-off confirmation
-        //    and returns the detached tab cleanly to its originating main session.
         let closed = store.toggle_tear_off(None, WindowOrigin::TearOff(tear_off_id));
         assert!(matches!(closed, TearOffToggleOutcome::Closed { .. }));
-        assert!(store.armed_confirmation.is_none());
-        assert!(
-            store
-                .active_session()
-                .expect("session")
-                .open_tabs
-                .iter()
-                .any(|t| t.id == tab_before),
-            "re-docked tab must return cleanly to the main tab strip"
-        );
+        assert!(in_main(&store));
     }
 
     #[test]
-    fn switching_daemon_clears_prior_sessions_and_invalidates_armed_confirmation() {
+    fn a_tab_cuts_a_long_name_after_a_word_and_says_so() {
+        let cut = |text: &str| cut_at_a_word(text, 12);
+        assert_eq!(cut("retry backoff"), "retry…");
+        assert_eq!(cut("retry again"), "retry again");
+        assert_eq!(cut("incomprehensibilities"), "incomprehens…");
+    }
+
+    #[test]
+    fn switching_daemon_clears_what_the_other_one_held() {
         let mut store = preview_store();
-        let run = store.runs.first().expect("run").clone();
-        let dec = run.decisions.first().expect("dec").clone();
-        store.arm_confirmation(
-            run.id,
-            dec.id,
-            OptionId::parse("approve").expect("opt"),
-            WindowOrigin::Main,
-            Instant::now(),
-        );
         assert!(!store.search_palette("PAY-142").is_empty());
 
         let next_daemon = DaemonOption {
@@ -5395,7 +3767,6 @@ mod tests {
             is_preview: false,
         };
         let _ = store.apply_daemon_switched(next_daemon);
-        assert!(store.armed_confirmation.is_none());
         assert!(store.runs.is_empty());
         assert!(store.search_palette("PAY-142").is_empty());
     }

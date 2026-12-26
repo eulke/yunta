@@ -1,0 +1,245 @@
+import {
+  type PointerEvent,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { flushSync } from "react-dom";
+import { fetchCodeReader } from "../../lib/codeReader";
+import { useKeyboardInset } from "../../lib/keyboardInset";
+import { settleAfterPress } from "../../lib/settleAfterPress";
+import { isShown } from "../../lib/ui-helpers";
+import { Box, writeInTheBox } from "./Box";
+import { CONFIRMATION } from "./Confirming";
+import { CLOSE_EVIDENCE, EvidencePane } from "./evidence/EvidencePane";
+import type { EvidenceSearch } from "./evidence/evidence";
+import { Header, SIDE_CHAT_BUTTON } from "./Header";
+import type { GivenFocus, LiveRun } from "./liveRun";
+import type { LiveRuns } from "./liveRuns";
+import { type RunScreen, RunScreenContext } from "./runScreen";
+import type { ChatAct, MenuAct, Quoted } from "./runWindow";
+import { QUESTION_FIELD, SideChat } from "./SideChat";
+import { entryId, Thread } from "./thread/Thread";
+import { useEvidence, useMarkOpened } from "./useEvidence";
+import { useOfWindow, useOnScreen, useWindow } from "./useLiveRun";
+import { useRunKeys } from "./useRunKeys";
+import { type SteadyScroll, useSteadyScroll } from "./useSteadyScroll";
+import { useWaysOut } from "./useWaysOut";
+
+/** Under this width the evidence and the side chat take the whole window, one at a time. */
+const ONE_AT_A_TIME = "(width < 680px)";
+/** Where the finger is the pointer, a text that takes the focus raises a keyboard over the run. */
+const BY_HAND = "(pointer: coarse)";
+
+function matches(query: string): boolean {
+  return window.matchMedia?.(query).matches ?? false;
+}
+
+/** The window of a run: its thread, the box, and what opens beside them. */
+export function RunWindowScreen({
+  live,
+  runs,
+  decision,
+  search,
+}: {
+  live: LiveRun;
+  runs: LiveRuns;
+  decision: string | null;
+  search: EvidenceSearch;
+}) {
+  const { model } = live;
+  useEffect(() => void fetchCodeReader(), []);
+  useOnScreen(live);
+  useKeyboardInset();
+  useDecisionOfTheAddress(live, decision);
+  const chatIsOpen = useSideChatAsLeft(live, runs);
+  const evidence = useEvidence(live, decision, search);
+  useMarkOpened(live, evidence.open);
+
+  const pane = useRef<HTMLDivElement>(null);
+  const scroll = useSteadyScroll(pane);
+  const [rows, setRows] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const [marked, setMarked] = useState<{ readonly entry: string } | null>(null);
+  const { leads, pickHere } = useWaysOut(live);
+
+  // What the evidence was opened from takes the focus back.
+  const opener = useRef<Element | null>(null);
+  const { show, choose, close: hide } = evidence;
+  const closeEvidence = useCallback(() => {
+    flushSync(hide);
+    focusOn(opener.current);
+    opener.current = null;
+  }, [hide]);
+  const closeChat = useCallback(() => live.act({ kind: "chat", act: { kind: "close" } }), [live]);
+
+  const screen = useMemo<RunScreen>(() => {
+    /** What covers the thread goes, so that the thread and the box show. */
+    const uncover = () => {
+      if (!matches(ONE_AT_A_TIME)) return;
+      flushSync(hide);
+      closeChat();
+    };
+    const inTheChat = (act: ChatAct) => {
+      if (matches(ONE_AT_A_TIME)) flushSync(hide);
+      live.act({ kind: "chat", act });
+    };
+    return {
+      live,
+      open: (next, chosen = null) => {
+        const from = document.activeElement;
+        if (!from?.closest(".run-side")) opener.current = from;
+        if (matches(ONE_AT_A_TIME)) closeChat();
+        flushSync(() => show(next, chosen));
+        focusOn(document.getElementById(CLOSE_EVIDENCE));
+      },
+      choose,
+      goToTheBox: () => {
+        uncover();
+        const confirmation = document.getElementById(CONFIRMATION);
+        if (confirmation) focusOn(confirmation);
+        else writeInTheBox();
+      },
+      quote: (place: Quoted) => {
+        uncover();
+        live.act({ kind: "quote", place });
+      },
+      openChat: () => inTheChat({ kind: "open" }),
+      askAbout: (place: Quoted) => inTheChat({ kind: "about", place }),
+      goTo: (entry) => {
+        uncover();
+        const isStep = model.thread?.entries.some(
+          ({ id, body }) => id === entry && body.kind === "step",
+        );
+        flushSync(() => {
+          if (!isShown(pane.current)) hide();
+          if (isStep) setRows((held) => new Map(held).set(entry, true));
+          setMarked({ entry });
+        });
+        const at = document.getElementById(entryId(entry));
+        if (!at) return;
+        scroll.show(at);
+        focusOn(at);
+      },
+      fold: (id, row, open) =>
+        scroll.fold(row, () => flushSync(() => setRows((held) => new Map(held).set(id, open)))),
+    };
+  }, [live, model, scroll, show, choose, hide, closeChat]);
+
+  const foot = useRef<HTMLElement>(null);
+  useRunKeys({ live, screen, evidence: evidence.open, closeEvidence, closeChat });
+
+  const press = (event: PointerEvent) => {
+    const at = event.target instanceof Element ? event.target : null;
+    if (at?.closest("button, a, select, label, summary, input, [data-line]"))
+      settleAfterPress(live);
+  };
+  const pick = (item: MenuAct) => {
+    if (!pickHere(item)) live.act({ kind: "pick", item });
+  };
+  return (
+    <RunScreenContext value={screen}>
+      <main
+        className="run-window"
+        data-evidence={evidence.open !== null}
+        data-chat={chatIsOpen}
+        onPointerDownCapture={press}
+      >
+        <Header leads={leads} onPick={pick} />
+        <Thread pane={pane} scroll={scroll} rows={rows} marked={marked} decision={decision} />
+        <footer ref={foot} className="run-foot" tabIndex={-1}>
+          <div className="run-col">
+            <Box />
+          </div>
+        </footer>
+        {evidence.open ? (
+          <EvidencePane evidence={evidence.open} chosen={evidence.chosen} onClose={closeEvidence} />
+        ) : null}
+        {chatIsOpen ? <SideChat /> : null}
+        <GoesWhereItAsks live={live} scroll={scroll} foot={foot} />
+      </main>
+    </RunScreenContext>
+  );
+}
+
+function focusOn(element: Element | null): void {
+  if (element instanceof HTMLElement && element.isConnected) {
+    element.focus({ preventScroll: true });
+  }
+}
+
+/** The address of a decision brings it to the box, once for each address. */
+function useDecisionOfTheAddress(live: LiveRun, decision: string | null): void {
+  useLayoutEffect(() => {
+    if (decision) live.act({ kind: "go_to", decision });
+  }, [live, decision]);
+}
+
+/**
+ * Whether the side chat stands beside the run. It is as the person left it, on this run or on
+ * another, and it takes no focus when it was already there.
+ */
+function useSideChatAsLeft(live: LiveRun, runs: LiveRuns): boolean {
+  useLayoutEffect(() => {
+    if (runs.sideChatIsOpen === live.model.sideChatIsOpen) return;
+    live.act({ kind: "chat", act: { kind: runs.sideChatIsOpen ? "open" : "close" } });
+    live.takeFocus();
+  }, [live, runs]);
+  const isOpen = useOfWindow(live, (model) => model.sideChatIsOpen);
+  const wasOpen = useRef(isOpen);
+  useEffect(() => {
+    // What the person did here, and not what the window held from another visit.
+    if (wasOpen.current !== isOpen) runs.sideChatIsOpen = isOpen;
+    if (wasOpen.current && !isOpen) {
+      const { activeElement } = document;
+      if (activeElement === document.body) focusOn(document.getElementById(SIDE_CHAT_BUTTON));
+    }
+    wasOpen.current = isOpen;
+  }, [runs, isOpen]);
+  return isOpen;
+}
+
+/** Puts the keyboard and the thread where the window asks, once what it asks for is on screen. */
+function GoesWhereItAsks({
+  live,
+  scroll,
+  foot,
+}: {
+  live: LiveRun;
+  scroll: SteadyScroll;
+  foot: RefObject<HTMLElement | null>;
+}) {
+  useWindow(live);
+  useLayoutEffect(() => {
+    const given = live.takeFocus();
+    if (given) giveFocus(given, foot.current);
+    if (live.takeToTheEnd()) scroll.toTheEnd();
+  });
+  return null;
+}
+
+function giveFocus({ to, by }: GivenFocus, foot: HTMLElement | null): void {
+  const { activeElement: at } = document;
+  // An answer of the daemon takes the focus from nobody who went on with something else.
+  if (by === null && at !== document.body && !foot?.contains(at)) return;
+  const byHand = matches(BY_HAND);
+  switch (to) {
+    case "confirmation":
+      focusOn(document.getElementById(CONFIRMATION));
+      break;
+    case "chat_text": {
+      const text = document.getElementById(QUESTION_FIELD);
+      focusOn(byHand ? (text?.closest("aside") ?? null) : text);
+      break;
+    }
+    case "text":
+      if (!byHand || WRITES.has(by?.kind ?? "")) writeInTheBox();
+      else if (at === document.body) focusOn(foot);
+  }
+}
+
+/** The acts after which a person writes, so that the keyboard of a phone is what they expect. */
+const WRITES: ReadonlySet<string> = new Set(["quote", "write_to", "open_note", "take_back"]);

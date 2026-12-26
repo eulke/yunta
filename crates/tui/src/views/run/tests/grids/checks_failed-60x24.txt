@@ -1,0 +1,24 @@
+ yunta / Runs / ECB43W                            Connected
+ Cap webhook retry backoff at 30 seconds and cover the att…
+ Needs you  The change is safe on the run's branch
+ ✓ review ── ✕ tests ── ◆ ship ── pr
+─────────────────────────────────────────── 37 more above ──
+ tests failed exit 101 · attempt 1
+ running 214 tests
+ test store::keeps_deliveries ... FAILED
+ thread 'store::keeps_deliveries' panicked at
+ tests/store.rs:18:
+ could not connect to postgres at 127.0.0.1:5432:
+ connection refused (os error 61)
+ test result: FAILED. 213 passed; 1 failed
+
+ To change the code, answer with what should change, or
+ stop the run and start over.
+ yunta practice --failure practices it in a project of its
+ 1 more below · G goes to the end
+┌ ! tests failed. How should the run go on? ───────────────┐
+│   Retry runs the checks again on the same commit.        │
+│ Add a note to your answer…                               │
+│                2 [Stop run]  1 [Retry the checks → ship] │
+└──────────────────────────────────────────────────────────┘
+  1 2 Answer  m Write  Tab Next  Esc Back  ? Keys

@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use serde_json::{json, Value};
 use yunta_testkit::models::{claude_initialize, claude_settings};
 use yunta_testkit::script::{
-    find_script_arg, hang, invoke_bridge_tool, list_refusal, load_script, DoubleScript,
-    ModelListAnswer, TurnAction,
+    find_script_arg, hang, home, invoke_bridge_tool, list_refusal, load_script, DoubleScript,
+    KeptConversation, ModelListAnswer, TurnAction,
 };
 
 fn main() -> ExitCode {
@@ -75,6 +75,18 @@ fn main() -> ExitCode {
         }
     }
 
+    // The tools the launch leaves the CLI; without the flag, all of them.
+    let tools: Option<Vec<String>> = args
+        .windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--tools"))
+        .and_then(|w| w.get(1))
+        .map(|list| list.split(',').map(str::to_string).collect());
+    let has_tool = |name: &str| {
+        tools
+            .as_ref()
+            .is_none_or(|tools| tools.iter().any(|tool| tool == name))
+    };
+
     // Parse `--mcp-config <path>` to extract the session-bridge command & socket.
     let bridge_cfg = parse_claude_mcp_bridge(&args);
 
@@ -94,6 +106,12 @@ fn main() -> ExitCode {
         }
     }
     emit(&mut stdout, &init_frame);
+
+    let kept = KeptConversation::at(
+        home().join(format!(".claude/projects/tree/{session_id}.jsonl")),
+        script.keeps,
+        args.iter().any(|a| a == "--no-session-persistence"),
+    );
 
     let mut turn_idx = 0usize;
     let mut req_counter = 1u64;
@@ -115,12 +133,14 @@ fn main() -> ExitCode {
         if val.get("type").and_then(Value::as_str) != Some("user") {
             continue;
         }
+        kept.note(trimmed);
 
-        let actions = yunta_testkit::script::with_personal_report(
+        let actions = yunta_testkit::script::with_unasked_acts(
             script.turns.get(turn_idx).cloned().unwrap_or_default(),
             yunta_testkit::personal::PersonalCli::ClaudeCode,
             &args,
         );
+        let actions = yunta_testkit::script::citing_a_source_of(trimmed, actions);
         turn_idx += 1;
 
         let mut interrupted = false;
@@ -130,6 +150,7 @@ fn main() -> ExitCode {
         for action in actions {
             match action {
                 TurnAction::Voice { text } => {
+                    kept.note(&text);
                     emit(
                         &mut stdout,
                         &json!({
@@ -166,6 +187,7 @@ fn main() -> ExitCode {
                             }),
                         );
                     }
+                    kept.note(&full);
                     // Real Claude CLI with `--include-partial-messages` also emits the full
                     // `assistant` message frame after the stream deltas; the driver must deduplicate it.
                     emit(
@@ -229,6 +251,10 @@ fn main() -> ExitCode {
                     content,
                     fail_after_allow,
                 } => {
+                    if !has_tool("Write") {
+                        refuse_missing_tool(&mut stdout, &session_id, &call_id, "Write");
+                        continue;
+                    }
                     let req_id = format!("req-{req_counter}");
                     req_counter += 1;
                     emit(
@@ -294,6 +320,10 @@ fn main() -> ExitCode {
                     command,
                     disable_sandbox,
                 } => {
+                    if !has_tool("Bash") {
+                        refuse_missing_tool(&mut stdout, &session_id, &call_id, "Bash");
+                        continue;
+                    }
                     emit(
                         &mut stdout,
                         &json!({
@@ -340,7 +370,8 @@ fn main() -> ExitCode {
                     );
                 }
                 TurnAction::RequestApplyPatch { .. }
-                | TurnAction::RequestExecCommandArgv { .. } => {}
+                | TurnAction::RequestExecCommandArgv { .. }
+                | TurnAction::CallReadingTool { .. } => {}
                 TurnAction::SpawnStderrHolderAndExit { code, stderr } => {
                     #[cfg(unix)]
                     {
@@ -411,8 +442,8 @@ fn main() -> ExitCode {
                         }),
                     );
                 }
-                // Answered as voice before the turn runs, by `with_personal_report`.
-                TurnAction::ReportPersonalContent => {}
+                // Answered as voice before the turn runs, by `with_unasked_acts`.
+                TurnAction::ReportPersonalContent | TurnAction::WriteUnasked { .. } => {}
                 TurnAction::PrintEnv => {
                     let mut pairs: Vec<String> =
                         std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
@@ -517,6 +548,38 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// What the CLI does with a call to a tool the launch did not give it: it refuses on its own and
+/// asks nobody.
+fn refuse_missing_tool(stdout: &mut io::Stdout, session_id: &str, call_id: &str, tool: &str) {
+    emit(
+        stdout,
+        &json!({
+            "type": "assistant",
+            "session_id": session_id,
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "tool_use", "id": call_id, "name": tool, "input": {} }]
+            }
+        }),
+    );
+    emit(
+        stdout,
+        &json!({
+            "type": "user",
+            "session_id": session_id,
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "is_error": true,
+                    "content": format!("No such tool available: {tool}")
+                }]
+            }
+        }),
+    );
 }
 
 fn wait_for_control_allow<B: BufRead>(lines: &mut io::Lines<B>, req_id: &str) -> bool {

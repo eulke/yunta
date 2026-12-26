@@ -466,11 +466,11 @@ nodes:
         cooldown_ms: None,
     };
 
-    let (literal_res, _) = engine
-        .ingest_work_item_with_resolved_route(
+    let literal = engine
+        .admit_work_item(
             &make_params("lit"),
             None,
-            yunta_domain::event::Actor::engine(),
+            &yunta_domain::event::Actor::engine(),
             None,
             Some(yunta_engine::engine::ResolvedIngestionRoute {
                 project_id: "default".into(),
@@ -485,7 +485,7 @@ nodes:
         .await
         .unwrap();
     let literal_inputs = engine
-        .events_for_run(&literal_res.run_id.unwrap())
+        .events_for_run(&literal.answer.run_id.unwrap())
         .unwrap()
         .into_iter()
         .find_map(|ev| match ev.body {
@@ -518,11 +518,11 @@ nodes:
         Some("Check this order\n\nOrder body")
     );
 
-    let (expr_res, _) = engine
-        .ingest_work_item_with_resolved_route(
+    let expressions = engine
+        .admit_work_item(
             &make_params("expr"),
             None,
-            yunta_domain::event::Actor::engine(),
+            &yunta_domain::event::Actor::engine(),
             None,
             Some(yunta_engine::engine::ResolvedIngestionRoute {
                 project_id: "default".into(),
@@ -535,7 +535,7 @@ nodes:
         .await
         .unwrap();
     let expr_inputs = engine
-        .events_for_run(&expr_res.run_id.unwrap())
+        .events_for_run(&expressions.answer.run_id.unwrap())
         .unwrap()
         .into_iter()
         .find_map(|ev| match ev.body {

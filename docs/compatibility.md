@@ -13,7 +13,7 @@ Every compatibility promise is enforced by an automated test suite in CI:
 | Workflow and configuration YAML documents declaring `version: 1` remain valid and statically checkable. | Bundled pack and `version: 1` workflow corpus (`crates/engine/tests/replay_corpus.rs`, `cargo xtask packs`) |
 | SQLite and PostgreSQL stores migrate forward cleanly without losing events or projections. | Forward migration suites in `crates/store` |
 | Every provider CLI has an explicit supported version range checked at preflight. | `ProviderDeclaration` version ranges (`crates/providers`) |
-| Command-line flags and subcommands preserve their meaning across minor and patch releases. | CLI `--help` stability checks (`crates/cli`) |
+| Command-line flags and subcommands preserve their meaning across patch releases, and across minor releases from `1.0.0` on. | CLI `--help` stability checks (`crates/cli`) |
 
 ## Protocol and schema versioning
 
@@ -47,7 +47,8 @@ The [canary workflow](../.github/workflows/canary.yml) installs the newest Claud
 
 ## Retirement policy
 
-- Incompatible workflow, protocol, or CLI changes only occur on a major version increment and include an explicit migration path in [CHANGELOG.md](../CHANGELOG.md).
+- An incompatible change to workflows, the protocol, the event log, or the CLI comes with a minor version while the version starts with `0`, and with a major version from `1.0.0` on. **What you change** in [CHANGELOG.md](../CHANGELOG.md) names each one and what to do about it.
+- A release that stops reading an event shape names the shape there. Finish or close the runs that hold it before you upgrade, because the next release opens them for reading only.
 - Security advisories are audited daily in CI and before every release publication via `cargo deny check advisories`.
 
 [Install Yunta](guides/configure.md) · [Inspect a protocol response](reference/protocol.md)

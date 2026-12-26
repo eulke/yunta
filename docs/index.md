@@ -4,8 +4,8 @@ Find a guide or try a working example.
 
 1. [Run without an AI model](tutorial.md#practice-in-a-new-folder) — Start with a file check and a decision.
 2. [Connect my project](guides/configure.md#initialize-the-project) — Prepare a Git repository and check prerequisites.
-3. [Review a change](guides/web.md#review-changes-in-decision-desk) — Read the patch and compare its proof before signing.
-4. [Handle an interruption](guides/web.md#handle-a-failure-during-a-review) — Resolve a failure and return to your draft.
+3. [Review a change](guides/web.md#answer-a-decision) — Read the plan or the changes, leave notes on their lines, and answer.
+4. [Answer a failure](guides/web.md#answer-a-failure-or-a-limit) — Retry a step, change its runner, raise a limit, or stop.
 5. [Recover from a failed file check](tutorial.md#recover-from-a-failed-command) — Retry after a command fails.
 6. [Verify a receipt](tutorial.md#verify-the-receipt) — Check the recorded outcome against the event log.
 
@@ -29,7 +29,7 @@ Yunta is a workflow engine for software teams working with coding agents. Keep s
 | Layer | Owns | Examples |
 | --- | --- | --- |
 | **Coding agent CLI** | Code analysis, planning, and edits inside one confined session | Claude Code, Codex, Antigravity |
-| **Yunta** | Multi-phase routing, OS write scopes, external checks, human gates, and replay | `yunta run`, Studio, Decision Desk, MCP |
+| **Yunta** | Multi-phase routing, OS write scopes, external checks, human gates, and replay | `yunta run`, Studio, the run's thread, MCP |
 | **Forge & CI** | Repository hosting, branch protection, and post-PR integration checks | GitHub Actions, GitHub PRs, Jira, Slack |
 
 ## See the engine judge three candidates
@@ -58,13 +58,13 @@ An issue asks to cap exponential webhook retry delays at **30 seconds (`30000 ms
 
 ## Clients and integrations
 
-You can start, follow, and review the same run from any client—or from an optional ticket or chat bridge.
+You can start, follow, and answer the same run from any client, or from an optional ticket or chat bridge.
 
 ![The CLI, TUI, web app, desktop app, and MCP connect directly to the Yunta daemon. Optional bridges connect GitHub, Jira, and Slack.](assets/entry-points.svg)
 
 - [Command line (CLI)](guides/cli.md) — Check launch conditions, start a run, and act on a decision from the shell.
-- [Interactive terminal (TUI)](guides/tui.md) — Start runs, inspect diffs, leave line notes, and confirm decisions from the keyboard.
-- [Web app and Studio](guides/web.md) — Review changes in Decision Desk and edit workflow YAML visually in Studio.
+- [Interactive terminal (TUI)](guides/tui.md) — Start a run, follow it, answer it, and ask about it from the keyboard.
+- [Web app and Studio](guides/web.md) — Follow a run, answer it, ask about it, and edit workflow YAML visually in Studio.
 - [Desktop app](guides/desktop.md) — Manage multiple daemons, native notifications, and embedded terminals.
 - [Claude Code and Codex (MCP)](guides/mcp.md) — Trigger and monitor Yunta workflows directly from your coding assistant.
 - [GitHub, Jira, and Slack bridges](guides/bridges.md) — Start runs from issues, tickets, or threads and route updates back.

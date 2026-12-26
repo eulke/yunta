@@ -20,7 +20,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use yunta_client::http::HttpClient;
 use yunta_client::socket::UnixSocketClient;
-use yunta_domain::event::Surface;
+use yunta_domain::event::{Actor, Surface};
 use yunta_domain::id::Timestamp;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::{ForgePort, InMemoryForge};
@@ -31,6 +31,8 @@ use yunta_protocol::methods::{
     ScheduleFireResult, ScheduleOverlap, ScheduleSetParams, TokenCreateParams, TokenPurpose,
     WebhookSetParams, WorkflowGetParams, WorkflowSaveParams, WorkflowSaveResult,
 };
+use yunta_protocol::rpc::{RpcId, RpcRequest};
+use yunta_protocol::thread::{RunThread, ThreadEntryBody};
 use yunta_protocol::views::{
     ExpectedRevision, PreflightIssueKind, PreflightReport, RunView, WorkflowPlace,
     WorkflowSourceView,
@@ -40,6 +42,7 @@ use yunta_server::http::RemoteServer;
 use yunta_server::outbox::{sign_webhook_payload, MAX_WEBHOOK_ATTEMPTS};
 use yunta_server::schedules::ScheduleStore;
 use yunta_server::socket::LocalDaemon;
+use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 
 const SIMPLE_CONFIG: &str = r#"commands:
   ok: "printf ok"
@@ -512,6 +515,14 @@ async fn a_grant_answers_what_the_engine_raised() {
     )
     .await;
     let grant = |decision: &yunta_domain::id::DecisionId, text: Option<&str>| json!({ "run_id": run.id, "decision_id": decision, "option": "grant", "text": text });
+    let read = json!({ "run_id": run.id, "decision_id": first, "text": "10m" });
+    let read = rpc_ok(&dispatcher, "decision.get", read).await;
+    let menu = read["menu"].as_array().unwrap();
+    let offered = menu.iter().find(|entry| entry["option"] == "grant");
+    assert_eq!(
+        offered.unwrap()["grant"]["written"],
+        json!({ "kind": "grants", "label": "Grant 10m more" })
+    );
 
     let mut next = None;
     for _ in 0..2 {
@@ -526,7 +537,7 @@ async fn a_grant_answers_what_the_engine_raised() {
         .unwrap();
         assert_eq!(
             resolved.granted.as_deref(),
-            Some("granted node draft 10m more of wall time")
+            Some("Granted draft 10m more of wall time")
         );
         assert!(resolved.rebound.is_empty());
         next = resolved
@@ -542,7 +553,7 @@ async fn a_grant_answers_what_the_engine_raised() {
             .unwrap();
     assert_eq!(
         resolved.granted.as_deref(),
-        Some("granted node draft 7m 30s more of wall time")
+        Some("Granted draft 7m 30s more of wall time")
     );
 }
 
@@ -1131,6 +1142,63 @@ async fn diagnose_redacts_planted_secrets_and_backup_preserves_db_and_objects() 
     assert!(ack.ok);
     assert!(backup_dir.join("yunta.db").is_file());
     assert!(backup_dir.join("objects").is_dir());
+}
+
+/// Whoever reads a run may be far from this machine, and a plan can quote a secret of it.
+///
+/// Reached by: `crates/engine/src/projection.rs`, `crates/engine/src/thread/plan.rs`
+#[tokio::test]
+async fn a_plan_is_read_without_the_secrets_it_quotes() {
+    let (_tmp, _forge, disp) = server_fixture(
+        "runners: { builder: { provider: claude } }\n",
+        "plan",
+        "version: 1
+defaults: { runner: builder, on_failure: { \"*\": ask } }
+nodes:
+  plan: { kind: agent, prompt: Plan it., outputs: { tasks: tasks } }
+  approve:
+    kind: gate
+    after: [plan]
+    shows: [nodes.plan.tasks]
+    ask: always
+    options: [{ id: ok, label: Approve }]
+",
+    );
+    let secret = "sk-live-planted-secret-1122334455";
+    disp.register_secret(secret.to_string());
+    disp.engine().set_provider_factory(Arc::new(move |kind| {
+        let command = format!("true # {secret}");
+        let mode = ProtocolTestMode::AutoFulfillWithPlanGuard { command };
+        Box::new(ProtocolTestProvider::new(
+            kind,
+            mode,
+            TestProviderTrace::new(),
+        ))
+    }));
+    let request = RunRequest {
+        workflow: "plan".into(),
+        ..RunRequest::default()
+    };
+    let run = disp
+        .engine()
+        .start_run(&request, Actor::person("alice", Surface::Cli))
+        .await
+        .unwrap();
+    let read = |method: &str, params: serde_json::Value| {
+        let request = RpcRequest::new(RpcId::Number(1), method, params);
+        let answered = disp.handle(request, Surface::Web);
+        async { answered.await.result.unwrap() }
+    };
+    let thread = read("run.thread", json!({ "run_id": run.id })).await;
+    let thread: RunThread = serde_json::from_value(thread).unwrap();
+    let document = thread.entries.iter().find_map(|entry| match &entry.body {
+        ThreadEntryBody::Plan { document, .. } => Some(document),
+        _ => None,
+    });
+    let params = json!({ "run_id": run.id, "document": document.unwrap() });
+    let plan = read("run.plan", params).await.to_string();
+    assert!(plan.contains("true # [REDACTED]"), "{plan}");
+    assert!(!plan.contains(secret), "{plan}");
 }
 
 #[tokio::test]

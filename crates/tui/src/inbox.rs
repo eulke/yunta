@@ -4,7 +4,7 @@
 use yunta_domain::event::{RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, RunId};
 use yunta_protocol::methods::Method;
-use yunta_protocol::views::{DecisionSummaryView, DecisionView, RunView, VerifyReport};
+use yunta_protocol::views::{DecisionSummaryView, RunView, VerifyReport};
 
 use crate::intent::fuzzy_rank_fields;
 use crate::state::TuiApp;
@@ -34,11 +34,6 @@ pub(crate) struct Row<'a> {
 }
 
 impl Row<'_> {
-    pub fn has_session(&self) -> bool {
-        self.run.status == RunStatus::Running
-            && self.run.sessions.iter().any(|s| s.active && !s.parked)
-    }
-
     pub fn key(&self) -> Selection {
         Selection {
             run: self.run.id.clone(),
@@ -67,16 +62,6 @@ impl TuiApp {
     pub(crate) fn can(&self, method: Method) -> bool {
         self.connected_role
             .map_or(self.target_label == "local", |role| role.can_invoke(method))
-    }
-
-    pub(crate) fn can_answer(&self, decision: &DecisionView) -> bool {
-        self.can(Method::DecisionResolve)
-            && self
-                .runs
-                .iter()
-                .find(|r| r.id == decision.run)
-                .and_then(|run| run.decisions.iter().find(|d| d.id == decision.id))
-                .is_none_or(|d| d.open && d.can_resolve != Some(false))
     }
 
     pub(crate) fn verification(&self, run: &RunView) -> Option<&VerifyReport> {

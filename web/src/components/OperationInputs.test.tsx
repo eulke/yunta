@@ -1,11 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  OperationInputs,
-  operationInputsSignature,
-  sanitizeUntrustedText,
-} from "./OperationInputs";
+import { OperationInputs, sanitizeUntrustedText } from "./OperationInputs";
 
 afterEach(() => {
   cleanup();
@@ -88,14 +84,10 @@ describe("OperationInputs", () => {
     ).toBeTruthy();
   });
 
-  it("preserves surrogate pairs and computes order-independent signatures", () => {
+  it("preserves surrogate pairs", () => {
     expect(sanitizeUntrustedText("ok 🚀", { preserveNewlines: true })).toEqual({
       text: "ok 🚀",
       escapedControlChars: false,
     });
-    expect(operationInputsSignature({ b: "2", a: "1" })).toBe(
-      operationInputsSignature({ a: "1", b: "2" }),
-    );
-    expect(operationInputsSignature({ a: "1" })).not.toBe(operationInputsSignature({ a: "2" }));
   });
 });

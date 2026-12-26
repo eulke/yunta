@@ -32,21 +32,16 @@ import { useInbox } from "./useInbox";
 const WorkItemList = lazy(async () => ({
   default: (await import("../work/WorkItems")).WorkItemList,
 }));
-const CaseDialog = lazy(async () => ({ default: (await import("./CaseDialog")).CaseDialog }));
 const actionClass =
   "inline-flex min-h-10 items-center gap-2 rounded-sm px-3 text-label font-medium text-tone-accent-fg hover:bg-ctrl-highlight focus-visible:outline-2";
 
 function CaseList({
-  actorId,
   title,
   items,
-  review,
   readOnly = false,
 }: {
-  actorId: string | undefined;
   title: string;
   items: InboxCase[];
-  review?: (item: InboxCase) => void;
   readOnly?: boolean;
 }) {
   if (!items.length) return null;
@@ -78,7 +73,7 @@ function CaseList({
           if (item === lead && decision)
             return (
               <li key={item.key}>
-                <RunSummary actorId={actorId} run={run} decision={decision} />
+                <RunSummary run={run} decision={decision} />
               </li>
             );
           const failed = !decision || decision.kind === "failure";
@@ -140,18 +135,8 @@ function CaseList({
                   </p>
                 </div>
               </div>
-              {decision?.kind === "failure" && review ? (
-                <button
-                  className={actionClass}
-                  type="button"
-                  aria-haspopup="dialog"
-                  onClick={() => review(item)}
-                >
-                  Review failure <ArrowRight className="size-4" />
-                </button>
-              ) : decision ? (
+              {decision ? (
                 <ReviewLink
-                  actorId={actorId}
                   runId={run.id}
                   decisionId={decision.id}
                   label={readOnly ? "Inspect" : failed ? "Review failure" : "Review"}
@@ -190,7 +175,7 @@ function RunList({
             <Link
               to="/runs/$runId"
               params={{ runId: run.id }}
-              search={receipts ? { tab: "receipt" } : {}}
+              search={receipts ? { record: "receipt" } : {}}
               className="flex min-h-16 items-center gap-3 px-4 py-3 text-label hover:bg-ctrl-highlight"
             >
               {receipts ? (
@@ -253,7 +238,6 @@ function ScopedInbox() {
     receipts,
   } = useInbox(workspaceReady, true);
   const connection = useOptionalRealtimeConnectionState();
-  const [reviewing, setReviewing] = useState<InboxCase | null>(null);
   const [response, setResponse] = useState<WorkItem | null>(null);
   const guide = useSearch({ strict: false }).guide === "start";
   const ready = workspaceReady && !unavailable && !!runs.data;
@@ -360,12 +344,7 @@ function ScopedInbox() {
                         </div>
                       </div>
                     )}
-                  <CaseList
-                    actorId={initQuery.data?.actor_id}
-                    title="Needs you"
-                    items={actionable}
-                    review={setReviewing}
-                  />
+                  <CaseList title="Needs you" items={actionable} />
                   {response ? (
                     <p role="status" className="mt-4 flex flex-wrap items-center gap-2 text-label">
                       {response.run_id ? (
@@ -405,12 +384,7 @@ function ScopedInbox() {
                       </Suspense>
                     </section>
                   ) : null}
-                  <CaseList
-                    actorId={initQuery.data?.actor_id}
-                    title="Waiting for an operator"
-                    items={observing}
-                    readOnly
-                  />
+                  <CaseList title="Waiting for an operator" items={observing} readOnly />
                   <RunList title="In progress" runs={running} />
                   <RunList title="Paused or stopped" runs={paused} />
                 </div>
@@ -479,17 +453,6 @@ function ScopedInbox() {
             </div>
           )}
         </>
-      ) : null}
-      {reviewing ? (
-        <Suspense fallback={<p role="status">Loading recovery options…</p>}>
-          <CaseDialog
-            item={reviewing}
-            cases={actionable.filter((c) => c.decision?.kind === "failure")}
-            choose={setReviewing}
-            close={() => setReviewing(null)}
-            live={ready && connection === "connected" && !runs.isError}
-          />
-        </Suspense>
       ) : null}
     </main>
   );

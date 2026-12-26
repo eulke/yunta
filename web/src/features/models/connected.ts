@@ -1,7 +1,7 @@
 import { yuntaClient } from "../../protocol/client";
 import type { ModelRefresh, ProviderModelsView } from "../../protocol/generated";
 
-/** The state of a place that offers models, and asks for their lists: `NextModel`, `RunnerSettings`. */
+/** The state of a place that offers models, and asks for their lists: `RunnerSettings`. */
 interface AsksForLists {
   modelsListed(
     refresh: ModelRefresh,

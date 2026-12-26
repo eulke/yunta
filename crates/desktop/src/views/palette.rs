@@ -206,7 +206,7 @@ impl PaletteOverlay {
         match item.target {
             PaletteTarget::SwitchSession(session_id) => {
                 self.store.update(cx, |s, cx| {
-                    s.switch_session(&session_id);
+                    s.show_run(&session_id);
                     s.close_palette();
                     cx.notify();
                 });
@@ -218,14 +218,21 @@ impl PaletteOverlay {
                 decision_id,
             } => {
                 self.store.update(cx, |s, cx| {
-                    s.open_decision_tab(&run_id, &decision_id);
                     s.close_palette();
                     cx.notify();
                 });
                 self.connection.update(cx, |c, cx| {
-                    c.watch_shown_runs(cx);
-                    c.load_decision(run_id, decision_id, cx);
+                    c.open_run(&run_id, Some(&decision_id), None, cx);
                 });
+            }
+            PaletteTarget::OpenExample(run) => {
+                self.store.update(cx, |s, cx| {
+                    s.open_example(&run);
+                    s.close_palette();
+                    cx.notify();
+                });
+                self.connection
+                    .update(cx, |c, cx| c.sync_active_session_data(cx));
             }
             PaletteTarget::OpenFactoryView(section) => {
                 self.store.update(cx, |s, cx| {
@@ -263,10 +270,6 @@ impl PaletteOverlay {
                             s.left_dock_open = !s.left_dock_open;
                             s.persist_geometry();
                         }
-                        PaletteCommand::ToggleRightDock => {
-                            s.right_dock_open = !s.right_dock_open;
-                            s.persist_geometry();
-                        }
                         PaletteCommand::ToggleTerminal => {
                             s.bottom_dock_open = !s.bottom_dock_open;
                             s.persist_geometry();
@@ -300,12 +303,6 @@ impl PaletteOverlay {
                         PaletteCommand::SetStateReadOnly => {
                             s.operational_state = OperationalState::ReadOnly(
                                 "Read-only role: viewer permissions active".to_string(),
-                            );
-                        }
-                        PaletteCommand::SetStateRound3 => {
-                            s.operational_state = OperationalState::Round3(
-                                "Round 3 arrived: review updated criteria before signing"
-                                    .to_string(),
                             );
                         }
                         PaletteCommand::SetStatePolicyOff => {

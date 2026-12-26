@@ -14,7 +14,7 @@ Check the destination and confirm. Yunta creates a Git repository, commits the e
 
 Use `yunta decide <run-id> --no-tui` to read the question and available options in the shell. Use the command beside your choice. In this example, `accept` finishes the check and `repeat` asks Yunta to check again. When more than one decision is open, keep the `--decision` ID in the command.
 
-Use `yunta status <run-id> --follow` to follow progress after a choice. Once a receipt exists, check it with `yunta verify <run-id>`. A recorded decision and a verified receipt describe different steps.
+Use `yunta status <run-id> --follow` to follow progress after a choice. Use `yunta read <run-id>` to read the run from top to bottom: what was asked, what each step did, and every answer. Once a receipt exists, check it with `yunta verify <run-id>`. A recorded decision and a verified receipt describe different steps.
 
 ## Check a launch before starting it
 
@@ -84,7 +84,54 @@ With `config options`, `--tsv` prints one candidate per line. `--json` includes 
 
 Use `yunta practice --failure` for an example that checks for a missing file. Inspect the failed attempt and exit status with `yunta status <run-id> --no-tui`, then read the options with `yunta decide <run-id> --no-tui`. Retry uses the same commit. Stop keeps the history. When a session failed, the menu and `yunta status` also print the command that [goes on with another model](recovery.md#go-on-with-another-model). Use `yunta events <run-id>` for the timeline.
 
-The failure menu shows the correction preflight to operators who can start a run. For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --corrects <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
+The failure menu shows the correction preflight to operators who can start a run. For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --follows <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
+
+## Read a run and answer it
+
+The commands below say in the shell what [the run's window](web.md#follow-a-run) shows on the screens.
+
+```sh
+yunta read <run-id>
+yunta read <run-id> --plan
+yunta changes <run-id>
+yunta changes <run-id> src/retry.rs
+```
+
+1. Read the question with `yunta decide <run-id> --no-tui`. It shows what the question is about, then the options and the step that each one leads to.
+2. Answer with your notes in the same command. The notes are recorded with the answer or not at all.
+
+```sh
+yunta decide <run-id> adjust --text "Keep the first five delays" --note task:cap "Name the constant after what it limits"
+```
+
+The command says which step reads the text and each note. To comment on lines of a changed file, write them before the part, as in `--note 4-9@changes:src/retry.rs "Say why the wait has a limit"`.
+
+- `yunta say <run-id> "<message>"` writes to the agent at work, and `--interrupt` ends its turn. When several work at once, name one with `--session` and an ID from `yunta status <run-id> --json`.
+- `yunta read <run-id> --step <node>` shows what the agents of one step said and did in its last visit. Add `--visit 1` for the first one. With `--plan` it shows the plan written in that visit.
+
+## Ask about a run
+
+`yunta ask <run-id> "<question>"` asks what a run is doing, why, or what comes next. The answer reads the run and changes nothing in it.
+
+```sh
+yunta ask <run-id> "Why did the check fail?"
+yunta ask <run-id>
+```
+
+Without a question, the command shows what you asked before and what you could ask. `Ctrl+C` stops the answer. The same chat is open in the browser and in `yunta tui`. [What it can do and what it costs](web.md#ask-about-a-run)
+
+## Follow a finished run
+
+`yunta run <workflow> --follows <run-id> "<request>"` starts the next request after a run that finished, with the same project, workspace and workflow. Any unique end of the run ID will do.
+
+- If the earlier run left a change that is not in the project's base branch, the new run starts from that change, whether its pull request is open or closed or the change stays on the run's branch. What it delivers holds both changes. The gate that shows its changes and its pull request say `Includes the change of <run>`. That gate's diff shows only what the new run adds.
+- If the earlier run stopped or changed nothing, but had started from the change of another run, the new run starts from that change too.
+- If the base branch has that change, the new run starts from the base branch. Yunta reads the pull request from the forge before it decides, so a squash or a rebase counts. When the forge does not answer, the last state Yunta knows holds.
+- If the change was merged on the remote and your base branch does not have it yet, Yunta fetches the remote's branch and starts the new run there. Your own branch stays where it is. When it has commits the remote's branch lacks, the new run starts from the change itself.
+- With `--base REF`, the new run starts there.
+- If the commit of that change is no longer in the repository, nothing starts. Name a branch with `--base`.
+
+Add `--preflight` to see where the run would start. The earlier run stays as it is, and `yunta status <run-id>` of the new one names it.
 
 ## Use a script
 

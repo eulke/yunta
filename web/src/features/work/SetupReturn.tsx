@@ -7,8 +7,8 @@ import { Button } from "../../components/ui";
 /** A start a person left to settle, somewhere else, what stops it. Its draft waits as it was. */
 export interface PausedSetup {
   readonly workflow: string | null;
-  /** The id of the stopped run it corrects. */
-  readonly corrects: string | null;
+  /** The id of the run it follows. */
+  readonly follows: string | null;
 }
 
 export function setupKey(
@@ -58,12 +58,12 @@ export function SetupReturn({
     queryFn: async () => false,
   });
   if (!data) return null;
-  const { workflow, corrects } = data;
+  const { workflow, follows } = data;
   const discard = async () => {
     client.setQueryData(key, null);
     // Loaded already by the screen the setup was paused on, and no part of the first page.
     const { draftsOf } = await import("../new-run/drafts");
-    draftsOf(client, actor).discard({ project, workspace }, corrects);
+    draftsOf(client, actor).discard({ project, workspace }, follows);
   };
   const banner = (
     <aside
@@ -88,7 +88,7 @@ export function SetupReturn({
         size="sm"
         variant="secondary"
         disabled={editing}
-        onClick={() => void navigate({ to: "/new", search: corrects ? { corrects } : {} })}
+        onClick={() => void navigate({ to: "/new", search: follows ? { follows } : {} })}
       >
         Recheck and continue
       </Button>

@@ -1,0 +1,151 @@
+.code-block {
+  font-family: var(--s-font-mono);
+  font-size: 12px;
+  line-height: 22px;
+  color: var(--s-ink-body);
+}
+.code-piece {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 1320px;
+}
+.code-line {
+  display: grid;
+  grid-template-columns: 38px 14px minmax(0, 1fr);
+  padding-right: 12px;
+  cursor: pointer;
+}
+.code-line[data-kind="nothing"] {
+  background: var(--s-surface-subtle);
+  cursor: default;
+}
+.code-line[data-kind="hunk"] {
+  background: var(--s-surface-subtle);
+  color: var(--s-ink-muted);
+  cursor: default;
+}
+.code-line > code {
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.code-line mark {
+  border-radius: 2px;
+  color: inherit;
+}
+.code-number {
+  padding-right: 10px;
+  text-align: right;
+  font: inherit;
+  color: var(--s-ink-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.code-sign {
+  user-select: none;
+}
+.code-line[data-kind="added"] {
+  background: var(--s-diff-added-bg);
+}
+.code-line[data-kind="added"] mark {
+  background: var(--s-diff-added-emphasis);
+}
+.code-line[data-kind="removed"] {
+  background: var(--s-diff-removed-bg);
+}
+.code-line[data-kind="removed"] mark {
+  background: var(--s-diff-removed-emphasis);
+}
+/* A finger leaves its mark behind on what it touched, and here it would read as a chosen line. */
+@media (hover: hover) {
+  .code-line[data-line]:hover {
+    box-shadow: inset 0 0 0 1px var(--s-border-focus);
+  }
+}
+.code-line[data-chosen="true"] {
+  background: var(--s-tone-accent-bg);
+}
+.code-line:has(.code-number:focus-visible) {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: -2px;
+}
+.code-number:focus-visible {
+  outline: 0;
+}
+.code-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.code-pair > :last-child {
+  border-left: 1px solid var(--s-border-subtle);
+}
+.code-under {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 12px 8px 52px;
+  background: var(--s-tone-accent-bg);
+  font-family: var(--s-font-sans);
+}
+.code-extend {
+  display: none;
+  padding: 0 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--s-tone-accent-fg);
+}
+@media (pointer: coarse) {
+  .code-line {
+    line-height: 28px;
+  }
+  .code-extend {
+    display: block;
+  }
+}
+.code-fold {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 12px 0 17px;
+  background: var(--s-surface-subtle);
+  font-family: var(--s-font-sans);
+  text-align: left;
+  color: var(--s-ink-muted);
+  cursor: pointer;
+}
+.code-fold:hover {
+  color: var(--s-ink-primary);
+}
+.code-fold svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+.code-layout {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin: 0;
+  padding: 0 12px 8px;
+  border: 0;
+  font-family: var(--s-font-sans);
+}
+.code-layout button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border-radius: var(--s-radius-sm);
+  font-weight: 500;
+  color: var(--s-ink-muted);
+  cursor: pointer;
+}
+.code-layout [aria-pressed="true"] {
+  background: var(--s-ctrl-selected);
+  color: var(--s-ink-primary);
+}
+.code-layout svg {
+  width: 13px;
+  height: 13px;
+}

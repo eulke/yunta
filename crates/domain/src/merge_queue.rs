@@ -202,7 +202,6 @@ pub struct MergeRepairSpec {
     pub pr_number: u64,
     pub branch_name: String,
     pub guard_baseline_sha: String,
-    pub inherited_criteria: Vec<String>,
     pub modified_code_files: Vec<String>,
 }
 

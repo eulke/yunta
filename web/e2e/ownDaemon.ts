@@ -1,0 +1,111 @@
+// A daemon of its own for each walk that needs an agent, over a project the walk writes. Its CLIs
+// are the protocol doubles, so no real one of the machine runs.
+
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { test as base, expect } from "@playwright/test";
+import {
+  buildIsolatedEnv,
+  type DaemonHandle,
+  initGitRepo,
+  makeShortTmpDir,
+  mintLocalOpenUrl,
+  providerModels,
+  startLocalDaemon,
+  stopLocalDaemon,
+  WEB_DIST,
+  YUNTA_BIN,
+} from "./daemon";
+import { type Clis, HAS_DOUBLES, plantClis } from "./doubles";
+
+/** The project of a walk: its configuration, and the nodes of each of its workflows. */
+interface Project {
+  config: string;
+  workflows: Record<string, string>;
+}
+
+export interface Yunta {
+  /** Starts the daemon and opens the app on it. */
+  start(clis?: Clis): Promise<void>;
+  /** The address of a page of the app. */
+  at(page: string): string;
+  config(): string;
+  workflow(name: string): string;
+  /** The log of a run, as the daemon holds it. */
+  events(run: string): string;
+}
+
+/** `test` for the walks over `project`. It skips them where the daemon or the doubles are not built. */
+export function testOver({ config, workflows }: Project) {
+  const test = base.extend<{ yunta: Yunta }>({
+    yunta: async ({ page }, use, testInfo) => {
+      const root = makeShortTmpDir("yunta-own-");
+      const repoDir = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      const yunta = path.join(repoDir, ".yunta");
+      let daemon: DaemonHandle | null = null;
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      try {
+        initGitRepo(repoDir);
+        fs.mkdirSync(path.join(yunta, "workflows"), { recursive: true });
+        fs.writeFileSync(path.join(yunta, "config.yaml"), config);
+        for (const [name, nodes] of Object.entries(workflows)) {
+          fs.writeFileSync(
+            path.join(yunta, `workflows/${name}.yaml`),
+            `version: 1\ndefaults:\n  runner: builder\n  on_failure: { "*": ask }\nnodes:\n${nodes}`,
+          );
+        }
+        execFileSync("git", ["add", ".yunta"], { cwd: repoDir });
+        execFileSync("git", ["commit", "-qm", "Set up Yunta"], { cwd: repoDir });
+        await use({
+          async start(clis) {
+            const started = await startLocalDaemon({
+              repoDir,
+              homeDir,
+              sockPath: path.join(root, "s.sock"),
+              logPath: path.join(root, "daemon.log"),
+              extraPathDir: plantClis(homeDir, clis),
+            });
+            daemon = started.handle;
+            await page.goto(mintLocalOpenUrl(daemon), { waitUntil: "networkidle" });
+          },
+          at: (address) => new URL(address, page.url()).href,
+          config: () => fs.readFileSync(path.join(yunta, "config.yaml"), "utf8"),
+          workflow: (name) => fs.readFileSync(path.join(yunta, `workflows/${name}.yaml`), "utf8"),
+          events(run) {
+            if (!daemon) throw new Error("the daemon of the walk is not started");
+            return execFileSync(YUNTA_BIN, ["--socket", daemon.sockPath, "--json", "events", run], {
+              cwd: repoDir,
+              env: buildIsolatedEnv(daemon),
+              encoding: "utf8",
+            });
+          },
+        });
+        expect(errors).toEqual([]);
+      } finally {
+        if (daemon && testInfo.status !== testInfo.expectedStatus) {
+          // A page without lists looks the same whatever the reason. The daemon has it.
+          await testInfo.attach("models", { body: providerModels(daemon) });
+        }
+        await stopLocalDaemon(daemon);
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  });
+  test.skip(
+    !HAS_DOUBLES || !fs.existsSync(YUNTA_BIN) || !fs.existsSync(path.join(WEB_DIST, "index.html")),
+    "Requires the compiled daemon and doubles, and the web bundle",
+  );
+  return test;
+}
+
+/** A step of a workflow that an agent takes, which hands in `summary`. */
+export const agent = (name: string, more = "") => `  ${name}:
+    kind: agent
+    permissions: read
+    network: none
+    prompt: Do ${name}
+    outputs: { summary: text }
+${more}`;

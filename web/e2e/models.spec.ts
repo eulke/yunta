@@ -1,23 +1,10 @@
 // Exact models, from the pill to the run they start, against a real daemon whose CLIs are the
 // protocol doubles.
 
-import { execFileSync } from "node:child_process";
-import fs from "node:fs";
-import path from "node:path";
-import { test as base, expect, type Page } from "@playwright/test";
-import {
-  type DaemonHandle,
-  initGitRepo,
-  makeShortTmpDir,
-  mintLocalOpenUrl,
-  providerModels,
-  startLocalDaemon,
-  stopLocalDaemon,
-  WEB_DIST,
-  YUNTA_BIN,
-} from "./daemon";
-import { type Clis, HAS_DOUBLES, plantClis } from "./doubles";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { newRunOf } from "./newRun";
+import { agent, testOver } from "./ownDaemon";
+import { runWindow } from "./runWindow";
 
 const CONFIG = `# The runners of the team
 project: { base: main }
@@ -25,14 +12,6 @@ runners:
   builder: { provider: claude, model: opus, effort: high }
   reviewer: { provider: codex, model: gpt-6.2-sol, effort: medium }
 `;
-
-const agent = (name: string, more = "") => `  ${name}:
-    kind: agent
-    permissions: read
-    network: none
-    prompt: Do ${name}
-    outputs: { summary: text }
-${more}`;
 
 const WORKFLOWS = {
   tidy: agent("tidy"),
@@ -42,68 +21,7 @@ const WORKFLOWS = {
     agent("review", "    after: [implement]\n    runner: reviewer\n"),
 };
 
-interface Yunta {
-  /** Starts the daemon and opens the app on it. */
-  start(clis?: Clis): Promise<void>;
-  /** The address of a page of the app. */
-  at(page: string): string;
-  config(): string;
-  workflow(name: string): string;
-}
-
-const test = base.extend<{ yunta: Yunta }>({
-  yunta: async ({ page }, use, testInfo) => {
-    const root = makeShortTmpDir("yunta-models-");
-    const repoDir = path.join(root, "repo");
-    const homeDir = path.join(root, "home");
-    const yunta = path.join(repoDir, ".yunta");
-    let daemon: DaemonHandle | null = null;
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    try {
-      initGitRepo(repoDir);
-      fs.mkdirSync(path.join(yunta, "workflows"), { recursive: true });
-      fs.writeFileSync(path.join(yunta, "config.yaml"), CONFIG);
-      for (const [name, nodes] of Object.entries(WORKFLOWS)) {
-        fs.writeFileSync(
-          path.join(yunta, `workflows/${name}.yaml`),
-          `version: 1\ndefaults:\n  runner: builder\n  on_failure: { "*": ask }\nnodes:\n${nodes}`,
-        );
-      }
-      execFileSync("git", ["add", ".yunta"], { cwd: repoDir });
-      execFileSync("git", ["commit", "-qm", "Set up Yunta"], { cwd: repoDir });
-      await use({
-        async start(clis) {
-          const started = await startLocalDaemon({
-            repoDir,
-            homeDir,
-            sockPath: path.join(root, "s.sock"),
-            logPath: path.join(root, "daemon.log"),
-            extraPathDir: plantClis(homeDir, clis),
-          });
-          daemon = started.handle;
-          await page.goto(mintLocalOpenUrl(daemon), { waitUntil: "networkidle" });
-        },
-        at: (address) => new URL(address, page.url()).href,
-        config: () => fs.readFileSync(path.join(yunta, "config.yaml"), "utf8"),
-        workflow: (name) => fs.readFileSync(path.join(yunta, `workflows/${name}.yaml`), "utf8"),
-      });
-      expect(errors).toEqual([]);
-    } finally {
-      if (daemon && testInfo.status !== testInfo.expectedStatus) {
-        // A page without lists looks the same whatever the reason. The daemon has it.
-        await testInfo.attach("models", { body: providerModels(daemon) });
-      }
-      await stopLocalDaemon(daemon);
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  },
-});
-
-test.skip(
-  !HAS_DOUBLES || !fs.existsSync(YUNTA_BIN) || !fs.existsSync(path.join(WEB_DIST, "index.html")),
-  "Requires the compiled daemon and doubles, and the web bundle",
-);
+const test = testOver({ config: CONFIG, workflows: WORKFLOWS });
 test.setTimeout(90_000);
 test.use({ actionTimeout: 10_000 });
 
@@ -116,15 +34,15 @@ const start = (page: Page) => page.getByRole("button", { name: "Start run", exac
 /** Waits for the run on screen to finish, each step on the model of `ran`. */
 async function finishedOn(page: Page, ran: Record<string, string>) {
   await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
-  await expect(page.getByText("finished", { exact: true }).first()).toBeVisible({
-    timeout: 30_000,
-  });
-  await page.getByRole("tab", { name: "Steps" }).click();
+  await expect(page.locator(".run-head .run-status")).toHaveText(/^Finished/i, { timeout: 30_000 });
+  const { evidence, reads, uncover } = runWindow(page);
+  await reads("Steps");
   for (const [step, words] of Object.entries(ran)) {
     await expect(
-      page.getByRole("tabpanel", { name: "Steps" }).getByRole("listitem").filter({ hasText: step }),
+      evidence.locator(".run-steps").getByRole("listitem").filter({ hasText: step }),
     ).toContainText(words);
   }
+  await uncover();
 }
 
 test("runs the exact model a person picks, from the pill to the run with the keyboard alone", async ({
@@ -207,14 +125,24 @@ test("goes on with another model when the one in use runs out of quota", async (
   await yunta.start({ spent: "claude-opus-5-6" });
   await newRunOf(page, "build");
   await start(page);
-  await page.getByRole("link", { name: "Review failure" }).click({ timeout: 30_000 });
-  await expect(page.getByRole("heading", { name: "Claude Code ran out of quota" })).toHaveCount(1);
+  const { box, confirmation, asks } = runWindow(page);
+  await expect(box.getByRole("heading", { name: /^Claude Code ran out of quota/ })).toHaveCount(1, {
+    timeout: 30_000,
+  });
+  await expect(pill(page)).toHaveAccessibleName("Model: GPT 6.3 Astra, High effort, Codex");
+  // The buttons take more than one line, and the model stays on the line of the one that uses it.
+  const middle = async (control: Locator) => {
+    const at = await control.boundingBox();
+    return at && at.y + at.height / 2;
+  };
+  const goesOn = box.getByRole("button", { name: "Continue", exact: true });
+  expect(await middle(pill(page))).toBeCloseTo((await middle(goesOn)) ?? 0, 0);
+  const sign = await asks("Continue");
   await expect(
-    page.getByRole("button", { name: "Continue with GPT 6.3 Astra, High effort, Codex" }),
+    confirmation.getByText("This run uses GPT 6.3 Astra · High from this step on."),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Continue…" }).click();
-  await page.getByRole("button", { name: "Sign Continue" }).click();
-  await page.getByRole("link", { name: /^View run/ }).click();
+  await expect(pill(page)).toHaveCount(0);
+  await sign.click();
   await finishedOn(page, {
     plan: "GPT 6.3 Astra · High",
     implement: "GPT 6.3 Astra · High",
@@ -229,15 +157,26 @@ test("goes on with another model of the same provider after a run was stopped", 
   await yunta.start({ spent: "claude-opus-5-6" });
   await newRunOf(page, "tidy");
   await start(page);
-  await page.getByRole("link", { name: "Review failure" }).click({ timeout: 30_000 });
-  await page.getByRole("button", { name: /^\d+ *Stop/i }).click();
-  await page.getByRole("button", { name: "Sign Stop" }).click();
-  await page.getByRole("link", { name: /^View run/ }).click();
-  await expect(page.getByText(/The tidy step was using Opus 5.6/)).toBeVisible();
-  await page.getByRole("button", { name: /^Continue with / }).click();
+  const { box, signs } = runWindow(page);
+  await expect(box.getByRole("heading", { name: /^Claude Code ran out of quota/ })).toBeVisible({
+    timeout: 30_000,
+  });
+  await signs("Stop run");
+  await expect(box.getByText(/The tidy step was using Opus 5.6/)).toBeVisible();
+  // The picker opens over the box, which stays where it is. On a phone it covers the page, and what
+  // it covers has no role until it closes, so the box is found by its place.
+  const foot = page.locator(".run-foot");
+  const stood = await foot.boundingBox();
+  expect(stood).not.toBeNull();
+  await pill(page).click();
+  await expect(page.getByRole("dialog", { name: "Model" })).toBeVisible();
+  expect(await foot.boundingBox()).toEqual(stood);
   await model(page, "Haiku 5.5").click();
   await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Model" })).toHaveCount(0);
+  await expect(pill(page)).toBeFocused();
+  await expect(pill(page)).toHaveAccessibleName("Model: Haiku 5.5, High effort, Claude Code");
+  await signs("Continue");
   await finishedOn(page, { tidy: "Haiku 5.5 · High" });
 });
 

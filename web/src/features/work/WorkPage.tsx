@@ -59,7 +59,7 @@ import {
   useRuns,
   useWorkspaceAccess,
 } from "../../protocol/queries";
-import { focusStep, reviewLabel, runDecision, statusOf } from "../runs/runView";
+import { checksFailed, focusStep, reviewLabel, runDecision, statusOf } from "../runs/runView";
 import { InitiativesTab } from "./InitiativesTab";
 import { MergeQueueTab } from "./MergeQueueTab";
 import { WorkItems } from "./WorkItems";
@@ -452,7 +452,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                           <RunListRow
                             key={run.id}
                             filters={search}
-                            actorId={initQuery.data?.actor_id}
                             run={run}
                             canRun={canRun}
                             canApprove={canApprove}
@@ -773,7 +772,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
 
 function RunListRow({
   filters,
-  actorId,
   run,
   canRun,
   canApprove,
@@ -787,7 +785,6 @@ function RunListRow({
   onDelete,
 }: {
   filters: WorkSearchParams;
-  actorId: string | undefined;
   run: RunView;
   canRun: boolean;
   canApprove: boolean;
@@ -803,6 +800,7 @@ function RunListRow({
   const openDecision = runDecision(run, canApprove);
   const historyState = { runList: { filters, id: run.id } };
   const incident = openDecision?.kind === "failure";
+  const checks = openDecision ? checksFailed(openDecision) : null;
   const failed = run.failures?.findLast((f) => !openDecision || f.node === openDecision.node);
   const live = run.status === "running" && run.sessions.some((s) => s.active && !s.parked);
   const stopReasonText = formatStopReason(run.stop_reason);
@@ -954,10 +952,10 @@ function RunListRow({
                         : "font-medium text-ink-body"
                   }
                 >
-                  {incident ? "Step failed" : statusOf(run, openDecision, canApprove)}
+                  {checks ?? (incident ? "Step failed" : statusOf(run, openDecision, canApprove))}
                 </span>
-                {node && <> · {node}</>}
-                {failed && (incident || run.status === "stopped") ? (
+                {node && !checks && <> · {node}</>}
+                {failed && !checks && (incident || run.status === "stopped") ? (
                   <span>
                     {" "}
                     · Attempt {failed.visit}
@@ -981,7 +979,7 @@ function RunListRow({
                   decodeUlidTimestampMs(run.id)
                     ? `Started ${formatRelativeAge(decodeUlidTimestampMs(run.id))}`
                     : null,
-                  run.corrects ? `Correction for ${shortRunId(run.corrects)}` : null,
+                  run.follows ? `Follows ${shortRunId(run.follows.run)}` : null,
                   run.tasks.length ? `${run.tasks.length} tasks` : null,
                   run.usage.weighted_tokens
                     ? `${formatTokens(run.usage.weighted_tokens)} tokens`
@@ -1026,18 +1024,13 @@ function RunListRow({
 
             <div className="flex flex-wrap items-center gap-2 ml-auto">
               {openDecision ? (
-                <RunAction
-                  actorId={actorId}
-                  run={run}
-                  decision={openDecision}
-                  canApprove={canApprove}
-                />
+                <RunAction run={run} decision={openDecision} canApprove={canApprove} />
               ) : (
                 <Link
                   state={historyState}
                   to="/runs/$runId"
                   params={{ runId: run.id }}
-                  search={run.receipt ? { tab: "receipt" } : live ? { tab: "logs" } : {}}
+                  search={run.receipt ? { record: "receipt" } : {}}
                   className={rowAction}
                 >
                   {run.receipt

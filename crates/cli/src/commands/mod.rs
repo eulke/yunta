@@ -464,6 +464,11 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::RunSync => Some("sync"),
         Method::RunEvents => Some("events"),
         Method::RunReceipt => Some("receipt"),
+        Method::RunThread => Some("read"),
+        Method::RunVoice => Some("read --step"),
+        Method::RunPlan => Some("read --plan"),
+        Method::RunChanges => Some("changes"),
+        Method::SideChatGet | Method::SideChatAsk | Method::SideChatStop => Some("ask"),
         Method::RunStats => Some("stats"),
         Method::RunVerify => Some("verify"),
         Method::DecisionList => Some("decide"),
@@ -758,6 +763,17 @@ pub async fn execute_parsed(
         }
         Command::Run(args) => runs::handle_run(&ctx, args).await,
         Command::Status { run, follow, node } => runs::handle_status(&ctx, run, follow, node).await,
+        Command::Read {
+            run,
+            step,
+            plan,
+            visit,
+        } => runs::handle_read(&ctx, run, step, plan, visit).await,
+        Command::Changes { run, path } => {
+            ctx.exec(Method::RunChanges, json!({ "run_id": run, "path": path }))
+                .await
+        }
+        Command::Ask { run, question } => runs::handle_ask(&ctx, run, question).await,
         Command::Decide(args) => runs::handle_decide(&ctx, args).await,
         Command::Say {
             run,

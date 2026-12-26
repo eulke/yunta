@@ -151,6 +151,7 @@ nodes:
     ) -> std::process::Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_yunta"));
         cmd.current_dir(cwd)
+            .env("HOME", sock.with_file_name("home"))
             .arg("--socket")
             .arg(sock)
             .args(args)
@@ -380,8 +381,9 @@ nodes:
             for line in [
                 "Your .yunta/config.yaml changed since this run started:",
                 "runners.builder  Latest Opus on Claude Code -> GPT 5.3 Codex",
-                "1. retry as it was (retry)",
-                "2. apply the new runner from here (rebind)",
+                "1. Retry as it was (retry)",
+                "2. Apply the new runner from here (rebind)",
+                "3. Stop run (stop)",
             ] {
                 assert!(shown.contains(line), "missing {line:?} in:\n{shown}");
             }
@@ -396,7 +398,7 @@ nodes:
             let rebound = String::from_utf8_lossy(&rebound.stdout);
             assert!(
                 rebound.contains(
-                    "applied runners.builder  Latest Opus on Claude Code -> GPT 5.3 Codex"
+                    "Applied runners.builder  Latest Opus on Claude Code -> GPT 5.3 Codex"
                 ),
                 "the answer names what it applied: {rebound}"
             );
@@ -496,9 +498,18 @@ nodes:
             run["id"].as_str().unwrap().to_string()
         };
 
+        let mut told = daemon
+            .ready_dispatcher()
+            .expect("ready dispatcher")
+            .subscribe_notifications();
         let first = start("ship-1").await;
         assert_eq!(first.status.code(), Some(0), "{first:?}");
         let run = RunId::parse(run_of(&first)).unwrap();
+        // The command returns while the daemon drives the run to its gate.
+        assert_eq!(
+            settled_status(&mut told, run.as_str()).await,
+            RunStatus::Waiting
+        );
 
         // The run passes its gate in the log alone, so it counts as running without a session.
         let state = engine.fold_run_state(&run).unwrap();
@@ -561,65 +572,16 @@ nodes:
             .unwrap()
     }
 
-    /// Two signals around the opening of each agent session: the provider raises `opening` once
-    /// a drive opens a session, and opens it only after the test raises `release`. Each signal
-    /// keeps its permit, so neither side must be waiting first.
-    #[derive(Clone, Default)]
-    struct Hold {
-        opening: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-    }
-
-    /// A provider that fulfills every node, each session once [`Hold::release`] lets it open.
-    struct HeldProvider {
-        hold: Hold,
-        inner: yunta_testkit::agent_double::ProtocolTestProvider,
-    }
-
-    use yunta_providers::port::ProviderRuntime;
-
-    impl ProviderRuntime for HeldProvider {
-        fn kind(&self) -> yunta_providers::declaration::ProviderKind {
-            self.inner.kind()
-        }
-
-        fn open<'a>(
-            &'a self,
-            spec: yunta_providers::port::SessionSpec,
-        ) -> futures_util::future::BoxFuture<
-            'a,
-            Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
-        > {
-            Box::pin(async move {
-                self.hold.opening.notify_one();
-                self.hold.release.notified().await;
-                self.inner.open(spec).await
-            })
-        }
-    }
+    use yunta_testkit::agent_double::OpenHold;
 
     /// A daemon over a project with `config` whose workflow `rebind` runs the agent node `draft`,
-    /// and whose sessions open as the returned [`Hold`] lets them.
-    async fn held_daemon(root: &Path, config: &str) -> (LocalDaemon, PathBuf, Hold) {
+    /// and whose sessions open as the returned [`OpenHold`] lets them.
+    async fn held_daemon(root: &Path, config: &str) -> (LocalDaemon, PathBuf, OpenHold) {
         use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
-        use yunta_testkit::agent_double::{
-            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
-        };
 
         let (daemon, engine, proj) = setup_daemon_with_config(root, config).await;
-        let hold = Hold::default();
-        let trace = TestProviderTrace::new();
-        let provider_hold = hold.clone();
-        engine.set_provider_factory(Arc::new(move |kind| {
-            Box::new(HeldProvider {
-                hold: provider_hold.clone(),
-                inner: ProtocolTestProvider::new(
-                    kind,
-                    ProtocolTestMode::AutoFulfill,
-                    Arc::clone(&trace),
-                ),
-            })
-        }));
+        let hold = OpenHold::default();
+        engine.set_provider_factory(hold.factory());
         engine
             .workflows()
             .save(
@@ -730,6 +692,7 @@ nodes:
         let mut command = Command::new(env!("CARGO_BIN_EXE_yunta"));
         command
             .current_dir(&proj)
+            .env("HOME", &home)
             .arg("--socket")
             .arg(&sock)
             .args(["run", "rebind", "Draft it"])
@@ -848,11 +811,11 @@ nodes:
         for (args, granted) in [
             (
                 vec!["decide", run.as_str(), "grant"],
-                "granted node draft 7m 30s more of wall time",
+                "Granted draft 7m 30s more of wall time",
             ),
             (
                 vec!["decide", run.as_str(), "grant", "--text", "10m"],
-                "granted node draft 10m more of wall time",
+                "Granted draft 10m more of wall time",
             ),
         ] {
             let decided = run_bin_async(&sock, &proj, &args, &envs).await;
@@ -936,7 +899,7 @@ nodes:
         );
         let said = String::from_utf8_lossy(&granted.stdout);
         assert!(
-            said.contains("granted node plan-gate 10m more of wall time"),
+            said.contains("Granted plan-gate 10m more of wall time"),
             "the answer says the grant in the person's notation: {said}"
         );
         assert_eq!(wall_time_grants(), [600_000]);
@@ -1422,6 +1385,7 @@ nodes:
                 .expect("openpty");
             let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_yunta"));
             cmd.cwd(&proj_c);
+            cmd.env("HOME", sock_c.with_file_name("home"));
             cmd.arg("--socket");
             cmd.arg(&sock_c);
             cmd.arg("--tsv");
@@ -1552,6 +1516,7 @@ nodes:
         tokio::task::spawn_blocking(move || {
             let mut child = Command::new(env!("CARGO_BIN_EXE_yunta"))
                 .current_dir(&proj_c)
+                .env("HOME", proj_c.with_file_name("home"))
                 .args(["completions", "bash"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1749,6 +1714,7 @@ nodes:
         tokio::task::spawn_blocking(move || {
             let mut child = Command::new(env!("CARGO_BIN_EXE_yunta"))
                 .current_dir(&proj_c)
+                .env("HOME", sock_c.with_file_name("home"))
                 .arg("--socket")
                 .arg(&sock_c)
                 .args(["--tsv", "list", "--runs"])
@@ -1833,6 +1799,7 @@ nodes:
                 .expect("openpty");
             let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_yunta"));
             cmd.cwd(&proj_c);
+            cmd.env("HOME", sock_c.with_file_name("home"));
             cmd.arg("--socket");
             cmd.arg(&sock_c);
             cmd.args(["status", &slow_id_c, "--follow"]);
@@ -1907,6 +1874,7 @@ nodes:
             move || {
                 Command::new(env!("CARGO_BIN_EXE_yunta"))
                     .current_dir(&proj_c)
+                    .env("HOME", sock_c.with_file_name("home"))
                     .env_remove("YUNTA_SERVER")
                     .env_remove("YUNTA_TOKEN")
                     .arg("--socket")
