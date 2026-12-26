@@ -612,6 +612,41 @@ async fn a_model_in_a_list_is_checked_as_a_runner_is() {
     }
 }
 
+/// Reviewers that must differ never fall back: what takes over from one could be what another
+/// runs. So nothing of its list stops the run, warns, or is said to take over.
+///
+/// Reached by: `crates/engine/src/reach.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn the_list_of_a_reviewer_that_must_differ_is_not_used() {
+    let project = Project::new(&[("review", REVIEWED)]);
+    project.configure(
+        "version: 1
+runners:
+  builder: { provider: claude, model: opus }
+  reviewer: { provider: claude, model: opus, fallback: [codex/gpt-6.2-sol, codex/gpt-9-astra] }
+  reviewer-alt: { provider: codex, model: gpt-astra }
+",
+    );
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    only(&engine, &["claude-opus-5-6", "gpt-6.3-astra"]);
+    let report = preflight(&engine, &request("review", &[]));
+    assert!(report.ok(), "{report:#?}");
+    assert_eq!(report.warnings, [""; 0]);
+    let mut runners = report.execution.runners.iter();
+    let reviewer = runners.find(|each| each.name.as_str() == "reviewer");
+    let reviewer = reviewer.expect("a declared reviewer");
+    assert_eq!(reviewer.fallback, []);
+    assert!(reviewer.blocked.is_empty(), "{reviewer:#?}");
+    // A review counts when its provider confirms the model.
+    apart(
+        &engine,
+        saying("claude", vec![answers(OPUS)]),
+        saying("codex", vec![answers("gpt-6.3-astra")]),
+    );
+    let run = start(&engine, "review", &[]).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+}
+
 /// The sessions of Claude Code run in `claude` from here on, and those of the others in `others`.
 fn apart(engine: &Engine, claude: ProtocolTestMode, others: ProtocolTestMode) {
     let claude = ProtocolTestProvider::factory(claude, TestProviderTrace::new());
