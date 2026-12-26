@@ -2799,15 +2799,15 @@ async fn a_model_goes_with_a_start_an_answer_and_a_resume() {
 
 /// Whatever a person gives a run that is already going is read against the lists as a start
 /// reads it, and the answer says what the launch report would: the model of a retry or a resume,
-/// the runner of a resume, and the definition a `rebind` applies. An answer sent again says the
-/// same as the first.
+/// the runner of a resume, and the definition a `rebind` applies with the runners it adds to take
+/// over. An answer sent again says the same as the first.
 ///
 /// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/model_picks.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/resolution.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_run_that_goes_on_says_the_warnings_of_a_start() {
     let fx = launchable_fixture();
     offer(&fx, "claude", &["claude-sonnet-5", "claude-opus-5-6"]);
-    let quota = ProtocolTestMode::QuotaExhaustedFirst { fail_count: 4 };
+    let quota = ProtocolTestMode::QuotaExhaustedFirst { fail_count: 6 };
     let factory = ProtocolTestProvider::factory(quota, TestProviderTrace::new());
     fx.engine.set_provider_factory(factory);
     let spare = "  spare:\n    provider: claude\n    model: claude-haiku-9-7\n";
@@ -2865,17 +2865,24 @@ async fn a_run_that_goes_on_says_the_warnings_of_a_start() {
     assert_eq!(resumed["picked"]["name"], "Haiku 9.9");
     assert_eq!(resumed["warnings"], unlisted("claude-haiku-9-9"));
 
-    let pinned = PROJECT_CONFIG.replace("model: sonnet", "model: claude-haiku-9-8");
-    write(&fx, PROJECT_CONFIG_PATH, &pinned);
-    let rebind = answer(&resumed["run"], "rebind", &Value::Null);
-    let rebound = call_rpc(&fx.disp, "decision.resolve", rebind.clone()).await;
-    let again = call_rpc(&fx.disp, "decision.resolve", rebind).await;
-    for answered in [&rebound, &again] {
-        assert_eq!(answered["rebound"][0]["runner"], "builder");
-        assert_eq!(answered["warnings"], unlisted("claude-haiku-9-8"));
+    let mut run = resumed["run"].clone();
+    for (now, model) in [
+        ("model: claude-haiku-9-8", "claude-haiku-9-8"),
+        ("model: sonnet\n    fallback: [spare]", "claude-haiku-9-7"),
+    ] {
+        let changed = PROJECT_CONFIG.replace("model: sonnet", now);
+        write(&fx, PROJECT_CONFIG_PATH, &format!("{changed}{spare}"));
+        let rebind = answer(&run, "rebind", &Value::Null);
+        let rebound = call_rpc(&fx.disp, "decision.resolve", rebind.clone()).await;
+        let again = call_rpc(&fx.disp, "decision.resolve", rebind).await;
+        for answered in [&rebound, &again] {
+            assert_eq!(answered["rebound"][0]["runner"], "builder", "{now}");
+            assert_eq!(answered["warnings"], unlisted(model), "{now}");
+        }
+        run = rebound["run"].clone();
     }
 
-    let stop = answer(&rebound["run"], "stop", &Value::Null);
+    let stop = answer(&run, "stop", &Value::Null);
     call_rpc(&fx.disp, "decision.resolve", stop).await;
     let with_a_runner = json!({ "run_id": run_id, "runner_override": "spare" });
     let resumed = call_rpc(&fx.disp, "run.resume", with_a_runner).await;

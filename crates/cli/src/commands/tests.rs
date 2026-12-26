@@ -1084,11 +1084,12 @@ async fn run_detach_returns_immediately_while_non_detach_follows_until_settled()
     assert_eq!(follow_calls[2].0, Method::RunGet);
 }
 
-/// A followed run that settles stopped by an engine fault fails `yunta run` and
-/// `yunta status --follow` alike: each prints the run as any settled run prints and exits `1` in
-/// every output mode, with nothing on the error stream, so `--json` keeps that stream for a
-/// refusal's JSON. The text view and `--json` name the stop; `--tsv` has no column for it. A run
-/// a person stopped exits `0`, and so does a status that follows nothing.
+/// A followed run that settles stopped by an engine fault fails `yunta run`,
+/// `yunta status --follow` and a `yunta decide` that follows alike: each prints the run as any
+/// settled run prints and exits `1` in every output mode, with nothing on the error stream, so
+/// `--json` keeps that stream for a refusal's JSON. The text view and `--json` name the stop;
+/// `--tsv` has no column for it. A run a person stopped exits `0`, and so does a status that
+/// follows nothing.
 ///
 /// Reached by: `crates/cli/src/commands/runs.rs`
 #[tokio::test]
@@ -1141,6 +1142,28 @@ async fn a_followed_run_the_engine_failed_to_drive_exits_1() {
         }
 
         let id = RunId::example();
+        for (settled, exit) in [(&faulted, 1), (&by_person, 0)] {
+            let decision = yunta_domain::id::DecisionId::from_parts(100, 10);
+            let args: Vec<&str> = mode
+                .into_iter()
+                .chain([
+                    "decide",
+                    id.as_str(),
+                    "--decision",
+                    decision.as_str(),
+                    "retry",
+                ])
+                .collect();
+            let answered = RecordingTransport::with_responses(vec![
+                Ok(failure_decision(&decision)),
+                Ok(json!({ "run": running })),
+                Ok(serde_json::to_value(settled).unwrap()),
+            ]);
+            let out = run_cli_with_context(&argv(&args), &answered, StreamContext::non_tty()).await;
+            assert_eq!(out.exit_code, exit, "{args:?}: {}", out.stderr);
+            assert!(out.stderr.is_empty(), "{args:?}: {}", out.stderr);
+            assert!(!out.stdout.is_empty(), "{args:?}: the run prints");
+        }
         for (follow, settled, exit) in [
             (true, &faulted, 1),
             (true, &by_person, 0),
@@ -4437,20 +4460,25 @@ async fn each_command_sends_the_model_a_person_picks() {
     }
 }
 
+/// The open `decision` on a step that failed, which offers a retry.
+fn failure_decision(decision: &yunta_domain::id::DecisionId) -> Value {
+    json!({
+        "id": decision, "run": RunId::example(), "kind": "failure", "node": "fix", "open": true,
+        "question": "fix failed: quota exhausted", "stopped_on": stopped_on(),
+        "menu": [{
+            "option": "retry", "offered": true, "next_nodes": [], "settles_findings": {},
+            "note_routing": [], "recommended": false,
+        }],
+    })
+}
+
 /// The answer to a failure decision carries the model the step goes on with.
 #[tokio::test]
 async fn a_retry_sends_the_model_it_goes_on_with() {
     let id = RunId::example();
     let run = id.as_str();
     let decision = yunta_domain::id::DecisionId::from_parts(100, 10);
-    let asked = json!({
-        "id": decision, "run": run, "kind": "failure", "node": "fix", "open": true,
-        "question": "fix failed: quota exhausted", "stopped_on": stopped_on(),
-        "menu": [{
-            "option": "retry", "offered": true, "next_nodes": [], "settles_findings": {},
-            "note_routing": [], "recommended": false,
-        }],
-    });
+    let asked = failure_decision(&decision);
     let answer = [
         "--json",
         "decide",

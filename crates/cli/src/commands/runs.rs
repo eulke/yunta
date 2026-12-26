@@ -636,14 +636,16 @@ fn settled_exit(mut out: CliOutput, settled: &Value) -> CliOutput {
     }
     match serde_json::from_value::<RunView>(settled.clone()) {
         Ok(view) if view.status == RunStatus::Waiting => out.exit_code = EXIT_WAITING_GATE,
-        Ok(RunView {
-            status: RunStatus::Stopped,
-            stop_reason: Some(StopReason::EngineFault { .. }),
-            ..
-        }) => out.exit_code = EXIT_ENGINE_FAULT,
+        Ok(view) if engine_failed(&view) => out.exit_code = EXIT_ENGINE_FAULT,
         _ => {}
     }
     out
+}
+
+/// Whether the engine failed to drive the run of `view` and stopped it.
+fn engine_failed(view: &RunView) -> bool {
+    let fault = matches!(view.stop_reason, Some(StopReason::EngineFault { .. }));
+    view.status == RunStatus::Stopped && fault
 }
 
 fn live_progress_doc(view: &RunView) -> Document {
@@ -1257,10 +1259,18 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             };
         }
         let mut output = ctx.show(Method::DecisionResolve, &answer, None).await;
-        if interactive && output.exit_code == 0 {
+        if output.exit_code != 0 {
+            return output;
+        }
+        if interactive {
             output
                 .stdout
                 .insert_str(0, &format!("Decision {target_decision} recorded.\n"));
+        }
+        // A run that waits again took the answer, so only a failure of the engine is one here.
+        let run = answer.get_mut("run").map(Value::take);
+        if run.is_some_and(|run| serde_json::from_value(run).is_ok_and(|run| engine_failed(&run))) {
+            output.exit_code = EXIT_ENGINE_FAULT;
         }
         output
     } else if let Some(val) = last_decision_val {

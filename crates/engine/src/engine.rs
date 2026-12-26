@@ -9581,19 +9581,27 @@ impl Engine {
             if let Some(refusal) = drift.refusal {
                 return Err(refusal);
             }
-            let mut launch_config = self.run_launch_config(&state)?;
-            launch_config.run.runners.extend(drift.change.clone());
-            let providers = self.providers(&launch_config);
-            drift
-                .change
-                .into_iter()
-                .map(|(runner, config)| EventBody::RunnerRebound {
+            let before = self.run_launch_config(&state)?;
+            let mut now = before.clone();
+            now.run.runners.extend(drift.change.clone());
+            let providers = self.providers(&now);
+            let in_line = |config: &Config, runner: &RunnerName| {
+                let (run, models) = (&config.run, RunModels::default());
+                let line = models.candidates_without_picks(run, run.default_loads, runner);
+                line.into_iter().map(|next| next.runner).collect::<Vec<_>>()
+            };
+            let rebound = |(runner, config)| {
+                let had = in_line(&before, &runner);
+                let mut has = in_line(&now, &runner);
+                has.retain(|next| *next == runner || !had.contains(next));
+                EventBody::RunnerRebound {
                     model: providers.exact(&config),
-                    warnings: runner_warnings([&runner], &launch_config, &providers),
+                    warnings: runner_warnings(&has, &now, &providers),
                     runner,
                     config,
-                })
-                .collect()
+                }
+            };
+            drift.change.into_iter().map(rebound).collect()
         } else {
             Vec::new()
         };

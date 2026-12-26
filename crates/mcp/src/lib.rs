@@ -1228,22 +1228,6 @@ async fn handle_decision_resolve_call<T: McpTransport>(
     confirm_seq: &AtomicU64,
     raw_args: &Map<String, Value>,
 ) -> Result<CallToolResponse, McpError> {
-    reject_unknown_keys(
-        "decision_resolve",
-        raw_args,
-        &[
-            "run_id",
-            "decision_id",
-            "option",
-            "text",
-            "answers",
-            "model",
-            "delegated_actor",
-            "expected_revision",
-            "confirmation_token",
-        ],
-    )?;
-
     let confirmation_token = match raw_args.get("confirmation_token") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -2341,7 +2325,7 @@ mod tests {
     }
 
     /// A retry with another model says which one before anyone approves it, the approval covers
-    /// that model alone, and the daemon gets it.
+    /// that model alone, and the daemon gets it with everything else the tool offers.
     #[tokio::test]
     async fn a_retry_is_approved_with_the_model_it_goes_on_with() {
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -2352,6 +2336,7 @@ mod tests {
             let mut args = json!({
                 "run_id": RunId::example(), "decision_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 "option": "retry", "model": { "provider": "codex", "model": model },
+                "return_after_commit": true,
             });
             if let Some(token) = token {
                 args["confirmation_token"] = token.clone();
@@ -2379,13 +2364,12 @@ mod tests {
         let done = handle_decision_resolve_call(&transport, &pending, &seq, &approved).await;
         done.unwrap();
         let sent = sent.lock().await;
+        let [answered] = sent.as_slice() else {
+            panic!("{sent:?}");
+        };
         let model = json!({ "provider": "codex", "model": "gpt-6.3-astra" });
-        assert_eq!(
-            sent.iter()
-                .map(|params| &params["model"])
-                .collect::<Vec<_>>(),
-            [&model]
-        );
+        assert_eq!(answered["model"], model);
+        assert_eq!(answered["return_after_commit"], true);
     }
 
     /// An agent that reads only the tools can pick a model: the lists have a tool that says what

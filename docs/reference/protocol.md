@@ -145,7 +145,7 @@ The CLI supports four deterministic output modes: TTY ANSI (highlighting the sho
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Success |
-| `1` | Policy, retention, verification, readiness, a blocked preflight or refused start (`yunta run`) whose issues only the machine, the configuration, the policy, or the workflow's definition can fix, a run `yunta run` or `status --follow` followed that the engine failed to drive and stopped (`engine_fault`), or runtime refusal (`doctor --box -- <cmd>` forwards the confined command's non-zero code) |
+| `1` | Policy, retention, verification, readiness, a blocked preflight or refused start (`yunta run`) whose issues only the machine, the configuration, the policy, or the workflow's definition can fix, a run that a command followed and the engine failed to drive and stopped (`engine_fault`), or runtime refusal (`doctor --box -- <cmd>` forwards the confined command's non-zero code) |
 | `2` | Invalid arguments, ambiguous run ID, unknown workflow/file, a blocked preflight or refused start (`yunta run`) with an issue the caller fixes by changing the request (`workflow_not_found`, `input_missing`, `input_invalid`, `override_invalid`), or non-interactive `prune` without `--dry-run`/`--apply`. A refused start prints what the blocked preflight prints. |
 | `3` | Attached run or `status --follow` paused cleanly on a waiting human gate |
 | `130` | Interrupted by `SIGINT` |
