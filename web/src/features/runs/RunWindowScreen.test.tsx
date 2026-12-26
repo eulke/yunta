@@ -244,6 +244,20 @@ describe("the thread under the person who reads", () => {
     expect(Layout.under("step:plan:1")).toBe(before);
   });
 
+  it("counts as new what comes, and nothing of a row they open at the end", async () => {
+    const app = await open("building", { pane: ROW * 1.5 });
+    expect(underTheFold()).toBe(0);
+    const row = within(thread()).getByRole("button", { name: /^done plan|plan/ });
+    layout.heights.set("entry-step:plan:1", ROW * 5);
+    await app.user.click(row);
+    await passes(FRAME);
+    await layout.changed();
+    expect(underTheFold()).toBeGreaterThan(ROW);
+    expect(screen.queryByRole("button", { name: /new$/ })).toBeNull();
+    await arrive(app);
+    expect(button("1 new")).toBeTruthy();
+  });
+
   it("stays while they answer: neither the confirmation nor an answer to it moves it", async () => {
     const app = await open("plan_gate");
     const before = Layout.under("plan:plan:1");
