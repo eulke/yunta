@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
+use tokio::sync::Notify;
 use yunta_domain::config::{HostConfig, KnownCli};
 use yunta_domain::document::TokenTotals;
 use yunta_domain::event::{
@@ -1445,6 +1446,63 @@ async fn nobody_goes_on_before_the_person_answers_what_the_last_model_asked() {
     }
 }
 
+/// One reviewer can ask the person while another one still works. Each of them reads the answer, so
+/// nobody begins a turn of the other review before it comes: not the next one of its list, when its
+/// model does not take the request, and not the same one. The step waits, and does not fail.
+///
+/// Reached by: `crates/engine/src/exec_loop/budget.rs`, `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn a_reviewer_waits_for_the_answer_to_what_another_one_asked() {
+    let review = r#"version: 1
+defaults: { on_failure: { "*": ask } }
+nodes:
+  review:
+    kind: agent
+    permissions: read
+    runners: [backed, reviewer-alt]
+    prompt: Review it
+    outputs: { summary: text }
+"#;
+    let [opus, astra] = ["review: claude-opus-5-6", "review: gpt-6.3-astra"];
+    for (work, goes_on) in [(TurnWork::Refused, astra), (TurnWork::Nothing, opus)] {
+        let project = Project::new(&[("review", review)]);
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        let asked = Arc::new(Notify::new());
+        let slower = ProtocolTestMode::Saying {
+            provider: "claude".to_owned(),
+            turns: vec![SaidInTurn {
+                once: Some(Arc::clone(&asked)),
+                work,
+                ..SaidInTurn::default()
+            }],
+        };
+        apart(&engine, slower, ProtocolTestMode::AskQuestions);
+        let (says, mut changed) = tokio::sync::mpsc::unbounded_channel();
+        engine.set_run_event_sink(Arc::new(move |run| drop(says.send(run.clone()))));
+        let once_it_waits = async {
+            while let Some(run) = changed.recv().await {
+                if engine.get_run(&run).unwrap().status == RunStatus::Waiting {
+                    return asked.notify_one();
+                }
+            }
+        };
+        let (run, ()) = tokio::join!(start(&engine, "review", &[]), once_it_waits);
+        assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+        let mut before = asked_of_the_clis(&engine, &run);
+        before.sort();
+        assert_eq!(before, [opus, astra], "{work:?}: nobody has the answer yet");
+
+        from_here_on(&engine, ProtocolTestMode::AutoFulfill);
+        let run = answer_the_questions(&engine, &run).await;
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        let mut since = asked_of_the_clis(&engine, &run).split_off(before.len());
+        since.sort();
+        let mut both = [goes_on, astra];
+        both.sort_unstable();
+        assert_eq!(since, both, "{work:?}");
+    }
+}
+
 /// A person can give another model to a step that waits for their answer. The answer goes to that
 /// one, which goes on with the same work and is their pick from there on, so a run never says that
 /// a model took over where a person changed it.
@@ -2445,7 +2503,7 @@ fn moves_anyway(provider: &str, from: &str, to: &str, because: RelayCause) -> Pr
                 },
             ],
             work: TurnWork::FulfillOnceInterrupted,
-            after_its_end: Vec::new(),
+            ..SaidInTurn::default()
         }],
     }
 }
@@ -3088,7 +3146,7 @@ async fn what_the_person_said_goes_to_the_next_one_once_and_in_order() {
     let waits = |text: &str| SaidInTurn {
         before_its_work: vec![says(text)],
         work: TurnWork::WaitForInterrupt,
-        after_its_end: Vec::new(),
+        ..SaidInTurn::default()
     };
     let refuses = SaidInTurn {
         work: TurnWork::Refused,

@@ -119,6 +119,8 @@ pub enum ProtocolTestMode {
 /// What a CLI says in one turn of [`ProtocolTestMode::Saying`] beside its work.
 #[derive(Debug, Clone, Default)]
 pub struct SaidInTurn {
+    /// What the CLI waits for before it does anything in the turn, when it is slower than another.
+    pub once: Option<Arc<Notify>>,
     pub before_its_work: Vec<SessionEvent>,
     pub work: TurnWork,
     /// What waits in the queue when the engine reads that the turn ended.
@@ -135,6 +137,8 @@ pub enum TurnWork {
     FulfillOnceInterrupted,
     /// Nothing, until an interrupt ends the turn.
     WaitForInterrupt,
+    /// Nothing: the turn ends with the work undone, so the session needs another one.
+    Nothing,
     /// Nothing: its model does not take the request, because it was flagged as unsafe.
     Refused,
     /// The questions of [`ProtocolTestMode::AskQuestions`], and then a request that ends as
@@ -314,6 +318,9 @@ impl ProviderRuntime for ProtocolTestProvider {
                     }
 
                     let said = said_in(&mode, turn_num, &spec);
+                    if let Some(once) = said.once {
+                        once.notified().await;
+                    }
                     let mut words = String::new();
                     for event in said.before_its_work {
                         if let SessionEvent::Voice { delta } = &event {
@@ -335,6 +342,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                             until(&interrupted, &interrupt_notify).await;
                             Some(StopReason::Interrupted)
                         }
+                        TurnWork::Nothing => Some(StopReason::EndTurn),
                         TurnWork::Refused | TurnWork::AskThenRefused => {
                             if said.work == TurnWork::AskThenRefused {
                                 ask_the_person(&spec, &events_tx).await;
