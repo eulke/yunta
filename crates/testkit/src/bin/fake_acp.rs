@@ -590,25 +590,24 @@ fn main() -> ExitCode {
             }
             "session/set_config_option" => {
                 let config_id = params.get("configId").and_then(Value::as_str);
-                let value = params.get("value").and_then(Value::as_str);
-                if config_id == Some("thought_level") {
-                    observed_effort = value.map(str::to_string);
-                }
-                if let Some(req_id) = id {
+                let level = params.get("value").and_then(Value::as_str);
+                let level = level.filter(|_| config_id == Some("thought_level"));
+                observed_effort = level.map(str::to_string).or(observed_effort);
+                let offered = level.filter(|level| runs.level.is_some() && LEVELS.contains(level));
+                if let (Some(level), Some(req_id)) = (offered, &id) {
+                    runs.level = Some(level.to_string());
+                    let all = json!({ "configOptions": runs.config_options(&script) });
                     emit(
                         &mut stdout,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": { "ok": true }
-                        }),
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": all }),
                     );
-                }
-                if let (Some("thought_level"), Some(level), Some(_)) =
-                    (config_id, value, &runs.level)
-                {
-                    runs.level = Some(level.to_string());
                     emit(&mut stdout, &runs.update(&script, &session_id));
+                } else if let Some(req_id) = id {
+                    let error = json!({ "code": -32602, "message": "not offered" });
+                    emit(
+                        &mut stdout,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "error": error }),
+                    );
                 }
             }
             "session/cancel" => {}
@@ -683,6 +682,9 @@ fn extract_acp_bridge(params: &Value) -> Option<(PathBuf, PathBuf)> {
     Some((bin, PathBuf::from(sock)))
 }
 
+/// The levels a session of the agent offers.
+const LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
 /// What the agent runs now, in the options a session of it offers. It says every one of them
 /// again, by `config_option_update`, each time one changes.
 struct AcpOptions {
@@ -721,7 +723,7 @@ impl AcpOptions {
             }));
         }
         if let Some(level) = &self.level {
-            let levels: Vec<Value> = ["low", "medium", "high", "xhigh"]
+            let levels: Vec<Value> = LEVELS
                 .iter()
                 .map(|lvl| json!({ "value": lvl, "name": lvl }))
                 .collect();

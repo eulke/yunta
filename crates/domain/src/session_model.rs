@@ -97,6 +97,8 @@ pub struct SessionModel {
     named: bool,
     stand_in: Option<StandIn>,
     earlier: Vec<StandIn>,
+    /// What its CLI said last.
+    said: Option<ModelSaid>,
 }
 
 /// A model that ran in the place of a session's own.
@@ -118,12 +120,20 @@ impl SessionModel {
             named: false,
             stand_in: None,
             earlier: Vec::new(),
+            said: None,
         }
+    }
+
+    /// Whether `said` is what the CLI said last, word for word. The log does not keep it again.
+    #[must_use]
+    pub fn just_heard(&self, said: &ModelSaid) -> bool {
+        self.said.as_ref() == Some(said)
     }
 
     /// Takes in what the CLI said. What cannot be told from it, as with the name a gateway gives
     /// a model, changes nothing: a swap that never happened misleads as much as a silent one.
     pub fn hears(&mut self, said: &ModelSaid) {
+        self.said = Some(said.clone());
         let cli = self.own.cli;
         let same = |one: &ExactModel| same_model(cli, &one.id, &said.model);
         let claims_a_swap = said.instead_of.is_some() || said.because.is_some();

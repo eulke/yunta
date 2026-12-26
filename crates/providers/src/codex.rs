@@ -86,7 +86,7 @@ impl CodexModel {
         let provider = says("modelProvider");
         self.of_openai = provider.is_some_and(|it| it == OPENAI || Some(it.as_str()) == pinned);
         if let Some(own) = &self.own {
-            // The handshake is told by `SessionControl::resolved_model`.
+            // The handshake is told by `SessionControl::opened_with`.
             self.last.news(ModelReport::of(own));
         }
     }
@@ -246,8 +246,9 @@ impl SessionControl for CodexControl {
         self.thread_id.lock().ok().and_then(|g| g.clone())
     }
 
-    fn resolved_model(&self) -> Option<String> {
-        self.model.lock().ok().and_then(|model| model.own.clone())
+    fn opened_with(&self) -> Option<ModelReport> {
+        let own = self.model.lock().ok()?.own.clone();
+        own.map(ModelReport::of)
     }
 }
 

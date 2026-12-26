@@ -9949,8 +9949,8 @@ mod review_recovery {
     use yunta_protocol::views::RunView;
     use yunta_providers::declaration::ProviderKind;
     use yunta_providers::port::{
-        BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent,
-        SessionSpec, StopReason as TurnStop, Turn, Usage,
+        BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl,
+        SessionEvent, SessionSpec, StopReason as TurnStop, Turn, Usage,
     };
 
     fn project(implement: bool) -> TempDir {
@@ -10124,10 +10124,10 @@ nodes:
     }
 
     impl SessionControl for ReviewControl {
-        fn resolved_model(&self) -> Option<String> {
+        fn opened_with(&self) -> Option<ModelReport> {
             self.model.as_ref().map(|m| match m.as_str() {
-                "sonnet" => "claude-sonnet-4-6".to_owned(),
-                _ => m.clone(),
+                "sonnet" => ModelReport::of("claude-sonnet-4-6"),
+                _ => ModelReport::of(m),
             })
         }
 

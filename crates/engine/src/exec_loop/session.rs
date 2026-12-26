@@ -1118,6 +1118,9 @@ impl OpenTaskSession {
     /// session runs reads it from there on.
     fn hears_model(&mut self, engine: &Engine, report: ModelReport) -> Result<(), ProtocolError> {
         let said = engine.said_of_model(&self.inv.launch_config, self.model.own(), report);
+        if self.model.just_heard(&said) {
+            return Ok(());
+        }
         engine.append_next_event(
             &self.inv.run_id,
             Actor::engine(),
@@ -3943,10 +3946,9 @@ async fn run_assigned_session(
             }];
             let mut models = SessionModels::default();
             opening.iter().for_each(|body| models.read(body));
-            if let (Some(asked), Some(named)) =
-                (models.of(&session_id), session.control.resolved_model())
+            if let (Some(asked), Some(report)) =
+                (models.of(&session_id), session.control.opened_with())
             {
-                let report = ModelReport::of(named);
                 let said = engine.said_of_model(&inv.launch_config, asked.own(), report);
                 let named = EventBody::SessionModelResolved {
                     session: session_id.clone(),

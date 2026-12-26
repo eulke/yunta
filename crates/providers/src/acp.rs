@@ -15,6 +15,7 @@ use std::time::Duration;
 use agent_client_protocol as acp;
 use agent_client_protocol::v1::{schema as acp_schema, ConnectionTo, Responder};
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::LinesCodecError;
@@ -85,17 +86,20 @@ impl AcpModel {
         shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The session is open with the model this answers. Another one from here on is news.
-    fn opens(&mut self) -> Option<String> {
+    /// The session is open with what this answers. What differs from it is news from here on.
+    fn opens(&mut self) -> Option<ModelReport> {
         self.is_open = true;
-        self.model.clone()
+        Some(ModelReport {
+            effort: self.effort.clone(),
+            ..ModelReport::of(self.model.clone()?)
+        })
     }
 
     /// Takes in every option of the session, and says what changed of the model.
     fn hears(&mut self, options: &[acp_schema::SessionConfigOption]) -> Option<ModelReport> {
         let AcpOptions { model, effort, .. } = AcpOptions::read(options);
         self.said = self.said.wrapping_add(1);
-        let model = model?;
+        let model = model.or_else(|| self.model.clone())?;
         let before = self.model.replace(model.clone());
         let effort_before = std::mem::replace(&mut self.effort, effort.clone());
         let moved = before.as_ref() != Some(&model);
@@ -108,14 +112,60 @@ impl AcpModel {
         })
     }
 
-    /// Takes in that the agent accepted `model`, or `effort`, asked for when it had said its
-    /// options `said` times. What it said since then is newer.
-    fn accepted(&mut self, said: u64, model: Option<&str>, effort: Option<&str>) {
-        if self.said == said {
-            self.model = model.map(str::to_owned).or(self.model.take());
-            self.effort = effort.map(str::to_owned).or(self.effort.take());
+    /// Takes in the answer of an agent that accepted `asked`, which it was asked for when it had
+    /// said its options `said` times. An answer can hold them all as they are now. One that does
+    /// not leaves what was asked for, or what the agent said since.
+    fn answers(&mut self, answer: &Value, asked: &Asked, said: u64) {
+        let now = acp_schema::SetSessionConfigOptionResponse::deserialize(answer);
+        match now {
+            Ok(now) if !now.config_options.is_empty() => {
+                self.hears(&now.config_options);
+            }
+            _ if self.said != said => {}
+            _ => match asked {
+                // The level was of the model before it.
+                Asked::Model(model) if self.model.as_ref() != Some(model) => {
+                    self.model = Some(model.clone());
+                    self.effort = None;
+                }
+                Asked::Model(_) => {}
+                Asked::Effort(effort) => self.effort = Some(effort.clone()),
+            },
         }
     }
+}
+
+/// What a request asks an agent to run.
+#[derive(Clone)]
+enum Asked {
+    Model(String),
+    Effort(String),
+}
+
+/// Asks the agent `request`, and has `hears` take in its answer before the agent's next message.
+/// An agent says its options in an answer and again in a message of its own, and the last one
+/// counts.
+async fn ask<R>(
+    cx: &ConnectionTo<acp::Agent>,
+    request: R,
+    hears: impl FnOnce(&R::Response) + Send + 'static,
+) -> Result<R::Response, acp::Error>
+where
+    R: acp::JsonRpcRequest,
+    R::Response: Send,
+{
+    let (answered, answer) = oneshot::channel();
+    cx.prepare_request(request)
+        .on_receiving_result(move |result| {
+            if let Ok(response) = &result {
+                hears(response);
+            }
+            // best-effort: whoever asked may have stopped waiting.
+            let _ = answered.send(result);
+            std::future::ready(Ok(()))
+        })?;
+    let gone = |_| acp::Error::new(acp::ErrorCode::INTERNAL_ERROR, "the agent is gone");
+    answer.await.map_err(gone)?
 }
 
 struct AcpControl {
@@ -124,8 +174,7 @@ struct AcpControl {
     shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     killer: ProcessGroupKiller,
     session_id: Arc<Mutex<Option<String>>>,
-    /// The model the session opened with.
-    resolved_model: Option<String>,
+    opened_with: Option<ModelReport>,
     observed_models: Arc<Mutex<Vec<String>>>,
     events_tx: mpsc::WeakSender<SessionEvent>,
     turn_text: Arc<Mutex<String>>,
@@ -326,8 +375,8 @@ impl SessionControl for AcpControl {
         self.session_id.lock().ok().and_then(|g| g.clone())
     }
 
-    fn resolved_model(&self) -> Option<String> {
-        self.resolved_model.clone()
+    fn opened_with(&self) -> Option<ModelReport> {
+        self.opened_with.clone()
     }
 
     fn observed_available_models(&self) -> Vec<String> {
@@ -656,7 +705,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let timeout = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
     struct AcpHandshakeOutcome {
         session_id: String,
-        resolved_model: Option<String>,
+        opened_with: Option<ModelReport>,
         observed_models: Vec<String>,
         /// Why the agent does not run the model asked for.
         refused: Option<String>,
@@ -721,7 +770,11 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                 spec.tree.clone(),
             )
             .mcp_servers(mcp_servers);
-            let load_resp = tokio::time::timeout(timeout, cx.send_request(load_req).block_task())
+            let heard = Arc::clone(&model_arc);
+            let load = ask(&cx, load_req, move |loaded| {
+                AcpModel::of(&heard).hears(loaded.config_options.as_deref().unwrap_or_default());
+            });
+            let load_resp = tokio::time::timeout(timeout, load)
                 .await
                 .map_err(|_| {
                     ProviderError::Protocol("ACP RPC `session/load` timed out".to_string())
@@ -738,7 +791,11 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                     )),
                 ]));
             }
-            let new_resp = tokio::time::timeout(timeout, cx.send_request(new_req).block_task())
+            let heard = Arc::clone(&model_arc);
+            let new = ask(&cx, new_req, move |new| {
+                AcpModel::of(&heard).hears(new.config_options.as_deref().unwrap_or_default());
+            });
+            let new_resp = tokio::time::timeout(timeout, new)
                 .await
                 .map_err(|_| {
                     ProviderError::Protocol("ACP RPC `session/new` timed out".to_string())
@@ -753,14 +810,13 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
             effort_id: thought_level_config_id,
             ..
         } = AcpOptions::read(&options);
-        AcpModel::of(&model_arc).hears(&options);
 
         let mut refused = None;
         if let Some(model) = spec.model.as_ref() {
             let config_id = model_config_id.as_deref();
-            let said = AcpModel::of(&model_arc).said;
-            match set_acp_model(&cx, &session_id, model, config_id, timeout).await {
-                Ok(()) => AcpModel::of(&model_arc).accepted(said, Some(model), None),
+            let set = set_acp_model(&cx, &model_arc, &session_id, model, config_id, timeout);
+            match set.await {
+                Ok(()) => {}
                 Err(_) if AcpModel::of(&model_arc).model.as_ref() == Some(model) => {}
                 // An agent that lists its models would go on with another one. One that lists
                 // none can take its model from its own command, and nothing says it does not.
@@ -773,27 +829,17 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
 
         // If the ACP agent exposes a ThoughtLevel config option, apply `spec.effort` via `session/set_config_option`.
         if let (Some(effort), Some(config_id)) = (&spec.effort, &thought_level_config_id) {
-            if let Ok(msg) = acp::UntypedMessage::new(
-                "session/set_config_option",
-                json!({
-                    "sessionId": session_id,
-                    "configId": config_id,
-                    "value": effort,
-                }),
-            ) {
-                let said = AcpModel::of(&model_arc).said;
-                // best-effort: custom ACP agents may reject or ignore optional ThoughtLevel changes.
-                let set = tokio::time::timeout(timeout, cx.send_request(msg).block_task()).await;
-                if matches!(set, Ok(Ok(_))) {
-                    AcpModel::of(&model_arc).accepted(said, None, Some(effort));
-                }
-            }
+            let params = json!({ "sessionId": session_id, "configId": config_id, "value": effort });
+            let asked = Asked::Effort(effort.clone());
+            let set = change(&cx, &model_arc, "session/set_config_option", params, asked);
+            // best-effort: custom ACP agents may reject or ignore optional ThoughtLevel changes.
+            let _ = tokio::time::timeout(timeout, set).await;
         }
-        let resolved_model = AcpModel::of(&model_arc).opens();
+        let opened_with = AcpModel::of(&model_arc).opens();
 
         Ok(AcpHandshakeOutcome {
             session_id,
-            resolved_model,
+            opened_with,
             observed_models,
             refused,
             supports_resume,
@@ -805,7 +851,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     let AcpHandshakeOutcome {
         session_id,
-        resolved_model,
+        opened_with,
         observed_models,
         refused,
         supports_resume,
@@ -867,7 +913,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         shutdown_tx: shutdown_tx_arc,
         killer,
         session_id: session_id_arc,
-        resolved_model,
+        opened_with,
         observed_models: Arc::new(Mutex::new(observed_models)),
         events_tx: tx.downgrade(),
         turn_text: turn_text_arc,
@@ -898,23 +944,38 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     })
 }
 
+/// Asks the agent by `method` to run `asked` from here on.
+async fn change(
+    cx: &ConnectionTo<acp::Agent>,
+    model: &Arc<Mutex<AcpModel>>,
+    method: &str,
+    params: Value,
+    asked: Asked,
+) -> Result<(), acp::Error> {
+    let request = acp::UntypedMessage::new(method, params)?;
+    let said = AcpModel::of(model).said;
+    let model = Arc::clone(model);
+    let hears = move |answer: &Value| AcpModel::of(&model).answers(answer, &asked, said);
+    ask(cx, request, hears).await.map(drop)
+}
+
 /// Asks the agent to run `model`: by `session/set_model`, or by `config_id`, the model option it
 /// offers, when it does not know that method. `Err` is why it does not, in its words.
 async fn set_acp_model(
     cx: &ConnectionTo<acp::Agent>,
+    runs: &Arc<Mutex<AcpModel>>,
     session_id: &str,
     model: &str,
     config_id: Option<&str>,
     timeout: Duration,
 ) -> Result<(), String> {
     let ask = |method: &'static str, params: Value| async move {
-        let request = acp::UntypedMessage::new(method, params)?;
-        let answer = tokio::time::timeout(timeout, cx.send_request(request).block_task());
-        let answer = answer.await.unwrap_or_else(|_| {
+        let asked = Asked::Model(model.to_owned());
+        let set = tokio::time::timeout(timeout, change(cx, runs, method, params, asked));
+        set.await.unwrap_or_else(|_| {
             let words = format!("`{method}` got no answer");
             Err(acp::Error::new(acp::ErrorCode::INTERNAL_ERROR, words))
-        });
-        answer.map(drop)
+        })
     };
     let params = json!({ "sessionId": session_id, "modelId": model });
     let mut set = ask("session/set_model", params).await;
@@ -1611,10 +1672,14 @@ mod tests {
             None,
             "not open yet"
         );
-        let said = model.said;
-        model.accepted(said, Some(own), None);
-        model.accepted(said, None, Some("high"));
-        assert_eq!(model.opens().as_deref(), Some(own));
+        let (bare, said) = (json!({}), model.said);
+        model.answers(&bare, &Asked::Model(own.to_owned()), said);
+        model.answers(&bare, &Asked::Effort("high".to_owned()), said);
+        let opened = ModelReport {
+            effort: Some("high".to_owned()),
+            ..ModelReport::of(own)
+        };
+        assert_eq!(model.opens(), Some(opened));
 
         assert_eq!(model.hears(&options(own, "high")), None);
         let moved = model.hears(&options(other, "medium"));
@@ -1634,15 +1699,31 @@ mod tests {
         assert_eq!(level, Some(expected));
     }
 
-    /// What an agent says while a request is on its way is newer than its answer.
+    /// An answer that holds the options is what the agent runs. One that holds none leaves the
+    /// model asked for, at a level nobody said, or what the agent said of itself on its way.
     #[test]
-    fn an_agent_that_says_its_model_after_a_request_is_believed() {
-        let mut model = AcpModel::default();
-        model.hears(&options("gemini-3", "low"));
-        let said = model.said;
-        model.hears(&options("gemini-helium", "low"));
-        model.accepted(said, Some("gemini-4-neon"), None);
-        assert_eq!(model.opens().as_deref(), Some("gemini-helium"));
+    fn an_agent_runs_what_it_said_last() {
+        let (asked, other) = ("gemini-4-neon", "gemini-helium");
+        let bare = json!({});
+        let full = json!({ "configOptions": options(asked, "medium") });
+        let says = options(other, "low");
+        for (on_its_way, answer, runs, level) in [
+            (None, &bare, asked, None),
+            (None, &full, asked, Some("medium")),
+            (Some(&says), &bare, other, Some("low")),
+            (Some(&says), &full, asked, Some("medium")),
+        ] {
+            let mut model = AcpModel::default();
+            model.hears(&options("gemini-3", "high"));
+            let said = model.said;
+            on_its_way.map(|says| model.hears(says));
+            model.answers(answer, &Asked::Model(asked.to_owned()), said);
+            let expected = ModelReport {
+                effort: level.map(str::to_owned),
+                ..ModelReport::of(runs)
+            };
+            assert_eq!(model.opens(), Some(expected), "{on_its_way:?} {answer}");
+        }
     }
 
     #[test]

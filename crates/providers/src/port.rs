@@ -541,9 +541,9 @@ pub trait SessionControl: Send + Sync {
     fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>>;
     fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>>;
     fn resume_handle(&self) -> Option<String>;
-    /// The model the CLI named while the session opened, when it names one that early. What it
-    /// says later comes as [`SessionEvent::Model`].
-    fn resolved_model(&self) -> Option<String> {
+    /// What the CLI said of its model while the session opened, when it says it that early. What
+    /// it says later comes as [`SessionEvent::Model`].
+    fn opened_with(&self) -> Option<ModelReport> {
         None
     }
     /// Candidate models advertised by the provider during session open when known.

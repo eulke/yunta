@@ -611,6 +611,24 @@ async fn an_answer_keeps_the_model_that_wrote_it() {
     );
 }
 
+/// An agent says its model again with every change of its other options. The log keeps it once,
+/// and again when another model answered in between.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/session_model.rs`
+#[tokio::test]
+async fn a_model_said_again_is_kept_once() {
+    let project = Project::new(&[("build", BUILD)]);
+    let said = [OPUS, OPUS, HAIKU, HAIKU, OPUS, OPUS].map(answers);
+    let engine = project.engine(saying("claude", said.to_vec()));
+    let run = start(&engine, "build", &[]).await;
+    let events = events(&engine, &run);
+    let kept = events.iter().filter_map(|event| match &event.body {
+        EventBody::SessionModelResolved { said, .. } => Some(said.model.as_str()),
+        _ => None,
+    });
+    assert_eq!(kept.collect::<Vec<_>>(), [OPUS, HAIKU, OPUS]);
+}
+
 /// What a CLI says of its model can wait in the queue when its turn ends. It still tells who
 /// wrote that turn, and the organization still judges it.
 ///

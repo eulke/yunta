@@ -2434,10 +2434,11 @@ done
 
                 // Codex and ACP resolve concrete models during handshake; ACP also advertises available models.
                 if matches!(kind, ProviderKind::Codex | ProviderKind::Acp) {
+                    let opened = session.control.opened_with();
                     assert_eq!(
-                        session.control.resolved_model().as_deref(),
+                        opened.map(|said| said.model).as_deref(),
                         Some(expected_model),
-                        "driver {} ({effort}) must expose handshake resolved_model",
+                        "driver {} ({effort}) says the model of its handshake",
                         kind.as_str()
                     );
                 }
@@ -2507,8 +2508,8 @@ done
                         )
                         .await;
                     assert_eq!(
-                        resumed.control.resolved_model().as_deref(),
-                        Some(expected_model)
+                        resumed.control.opened_with(),
+                        Some(ModelReport::of(expected_model))
                     );
                     resumed
                         .control
@@ -2717,6 +2718,56 @@ done
                 expected.into_iter().collect::<Vec<_>>(),
                 "{case}"
             );
+            session.control.close().await.unwrap();
+        }
+    }
+
+    /// An agent answers a change of one option with all of them, and says them all once more. Its
+    /// session opens with the level it answered, its own when it refuses the one asked for, and
+    /// what it repeats is not news.
+    ///
+    /// Reached by: `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn an_agent_opens_at_the_level_it_answered() {
+        for (asked, runs) in [("high", "high"), ("no-such-level", "medium")] {
+            let h = Harness::new().await;
+            let script = DoubleScript {
+                session_id: "levels".to_string(),
+                models: vec![DoubleModel::new("maker-model-9-1", "Model 9.1", &[])],
+                expect_effort: Some(asked.to_string()),
+                turns: vec![vec![TurnAction::Voice {
+                    text: "at a level".to_string(),
+                }]],
+                ..DoubleScript::default()
+            };
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-level-{asked}-{}", std::process::id()),
+            );
+            let mut session = h
+                .open_with_options(
+                    ProviderKind::Acp,
+                    &script,
+                    &mark,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    Some("maker-model-9-1".to_string()),
+                    Some(asked.to_string()),
+                )
+                .await;
+            let expected = ModelReport {
+                effort: Some(runs.to_owned()),
+                ..ModelReport::of("maker-model-9-1")
+            };
+            assert_eq!(session.control.opened_with(), Some(expected), "{asked}");
+            let turn = Turn {
+                id: "level".into(),
+                prompt: "go".into(),
+            };
+            session.control.send(turn).await.unwrap();
+            let (events, ..) = collect_until_turn_end(&mut session.events).await;
+            assert!(models_heard(&events).is_empty(), "{asked}: {events:?}");
             session.control.close().await.unwrap();
         }
     }
