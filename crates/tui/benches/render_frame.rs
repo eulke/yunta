@@ -3,6 +3,10 @@
 //! Two loads, each at `120x35`, `80x24` and `60x24`: a list of [`LISTED_RUNS`] runs, and the
 //! window of one run that went on for days, while its agent talks and somebody scrolls it. Each
 //! stays under [`P95_BUDGET_US`] in a release build.
+//!
+//! The budget is for what the program does. Whatever else the machine does only adds time, and
+//! seldom to the same frame twice, so every round paints the same frames and each one counts for
+//! its fastest round. A frame that the program itself makes slow is slow in all of them.
 
 use std::time::Instant;
 
@@ -24,6 +28,10 @@ const WARMUP_FRAMES: usize = 10;
 /// Frames timed at each size: enough for the slowest twentieth to be more than an accident.
 const MEASURED_FRAMES: usize = 200;
 
+/// The times each frame is painted and timed. With three, the slowest twentieth is the program's
+/// own while the machine delays fewer than one frame in three.
+const ROUNDS: usize = 3;
+
 /// The longest the slowest twentieth of the frames may take, in microseconds. A key held down
 /// repeats every 30 ms, and a frame leaves most of that to the terminal.
 const P95_BUDGET_US: u128 = 5_000;
@@ -41,30 +49,25 @@ fn main() -> Outcome {
 }
 
 /// Times `app` at every size, with `goes_on` before each frame.
-fn measure(what: &str, app: &TuiApp, mut goes_on: impl FnMut(&mut TuiApp, usize)) -> Outcome {
-    let theme = TuiTheme::plain_unicode();
-    for (cols, rows) in SIZES {
-        let mut app = app.clone();
-        app.on_resize(cols, rows);
-        let mut terminal = Terminal::new(TestBackend::new(cols, rows))?;
-        let mut samples_us = Vec::with_capacity(MEASURED_FRAMES);
-        for frame in 0..WARMUP_FRAMES + MEASURED_FRAMES {
-            goes_on(&mut app, frame);
-            let start = Instant::now();
-            terminal.draw(|f| render_frame(f, &mut app, &theme))?;
-            if frame >= WARMUP_FRAMES {
-                samples_us.push(start.elapsed().as_micros());
+fn measure(what: &str, app: &TuiApp, goes_on: impl Fn(&mut TuiApp, usize)) -> Outcome {
+    for size @ (cols, rows) in SIZES {
+        let mut fastest_us = vec![u128::MAX; MEASURED_FRAMES];
+        for _ in 0..ROUNDS {
+            let round_us = round(app, size, &goes_on)?;
+            for (fastest, took) in fastest_us.iter_mut().zip(round_us) {
+                *fastest = took.min(*fastest);
             }
         }
-        samples_us.sort_unstable();
+        fastest_us.sort_unstable();
         let part = |hundredths: usize| {
-            let at = samples_us.len() * hundredths / 100;
-            samples_us.get(at).copied().unwrap_or_default()
+            let at = fastest_us.len() * hundredths / 100;
+            fastest_us.get(at).copied().unwrap_or_default()
         };
         let (p50, p95) = (part(50), part(95));
-        let max = samples_us.last().copied().unwrap_or_default();
+        let max = fastest_us.last().copied().unwrap_or_default();
         println!(
-            "{what} {cols}x{rows}, {MEASURED_FRAMES} frames: p50={p50}us p95={p95}us max={max}us"
+            "{what} {cols}x{rows}, {MEASURED_FRAMES} frames, the fastest of {ROUNDS} rounds: \
+             p50={p50}us p95={p95}us max={max}us"
         );
         if !cfg!(debug_assertions) && p95 >= P95_BUDGET_US {
             return Err(
@@ -73,6 +76,28 @@ fn measure(what: &str, app: &TuiApp, mut goes_on: impl FnMut(&mut TuiApp, usize)
         }
     }
     Ok(())
+}
+
+/// What each frame takes, in microseconds, from `app` as it is given.
+fn round(
+    app: &TuiApp,
+    (cols, rows): (u16, u16),
+    goes_on: impl Fn(&mut TuiApp, usize),
+) -> Result<Vec<u128>, Box<dyn std::error::Error>> {
+    let theme = TuiTheme::plain_unicode();
+    let mut app = app.clone();
+    app.on_resize(cols, rows);
+    let mut terminal = Terminal::new(TestBackend::new(cols, rows))?;
+    let mut frames_us = Vec::with_capacity(MEASURED_FRAMES);
+    for frame in 0..WARMUP_FRAMES + MEASURED_FRAMES {
+        goes_on(&mut app, frame);
+        let start = Instant::now();
+        terminal.draw(|f| render_frame(f, &mut app, &theme))?;
+        if frame >= WARMUP_FRAMES {
+            frames_us.push(start.elapsed().as_micros());
+        }
+    }
+    Ok(frames_us)
 }
 
 fn listed_runs() -> Result<TuiApp, Box<dyn std::error::Error>> {
@@ -131,13 +156,12 @@ mod long_run {
             };
             app.handle_key(KeyEvent::plain(key), false);
         })?;
-        let mut said = SAID;
         measure(
             "a run of 300 entries, as its agent talks",
             &app,
-            |app, _| {
-                said += 1;
-                app.apply_news(News::VoiceReceived(long.message(said)));
+            |app, frame| {
+                let next = SAID + 1 + frame as u64;
+                app.apply_news(News::VoiceReceived(long.message(next)));
             },
         )
     }
