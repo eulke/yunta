@@ -59,6 +59,7 @@ use yunta_server::http::RemoteServer;
 use yunta_server::oidc::{JwkKey, OidcConfig, OidcVerifier};
 use yunta_server::outbox::{sign_webhook_payload, WebhookWorkerConfig};
 use yunta_store::traits::BlobStore;
+use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 
 const GATE_WORKFLOW: &str = r#"version: 1
 description: Gate workflow for persistence tests
@@ -118,6 +119,18 @@ nodes:
     kind: command
     run: build
     after: [n5]
+"#;
+
+const AGENT_WORKFLOW: &str = r#"version: 1
+description: One agent step of a permitted runner
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  work:
+    kind: agent
+    runner: allowed-r
+    prompt: Do the work.
+    outputs: { summary: text }
 "#;
 
 const CONFIG_YAML: &str = r#"commands:
@@ -1718,7 +1731,7 @@ async fn policy_signature_gc_roots_redaction_egress_and_restore_security_contrac
     let person = tmp.path().join("person");
     let data = tmp.path().join("data");
     let sock = tmp.path().join("daemon.sock");
-    init_project_dir(&project, &[]);
+    init_project_dir(&project, &[("agent-flow.yaml", AGENT_WORKFLOW)]);
     // Configure two runners (one permitted, one disallowed) plus a loud command producing output.
     std::fs::write(
         project.join(".yunta/config.yaml"),
@@ -1873,13 +1886,26 @@ runners:
         verified.reasons
     );
 
-    // 3. `run.resume` enforces `providers_allow` on `runner_override` and `policy_spend_ceiling`.
+    // 3. `run.resume` enforces `providers_allow` on `runner_override`, for a run whose step failed
+    //    and is there to take, and `policy_spend_ceiling`.
+    disp.engine()
+        .set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AlwaysQuotaExhausted,
+            TestProviderTrace::new(),
+        ));
+    let failed: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!({ "workflow": "agent-flow" }),
+    )
+    .await;
     let denied_resume = rpc_err(
         &disp,
         &admin,
         "run.resume",
         json!(RunResumeParams {
-            run_id: gated.id.clone(),
+            run_id: failed.id,
             runner_override: Some(RunnerName::parse("denied-r").unwrap()),
             model: None,
             grant_tokens: None,

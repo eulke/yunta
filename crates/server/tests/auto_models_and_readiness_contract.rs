@@ -27,6 +27,7 @@ use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{
     load_effective_config, sanitize_config_layer_error, Clock, ConfigLayerLoadState, Engine,
 };
+use yunta_engine::exec_loop::ProviderFactory;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Method, Role};
@@ -43,7 +44,7 @@ use yunta_providers::port::{
 };
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
-use yunta_testkit::agent_double::ProtocolTestProvider;
+use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 
 fn fixed_clock() -> Clock {
     Arc::new(Timestamp::example)
@@ -544,10 +545,11 @@ nodes:
     );
     let session_opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let opens_clone = Arc::clone(&session_opens);
-    engine.set_provider_factory(Arc::new(move |kind| {
+    let counted: ProviderFactory = Arc::new(move |kind| {
         opens_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         (ProtocolTestProvider::auto_fulfill_factory())(kind)
-    }));
+    });
+    engine.set_provider_factory(Arc::clone(&counted));
     // Claude Code listed its models and does not say which one it runs by default.
     let cli = Some(KnownCli::Claude);
     let opus = ListedModel {
@@ -679,7 +681,33 @@ nodes:
         Some(&pf_call)
     );
 
-    // 4. Bare-provider `run.resume --runner codex` (not in `config.runners`) fails closed!
+    // 4. Bare-provider `run.resume --runner codex` (not in `config.runners`) fails closed, for a
+    //    run whose step failed and is there to take.
+    let quota = ProtocolTestMode::AlwaysQuotaExhausted;
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        quota,
+        TestProviderTrace::new(),
+    ));
+    let failed_run = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.start",
+        json!({ "workflow": "good-wf" }),
+    )
+    .await
+    .unwrap();
+    engine.set_provider_factory(counted);
+    let resume_err = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.resume",
+        json!({ "run_id": failed_run["id"], "runner_override": "codex" }),
+    )
+    .await
+    .expect_err("bare-provider run.resume --runner codex must fail closed");
+    assert_eq!(resume_err.code, ErrorCode::Refused);
+    assert_eq!(resume_err.rule.as_deref(), Some("policy_provider_denied"));
+
     let good_run_val = call_rpc(
         &disp,
         &local_admin(),
@@ -689,17 +717,6 @@ nodes:
     .await
     .unwrap();
     let good_run_id = good_run_val["id"].as_str().unwrap().to_string();
-    let resume_err = call_rpc(
-        &disp,
-        &local_admin(),
-        "run.resume",
-        json!({ "run_id": good_run_id, "runner_override": "codex" }),
-    )
-    .await
-    .expect_err("bare-provider run.resume --runner codex must fail closed");
-    assert_eq!(resume_err.code, ErrorCode::Refused);
-    assert_eq!(resume_err.rule.as_deref(), Some("policy_provider_denied"));
-
     let other_parent = call_rpc(
         &disp,
         &local_admin(),

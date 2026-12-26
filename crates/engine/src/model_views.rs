@@ -199,12 +199,13 @@ pub(crate) fn sessions_that_went_on(events: &[Event]) -> BTreeMap<SessionId, Wen
     went_on.collect()
 }
 
-/// Who does the work of a session, as people read it: `builder · Opus 5.6 → GPT 6.3 Astra`.
+/// Who does the work of a session, as people read it in the row of its visit:
+/// `builder · Opus 5.6 → GPT 6.3 Astra`.
 #[derive(Debug, Clone)]
 pub(crate) struct Worker {
     /// Which reviewer it is, or the runner that its conversation began with.
     pub(crate) role: String,
-    /// Who answers, from the first session of its conversation to this one.
+    /// The model its conversation began with and who answers, as this session leaves it.
     pub(crate) figure: Figure,
 }
 
@@ -261,11 +262,12 @@ pub(crate) fn workers(events: &[Event]) -> BTreeMap<SessionId, Worker> {
         let provider = first.model.own().provider.as_str();
         let role = runner.map_or(provider, RunnerName::as_str);
         for so_far in conversation.as_it_grew() {
+            let last = &so_far.last().ran;
             let worker = Worker {
                 role: role.to_owned(),
-                figure: so_far.figure(),
+                figure: so_far.figure_in(|it| it.ran.visit == last.visit),
             };
-            workers.insert(so_far.last().ran.session.clone(), worker);
+            workers.insert(last.session.clone(), worker);
         }
     }
     workers

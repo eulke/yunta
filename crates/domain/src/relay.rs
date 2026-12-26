@@ -276,13 +276,20 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
     /// text. Only a model alone has its level, the one it runs at now.
     #[must_use]
     pub fn figure(&self) -> Figure {
+        self.figure_in(|_| true)
+    }
+
+    /// The same for who reads only the sessions that `is_open` says, with the last one among them:
+    /// a model that is gone by then is named only where it answered.
+    #[must_use]
+    pub fn figure_in(&self, is_open: impl Fn(&S) -> bool) -> Figure {
         let pick = asked(&self.first.facts());
         if let Some(answers) = self.taker() {
             return Figure::change(&pick, &answers)
                 .with_level_alone(answers.effort)
                 .labeled(answers.label);
         }
-        let others = self.others();
+        let others = self.others_in(is_open);
         let label = others.last().and_then(|other| other.label.clone());
         let mut figure = Figure::alone(Part::of(&pick, false));
         let mut named = BTreeSet::from([pick.name]);
@@ -318,12 +325,15 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
         stand_in.or_else(|| self.own_taker(&last))
     }
 
-    /// Everyone but the first pick, in the order they came in, as many times as they did.
-    fn others(&self) -> Vec<Speaker<'a>> {
+    /// Everyone but the first pick in the sessions that `is_open` says, in the order they came in,
+    /// as many times as they did.
+    fn others_in(&self, is_open: impl Fn(&S) -> bool) -> Vec<Speaker<'a>> {
         let mut others = Vec::new();
-        for (at, turn) in self.turns().enumerate() {
+        let mut came_in = BTreeSet::new();
+        for turn in self.turns().filter(|turn| is_open(turn.session)) {
             let facts = turn.session.facts();
-            others.extend(self.own_taker(&turn).filter(|_| turn.model_since == at));
+            let own = self.own_taker(&turn);
+            others.extend(own.filter(|_| came_in.insert(turn.model_since)));
             let stand_ins = facts.earlier_stand_ins.iter().chain(facts.stand_in);
             others.extend(stand_ins.map(|it| put_there(&facts, it)));
         }

@@ -20,6 +20,7 @@ use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{PreflightMode, RunRequest, RunResumeParams};
 use yunta_protocol::views::{GatewayStatusState, PreflightIssueKind};
 use yunta_store::traits::{BlobStore as _, EventStore as _};
+use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -275,15 +276,7 @@ runners:
   dev:
     provider: claude-us
 ",
-        "\
-version: 1
-defaults:
-  on_failure: { \"*\": ask }
-nodes:
-  cmd:
-    kind: command
-    run: echo
-",
+        &format!("{DEMO_WORKFLOW}    outputs: {{ summary: text }}\n"),
     );
 
     let engine = Engine::open(
@@ -297,13 +290,11 @@ nodes:
     )
     .unwrap();
 
-    // Update project config with an `echo` command so a run can be created cleanly.
-    std::fs::write(
-        fixture.repo.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  dev:\n    provider: claude-us\ncommands:\n  echo:\n    cmd: \"true\"\n",
-    )
-    .unwrap();
-
+    // The step fails, so a runner has it to take.
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::AlwaysQuotaExhausted,
+        TestProviderTrace::new(),
+    ));
     let run = engine
         .start_run(
             &RunRequest {

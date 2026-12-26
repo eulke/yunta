@@ -128,6 +128,44 @@ async fn a_step_says_why_another_model_took_over() {
     assert_eq!(took_over.because, RelayCause::Unavailable);
 }
 
+/// Sonnet takes the place of Opus and asks a question. The session that has the answer runs on
+/// Opus alone.
+fn another_model_asks(scene: &Scene<'_>) -> Vec<Act> {
+    if scene.is_told("resolved as `") {
+        return answers();
+    }
+    let question =
+        json!({ "id": "from", "text": "From which attempt?", "type": "text", "required": true });
+    vec![
+        Act::AnswersAs("claude-sonnet-5-6"),
+        Act::Calls("ask", json!({ "questions": [question] })),
+    ]
+}
+
+/// The sessions of two visits are one conversation, and each visit is a row that names who worked
+/// in it.
+///
+/// Reached by: `crates/engine/src/model_views.rs`, `crates/domain/src/relay.rs`
+#[tokio::test]
+async fn a_row_does_not_name_who_answered_in_an_earlier_visit() {
+    let mut at = Project::with(&[("say", SAY)], another_model_asks);
+    let run = at.runs("say", Some(SMALL_REQUEST)).await;
+    at.answers_with(&run, "answer", |answer| {
+        answer.answers = [("from".to_owned(), json!("The first"))].into();
+    })
+    .await;
+    at.settles().await;
+    let told = lines(&at.thread(&run));
+    assert_eq!(
+        [&told[1], &told[3]],
+        [
+            "answer (builder · Opus 5.6 → Sonnet 5.6) done: Asked 1 question",
+            &format!("answer (builder · Opus 5.6 · High) done: {DONE}"),
+        ],
+        "{told:#?}"
+    );
+}
+
 /// The configuration changes while the question waits, and the answer applies it.
 #[tokio::test]
 async fn an_answer_that_applies_the_configuration_says_what_its_runner_runs() {
@@ -163,6 +201,100 @@ fn reviews(scene: &Scene<'_>, not_opus: &'static str) -> Vec<Act> {
         submits("summary", json!("It stops growing.")),
         says(DONE),
     ]
+}
+
+/// Each CLI says which model answers, and Opus has no quota left.
+fn reviews_without_opus(scene: &Scene<'_>) -> Vec<Act> {
+    let answers = match scene.model {
+        "claude-opus-5-6" => return opus_has_no_quota(scene),
+        "claude-haiku-5-5" => "claude-haiku-5-5",
+        _ => "claude-sonnet-5-6",
+    };
+    vec![
+        Act::AnswersAs(answers),
+        submits("summary", json!("It stops growing.")),
+        says(DONE),
+    ]
+}
+
+/// Opus does not take the request while the other reviewer asks the person. Both make their review
+/// once they are told the answer.
+fn one_asks_and_opus_is_flagged(scene: &Scene<'_>) -> Vec<Act> {
+    if scene.is_told("resolved as `") {
+        return reviews(scene, "claude-opus-5-6");
+    }
+    if scene.model == "claude-opus-5-6" {
+        return vec![Act::Fails(SessionFailureCause::FlaggedRequest {
+            message: "This request triggered safeguards".into(),
+        })];
+    }
+    another_model_asks(scene)
+}
+
+/// A reviewer that stopped while another one waits for an answer does not work any more, and its
+/// step has not failed. Its row says why it stopped and what comes, and then stays as it ended.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/cut.rs`, `crates/engine/src/thread/step.rs`
+#[tokio::test]
+async fn a_reviewer_that_stopped_says_that_it_waits_for_the_answer_to_another() {
+    let mut at = Project::with(&[("review", REVIEWED)], one_asks_and_opus_is_flagged);
+    let run = at.runs("review", Some(SMALL_REQUEST)).await;
+    let rows = |at: &Project| -> Vec<String> {
+        let told = lines(&at.thread(&run)).into_iter();
+        told.filter(|line| line.starts_with("review · ")).collect()
+    };
+    let flagged = "review · reviewer (reviewer · Opus 5.6 · High)";
+    let asked = "review · reviewer-alt (reviewer-alt · Sonnet 5.6 · High)";
+    let why = "The model does not take requests flagged as unsafe";
+    assert_eq!(
+        rows(&at),
+        [
+            format!("{flagged} waiting: {why} · it starts again with the answer"),
+            format!("{asked} waiting: "),
+        ]
+    );
+
+    at.answers_with(&run, "answer", |answer| {
+        answer.answers = [("from".to_owned(), json!("The first"))].into();
+    })
+    .await;
+    at.settles().await;
+    assert_eq!(
+        rows(&at),
+        [
+            format!("{flagged} failed: {why}"),
+            format!("{asked} done: Asked 1 question"),
+            format!("{flagged} done: No findings"),
+            format!("{asked} done: No findings"),
+        ]
+    );
+}
+
+/// A retry makes the reviews that are missing. One that stays opens no session, so it has the row
+/// where it was made and no other.
+///
+/// Reached by: `crates/engine/src/thread.rs`
+#[tokio::test]
+async fn a_review_that_stays_has_no_row_in_the_visit_after() {
+    let mut at = Project::with(&[("review", REVIEWED)], reviews_without_opus);
+    let run = at.runs("review", Some(SMALL_REQUEST)).await;
+    at.answers_with(&run, "retry", |answer| {
+        answer.model = Some("review@reviewer=claude/claude-haiku-5-5".parse().unwrap());
+    })
+    .await;
+    at.settles().await;
+    let told = lines(&at.thread(&run));
+    let rows = told.iter().filter(|line| line.starts_with("review · "));
+    assert_eq!(
+        rows.collect::<Vec<_>>(),
+        [
+            "review · reviewer (reviewer · Opus 5.6 · High) failed: The provider account's quota \
+             is exhausted",
+            "review · reviewer-alt (reviewer-alt · Sonnet 5.6 · High) done: No findings",
+            "review · reviewer (reviewer · Haiku 5.5) done: No findings",
+        ],
+        "{told:#?}"
+    );
 }
 
 /// No check of the project failed when the reviews of a step are not by the different models it

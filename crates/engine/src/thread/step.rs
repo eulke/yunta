@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use yunta_domain::document::{DocumentKind, Part, RecommendationDocument, TasksDocument};
-use yunta_domain::event::{Failure, RunStatus};
+use yunta_domain::event::{Failure, RunStatus, SessionFailureCause};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{Digest, FindingId, NodePath, RunnerName, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::step_name;
@@ -60,6 +60,8 @@ pub(super) struct Work {
     pub(super) asked: Option<String>,
     /// When its last session closed.
     pub(super) closed: Option<Timestamp>,
+    /// What its last session was turned down for, when that ended it.
+    pub(super) lost: Option<SessionFailureCause>,
     pub(super) tries_again: bool,
 }
 
@@ -87,7 +89,11 @@ impl Work {
     /// The step starts again, so this visit is over whether or not it did its work.
     pub(super) fn gives_way(&mut self, at: Timestamp) {
         if self.end.is_none() {
-            let how = self.asked.take().map_or(End::Cut, End::Asked);
+            let how = match (self.asked.take(), self.lost.take()) {
+                (Some(asked), _) => End::Asked(asked),
+                (None, Some(cause)) => End::Failed(Failure::Session { cause }),
+                (None, None) => End::Cut,
+            };
             self.end = Some((self.closed.unwrap_or(at), how));
         }
     }
@@ -121,6 +127,7 @@ impl Work {
             None if self.waits_for_its_answer(run) => StepState::Waiting,
             None if run.status == RunStatus::Stopped => StepState::Stopped,
             None if self.has_its_answer(run) => StepState::Waiting,
+            None if self.waits_for_the_answer_to_another(run) => StepState::Waiting,
             None => StepState::Working,
         }
     }
@@ -134,6 +141,13 @@ impl Work {
     /// its other agents stop.
     fn has_its_answer(&self, run: &RunState) -> bool {
         self.end.is_none() && self.asked.is_some() && !self.waits_for_its_answer(run)
+    }
+
+    /// Its agent stopped before its review was done, while another reviewer of its step asks
+    /// somebody. The step makes both reviews with the answer.
+    fn waits_for_the_answer_to_another(&self, run: &RunState) -> bool {
+        let stopped = self.closed.is_some() && self.asked.is_none();
+        run.status == RunStatus::Waiting && matches!(self.share, Share::Reviewer(_)) && stopped
     }
 
     pub(super) fn entry(
@@ -210,6 +224,13 @@ impl Work {
             (Some((_, End::NotPassed)), _) => "Its checks do not pass".to_owned(),
             (Some((_, End::Done)), _) => self.outcome(found, from, reads),
             (Some((_, End::Asked(asked))), _) => from.clean(asked),
+            (None, StepState::Waiting) if self.asked.is_none() => match &self.lost {
+                Some(cause) => format!(
+                    "{} · it starts again with the answer",
+                    from.clean(&words::session_failure(cause))
+                ),
+                None => "It starts again with the answer".to_owned(),
+            },
             (Some((_, End::Cut)) | None, _) => String::new(),
         }
     }

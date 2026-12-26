@@ -1521,29 +1521,45 @@ async fn nobody_goes_on_before_the_person_answers_what_the_last_model_asked() {
 
 /// One reviewer can ask the person while another one still works, which goes on meanwhile: with the
 /// next one of its list, when its model does not take the request, or with another turn of the same
-/// one. The step does not fail for it. The answer is part of what each of them reads, so both
-/// reviews are made again with it.
+/// one. The step does not fail for it, nor for one that has nobody next. The answer is part of what
+/// each of them reads, so both reviews are made again with it.
 ///
 /// Reached by: `crates/engine/src/exec_loop/budget.rs`, `crates/engine/src/exec_loop/session.rs`
 #[tokio::test]
 async fn a_reviewer_goes_on_while_another_one_waits_for_an_answer() {
-    let review = r#"version: 1
-defaults: { on_failure: { "*": ask } }
+    let [opus, astra] = ["review: claude-opus-5-6", "review: gpt-6.3-astra"];
+    let cases = [
+        (
+            "backed, reviewer-alt",
+            TurnWork::Refused,
+            vec![opus, astra, astra],
+        ),
+        ("backed, reviewer-alt", TurnWork::Nothing, vec![opus, astra]),
+        (
+            "reviewer, reviewer-alt",
+            TurnWork::Refused,
+            vec![opus, astra],
+        ),
+        (
+            "reviewer-alt, reviewer",
+            TurnWork::Refused,
+            vec![opus, astra],
+        ),
+    ];
+    for (reviewers, work, meanwhile) in cases {
+        let review = format!(
+            r#"version: 1
+defaults: {{ on_failure: {{ "*": ask }} }}
 nodes:
   review:
     kind: agent
     permissions: read
-    runners: [backed, reviewer-alt]
+    runners: [{reviewers}]
     prompt: Review it
-    outputs: { summary: text }
-"#;
-    let [opus, astra] = ["review: claude-opus-5-6", "review: gpt-6.3-astra"];
-    let cases = [
-        (TurnWork::Refused, vec![opus, astra, astra]),
-        (TurnWork::Nothing, vec![opus, astra]),
-    ];
-    for (work, meanwhile) in cases {
-        let project = Project::new(&[("review", review)]);
+    outputs: {{ summary: text }}
+"#
+        );
+        let project = Project::new(&[("review", &review)]);
         let engine = project.engine(ProtocolTestMode::AutoFulfill);
         let asked = Arc::new(Notify::new());
         let slower = ProtocolTestMode::Saying {
@@ -1568,14 +1584,16 @@ nodes:
         assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
         let mut before = asked_of_the_clis(&engine, &run);
         before.sort();
-        assert_eq!(before, meanwhile, "{work:?}");
+        assert_eq!(before, meanwhile, "{reviewers} {work:?}");
 
         from_here_on(&engine, ProtocolTestMode::AutoFulfill);
         let run = answer_the_questions(&engine, &run).await;
-        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        assert_eq!(run.status, RunStatus::Finished, "{reviewers}: {run:#?}");
+        let mut events = events(&engine, &run).into_iter();
+        assert!(!events.any(|event| matches!(event.body, EventBody::NodeFailed { .. })));
         let mut since = asked_of_the_clis(&engine, &run).split_off(before.len());
         since.sort();
-        assert_eq!(since, [opus, astra], "{work:?}");
+        assert_eq!(since, [opus, astra], "{reviewers} {work:?}");
     }
 }
 
@@ -3334,6 +3352,52 @@ async fn a_runner_for_a_step_with_several_reviewers_is_refused() {
          review@reviewer=codex/gpt-6.3-astra."
     );
     assert_eq!(events(&engine, &run), before);
+}
+
+/// A runner to resume with takes the step that the run left halfway. A run stopped at a gate left
+/// none, so the resume is refused before it writes anything. What the refusal says to do works.
+///
+/// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_runner_with_no_step_to_take_is_refused() {
+    let gated = r#"version: 1
+defaults: { runner: builder, on_failure: { "*": ask } }
+nodes:
+  approve: { kind: gate, options: [{ id: go }] }
+  build: { kind: agent, after: [approve], prompt: Build it, outputs: { summary: text } }
+"#;
+    let project = Project::new(&[("gated", gated)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let run = start(&engine, "gated", &[]).await;
+    let stopped = engine.stop_run(&run.id, alice()).await.unwrap();
+    let before = events(&engine, &run);
+    let refused = resume(&engine, &stopped, Some("spare"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("runner_without_step"));
+    assert_eq!(
+        refused.fix,
+        "This run left no step halfway, so spare has none to take. Pick a model for a step to \
+         come, as <step>=codex/gpt-6.3-astra."
+    );
+    assert_eq!(events(&engine, &run), before);
+
+    let picked = Some("build=codex/gpt-6.3-astra");
+    let run = resume(&engine, &stopped, None, picked).await.unwrap();
+    let gate = run.decisions.iter().find(|asked| asked.open).unwrap();
+    let go = DecisionResolveParams {
+        run_id: run.id.clone(),
+        decision_id: gate.id.clone(),
+        option: OptionId::parse("go").unwrap(),
+        text: None,
+        answers: BTreeMap::new(),
+        notes: Vec::new(),
+        model: None,
+        delegated_actor: None,
+        expected_revision: None,
+    };
+    let run = engine.resolve_decision(&go, alice()).await.unwrap();
+    assert_eq!(asked_of_the_clis(&engine, &run), ["build: gpt-6.3-astra"]);
 }
 
 /// A runner a person resumes with has the seat of the step the run goes back to, for every reader:

@@ -44,7 +44,7 @@ pub fn render_run_voice(
             let first = messages
                 .iter()
                 .find(|it| conversation.has(&it.session_id))?;
-            let figure = conversation.figure().to_string();
+            let figure = conversation.figure_in(&opened).to_string();
             let title = format!("{} · {figure}", role_of(&conversation));
             let shown = Shown::in_a_row(&conversation, &entries, is_open);
             Some((first.at, title, told(messages, shown, &figure)))

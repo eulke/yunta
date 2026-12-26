@@ -86,6 +86,7 @@ yunta resume <run-id>
 - **Its versions:** The runner and its fallbacks go with the versions the run fixed when it started. A run that lacks one, because the provider had not listed its models by then, asks for the list, takes the version it says now and keeps it. The name of a provider, `--runner codex`, runs its default the same way.
 - **Checks:** The runner and its fallbacks pass the checks a start makes: the gateways, the models your organization allows, a version for each rule (`models_not_listed`) and the levels of its list. A refusal changes nothing in the run and says what to do instead.
 - **Steps with several reviewers:** `--runner` is refused with `runner_for_reviewers`, because each reviewer has a runner of its own. Pick a model for one of them, as `--model review@logic=codex/gpt-6.3-astra`.
+- **Runs with no step halfway:** `--runner` is refused with `runner_without_step` when the run waits at a gate or before a step, because no step is there to take. Pick a model for the step to come, as `--model build=codex/gpt-6.3-astra`.
 
 ### Multiple open decisions and binary Git conflicts
 

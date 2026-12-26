@@ -9,10 +9,10 @@
 //! - A pick that names nothing is for the session the run stopped on, the one the person is asked
 //!   about.
 //! - A runner takes the seat of that session's step ([`RunState::taken_seats`]) and brings its own
-//!   fallbacks. Several reviewers have no single seat, so there a person picks a model for one of
-//!   them. The run can lack the versions of that runner and of its fallbacks, whose providers
-//!   listed nothing by its start: it fixes those from the lists of this moment, and moves none it
-//!   had ([`RunModels::fix`]).
+//!   fallbacks. A run that left no step halfway has no seat to give, and a step with several
+//!   reviewers has no single one, so there a person picks a model. The run can lack the versions of
+//!   that runner and of its fallbacks, whose providers listed nothing by its start: it fixes those
+//!   from the lists of this moment, and moves none it had ([`RunModels::fix`]).
 //! - A failed step whose question is open takes its model with the answer. A resume only goes back
 //!   to the question, so one that picks for that step is refused. One that picks for a runner is
 //!   for its other sessions too: the resume keeps it, and a later retry takes it.
@@ -51,7 +51,7 @@ use crate::refusal::launch_refusal;
 pub(crate) struct ToGoOn {
     pub(crate) picks: Vec<PickedModel>,
     /// The step the runner they resume with takes, with that runner in its seat. `None` without a
-    /// runner, and when the run goes back to no session.
+    /// runner.
     pub(crate) place: Option<Place>,
     /// The versions the run lacks of that runner and of everyone in its line.
     pub(crate) versions: BTreeMap<RunnerName, RunnerVersions>,
@@ -131,15 +131,14 @@ impl Engine {
     }
 
     /// The step `runner` takes when a person resumes the run of `state` with it, or why it can
-    /// take none: several reviewers have no single seat. `None` when the run goes back to no
-    /// session.
+    /// take none.
     fn seat_to_take(
         &self,
         run_id: &RunId,
         events: &[Event],
         state: &RunState,
         runner: &RunnerName,
-    ) -> Result<Option<Place>, ProtocolError> {
+    ) -> Result<Place, ProtocolError> {
         let found = || {
             let step = step_to_go_back_to(events, state)?;
             let workflow = self.workflow_of_step(run_id, events, state, &step)?;
@@ -148,7 +147,13 @@ impl Engine {
             place(step, node, &workflow, &state.config, &of_the_workflow)
         };
         let Some(mut place) = found() else {
-            return Ok(None);
+            return Err(ProtocolError::invalid(
+                "runner_without_step",
+                format!(
+                    "This run left no step halfway, so {runner} has none to take. Pick a model for \
+                     a step to come, as <step>=codex/gpt-6.3-astra."
+                ),
+            ));
         };
         if let [one, _, ..] = place.seats.as_slice() {
             let step = &place.path;
@@ -162,7 +167,7 @@ impl Engine {
             ));
         }
         place.seats = vec![Seat::alone(runner.clone())];
-        Ok(Some(place))
+        Ok(place)
     }
 
     /// What `runner` gives the run of `state` to go on with, as the lists say it now and with
@@ -179,13 +184,10 @@ impl Engine {
         let place = self.seat_to_take(run_id, &events, state, runner)?;
         let mut models = state.models.clone();
         let versions = models.fix(providers.versions_of_a_line(&config.run, runner));
-        let launches = match &place {
-            Some(place) => place.line(config, &models, &Seat::alone(runner.clone())),
-            None => models.line_of_a_runner(config, config.run.default_loads, runner),
-        };
+        let launches = place.line(config, &models, &Seat::alone(runner.clone()));
         Ok(ToGoOn {
             warnings: runner_warnings(&launches, config, providers),
-            place,
+            place: Some(place),
             versions,
             launches,
             picks: Vec::new(),

@@ -1053,36 +1053,54 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
     }
 }
 
-/// A visit is read with who worked in it. The one before does not say the model that comes in
-/// after it, and the one after says that change once.
+/// A visit is read with who worked in it. It says neither the model that answered in the one
+/// before nor the one that comes in after it, and a change of model is said once.
 ///
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/reading.rs`,
 /// `crates/render/src/relay.rs`, `crates/domain/src/relay.rs`
 #[tokio::test]
 async fn a_visit_is_read_with_the_models_that_worked_in_it() {
     let mut snapshot = sample_run_view(RunStatus::Running);
-    snapshot.route.nodes[0].visits = 2;
+    snapshot.route.nodes[0].visits = 3;
     let mut run = json!(snapshot);
-    let first = yunta_domain::id::SessionId::from_parts(1_700_000_000_000, 1);
-    let later = yunta_domain::id::SessionId::from_parts(1_700_000_000_000, 2);
+    let ids = [1, 2, 3].map(|id| yunta_domain::id::SessionId::from_parts(1_700_000_000_000, id));
+    let stand_in = json!({ "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" });
     run["sessions"] = json!([
         {
-            "id": first, "node": "plan", "visit": 1, "runner": "planner", "provider": "claude",
-            "model": "claude-opus-5-6", "model_name": "Opus 5.6",
+            "id": ids[0], "node": "plan", "visit": 1, "runner": "planner", "provider": "claude",
+            "model": "claude-opus-5-6", "model_name": "Opus 5.6", "stand_in": stand_in,
             "active": false, "parked": false, "backend": "external"
         },
         {
-            "id": later, "node": "plan", "visit": 2, "runner": "planner", "provider": "codex",
-            "model": "gpt-6.3-astra", "model_name": "GPT 6.3 Astra", "goes_on_from": first,
+            "id": ids[1], "node": "plan", "visit": 2, "runner": "planner", "provider": "claude",
+            "model": "claude-opus-5-6", "model_name": "Opus 5.6", "goes_on_from": ids[0],
+            "active": false, "parked": false, "backend": "external"
+        },
+        {
+            "id": ids[2], "node": "plan", "visit": 3, "runner": "planner", "provider": "codex",
+            "model": "gpt-6.3-astra", "model_name": "GPT 6.3 Astra", "goes_on_from": ids[1],
             "active": true, "parked": false, "backend": "external"
         }
     ]);
     let id = run["id"].as_str().unwrap();
-    let changed = "planner · Opus 5.6 → GPT 6.3 Astra (changed by a person)";
-    for (visit, session, title) in [("1", &first, "planner · Opus 5.6"), ("2", &later, changed)] {
+    for (visit, session, stand_in, title) in [
+        (
+            "1",
+            &ids[0],
+            stand_in,
+            "planner · Opus 5.6 → Opus 4.8 (flagged request)",
+        ),
+        ("2", &ids[1], Value::Null, "planner · Opus 5.6"),
+        (
+            "3",
+            &ids[2],
+            Value::Null,
+            "planner · Opus 5.6 → GPT 6.3 Astra (changed by a person)",
+        ),
+    ] {
         let page = json!({ "items": [{
             "run_id": id, "session_id": session, "seq": 1, "first_seq": 1, "at": 1,
-            "kind": "voice", "text": "I wrote a plan."
+            "kind": "voice", "text": "I wrote a plan.", "stand_in": stand_in
         }]});
         let tx = RecordingTransport::with_responses(vec![Ok(run.clone()), Ok(page)]);
         let args = argv(&["read", id, "--step", "plan", "--visit", visit]);

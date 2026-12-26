@@ -29,7 +29,9 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::{at_cap, granted, raised};
-use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
+use yunta_domain::id::{
+    DecisionId, Digest, NodePath, RunId, RunnerName, SessionId, TaskId, Timestamp,
+};
 use yunta_domain::outline::{
     self, beside, gate_question, step_name, stops, PlansWritten, Progress, PullRequestNews, Reader,
     RouteStopKind, RouteStopMark,
@@ -45,11 +47,12 @@ use yunta_protocol::thread::{
 use yunta_protocol::views::{DeliveryView, FindingView, PullRequestView};
 
 use crate::follow::NextStart;
-use crate::model_views::{nobody_left, rule_in_words, workers, NobodyLeft, Worker};
+use crate::model_views::{nobody_left, reviews_done, rule_in_words, workers, NobodyLeft, Worker};
 use crate::notes::DecisionNotes;
 use crate::projection::{
     contest_asks, delivery_of, promised, scope_asks, Findings, ReadBlob, CONTEST_WAIVES,
 };
+use crate::reach::distinct;
 use crate::tools::validate::validate_spec_against_plan;
 
 mod decision;
@@ -621,10 +624,13 @@ impl<'a> Teller<'a> {
                     }
                 }
             }
-            EventBody::SessionClosed { session, .. } => {
+            EventBody::SessionClosed { session, .. } | EventBody::SessionLost { session, .. } => {
                 let row = self.of_session.get(session).copied();
                 if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
                     work.closed = Some(at);
+                    if let EventBody::SessionLost { refusal, .. } = &event.body {
+                        work.lost.clone_from(refusal);
+                    }
                 }
             }
             EventBody::TaskClosed {
@@ -816,6 +822,7 @@ impl<'a> Teller<'a> {
             end: None,
             asked: None,
             closed: None,
+            lost: None,
             tries_again: false,
         }
     }
@@ -839,11 +846,14 @@ impl<'a> Teller<'a> {
             }
         }
         let shares: Vec<(StepDoes, Share)> = match self.node(node).map(|node| &node.kind) {
-            Some(NodeKind::Agent(agent)) if agent.runners.len() > 1 => agent
-                .review_seats()
-                .into_iter()
-                .map(|seat| (StepDoes::Agent, Share::Reviewer(seat.role)))
-                .collect(),
+            Some(kind @ NodeKind::Agent(agent)) if agent.runners.len() > 1 => {
+                let done = self.reviewers_done(node, kind, seq);
+                let to_do = agent.review_seats().into_iter();
+                to_do
+                    .filter(|seat| !done.contains(&seat.role))
+                    .map(|seat| (StepDoes::Agent, Share::Reviewer(seat.role)))
+                    .collect()
+            }
             Some(NodeKind::Agent(_)) => vec![(StepDoes::Agent, Share::Whole)],
             Some(NodeKind::Command(_)) => vec![(StepDoes::Command, Share::Whole)],
             Some(NodeKind::PullRequest(_)) => vec![(StepDoes::PullRequest, Share::Whole)],
@@ -864,6 +874,16 @@ impl<'a> Teller<'a> {
             };
             self.add(work);
         }
+    }
+
+    /// The reviewers of `node`, a step of this `kind`, whose review stays when a visit of it starts
+    /// at `seq`. They open no session in it, unless what they read changed since.
+    fn reviewers_done(&self, node: &NodePath, kind: &NodeKind, seq: u64) -> BTreeSet<RunnerName> {
+        let events = self.from.events;
+        let before = events.partition_point(|event| event.seq.get() < seq);
+        let events = events.get(..before).unwrap_or_default();
+        let reviews = reviews_done(events, &self.state, node, distinct(kind));
+        reviews.counted.iter().map(|it| it.role.clone()).collect()
     }
 
     /// The plan a step builds, as its workflow names it. A step that plans for itself builds
@@ -1030,6 +1050,7 @@ impl<'a> Teller<'a> {
             if !work.sessions.contains(session) {
                 work.sessions.push(session.clone());
             }
+            (work.closed, work.lost) = (None, None);
             work.by.clone_from(&by);
         }
         if let Share::Task(task) = &share {

@@ -2978,20 +2978,29 @@ async fn a_resume_asks_the_provider_of_the_runner_it_names() {
 
     let fx = served(launchable_fixture().tmp);
     let bin = fx.tmp.path().join("home/.local/bin");
-    let sonnet = DoubleModel::new("claude-sonnet-5", "Sonnet 5", &["low", "high"]);
     let astra = DoubleModel::new("gpt-6.3-astra", "GPT 6.3 Astra", &["low", "high"]);
-    plant_cli(&bin, KnownCli::Claude, &[sonnet]);
     let codex = plant_cli(&bin, KnownCli::Codex, &[astra]);
-    let agy = plant_cli(&bin, KnownCli::Antigravity, &[]);
-    break_cli(&agy, "not signed in");
+    let [claude, agy] =
+        [KnownCli::Claude, KnownCli::Antigravity].map(|cli| plant_cli(&bin, cli, &[]));
+    for signed_out in [&claude, &agy] {
+        break_cli(signed_out, "not signed in");
+    }
     let spares = "  spare:\n    provider: codex\n    model: gpt-6.9-nova\n  silent:\n    provider: antigravity\n    model: gemini-9-neon\n";
     write(
         &fx,
         PROJECT_CONFIG_PATH,
         &format!("{PROJECT_CONFIG}{spares}"),
     );
-    // The run waits at its gate before and after each resume, so no session starts a CLI.
-    let run = call_rpc(&fx.disp, "run.start", json!(named("launch"))).await;
+    // The step fails, for nobody is signed in to its CLI. Its question waits before and after
+    // each resume, so no session starts a CLI after that.
+    let request = RunRequest {
+        gates: BTreeMap::from([(
+            GateId::parse("entry").unwrap(),
+            OptionId::parse("go").unwrap(),
+        )]),
+        ..named("launch")
+    };
+    let run = call_rpc(&fx.disp, "run.start", json!(request)).await;
     for (runner, warnings) in [
         (
             "spare",

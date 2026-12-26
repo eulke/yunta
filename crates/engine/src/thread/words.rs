@@ -295,7 +295,7 @@ pub(super) fn failure(failure: &Failure, attempt: u32, remote: bool) -> String {
     }
 }
 
-fn session_failure(cause: &SessionFailureCause) -> String {
+pub(super) fn session_failure(cause: &SessionFailureCause) -> String {
     capitalized(&cause.message())
 }
 

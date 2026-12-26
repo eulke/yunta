@@ -791,30 +791,37 @@ pub async fn execute_run_agent(
                 async move { (role, run_assigned_session(engine, inv, Some(review)).await) }
             });
             let outcomes = futures_util::future::join_all(futs).await;
+            let (mut waits, mut failed) = (false, None);
             for (role, res) in outcomes {
                 match res? {
                     VisitOutcome::Finished { outputs, .. } => {
                         reports.insert(role, outputs);
                     }
-                    VisitOutcome::Parked => return Ok(true),
+                    VisitOutcome::Parked => waits = true,
                     VisitOutcome::Stopped(reason) => {
                         emit_run_stopped(engine, run_id, reason)?;
                         return Ok(true);
                     }
-                    VisitOutcome::Failed(failure) => {
-                        engine.append_next_event(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::NodeFailed {
-                                node,
-                                visit,
-                                failure,
-                                retry_at: None,
-                            },
-                        )?;
-                        return Ok(false);
-                    }
+                    VisitOutcome::Failed(failure) => failed = failed.or(Some(failure)),
                 }
+            }
+            // Every reviewer reads the answer, so the step goes on with all of them once it is
+            // there, whatever became of one meanwhile.
+            if waits {
+                return Ok(true);
+            }
+            if let Some(failure) = failed {
+                engine.append_next_event(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::NodeFailed {
+                        node,
+                        visit,
+                        failure,
+                        retry_at: None,
+                    },
+                )?;
+                return Ok(false);
             }
         }
         if !ensure_candidate()? {

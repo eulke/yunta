@@ -2,10 +2,12 @@
 //!
 //! A line is the models a session tries, in order. A visit that begins the work of a step starts
 //! at its top, whatever ran before: the first visit, a retry, a route back to the step, a resume
-//! by a person, a model or a runner a person picked. Two kinds of visit go on with work that
-//! something cut instead: the answer to what its session asked, and a run that goes on by itself
-//! after a restart of the daemon. They go on with the last session of that work, with the same
-//! one of the line, or with the next one when that session was lost to a cause that hands over.
+//! by a person, a model or a runner a person picked, and, for a reviewer, the answer to what
+//! another one of its step asked, which every review reads. Two kinds of visit go on with work
+//! that something cut instead: the answer to what its session asked, and a run that goes on by
+//! itself after a restart of the daemon. They go on with the last session of that work, with the
+//! same one of the line, or with the next one when that session was lost to a cause that hands
+//! over.
 //!
 //! The log says which of the two a visit is and where the line was, because the process that was
 //! walking it is gone. The rejected alternative, starting every visit at the top, asks the first
@@ -118,6 +120,7 @@ impl CutSession {
 /// since.
 fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
     let mut last: Option<Open<'e>> = None;
+    let mut asked_beside = BTreeSet::new();
     let said = |handle: &'e Option<String>| {
         let handle = handle.as_deref().map(str::trim);
         handle.filter(|handle| !handle.is_empty())
@@ -155,6 +158,18 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
                 });
             }
             continue;
+        }
+        if let EventBody::DecisionOpened {
+            decision,
+            node,
+            parked_session: Some(session),
+            ..
+        } = body
+        {
+            let is_of_another = last.as_ref().is_none_or(|open| open.session != session);
+            if work.role.is_some() && node == work.step && is_of_another {
+                asked_beside.insert(decision);
+            }
         }
         let Some(open) = &mut last else {
             continue;
@@ -202,7 +217,12 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
                 // The run goes back to an earlier step, and this one begins again after it.
                 Some(DecisionKind::Reopen) if option.as_str() != "keep" => last = None,
                 Some(_) => open.answered = true,
-                None => {}
+                None => {
+                    let asked_nothing = open.asks.is_empty() && !open.answered;
+                    if asked_nothing && asked_beside.contains(decision) {
+                        last = None;
+                    }
+                }
             },
             EventBody::ModelPicked { pick, .. } => {
                 let is_for_it = pick.step.as_ref().is_none_or(|step| step == work.step)
@@ -305,6 +325,18 @@ mod tests {
         }
     }
 
+    /// The session `number` of the review of `role`, which runs `text` as [`one`] writes it.
+    fn reviews(role: &str, number: u128, text: &str) -> EventBody {
+        let mut opened = opens(number, text);
+        if let EventBody::SessionOpened {
+            task, review_role, ..
+        } = &mut opened
+        {
+            (*task, *review_role) = (None, Some(runner(role)));
+        }
+        opened
+    }
+
     fn turn(number: u128) -> EventBody {
         EventBody::TurnStarted {
             allocation: None,
@@ -322,9 +354,10 @@ mod tests {
         }
     }
 
+    /// The session `number` asks a person, and has one question at most.
     fn asks(number: u128, kind: DecisionKind) -> EventBody {
         EventBody::DecisionOpened {
-            decision: DecisionId::example(),
+            decision: DecisionId::from_parts(1, number),
             decision_kind: kind,
             node: step(),
             menu: Vec::new(),
@@ -337,8 +370,12 @@ mod tests {
     }
 
     fn answer(option: &str) -> EventBody {
+        answer_to(1, option)
+    }
+
+    fn answer_to(number: u128, option: &str) -> EventBody {
         EventBody::DecisionResolved {
-            decision: DecisionId::example(),
+            decision: DecisionId::from_parts(1, number),
             option: OptionId::parse(option).unwrap(),
             text: None,
             checked_revision: None,
@@ -417,10 +454,21 @@ mod tests {
         }
     }
 
-    /// Where the first task goes on after `bodies`, of which a person did the resumes unless
-    /// `daemon` did, with the line builder, spare: `1 handle-1` is the second one, in the
-    /// conversation that `handle-1` resumes.
+    /// Where the first task goes on after `bodies`, as [`work_goes_on`] writes it.
     fn goes_on(bodies: Vec<EventBody>, daemon: bool) -> String {
+        let (step, first) = (step(), TaskId::parse("first").unwrap());
+        let work = Work {
+            step: &step,
+            task: Some(&first),
+            role: None,
+        };
+        work_goes_on(work, bodies, daemon)
+    }
+
+    /// Where `work` goes on after `bodies`, of which a person did the resumes unless `daemon` did,
+    /// with the line builder, spare: `1 handle-1` is the second one, in the conversation that
+    /// `handle-1` resumes.
+    fn work_goes_on(work: Work<'_>, bodies: Vec<EventBody>, daemon: bool) -> String {
         let person = Actor::person("alice", Surface::Cli);
         let events: Vec<Event> = (1..)
             .zip(bodies)
@@ -437,12 +485,6 @@ mod tests {
             })
             .collect();
         let line = ["builder claude opus high", "spare codex astra adaptive"].map(one);
-        let (step, first) = (step(), TaskId::parse("first").unwrap());
-        let work = Work {
-            step: &step,
-            task: Some(&first),
-            role: None,
-        };
         let Some(cut) = CutSession::find(&events, work, &line) else {
             return "begins".to_owned();
         };
@@ -642,6 +684,63 @@ mod tests {
             ),
         ] {
             assert_eq!(goes_on(bodies, by == daemon), expected, "{case}");
+        }
+    }
+
+    /// Every review reads what a person answers to one reviewer, so the review of another one that
+    /// asked nothing begins again, at the top of its line. One that asked too goes on with its own
+    /// answer.
+    ///
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`
+    #[test]
+    fn an_answer_to_one_reviewer_begins_the_review_of_another_again() {
+        use DecisionKind::Questions;
+        let (step, first) = (step(), runner("first"));
+        let of_the_first = Work {
+            step: &step,
+            task: None,
+            role: Some(&first),
+        };
+        let opus = || reviews("first", 1, "builder claude opus high");
+        let astra = || reviews("first", 1, "spare codex astra low");
+        let other_asks = || {
+            let opened = reviews("second", 2, "builder claude opus high");
+            [opened, turn(2), asks(2, Questions)]
+        };
+        for (case, before, after, expected) in [
+            (
+                "its model did not take the request and nobody is next",
+                vec![astra(), turn(1), lost(1, Some(FLAGGED))],
+                vec![answer_to(2, "answer")],
+                "begins",
+            ),
+            (
+                "the daemon started again while it worked",
+                vec![opus(), turn(1), lost(1, None)],
+                vec![resumes(None), answer_to(2, "answer")],
+                "begins",
+            ),
+            (
+                "the daemon started again and the question waits",
+                vec![opus(), turn(1), lost(1, None)],
+                vec![resumes(None)],
+                "0 handle-1",
+            ),
+            (
+                "it asked first, and has its answer first",
+                vec![astra(), turn(1), asks(1, Questions)],
+                vec![answer_to(1, "answer"), answer_to(2, "answer")],
+                "1 handle-1, answered",
+            ),
+            (
+                "it asked first, and has its answer last",
+                vec![astra(), turn(1), asks(1, Questions)],
+                vec![answer_to(2, "answer"), answer_to(1, "answer")],
+                "1 handle-1, answered",
+            ),
+        ] {
+            let bodies = [before, other_asks().to_vec(), after].concat();
+            assert_eq!(work_goes_on(of_the_first, bodies, true), expected, "{case}");
         }
     }
 }
