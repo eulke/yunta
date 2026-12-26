@@ -94,6 +94,20 @@ pub enum ProtocolTestMode {
     /// [`QuestionsDocument`] (`Bool`, `Choice`, `Text`) to park on a real `DecisionKind::Questions`
     /// decision, then fulfill normally on subsequent turns.
     AskQuestions,
+    /// Fulfill like [`Self::AutoFulfill`], and let the CLI of every session of `provider` say
+    /// more in the turns `turns` holds, from the first one on.
+    Saying {
+        provider: String,
+        turns: Vec<SaidInTurn>,
+    },
+}
+
+/// What a CLI says in one turn of [`ProtocolTestMode::Saying`] beside its work.
+#[derive(Debug, Clone, Default)]
+pub struct SaidInTurn {
+    pub before_its_work: Vec<SessionEvent>,
+    /// What waits in the queue when the engine reads that the turn ended.
+    pub after_its_end: Vec<SessionEvent>,
 }
 
 /// Shared observer recording every prompt and steer turn delivered to [`ProtocolTestProvider`].
@@ -258,6 +272,19 @@ impl ProviderRuntime for ProtocolTestProvider {
                     }
                     if let Ok(mut guard) = trace.received_prompts.lock() {
                         guard.push(turn.prompt.clone());
+                    }
+
+                    let mut said = match &mode {
+                        ProtocolTestMode::Saying { provider, turns }
+                            if *provider == spec.provider.declaration.id =>
+                        {
+                            turns.get(turn_num - 1).cloned().unwrap_or_default()
+                        }
+                        _ => SaidInTurn::default(),
+                    };
+                    for event in std::mem::take(&mut said.before_its_work) {
+                        // best-effort: notify receiver if test session is still open.
+                        let _ = events_tx.send(event).await;
                     }
 
                     match &mode {
@@ -487,6 +514,10 @@ impl ProviderRuntime for ProtocolTestProvider {
                             response_text: "completed".to_string(),
                         })
                         .await;
+                    for event in said.after_its_end {
+                        // best-effort: notify receiver if test session is still open.
+                        let _ = events_tx.send(event).await;
+                    }
                 }
                 // best-effort: notify receiver if test session is still open.
                 let _ = events_tx.send(SessionEvent::Ended(SessionEnd::Clean)).await;

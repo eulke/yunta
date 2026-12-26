@@ -2584,6 +2584,73 @@ done
         }
     }
 
+    /// The models `events` say the CLI answers with, in order.
+    fn models_heard(events: &[SessionEvent]) -> Vec<&str> {
+        let events = events.iter();
+        let heard = events.filter_map(|event| match event {
+            SessionEvent::ModelResolved { model } => Some(model.as_str()),
+            _ => None,
+        });
+        heard.collect()
+    }
+
+    /// Another model that answers in the place of the session's own is heard, whatever message
+    /// its CLI says it with.
+    ///
+    /// Reached by: `crates/providers/src/claude.rs`, `crates/providers/src/codex.rs`, `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn another_model_that_answers_is_heard_from_every_cli() {
+        for (kind, own, other) in [
+            (ProviderKind::Claude, "claude-opus-9-9", "claude-haiku-5-5"),
+            (ProviderKind::Codex, "gpt-6.3-astra", "gpt-6.2-sol"),
+            (ProviderKind::Acp, "gemini-4-neon", "gemini-helium"),
+        ] {
+            let h = Harness::new().await;
+            let answer = |text: &str| TurnAction::Voice {
+                text: text.to_string(),
+            };
+            let swap = TurnAction::SwapModel {
+                to: other.to_string(),
+                trigger: Some("model_not_found".to_string()),
+            };
+            let script = DoubleScript {
+                session_id: "swapped".to_string(),
+                resolved_model: Some(own.to_string()),
+                turns: vec![vec![swap, answer("one")]],
+                ..DoubleScript::default()
+            };
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-swap-{}-{}", kind.as_str(), std::process::id()),
+            );
+            let model = Some(own.to_string());
+            let mut session = h
+                .open_with_options(
+                    kind,
+                    &script,
+                    &mark,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    model,
+                    None,
+                )
+                .await;
+            let turn = Turn {
+                id: "one".into(),
+                prompt: "go".into(),
+            };
+            session.control.send(turn).await.unwrap();
+            let (events, ..) = collect_until_turn_end(&mut session.events).await;
+            assert_eq!(
+                models_heard(&events).last(),
+                Some(&other),
+                "{kind:?}: {events:?}"
+            );
+            session.control.close().await.unwrap();
+        }
+    }
+
     /// A model the provider does not run ends the session with that cause, whatever the CLI calls
     /// it, and an ACP agent does not go on with another of the models it lists.
     #[tokio::test]

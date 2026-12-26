@@ -29,8 +29,10 @@ use yunta_protocol::views::{
     DecisionView, PreflightIssueKind, PreflightReport, RunView, SeatView, StoppedSessionView,
 };
 use yunta_providers::declaration::ProviderKind;
-use yunta_providers::port::SessionFailureCause;
-use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+use yunta_providers::port::{SessionEvent, SessionFailureCause};
+use yunta_testkit::agent_double::{
+    ProtocolTestMode, ProtocolTestProvider, SaidInTurn, TestProviderTrace,
+};
 
 const RUNNERS: &str = "version: 1
 runners:
@@ -466,6 +468,34 @@ async fn a_picked_model_that_cannot_go_on_leaves_the_step_to_the_fallback() {
         assert_eq!(took.because, because);
         assert_eq!(run.sessions[0].took_over, None);
     }
+}
+
+/// A session of `provider` whose CLI says `models` before it answers, in this order.
+fn answering_with(provider: &str, models: &[&str]) -> ProtocolTestMode {
+    let said = |model: &&str| SessionEvent::ModelResolved {
+        model: (*model).to_owned(),
+    };
+    ProtocolTestMode::Saying {
+        provider: provider.to_owned(),
+        turns: vec![SaidInTurn {
+            before_its_work: models.iter().map(said).collect(),
+            after_its_end: Vec::new(),
+        }],
+    }
+}
+
+/// A CLI can put another model in the place of the one its session was asked for. Nobody picked
+/// that one, so the session keeps the name of its own.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/model_views.rs`, `crates/engine/src/projection.rs`
+#[tokio::test]
+async fn a_session_keeps_the_model_it_was_asked_for_when_its_cli_moves_to_another() {
+    let project = Project::new(&[("build", BUILD)]);
+    let moved = answering_with("claude", &["claude-opus-5-6", "claude-haiku-5-5"]);
+    let engine = project.engine(moved);
+    let run = start(&engine, "build", &[]).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(ran(&run), ["build builder: Opus 5.6 high"]);
 }
 
 /// A step nobody can go on with asks what to do in words that name the CLI and the model, and

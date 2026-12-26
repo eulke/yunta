@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use serde_json::{json, Value};
 use yunta_testkit::models::{codex_config, codex_model_list};
 use yunta_testkit::script::{
-    find_script_arg, hang, invoke_bridge_tool, list_refusal, load_script, ModelListAnswer,
-    TurnAction,
+    codex_model_provider, find_script_arg, hang, invoke_bridge_tool, list_refusal, load_script,
+    ModelListAnswer, TurnAction,
 };
 
 fn main() -> ExitCode {
@@ -156,7 +156,10 @@ fn main() -> ExitCode {
                     return ExitCode::from(5);
                 }
                 if let Some(req_id) = id {
-                    let mut result = json!({ "thread": { "id": thread_id } });
+                    let mut result = json!({
+                        "thread": { "id": thread_id },
+                        "modelProvider": codex_model_provider(&args),
+                    });
                     if let Some(model) = &script.resolved_model {
                         if let Some(obj) = result.as_object_mut() {
                             obj.insert("model".to_string(), json!(model));
@@ -217,7 +220,10 @@ fn main() -> ExitCode {
                     thread_id = got.to_string();
                 }
                 if let Some(req_id) = id {
-                    let mut result = json!({ "thread": { "id": thread_id } });
+                    let mut result = json!({
+                        "thread": { "id": thread_id },
+                        "modelProvider": codex_model_provider(&args),
+                    });
                     if let Some(model) = &script.resolved_model {
                         if let Some(obj) = result.as_object_mut() {
                             obj.insert("model".to_string(), json!(model));
@@ -255,6 +261,13 @@ fn main() -> ExitCode {
                         }),
                     );
                 }
+                emit(
+                    &mut stdout,
+                    &json!({
+                        "method": "turn/started",
+                        "params": { "threadId": thread_id, "turn": { "id": server_turn_id } }
+                    }),
+                );
 
                 let actions = yunta_testkit::script::with_personal_report(
                     script.turns.get(turn_idx).cloned().unwrap_or_default(),
@@ -675,6 +688,31 @@ fn main() -> ExitCode {
                         TurnAction::RefuseModel => {
                             failed_msg = Some("It is not a model you can use.".to_string());
                             error_info = json!("modelNotFound");
+                        }
+                        TurnAction::SwapModel { to, .. } => {
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "method": "model/rerouted",
+                                    "params": {
+                                        "threadId": thread_id,
+                                        "turnId": server_turn_id,
+                                        "fromModel": script.resolved_model,
+                                        "toModel": to,
+                                        "reason": "highRiskCyberActivity"
+                                    }
+                                }),
+                            );
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "method": "warning",
+                                    "params": {
+                                        "threadId": thread_id,
+                                        "message": format!("this request was routed to {to}")
+                                    }
+                                }),
+                            );
                         }
                         TurnAction::ExitWithCode { code, stderr } => {
                             if !stderr.is_empty() {
