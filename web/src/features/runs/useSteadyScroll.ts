@@ -142,7 +142,7 @@ class SteadyScroll {
     const { pane } = this;
     const held = { element: row, top: row.getBoundingClientRect().top };
     this.held = held;
-    this.follows = false;
+    if (pane) this.setFollows(pane, false);
     this.shows = false;
     const { fresh } = this;
     change();
@@ -154,8 +154,10 @@ class SteadyScroll {
       const hidden = opened ? opened.bottom - bottom + OVER_AN_ENTRY : 0;
       const room = row.getBoundingClientRect().top - top;
       if (hidden > 0 && room > 0) pane.scrollTop += Math.min(hidden, room);
+      // What the row shows did not come: it was there to open.
       this.read = this.rows(pane) - fresh;
       this.taken(pane);
+      if (!this.follows) this.count(pane);
     });
   }
 
