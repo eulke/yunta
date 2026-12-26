@@ -609,6 +609,7 @@ pub fn event_says(body: &Value) -> Option<String> {
     let apart = match kind {
         "decision_resolved" => word("option").map(str::to_string),
         "run_finished" => word("outcome").map(str::to_string),
+        "session_model_resolved" => word("model_name").map(str::to_string),
         "node_routed" => word("from")
             .zip(word("to"))
             .map(|(from, to)| format!("{from} → {to}")),
@@ -696,27 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn an_event_says_what_tells_it_from_another_of_its_kind() {
-        let says = [
-            json!({ "kind": "node_started", "visit": 1 }),
-            json!({ "kind": "node_started", "visit": 2 }),
-            json!({ "kind": "decision_resolved", "option": "approve" }),
-            json!({ "kind": "node_routed", "from": "plan", "to": "build" }),
-            json!({ "kind": "run_finished", "outcome": "delivered" }),
-            json!({ "kind": "one_this_build_does_not_know" }),
-        ]
-        .map(|body| event_says(&body).unwrap());
-        assert_eq!(
-            says,
-            [
-                "node_started",
-                "node_started visit 2",
-                "decision_resolved approve",
-                "node_routed plan → build",
-                "run_finished delivered",
-                "one_this_build_does_not_know",
-            ]
-        );
+    fn a_body_without_a_kind_is_no_event() {
         assert_eq!(event_says(&json!({ "visit": 2 })), None);
     }
 

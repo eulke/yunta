@@ -53,6 +53,7 @@ fn the_words_of_every_recorded_run_are_the_ones_on_file() {
             "explains": standing.explains().iter().map(toned).collect::<Vec<_>>(),
         })),
         "targets": targets(),
+        "events": events(),
         "failures": failures(),
         "sentences": sentences(),
         "code": code(),
@@ -511,6 +512,21 @@ fn targets() -> Value {
             "target": target,
         })
     });
+    cases.into_iter().collect()
+}
+
+/// One event of each kind that says more than its kind, and one a later build may write.
+fn events() -> Value {
+    let cases = [
+        json!({ "kind": "node_started", "visit": 1 }),
+        json!({ "kind": "node_started", "visit": 2 }),
+        json!({ "kind": "decision_resolved", "option": "approve" }),
+        json!({ "kind": "node_routed", "from": "plan", "to": "build" }),
+        json!({ "kind": "run_finished", "outcome": "delivered" }),
+        json!({ "kind": "session_model_resolved", "model_name": "Opus 4.8" }),
+        json!({ "kind": "one_this_build_does_not_know" }),
+    ];
+    let cases = cases.map(|event| json!({ "says": record::event_says(&event), "event": event }));
     cases.into_iter().collect()
 }
 

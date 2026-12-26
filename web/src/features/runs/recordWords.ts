@@ -325,6 +325,8 @@ export function eventSays({ body }: Event): string {
       return `${body.kind} ${body.from} → ${body.to}`;
     case "run_finished":
       return `${body.kind} ${body.outcome}`;
+    case "session_model_resolved":
+      return `${body.kind} ${body.model_name}`;
     default:
       return "visit" in body && typeof body.visit === "number" && body.visit > 1
         ? `${body.kind} visit ${body.visit}`

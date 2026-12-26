@@ -9824,6 +9824,57 @@
       }
     }
   ],
+  "events": [
+    {
+      "says": "node_started",
+      "event": {
+        "kind": "node_started",
+        "visit": 1
+      }
+    },
+    {
+      "says": "node_started visit 2",
+      "event": {
+        "kind": "node_started",
+        "visit": 2
+      }
+    },
+    {
+      "says": "decision_resolved approve",
+      "event": {
+        "kind": "decision_resolved",
+        "option": "approve"
+      }
+    },
+    {
+      "says": "node_routed plan → build",
+      "event": {
+        "kind": "node_routed",
+        "from": "plan",
+        "to": "build"
+      }
+    },
+    {
+      "says": "run_finished delivered",
+      "event": {
+        "kind": "run_finished",
+        "outcome": "delivered"
+      }
+    },
+    {
+      "says": "session_model_resolved Opus 4.8",
+      "event": {
+        "kind": "session_model_resolved",
+        "model_name": "Opus 4.8"
+      }
+    },
+    {
+      "says": "one_this_build_does_not_know",
+      "event": {
+        "kind": "one_this_build_does_not_know"
+      }
+    }
+  ],
   "failures": [
     {
       "run": {

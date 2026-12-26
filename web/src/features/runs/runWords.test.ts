@@ -13,6 +13,7 @@ import type {
   BaseCriterionView,
   ChangedLine,
   DecisionView,
+  Event,
   RunPlan,
   RunTarget,
   RunThread,
@@ -64,6 +65,7 @@ interface Words {
     readonly reads: string;
     readonly writes: string;
   }[];
+  readonly events: readonly { readonly event: Event["body"]; readonly says: string }[];
   readonly failures: readonly { readonly run: RunView; readonly says: string }[];
   readonly sentences: Readonly<Record<string, string>>;
   readonly code: readonly CodeCase[];
@@ -226,6 +228,10 @@ describe("the words no recorded run reaches", () => {
   it.each(words.targets)("tell what a run writes: $writes", ({ target, reads, writes }) => {
     expect(record.readsSay(target)).toBe(reads);
     expect(record.writesSay(target)).toBe(writes);
+  });
+
+  it.each(words.events)("tell an event from another of its kind: $says", ({ event, says }) => {
+    expect(record.eventSays({ body: event } as Event)).toBe(says);
   });
 
   it.each(words.failures)("tell in a list what failed: $says", ({ run, says }) => {
