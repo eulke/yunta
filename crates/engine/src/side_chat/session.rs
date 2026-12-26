@@ -271,11 +271,13 @@ impl Engine {
             .await
             .map_err(|_| broken("Its CLI"))?;
         let desk = scratch.desk();
+        let gate = SessionGate::default();
         let files_to_read = Files::of(
             desk.clone(),
             &ask.brief.desk,
             tree.clone(),
             self.workspace().git().clone(),
+            gate.clone(),
         );
         // The second barrier: it lets no edit and no command through, keeps the CLI's login from
         // the model that asks to read it, and asks nobody.
@@ -295,7 +297,7 @@ impl Engine {
         let offered = self.offered_models(config);
         let policy = Arc::new(SessionPolicy::new(
             Arc::new(broker),
-            SessionGate::default(),
+            gate,
             asked.clone(),
             offered.of(&config.host, &runner.provider_id),
             self.runtime_handle().active_policy,

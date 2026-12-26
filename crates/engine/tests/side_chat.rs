@@ -28,6 +28,7 @@ use yunta_domain::session_model::RelayCause;
 use yunta_engine::engine::{Clock, Engine, GatewayTokenRequest};
 use yunta_engine::side_chat::{Person, Reader};
 use yunta_engine::thread::RunReader;
+use yunta_engine::tools::SessionGate;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
@@ -1815,10 +1816,11 @@ async fn a_refused_stand_in_gets_no_credit_for_the_first_models_words() {
     assert_eq!(exchange.stand_in, None, "{exchange:?}");
 }
 
-/// Nothing of a model the organization does not allow is shown: the question ends there, and says
-/// which model it was.
+/// Nothing of a model the organization does not allow is shown, and Yunta's own tools read it
+/// nothing: the question ends there, and says which model it was.
 ///
-/// Reached by: `crates/engine/src/side_chat/session.rs`, `crates/engine/src/exec_loop/session_policy.rs`
+/// Reached by: `crates/engine/src/side_chat/session.rs`, `crates/engine/src/side_chat/files.rs`,
+/// `crates/engine/src/exec_loop/session_policy.rs`
 #[tokio::test]
 async fn a_model_the_organization_does_not_allow_answers_no_question() {
     let mut world = World::at_the_gate().await;
@@ -1830,7 +1832,12 @@ async fn a_model_the_organization_does_not_allow_answers_no_question() {
     world.asks(&me, "Is it safe?").await;
     let cli = world.cli().await;
     cli.says("Let me look.").await;
+    let mut tools = cli.spec.reading_tools.iter();
+    let list = tools.find(|tool| tool.name == "list_files").unwrap();
+    let files = || (list.read)(&json!({}));
+    assert!(files().is_ok(), "{:?}", files());
     cli.moves_to("claude-opus-4-8").await;
+    assert_eq!(files(), Err(SessionGate::CLOSED.to_owned()));
     let chat = world.sees_the_end(&me).await;
     assert!(cli.is_closed());
     let told = last(&chat);
