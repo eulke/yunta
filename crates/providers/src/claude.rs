@@ -145,14 +145,17 @@ impl SessionControl for ClaudeControl {
 ///
 /// It says the model twice, and the two can differ: `init`, at the start of every turn, names the
 /// one the session is set to, and each answer names the one that writes it. So an `init` counts
-/// when it changed, which is when the session itself moved. An answer names its model as it
-/// starts to stream, before its first word, and again when it is whole.
+/// when it changed, which is when the session itself moved, and when its turn fails before anyone
+/// answers it. An answer names its model as it starts to stream, before its first word, and again
+/// when it is whole.
 #[derive(Default)]
 struct ClaudeModel {
     /// The level the session was asked for.
     effort: Option<String>,
     /// What the last `init` said.
     set_to: Option<String>,
+    /// The same, until something says who answers its turn.
+    unanswered: Option<String>,
     last: LastReport,
 }
 
@@ -163,11 +166,12 @@ impl ClaudeModel {
         let report = match (says("/type")?, says("/subtype")) {
             ("system", Some("init")) => {
                 let model = name_at(frame, "/model")?;
-                if self.set_to.replace(model.clone()).as_ref() == Some(&model) {
-                    return None;
-                }
-                ModelReport::of(model)
+                self.unanswered = Some(model.clone());
+                let is_new = self.set_to.replace(model.clone()).as_ref() != Some(&model);
+                let report = is_new.then(|| ModelReport::of(model))?;
+                return self.last.news(report);
             }
+            ("result", _) if turn_failed(frame) => ModelReport::of(self.unanswered.take()?),
             // A fallback the person configured, for the turn it comes in.
             ("system", Some("model_fallback")) => ModelReport {
                 model: name_at(frame, "/fallback_model")?,
@@ -210,8 +214,21 @@ impl ClaudeModel {
             }
             _ => return None,
         };
+        self.unanswered = None;
         self.last.news(report)
     }
+}
+
+/// Whether `result`, the message that ends a turn, says that it failed.
+fn turn_failed(result: &Value) -> bool {
+    let says = |key| result.get(key).and_then(Value::as_str).unwrap_or("");
+    let is_error = result.get("is_error").and_then(Value::as_bool);
+    is_error == Some(true) || refused_the_request(result) || says("subtype").starts_with("error")
+}
+
+/// Whether `result` says that the model did not take the request, and no other one of the CLI did.
+fn refused_the_request(result: &Value) -> bool {
+    result.get("stop_reason").and_then(Value::as_str) == Some("refusal")
 }
 
 impl Drop for ClaudeControl {
@@ -610,16 +627,10 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                 }
                 "result" => {
                     streamed_in_message = false;
-                    let is_error = val
-                        .get("is_error")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
                     let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
                     let stop_reason_field =
                         val.get("stop_reason").and_then(Value::as_str).unwrap_or("");
-                    // The model did not take the request, and no other one of the CLI did.
-                    let flagged = stop_reason_field == "refusal";
-                    let failed = is_error || flagged || subtype.starts_with("error");
+                    let failed = turn_failed(&val);
                     let cost = val.get("total_cost_usd").and_then(Value::as_f64);
                     let (remainder, reported_turn_usage) =
                         std::mem::take(&mut usage).finish_report(val.get("usage"), cost);
@@ -655,7 +666,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
 
                     if failed {
                         let msg = redactor.redact(&result_str);
-                        let cause = if flagged {
+                        let cause = if refused_the_request(&val) {
                             SessionFailureCause::FlaggedRequest { message: msg }
                         } else if model_refused {
                             SessionFailureCause::RefusedModel { message: msg }
@@ -1060,6 +1071,7 @@ mod tests {
         let word = json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "a"}}});
         let fallback = |trigger: &str| json!({"type": "system", "subtype": "model_fallback", "trigger": trigger, "original_model": OPUS, "fallback_model": HAIKU});
         let flagged = |scope: &str, direction: &str| json!({"type": "system", "subtype": "model_refusal_fallback", "trigger": "refusal", "direction": direction, "scope": scope, "original_model": OPUS, "fallback_model": HAIKU});
+        let fails = |why: &str| json!({"type": "result", "subtype": "success", "is_error": true, "stop_reason": why});
         let of_a_subagent = json!({"type": "assistant", "parent_tool_use_id": "toolu_1", "message": {"model": HAIKU}});
         let subagent_starts = json!({"type": "stream_event", "parent_tool_use_id": "toolu_1", "event": {"type": "message_start", "message": {"model": HAIKU}}});
 
@@ -1119,6 +1131,31 @@ mod tests {
                     init(OPUS),
                     fallback("overloaded"),
                     answer(HAIKU),
+                ],
+                vec![own(), swap(Some(RelayCause::Overloaded))],
+            ),
+            (
+                "the turn after a fallback fails before anyone answers it",
+                vec![
+                    init(OPUS),
+                    fallback("overloaded"),
+                    answer(HAIKU),
+                    init(OPUS),
+                    answer("<synthetic>"),
+                    fails("refusal"),
+                ],
+                vec![own(), swap(Some(RelayCause::Overloaded)), own()],
+            ),
+            (
+                "the one that took over fails",
+                vec![
+                    init(OPUS),
+                    fallback("overloaded"),
+                    fails("stop_sequence"),
+                    init(OPUS),
+                    fallback("overloaded"),
+                    answer(HAIKU),
+                    fails("refusal"),
                 ],
                 vec![own(), swap(Some(RelayCause::Overloaded))],
             ),
