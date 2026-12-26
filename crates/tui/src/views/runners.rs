@@ -459,7 +459,7 @@ fn models_to_add(
 }
 
 /// A row of the open list: its sign, then a runner with its model at the right, or a model with
-/// its provider there.
+/// its provider there. What does not fit in the row goes under the name.
 fn fallback(sign: &str, row: &FallbackRow, on: bool, width: usize, theme: &TuiTheme) -> Region {
     let cursor = if on { theme.cursor_glyph() } else { " " };
     let (name, beside) = match (&row.model, row.kind) {
@@ -467,7 +467,9 @@ fn fallback(sign: &str, row: &FallbackRow, on: bool, width: usize, theme: &TuiTh
         (Some(model), FallbackKind::Runner) => (row.name.clone(), theme.words(&model.label)),
         (Some(model), FallbackKind::Model) => (theme.words(&model.label), model.provider.clone()),
     };
-    let name = format!("{cursor} {sign} {name}");
+    let sign = format!("{cursor} {sign} ");
+    let indent = display_width(&sign);
+    let width = width.saturating_sub(indent);
     let (name_style, beside_style) = if on {
         (theme.selected(), theme.selected())
     } else {
@@ -480,15 +482,15 @@ fn fallback(sign: &str, row: &FallbackRow, on: bool, width: usize, theme: &TuiTh
         width,
     ));
     if let Some(problem) = &row.problem {
-        let indent = " ".repeat(2 * SIGN_CELLS);
-        let rows = wrapped(problem, width - indent.len()).into_iter();
-        region.extend(
-            rows.map(|row| format!("{indent}{row}")),
-            theme.tone(Tone::Danger),
-        );
+        region.extend(wrapped(problem, width), theme.tone(Tone::Danger));
     }
     if on {
         region.focus = Some(0..region.lines.len());
+    }
+    let mut region = region.indented(indent);
+    let first = region.lines.first_mut();
+    if let Some(before) = first.and_then(|line| line.spans.first_mut()) {
+        *before = Span::styled(sign, name_style);
     }
     region
 }

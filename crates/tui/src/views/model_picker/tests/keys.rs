@@ -64,7 +64,7 @@ impl Driver<'_> {
             .into_iter()
             .filter_map(|entry| entry.name);
         let on = seen.on.and_then(|on| match on {
-            OnRow::Listed(name) => Some(name),
+            OnRow::Listed(_, name) => Some(name),
             _ => None,
         });
         (names.collect(), on)

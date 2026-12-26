@@ -365,7 +365,7 @@ impl<'a> Driver<'a> {
     }
 
     fn reach_fallback(&mut self, name: &str) -> Outcome {
-        self.reach_in_list(|on| matches!(on, OnRow::Listed(on) if on == name))
+        self.reach_in_list(|on| matches!(on, OnRow::Listed(_, on) if on == name))
     }
 
     /// What the keys are on in the open list, which the terminal's own grid shows wherever the
@@ -816,8 +816,8 @@ struct PaintedTable {
 /// The row of the open list the keys are on.
 #[derive(Debug, Clone, PartialEq)]
 enum OnRow {
-    /// An entry, or a runner to add.
-    Listed(String),
+    /// An entry, or a runner to add, by its place among them: two entries can read the same.
+    Listed(usize, String),
     AnotherModel,
     Search,
     /// By the provider that heads it.
@@ -912,6 +912,7 @@ impl PaintedFallbacks {
             let Some((x, first)) = words.next() else {
                 continue;
             };
+            let place = shown.entries.len() + shown.others.len();
             let entries = if shown.add.is_empty() {
                 &mut shown.entries
             } else {
@@ -930,11 +931,11 @@ impl PaintedFallbacks {
                 if is_on {
                     let sep = format!(" {} ", grid.theme.sep());
                     let name = says.split(&sep).next().unwrap_or_default();
-                    on = Some(OnRow::Listed(name.to_string()));
+                    on = Some(OnRow::Listed(place, name.to_string()));
                 }
                 // A model is no name of a runner, and has its provider at the right.
                 let beside = words.next().map(|(_, beside)| beside);
-                let is_runner = beside.is_none() || RunnerName::parse(says).is_ok();
+                let is_runner = RunnerName::parse(says).is_ok();
                 let says = Some(says.to_string());
                 let (name, model) = if is_runner {
                     (says, beside)
@@ -947,8 +948,13 @@ impl PaintedFallbacks {
                     problem: None,
                 });
             } else if let Some(entry) = entries.last_mut() {
-                let said = entry.problem.take().map(|said| format!("{said} "));
-                entry.problem = Some(said.unwrap_or_default() + row.trim());
+                if grid.ink(x, y) == Ink::Warning {
+                    let said = entry.problem.take().map(|said| format!("{said} "));
+                    entry.problem = Some(said.unwrap_or_default() + row.trim());
+                } else if entry.name.is_some() {
+                    // Its model did not fit at the right of it.
+                    entry.model = Some(row.trim().to_owned());
+                }
             }
         }
         let of_models = models.as_ref().filter(|_| on.is_none());
