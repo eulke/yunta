@@ -758,6 +758,26 @@
       ]
     },
     {
+      "case": "a person changed the level alone, which no line of the conversation tells",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "effort": "high", "is_over": true },
+        { "id": 2, "goes_on_from": 1, "visit": 2, "model_name": "Opus 5.6", "effort": "low" }
+      ],
+      "entries": [{ "session": 1, "seq": 1 }, { "session": 2, "seq": 1 }],
+      "reads": [
+        {
+          "name": "builder · build · visit 1",
+          "sessions": [1, 2],
+          "plain": "Opus 5.6 · Low",
+          "spoken": "Opus 5.6 · Low",
+          "parts": ["[claude] Opus 5.6 · Low"],
+          "head": ["[claude] Opus 5.6 · Low"],
+          "thread": ["0 Opus 5.6 (pick)", "1 Opus 5.6 (pick)"],
+          "goes_on": false
+        }
+      ]
+    },
+    {
       "case": "a person changed the model, which is their pick from there on",
       "sessions": [
         { "id": 1, "model_name": "Opus 5.5", "is_over": true },
@@ -1125,6 +1145,16 @@
         { "id": 4, "review_role": "critic", "goes_on_from": 1 }
       ],
       "conversations": [[1, 4], [2], [3]]
+    },
+    {
+      "case": "two sessions go on from the same one, and the last of the log is the last one",
+      "sessions": [
+        { "id": 1 },
+        { "id": 2, "goes_on_from": 1 },
+        { "id": 3, "goes_on_from": 2 },
+        { "id": 4, "goes_on_from": 1 }
+      ],
+      "conversations": [[1, 2, 3, 4]]
     },
     {
       "case": "a session goes on from itself",

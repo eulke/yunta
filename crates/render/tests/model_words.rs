@@ -282,7 +282,8 @@ fn a_run_says_who_answers_in_each_conversation_and_why() {
     assert_eq!(step.matches("GPT 6.1 Terra").count(), 1, "{step}");
 }
 
-/// Both texts of a receipt say each conversation by its two ends and why.
+/// Both texts of a receipt say each conversation by its two ends and why. The one a pull request
+/// has says it in code, where a forge takes no `@maker/model` for a person.
 ///
 /// Reached by: `crates/domain/src/document.rs`, `crates/domain/src/relay.rs`
 #[test]
@@ -340,10 +341,10 @@ fn a_receipt_says_who_answered_and_why() {
     assert_eq!(
         said.collect::<Vec<_>>(),
         [
-            "**claude**: Fable 5.2 → Opus 4.8 (no answer)",
-            "**claude**: Fable 5.2 → Opus 4.8 (no answer)",
-            "**claude, codex**: Haiku 5.5 → GPT 6.2 Sol (out of quota)",
-            "**claude**: Haiku 5.5 + Opus 4.8 (no answer)",
+            "**claude**: `Fable 5.2 → Opus 4.8 (no answer)`",
+            "**claude**: `Fable 5.2 → Opus 4.8 (no answer)`",
+            "**claude, codex**: `Haiku 5.5 → GPT 6.2 Sol (out of quota)`",
+            "**claude**: `Haiku 5.5 + Opus 4.8 (no answer)`",
         ],
         "{page}"
     );

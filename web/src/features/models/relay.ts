@@ -107,14 +107,18 @@ function* backFrom<T>(conversation: Conversation<T>, turn: Turn<T>): Generator<T
   }
 }
 
-/** The conversations of `sessions`, in the order their first ones come. */
+/**
+ * The conversations of `sessions`, in the order their first ones come. Each has its sessions in the
+ * order of the list, with every one after the one it goes on from.
+ */
 export function conversations<T extends SessionRecord>(sessions: readonly T[]): Conversation<T>[] {
   const links = linksOf(sessions.map(factsOf));
-  const chains = new Map<number, { at: number; depth: number }[]>();
+  const chains = new Map<number, { at: number; latest: number; depth: number }[]>();
   sessions.forEach((_, at) => {
     const before = [...walk(links, at)];
     const first = before.at(-1) ?? at;
-    chains.set(first, [...(chains.get(first) ?? []), { at, depth: before.length }]);
+    const link = { at, latest: Math.max(at, ...before), depth: before.length };
+    chains.set(first, [...(chains.get(first) ?? []), link]);
   });
   const joined = [...chains].sort(([one], [other]) => one - other);
   return joined.flatMap(([first, chain]) => {
@@ -123,7 +127,7 @@ export function conversations<T extends SessionRecord>(sessions: readonly T[]): 
     const turns: [Turn<T>, ...Turn<T>[]] = [...alone(session)];
     const placed = new Map([[first, turns[0]]]);
     const rest = chain.filter(({ at }) => at !== first);
-    for (const { at } of rest.sort((a, b) => a.depth - b.depth || a.at - b.at)) {
+    for (const { at } of rest.sort((a, b) => a.latest - b.latest || a.depth - b.depth)) {
       const next = sessions[at];
       const before = placed.get(links[at] ?? -1);
       if (!next || !before) continue;
@@ -252,7 +256,7 @@ export interface Figure {
 
 /**
  * The model a person picked first and the one that answers, for a list, a map and plain text. Only
- * a model alone has its level.
+ * a model alone has its level, the one it runs at now.
  */
 export function figureOf<T extends SessionRecord>(conversation: Conversation<T>): Figure {
   const pick = asked(factsOf(conversation[0].session));
@@ -267,7 +271,7 @@ export function figureOf<T extends SessionRecord>(conversation: Conversation<T>)
     parts: [part(pick), ...rest.map((other) => joined(pick, other, "and", true))],
     label: others.at(-1)?.label ?? null,
   };
-  return levelAlone(figure, pick);
+  return levelAlone(figure, factsOf(lastOf(conversation)));
 }
 
 /**
@@ -284,7 +288,7 @@ export function headOf<T extends SessionRecord>(conversation: Conversation<T>): 
   const answers = facts.standIn ? putThere(facts, facts.standIn) : own;
   return answers
     ? withLevel(change(pick, answers), answers)
-    : withLevel({ parts: [part(pick)], label: null }, pick);
+    : withLevel({ parts: [part(pick)], label: null }, facts);
 }
 
 /** The model `words` of `cli` alone, as something says it already with its level. */

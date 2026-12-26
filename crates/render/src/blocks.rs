@@ -199,6 +199,12 @@ pub(crate) fn cell_plain(text: impl Into<String>) -> RichText {
     RichText::plain(text)
 }
 
+/// Builds a table cell in code, which a forge never reads as Markdown or as somebody's name.
+#[must_use]
+pub(crate) fn cell_code(text: impl Into<String>) -> RichText {
+    RichText::new().push_code(text)
+}
+
 /// Builds a toned table cell.
 #[must_use]
 pub(crate) fn cell_toned(tone: Tone, text: impl Into<String>) -> RichText {

@@ -98,22 +98,24 @@ impl<S> Clone for Turn<'_, S> {
 
 impl<S> Copy for Turn<'_, S> {}
 
-/// The conversations of `sessions`, in the order their first ones come.
+/// The conversations of `sessions`, in the order their first ones come. Each has its sessions in
+/// the order of the list, with every one after the one it goes on from.
 #[must_use]
 pub fn conversations<S: SessionRecord>(sessions: &[S]) -> Vec<Conversation<'_, S>> {
     let links = links(sessions);
-    let mut chains: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut chains: BTreeMap<usize, Vec<(usize, usize, usize)>> = BTreeMap::new();
     for at in 0..sessions.len() {
         let before = std::iter::successors(link(&links, at), |at| link(&links, *at));
+        let latest = before.clone().fold(at, usize::max);
         let depth = before.clone().count();
         let first = before.last().unwrap_or(at);
-        chains.entry(first).or_default().push((depth, at));
+        chains.entry(first).or_default().push((latest, depth, at));
     }
     let joined = chains.into_iter().filter_map(|(first, mut chain)| {
         chain.sort_unstable();
         let mut conversation = Conversation::of(sessions.get(first)?);
         let mut place = BTreeMap::from([(first, 0)]);
-        for (_, at) in chain.into_iter().skip(1) {
+        for (_, _, at) in chain.into_iter().skip(1) {
             let session = sessions.get(at)?;
             let before = *place.get(&link(&links, at)?)?;
             place.insert(at, conversation.rest.len() + 1);
@@ -261,7 +263,7 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
     }
 
     /// The model a person picked first and the one that answers, for a list, a map and plain
-    /// text. Only a model alone has its level.
+    /// text. Only a model alone has its level, the one it runs at now.
     #[must_use]
     pub fn figure(&self) -> Figure {
         let pick = asked(&self.first.facts());
@@ -277,7 +279,8 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
         for other in others.iter().filter(|other| named.insert(other.name)) {
             figure.joins(Joint::And, Part::of(other, true));
         }
-        figure.with_level_alone(pick.effort).labeled(label)
+        let effort = self.last().facts().effort;
+        figure.with_level_alone(effort).labeled(label)
     }
 
     /// The same for the head of the conversation, from the last model that a person picked and
@@ -293,7 +296,7 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
         let stand_in = last.stand_in.map(|it| put_there(&last, it));
         match stand_in.or_else(|| took_over.then(|| asked(&last))) {
             Some(answers) => Figure::change(&pick, &answers).with_level(answers.effort),
-            None => Figure::alone(Part::of(&pick, false)).with_level(pick.effort),
+            None => Figure::alone(Part::of(&pick, false)).with_level(last.effort),
         }
     }
 

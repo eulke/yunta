@@ -31,8 +31,9 @@ use yunta_protocol::views::{
 };
 
 use crate::blocks::{
-    cell_plain, cell_strong, cell_toned, col_left, col_right, kv, kv_block, kv_code, list_block,
-    note, problem_callout, prose, ribbon_doc, section, section_toned, table_block, titled_doc,
+    cell_code, cell_plain, cell_strong, cell_toned, col_left, col_right, kv, kv_block, kv_code,
+    list_block, note, problem_callout, prose, ribbon_doc, section, section_toned, table_block,
+    titled_doc,
 };
 use crate::method_views::workflow_place_label;
 use crate::plan::warning_line;
@@ -1577,7 +1578,8 @@ pub fn render_receipt_pr_document(
                 let launches = conversation.each_once(|s| s.launch.summary());
                 TableRow::new(vec![
                     cell_strong(providers.join(", ")),
-                    cell_plain(conversation.figure().to_string()),
+                    // A gateway can name a model `@maker/model`.
+                    cell_code(conversation.figure().to_string()),
                     cell_plain(boxes.join(", ")),
                     cell_plain(launches.join(", ")),
                 ])
