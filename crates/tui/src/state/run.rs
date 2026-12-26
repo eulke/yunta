@@ -1632,7 +1632,7 @@ impl RunScreen {
             .side_chat()
             .into_iter()
             .find_map(|row| match row {
-                ChatRow::Exchange(exchange) if exchange.id == Some(id) => Some(exchange),
+                ChatRow::Exchange(exchange) if exchange.id == Some(id) => Some(*exchange),
                 _ => None,
             })
     }

@@ -134,7 +134,7 @@ impl SideChatPane {
 pub enum ChatRow {
     /// Where the run was from here on.
     Moment(String),
-    Exchange(ExchangeView),
+    Exchange(Box<ExchangeView>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,14 +451,14 @@ impl RunWindow {
                 rows.push(ChatRow::Moment(exchange.moment.clone()));
             }
             at = Some(&exchange.moment);
-            rows.push(ChatRow::Exchange(self.exchange_view(exchange)));
+            rows.push(ChatRow::Exchange(Box::new(self.exchange_view(exchange))));
         }
         let moment = self.thread.as_ref().map(|thread| thread.moment.as_str());
         if let Some(moment) = moment.filter(|moment| at.is_some_and(|at| at != *moment)) {
             rows.push(ChatRow::Moment(moment.to_string()));
         }
         if let Some(asked) = &self.chat.asked {
-            rows.push(ChatRow::Exchange(ExchangeView {
+            rows.push(ChatRow::Exchange(Box::new(ExchangeView {
                 id: None,
                 about: asked.about.as_ref().map(|about| about.label.clone()),
                 question: asked.question.clone(),
@@ -472,7 +472,7 @@ impl RunWindow {
                 stops: false,
                 asks_again: false,
                 copies: false,
-            }));
+            })));
         }
         rows
     }
