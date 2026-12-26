@@ -1,6 +1,13 @@
-import { useLocation } from "@tanstack/react-router";
+import { useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import { Search } from "lucide-react";
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "../../components/ui";
 import type { Config, ConfigField, ConfigForm } from "../../protocol/generated";
 import { IF_IT_CANNOT_RUN } from "../models/runnerSettings";
@@ -131,13 +138,25 @@ export function SettingsFields({
     ]),
   );
   const hash = useLocation({ select: (location) => location.hash });
+  const { takes_over_from: runner } = useSearch({ strict: false });
+  const leadsToRunners = hash === "runners" || runner !== undefined;
   const sectionRef = useRef<HTMLDivElement>(null);
-  const [chosen, choose] = useState(hash === "runners" ? "Runners" : sections[0]);
+  const [chosen, choose] = useState(leadsToRunners ? "Runners" : sections[0]);
   const [filter, setFilter] = useState("");
+  const navigate = useNavigate();
+  // The form is read by the time an effect runs, so the list of a runner can open. The address
+  // stops naming it, or it would open again each time these fields come back on screen.
+  const openList = useEffectEvent((name: string) => {
+    if (canEdit) runners.act({ kind: "open_fallbacks", runner: name });
+    if (runners.settings.model.openView(0) === null) return false;
+    void navigate({ to: ".", search: {}, replace: true });
+    return true;
+  });
   useEffect(() => {
-    if (hash !== "runners") return;
+    if (!leadsToRunners) return;
     choose("Runners");
     setFilter("");
+    if (runner !== undefined && openList(runner)) return;
     const frame = requestAnimationFrame(() => {
       sectionRef.current
         ?.querySelector<HTMLElement>("[data-group-title=runners]")
@@ -145,7 +164,7 @@ export function SettingsFields({
       sectionRef.current?.scrollIntoView?.({ block: "start" });
     });
     return () => cancelAnimationFrame(frame);
-  }, [hash]);
+  }, [leadsToRunners, runner]);
   const query = filter.trim().toLowerCase();
   const searching = query !== "";
   // A search finds a runner by what it runs today, which the lists say.

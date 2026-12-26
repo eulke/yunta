@@ -1,4 +1,4 @@
-import { Check, ChevronDown, RefreshCw, Search } from "lucide-react";
+import { Check, ChevronDown, Plus, RefreshCw, Search } from "lucide-react";
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -204,15 +204,18 @@ export function ModelList<P>({
   );
 }
 
-function ModelSection<P>({
+export function ModelSection<P>({
   section: { name, cli, status, rows, older, refused },
   enters,
+  adds = false,
   onFold,
   onPick,
 }: {
   section: Section<P>;
   /** The row Tab enters the list at. */
   enters: Row<P> | undefined;
+  /** A pick adds a model to a list, so none here is ever the picked one. */
+  adds?: boolean;
   onFold: () => void;
   onPick: (picks: P) => void;
 }) {
@@ -223,6 +226,7 @@ function ModelSection<P>({
       row={each}
       isOlder={isOlder}
       isEntered={each === enters}
+      adds={adds}
       onPick={() => onPick(each.picks)}
     />
   );
@@ -261,11 +265,13 @@ function ModelRow<P>({
   row: { label, tag, picked, forbidden },
   isOlder,
   isEntered,
+  adds,
   onPick,
 }: {
   row: Row<P>;
   isOlder: boolean;
   isEntered: boolean;
+  adds: boolean;
   onPick: () => void;
 }) {
   return (
@@ -285,6 +291,7 @@ function ModelRow<P>({
     >
       <b>{label}</b> {tag === null ? null : <small>{tag}</small>}
       {picked ? <Check aria-hidden /> : null}
+      {adds && forbidden === null ? <Plus aria-hidden /> : null}
       {forbidden === null ? null : (
         <em>
           <Words of={forbidden} />
