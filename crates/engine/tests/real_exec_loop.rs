@@ -8282,6 +8282,87 @@ async fn a_grant_of_a_cap_the_run_does_not_limit_is_refused() {
         .any(|e| matches!(e.body, EventBody::GrantRecorded { .. })));
 }
 
+/// Each token grant is checked against the run the grants before it left, also when they arrive
+/// together: with room for one more under the organization's ceiling, one is recorded and the
+/// others are refused, whether `run.grant` or `run.resume` brings them.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/backend.rs`
+#[tokio::test]
+async fn grants_that_arrive_together_stay_under_the_ceiling() {
+    use yunta_domain::event::CapKind;
+    use yunta_domain::id::RunId;
+    use yunta_protocol::methods::{RunGrantParams, RunResumeParams};
+    const GRANT: u64 = 500;
+    const ROUNDS: u64 = 20;
+    const AT_ONCE: usize = 8;
+    let tmp = TempDir::new().unwrap();
+    let engine = engine_with(
+        &tmp,
+        "version: 1\nlimits:\n  weighted_tokens_per_run: 1000\n  parallel_runs: 100\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        &[(
+            "gated",
+            "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ask:\n    kind: gate\n    options:\n      - id: go\n        label: Go\n",
+        )],
+    );
+    let actor = Actor::person("alice", Surface::Cli);
+    let gated = RunRequest {
+        workflow: "gated".into(),
+        ..Default::default()
+    };
+    let grants = |run: &RunId| {
+        let granted = |event: &yunta_domain::event::Event| match &event.body {
+            EventBody::GrantRecorded { amount, .. } => Some(*amount),
+            _ => None,
+        };
+        let events = engine.events_for_run(run).unwrap();
+        events.iter().filter_map(granted).collect::<Vec<_>>()
+    };
+    for resumes in [false, true] {
+        let run = engine.start_run(&gated, actor.clone()).await.unwrap().id;
+        let grant = RunGrantParams {
+            run_id: run.clone(),
+            cap: CapKind::Tokens,
+            amount: GRANT.to_string(),
+            node: None,
+            delegated_actor: None,
+        };
+        let resume = RunResumeParams {
+            run_id: run.clone(),
+            runner_override: None,
+            grant_tokens: Some(GRANT),
+            model: None,
+            delegated_actor: None,
+        };
+        for round in 1..=ROUNDS {
+            engine.set_active_policy(Some(yunta_domain::policy::OrgPolicy {
+                max_tokens_per_run: Some(1_000 + GRANT * round),
+                ..yunta_domain::policy::OrgPolicy::default()
+            }));
+            let all_there = std::sync::Barrier::new(AT_ONCE);
+            let asks = || {
+                all_there.wait();
+                if resumes {
+                    engine.commit_resume(&resume, actor.clone())
+                } else {
+                    engine.grant_run(&grant, actor.clone()).map(drop)
+                }
+            };
+            let answers: Vec<_> = std::thread::scope(|scope| {
+                let asked: Vec<_> = (0..AT_ONCE).map(|_| scope.spawn(asks)).collect();
+                asked.into_iter().map(|one| one.join().unwrap()).collect()
+            });
+            let refused: Vec<_> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
+            assert_eq!(refused.len(), AT_ONCE - 1, "round {round}: {answers:?}");
+            for refusal in refused {
+                let rule = refusal.rule.as_deref();
+                assert_eq!(rule, Some("policy_max_tokens_per_run"), "{refusal:?}");
+            }
+            let recorded = u64::try_from(grants(&run).len()).unwrap();
+            assert_eq!(recorded, round, "{:?}", grants(&run));
+        }
+    }
+}
+
 #[tokio::test]
 async fn premature_clean_exit_and_max_tokens_never_silently_pass_review_and_yaml_config_loads() {
     let tmp = TempDir::new().unwrap();

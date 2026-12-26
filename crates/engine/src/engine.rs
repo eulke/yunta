@@ -7694,8 +7694,9 @@ impl Engine {
                 if let Some(RunFollows { run, includes }) = follows {
                     batch.push((created.actor, EventBody::RunFollows { run, includes }));
                 }
+                let parallel_runs = cfg.run.limits.parallel_runs;
                 self.store
-                    .append_admitted_batch(&run_id, created.at, batch, cfg.run.limits.parallel_runs)
+                    .append_admitted_batch(&run_id, 0, created.at, batch, parallel_runs)
                     .map(|_| ())
                     .map_err(store_err)
             }
@@ -9979,13 +9980,20 @@ impl Engine {
         self.get_run(run_id)
     }
 
-    /// Asks the forge about the run's pull request. The answer resolves the open `external` gate
-    /// it matches, and once the run ended it shows in the run's view. Returns whether it moved the
-    /// run, which the caller then drives.
+    /// Asks the forge about the run's pull request. The answer resolves the `external` gate it
+    /// matches among the ones that were open when it was asked, for the run goes on meanwhile,
+    /// and once the run ended it shows in the run's view. A gate whose deadline passed takes what
+    /// `on_expiry` says instead, so it does not matter whether the forge or the deadline is looked
+    /// at first. Returns whether the run moved, which the caller then drives.
     pub async fn hear_from_the_forge(&self, run_id: &RunId) -> Result<bool, ProtocolError> {
         let Some(num) = self.existing_pr_for_run(run_id) else {
             return Ok(false);
         };
+        let (events, state) = self.existing_run(run_id)?;
+        let asked_about = self.gates_for_the_forge(run_id, &events, &state);
+        if asked_about.is_empty() && !state.status.is_final() {
+            return Ok(false);
+        }
         let forge = Arc::clone(&self.forge);
         let pr = tokio::task::spawn_blocking(move || forge.get_pull_request(num))
             .await
@@ -10003,8 +10011,7 @@ impl Engine {
                     format!("failed to query forge PR #{num}: {e}"),
                 )
             })?;
-        let events = self.events_for_run(run_id)?;
-        let state = events.iter().fold(RunState::default(), fold);
+        let (_, state) = self.existing_run(run_id)?;
         if state.status.is_final() {
             self.keep_forge_answer(run_id, &pr)?;
             return Ok(false);
@@ -10012,17 +10019,8 @@ impl Engine {
         let Some(opt_name) = pr.state.gate_option_name() else {
             return Ok(false);
         };
-        let matching_gate = state.open_decisions.values().find_map(|d| {
-            if d.kind != DecisionKind::Gate {
-                return None;
-            }
-            let is_external = self
-                .workflow_for_node_path(run_id, &events, &d.node)
-                .and_then(|w| w.nodes.get(&d.node.leaf()).cloned())
-                .is_some_and(|n| matches!(&n.kind, NodeKind::Gate(g) if g.external.is_some()));
-            if !is_external {
-                return None;
-            }
+        let matching_gate = asked_about.iter().find_map(|gate| {
+            let d = state.open_decisions.get(gate)?;
             let chosen = d
                 .menu
                 .iter()
@@ -10032,6 +10030,15 @@ impl Engine {
         let Some((dec, option)) = matching_gate else {
             return Ok(false);
         };
+        if deadline_passed(&state, dec, self.now().as_millis()) {
+            let plan = self.checked_workflow_of_gate(run_id, &state, dec);
+            let expires_to = plan
+                .as_ref()
+                .and_then(|plan| yunta_domain::scheduler::expiry_option(dec, plan));
+            if expires_to.is_some() {
+                return self.commit_expiry(run_id, &state, dec, expires_to);
+            }
+        }
         self.validate_run_continuation_policy(run_id, &state)?;
         self.validate_launches_to_come(run_id, &state)?;
         let mut batch = vec![
@@ -10057,6 +10064,26 @@ impl Engine {
         ];
         batch.extend(Self::gate_completion(&state, dec, option, "gate"));
         self.commit_automatic_decision(run_id, &state, batch)
+    }
+
+    /// The open gates of a run that wait for its forge.
+    fn gates_for_the_forge(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        state: &RunState,
+    ) -> Vec<DecisionId> {
+        let waits_for_it = |open: &&yunta_domain::fold::OpenDecision| {
+            open.kind == DecisionKind::Gate
+                && self
+                    .workflow_for_node_path(run_id, events, &open.node)
+                    .and_then(|workflow| workflow.nodes.get(&open.node.leaf()).cloned())
+                    .is_some_and(|node| {
+                        matches!(&node.kind, NodeKind::Gate(gate) if gate.external.is_some())
+                    })
+        };
+        let gates = state.open_decisions.values().filter(waits_for_it);
+        gates.map(|open| open.decision.clone()).collect()
     }
 
     /// Resolves a user-facing [`RunRef`] (full 26-character ULID or 4–25 character trailing
@@ -10332,6 +10359,45 @@ impl Engine {
         }
         if let Ok(mut cache) = self.checked_wf_cache.lock() {
             cache.invalidate();
+        }
+    }
+
+    /// The events of a run that exists, and the state they fold to.
+    fn existing_run(&self, run_id: &RunId) -> Result<(Vec<Event>, RunState), ProtocolError> {
+        let events = self.events_for_run(run_id)?;
+        if events.is_empty() {
+            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        }
+        let state = events.iter().fold(RunState::default(), fold);
+        Ok((events, state))
+    }
+
+    /// Records what `decide` makes of the run as it stands, within `parallel_runs` when that sets
+    /// the run going. When something else is recorded first, `decide` looks at the run again, so
+    /// what it checked is true of the run it is written on.
+    fn record_checked(
+        &self,
+        run_id: &RunId,
+        parallel_runs: Option<u32>,
+        decide: impl Fn(&[Event], &RunState) -> Result<Vec<(Actor, EventBody)>, ProtocolError>,
+    ) -> Result<(), ProtocolError> {
+        loop {
+            let (events, state) = self.existing_run(run_id)?;
+            let batch = decide(&events, &state)?;
+            let (seq, now) = (state.last_seq, (self.clock)());
+            let recorded = match parallel_runs {
+                Some(limit) => (self.store).append_admitted_batch(run_id, seq, now, batch, limit),
+                None => self.store.append_checked_batch(run_id, seq, now, batch),
+            };
+            match recorded {
+                Ok(Some(_)) => {
+                    self.emit_run_event(run_id);
+                    return Ok(());
+                }
+                Ok(None) => return Err(ProtocolError::not_found("run", run_id.as_str())),
+                Err(StoreError::SequenceMismatch { .. }) => {}
+                Err(error) => return Err(store_err(error)),
+            }
         }
     }
 
@@ -11037,26 +11103,32 @@ impl Engine {
     /// Validates policy, pack signatures, runner override, picked model and token cap ceilings
     /// before consuming a delegated bridge replay key for `run.resume`.
     pub fn validate_resume_run(&self, params: &RunResumeParams) -> Result<(), ProtocolError> {
-        self.checked_resume(params).map(|_| ())
+        let (events, state) = self.existing_run(&params.run_id)?;
+        self.checked_resume(params, &events, &state).map(|_| ())
     }
 
-    /// What `params` resumes its run with, its picked models among them, once nothing refuses it.
-    fn checked_resume(&self, params: &RunResumeParams) -> Result<Vec<PickedModel>, ProtocolError> {
-        let state = self.load_existing_run_state(&params.run_id)?;
-        let picks = self.picks_of_a_resume(params, &state)?;
-        let launch_config = self.run_launch_config(&state)?;
-        let resumed = || self.launches_resumed(params, &state, &picks, &launch_config);
+    /// What `params` resumes the run of `events` and `state` with, its picked models among them,
+    /// once nothing refuses it.
+    fn checked_resume(
+        &self,
+        params: &RunResumeParams,
+        events: &[Event],
+        state: &RunState,
+    ) -> Result<Vec<PickedModel>, ProtocolError> {
+        let picks = self.picks_of_a_resume(params, state)?;
+        let launch_config = self.run_launch_config(state)?;
+        let resumed = || self.launches_resumed(params, state, &picks, &launch_config);
         let names_a_runner = params.runner_override.is_some();
         let of_a_runner = names_a_runner.then(&resumed).transpose()?;
         validate_resume_gateways(&launch_config, of_a_runner.as_deref())?;
         if let Some(org) = self.active_policy() {
-            self.validate_run_continuation_policy_with_org(&params.run_id, &state, &org)?;
+            self.validate_run_continuation_policy_with_org(&params.run_id, state, &org)?;
             let launches = of_a_runner.map_or_else(&resumed, Ok)?;
             let remote = self.is_remote_mode();
             validate_launches_against_policy(&launches, &launch_config, &org, remote)?;
         }
         if let Some(amount) = params.grant_tokens {
-            self.check_grant(&params.run_id, CapKind::Tokens, amount, None)?;
+            self.check_grant(&params.run_id, state, events, CapKind::Tokens, amount, None)?;
         }
         Ok(picks)
     }
@@ -11064,44 +11136,18 @@ impl Engine {
     /// Validates the grant's amount, its scope, the run and node it names, and the organization
     /// ceiling before consuming a delegated bridge replay key for `run.grant`.
     pub fn validate_grant_run(&self, params: &RunGrantParams) -> Result<(), ProtocolError> {
-        self.checked_grant_amount(params).map(|_| ())
-    }
-
-    /// The amount `params` grants in the cap's base unit, read from the text a person wrote in
-    /// the cap's notation, once the grant passes `check_grant`.
-    fn checked_grant_amount(&self, params: &RunGrantParams) -> Result<u64, ProtocolError> {
-        let amount = params
-            .cap
-            .notation()
-            .parse(&params.amount)
-            .map_err(|refusal| ProtocolError::invalid("grant_amount", refusal.to_string()))?;
-        self.check_grant(&params.run_id, params.cap, amount, params.node.as_ref())?;
-        Ok(amount)
+        let amount = amount_to_grant(params)?;
+        let (events, state) = self.existing_run(&params.run_id)?;
+        let node = params.node.as_ref();
+        self.check_grant(&params.run_id, &state, &events, params.cap, amount, node)
     }
 
     /// Whether `amount` of `cap`, in its base unit, may be granted to `node` of `run_id`, or to
     /// the whole run when `node` is absent: the scope suits the cap, the node is the run's, the
     /// run holds a limit of the cap there for the grant to raise, and the amount fits the room
     /// the organization's ceiling leaves. `run.grant`, `run.resume` and a cap decision's `grant`
-    /// all apply this one rule.
+    /// all apply this one rule, over the run's `events` and the `state` they fold to.
     fn check_grant(
-        &self,
-        run_id: &RunId,
-        cap: CapKind,
-        amount: u64,
-        node: Option<&NodePath>,
-    ) -> Result<(), ProtocolError> {
-        let events = self.events_for_run(run_id)?;
-        if events.is_empty() {
-            return Err(ProtocolError::not_found("run", run_id.as_str()));
-        }
-        let state = events.iter().fold(RunState::default(), fold);
-        self.check_grant_in(run_id, &state, &events, cap, amount, node)
-    }
-
-    /// [`Self::check_grant`] over the run's `events` and the `state` they fold to, for a caller
-    /// that holds them already.
-    fn check_grant_in(
         &self,
         run_id: &RunId,
         state: &RunState,
@@ -11420,10 +11466,7 @@ impl Engine {
                     continue;
                 }
             }
-            let Some(exp) = row.expires_at else {
-                continue;
-            };
-            if exp.as_millis() > now_ms {
+            if row.expires_at.is_none_or(|at| at.as_millis() > now_ms) {
                 continue;
             }
             let Ok(state) = self.fold_run_state(&row.run) else {
@@ -11432,20 +11475,10 @@ impl Engine {
             let Some(open) = state.open_decisions.get(&row.decision) else {
                 continue;
             };
-            if !matches!(state.status, RunStatus::Waiting | RunStatus::Running)
-                || state.has_unknown_event
-                || !(state.expired_decisions.contains(&open.decision)
-                    || state.deadlines.contains_key(&open.opened_at_seq))
-            {
+            if !deadline_passed(&state, open, now_ms) {
                 continue;
             }
-            let plan = match open.node.parent() {
-                Some(call_path) => state.active_calls.get(&call_path).and_then(|frame| {
-                    self.checked_workflow_for_call(&row.run, &state, &call_path, frame)
-                }),
-                None => self.checked_workflow_for_run(&row.run),
-            };
-            let Some(plan) = plan else {
+            let Some(plan) = self.checked_workflow_of_gate(&row.run, &state, open) else {
                 continue;
             };
             let option = yunta_domain::scheduler::expiry_option(open, &plan);
@@ -11479,42 +11512,35 @@ impl Engine {
         params: &RunResumeParams,
         actor: Actor,
     ) -> Result<(), ProtocolError> {
-        let cfg = self.load_config();
-        let picks = self.checked_resume(params)?;
-        let mut batch = Vec::new();
-        if let Some(amount) = params.grant_tokens {
+        let parallel_runs = self.load_config().run.limits.parallel_runs;
+        self.record_checked(&params.run_id, Some(parallel_runs), |events, state| {
+            let picks = self.checked_resume(params, events, state)?;
+            let mut batch = Vec::new();
+            if let Some(amount) = params.grant_tokens {
+                batch.push((
+                    actor.clone(),
+                    EventBody::GrantRecorded {
+                        cap: CapKind::Tokens,
+                        amount,
+                        node: None,
+                    },
+                ));
+            }
+            if let Some(asked) = &params.model {
+                let picked = |pick| EventBody::ModelPicked {
+                    pick,
+                    asked: asked.clone(),
+                };
+                batch.extend(picks.into_iter().map(|pick| (actor.clone(), picked(pick))));
+            }
             batch.push((
                 actor.clone(),
-                EventBody::GrantRecorded {
-                    cap: CapKind::Tokens,
-                    amount,
-                    node: None,
+                EventBody::RunResumed {
+                    runner_override: params.runner_override.clone(),
                 },
             ));
-        }
-        if let Some(asked) = &params.model {
-            let picked = |pick| EventBody::ModelPicked {
-                pick,
-                asked: asked.clone(),
-            };
-            batch.extend(picks.into_iter().map(|pick| (actor.clone(), picked(pick))));
-        }
-        batch.push((
-            actor,
-            EventBody::RunResumed {
-                runner_override: params.runner_override.clone(),
-            },
-        ));
-        self.store
-            .append_admitted_batch(
-                &params.run_id,
-                (self.clock)(),
-                batch,
-                cfg.run.limits.parallel_runs,
-            )
-            .map_err(store_err)?
-            .ok_or_else(|| ProtocolError::not_found("run", params.run_id.as_str()))?;
-        self.emit_run_event(&params.run_id);
+            Ok(batch)
+        })?;
         // best-effort: rehydrate recorded RAG snippets for deterministic resume replay.
         let _ = self.rehydrate_rag_replay(&params.run_id);
         Ok(())
@@ -11526,19 +11552,22 @@ impl Engine {
         params: &RunGrantParams,
         actor: Actor,
     ) -> Result<RunGrantResult, ProtocolError> {
-        let amount = self.checked_grant_amount(params)?;
-        self.append_next(
-            &params.run_id,
-            actor,
-            EventBody::GrantRecorded {
-                cap: params.cap,
-                amount,
-                node: params.node.clone(),
-            },
-        )?;
+        let amount = amount_to_grant(params)?;
+        let node = params.node.as_ref();
+        self.record_checked(&params.run_id, None, |events, state| {
+            self.check_grant(&params.run_id, state, events, params.cap, amount, node)?;
+            Ok(vec![(
+                actor.clone(),
+                EventBody::GrantRecorded {
+                    cap: params.cap,
+                    amount,
+                    node: params.node.clone(),
+                },
+            )])
+        })?;
         Ok(RunGrantResult {
             run: self.get_run(&params.run_id)?,
-            granted: yunta_domain::grant::granted(params.cap, amount, params.node.as_ref()),
+            granted: yunta_domain::grant::granted(params.cap, amount, node),
         })
     }
 
@@ -11606,7 +11635,7 @@ impl Engine {
             }
             proposal.amount = proposal.amount.min(org.room);
         }
-        self.check_grant_in(
+        self.check_grant(
             run_id,
             state,
             events,
@@ -11638,7 +11667,7 @@ impl Engine {
             )
         })?;
         let node = offered.node.as_ref();
-        self.check_grant_in(run_id, state, events, offered.cap, amount, node)?;
+        self.check_grant(run_id, state, events, offered.cap, amount, node)?;
         Ok(GrantProposal {
             amount,
             ..offered.clone()
@@ -18642,6 +18671,23 @@ impl Engine {
         Ok(restored_wfs)
     }
 
+    /// The workflow that declares the node of `open`: the run's own, or the one of the call it is
+    /// in.
+    fn checked_workflow_of_gate(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+        open: &yunta_domain::fold::OpenDecision,
+    ) -> Option<CheckedWorkflow> {
+        match open.node.parent() {
+            Some(call_path) => state
+                .active_calls
+                .get(&call_path)
+                .and_then(|frame| self.checked_workflow_for_call(run_id, state, &call_path, frame)),
+            None => self.checked_workflow_for_run(run_id),
+        }
+    }
+
     /// Rehydrates a [`CheckedWorkflow`] for an active `kind: call` invocation from its immutable
     /// recorded `workflow_digest` blob, applying the run's overrides, active policy, and adoption level.
     fn checked_workflow_for_call(
@@ -19588,6 +19634,22 @@ pub enum Admission {
     /// A start before this one wrote the run under the request's idempotency key or reserved
     /// id, and that start drives it.
     AlreadyStarted(Box<RunView>),
+}
+
+/// What `params` grants in the cap's base unit, read from the text a person wrote in the cap's
+/// notation.
+fn amount_to_grant(params: &RunGrantParams) -> Result<u64, ProtocolError> {
+    (params.cap.notation().parse(&params.amount))
+        .map_err(|refusal| ProtocolError::invalid("grant_amount", refusal.to_string()))
+}
+
+/// Whether the deadline of `open` passed by `now_ms` and what it asks for is still to be done.
+fn deadline_passed(state: &RunState, open: &yunta_domain::fold::OpenDecision, now_ms: i64) -> bool {
+    open.expires_at.is_some_and(|at| at.as_millis() <= now_ms)
+        && matches!(state.status, RunStatus::Waiting | RunStatus::Running)
+        && !state.has_unknown_event
+        && (state.expired_decisions.contains(&open.decision)
+            || state.deadlines.contains_key(&open.opened_at_seq))
 }
 
 /// A decision whose deadline [`Engine::expire_decisions_at`] recorded.

@@ -65,7 +65,7 @@ Predicates in `when`, `requires`, `fits`, and `criteria.expect` evaluate typed e
 | `requires` | Exposes an option only when the expression is true on the current path (an earlier visit cannot satisfy a skipped approval). If no option stays available, Yunta offers to stop. |
 | `fits` | Evaluates to true, false, or unknown until upstream data arrives. When a chosen option stops fitting, the gate escalates to the next viable forward option (an unconditional last option serves as ceiling). |
 | `approvers` | Restricts who can resolve the gate (`gate_approver_denied` for unauthorized actors). |
-| `expires` + `on_expiry` | Applies `on_expiry` at the deadline only if the option is still offered and the gate has zero outstanding notes. Any note cancels automatic expiry for that deadline, even if retracted later. If all running slots are occupied, the gate stays open until capacity frees up. |
+| `expires` + `on_expiry` | Applies `on_expiry` at the deadline only if the option is still offered and the gate has zero outstanding notes. Any note cancels automatic expiry for that deadline, even if retracted later. What the forge says of the pull request once the deadline passed does not change it. If all running slots are occupied, the gate stays open until capacity frees up. |
 
 ## Sub-workflow calls (`kind: call`)
 
