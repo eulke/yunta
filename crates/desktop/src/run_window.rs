@@ -838,7 +838,8 @@ pub(crate) fn run_of(tab: &EditorTab) -> Option<&RunId> {
 }
 
 // The crate that keeps the recorded runs builds on Unix alone.
-#[cfg(all(test, unix))]
+#[cfg(unix)]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::geometry::PersistedWorkspaceGeometry;
