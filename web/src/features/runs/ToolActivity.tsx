@@ -1,10 +1,13 @@
 import { Check, ChevronRight, CircleAlert, CircleDashed, Terminal, Wrench } from "lucide-react";
 import { useId, useState } from "react";
 import type { ToolCallView, VoiceMessage } from "../../protocol/generated";
+import type { Author, Relay, ThreadLine } from "../models/relay";
 
 type Call = VoiceMessage & { tool_call: ToolCallView };
 type Block =
-  | { kind: "message"; frame: VoiceMessage }
+  | { kind: "message"; frame: VoiceMessage; author: Author | null }
+  /** Another model comes in after the frame `after`, or before the first one. */
+  | { kind: "relay"; relay: Relay; after: number | undefined }
   | { kind: "tools"; calls: Call[] }
   | { kind: "outgoing"; seq: number };
 
@@ -14,12 +17,22 @@ function isCall(frame: VoiceMessage): frame is Call {
 
 // Keep the start's place, including messages sent while a call is running. A snapshot
 // can replay the outcome without its start, or interleave it with another call.
-export function conversationBlocks(frames: VoiceMessage[], sent: Set<number | undefined>): Block[] {
+export function conversationBlocks(
+  lines: readonly ThreadLine<VoiceMessage>[],
+  sent: Set<number | undefined>,
+): Block[] {
   const blocks: Block[] = [];
   const seen = new Map<string, { group: Call[]; index: number }>();
-  for (const frame of frames) {
+  let after: number | undefined;
+  for (const line of lines) {
+    if (line.kind === "relay") {
+      blocks.push({ kind: "relay", relay: line, after });
+      continue;
+    }
+    const { frame, author } = line;
+    after = frame.seq;
     if (!isCall(frame)) {
-      blocks.push({ kind: "message", frame });
+      blocks.push({ kind: "message", frame, author });
     } else {
       const key = callKey(frame);
       const original = seen.get(key);

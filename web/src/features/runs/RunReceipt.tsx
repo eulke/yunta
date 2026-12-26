@@ -6,9 +6,8 @@ import { shortRunId } from "../../lib/format";
 import { YuntaRpcError } from "../../protocol/client";
 import type { Receipt, RunView } from "../../protocol/generated";
 import { useRunReceipt, useRunVerify } from "../../protocol/queries";
-import { type InUse, ModelInUse } from "../models/ModelInUse";
-import { knownCli } from "../models/model";
-import { sessionModelWords } from "../models/sessionModel";
+import { ModelInUse } from "../models/ModelInUse";
+import { conversations, type Figure, figureOf, plainFigure } from "../models/relay";
 
 export function CopyValue({ value, label }: { value: string; label: string }) {
   const [result, setResult] = useState<{ value: string; ok: boolean }>();
@@ -51,15 +50,15 @@ export function CopyValue({ value, label }: { value: string; label: string }) {
     </span>
   );
 }
-/** What its sessions ran on, each once: many sessions of a run share one model. */
-function modelsOf({ sessions = [] }: Receipt): InUse[] {
-  const models = new Map<string, InUse>();
-  for (const session of sessions) {
-    const { pick, others } = sessionModelWords(session);
-    const model = { cli: knownCli(session.provider), words: pick, others };
-    models.set([session.provider, pick, ...others].join("\n"), model);
-  }
-  return [...models.values()];
+/** Who answered in its conversations, each figure once: many of a run share one. */
+function figuresOf({ sessions = [] }: Receipt): Map<string, Figure> {
+  const figures = conversations(sessions).map(figureOf);
+  return new Map(
+    figures.map((figure) => {
+      const marks = figure.parts.map(({ cli }) => cli).join();
+      return [`${marks} ${plainFigure(figure)}`, figure];
+    }),
+  );
 }
 export function RunReceipt({ run }: { run: RunView }) {
   const query = useRunReceipt(run.id);
@@ -90,7 +89,7 @@ export function RunReceipt({ run }: { run: RunView }) {
   const ok = report?.ok && !verify.isFetching && !verify.isError;
   const json = JSON.stringify(receipt, null, 2);
   const diagnostic = report?.reasons.join("\n");
-  const models = modelsOf(receipt);
+  const models = [...figuresOf(receipt)];
   return (
     <section className="min-w-0 max-w-full space-y-4 [overflow-wrap:anywhere]">
       <div role="status" className="space-y-2">
@@ -143,9 +142,10 @@ export function RunReceipt({ run }: { run: RunView }) {
         <div>
           <h3 className="font-semibold">Models</h3>
           <ul className="space-y-1">
-            {models.map((model) => (
-              <li key={[model.cli, model.words, ...model.others].join("\n")}>
-                <ModelInUse of={model} />
+            {models.map(([key, figure]) => (
+              <li key={key}>
+                <ModelInUse of={figure} />
+                {figure.label ? <span className="text-ink-muted"> {figure.label}</span> : null}
               </li>
             ))}
           </ul>

@@ -28,9 +28,10 @@ import {
 import { formatDurationMs } from "../health/healthData";
 import { baselineCents } from "../health/healthHistory";
 import { ContinueWith } from "../models/ContinueWith";
-import { ModelInCell, modelNotes } from "../models/ModelInUse";
+import { ModelInUse } from "../models/ModelInUse";
 import { modelWords } from "../models/model";
 import { sameModelButton } from "../models/nextModel";
+import { alone, figureOf } from "../models/relay";
 import { RunActivity } from "./RunActivity";
 import { RunConversation } from "./RunConversation";
 import { CopyValue, RunReceipt } from "./RunReceipt";
@@ -660,8 +661,8 @@ export function RunDetailPage({
                                 : ""}
                               {a.uncertain ? " · uncertain" : ""}
                             </th>
-                            <td className="px-2 text-left">
-                              <ModelInCell of={s} />
+                            <td className="px-2 text-left whitespace-nowrap">
+                              <ModelInUse of={figureOf(alone(s))} />
                             </td>
                             {Object.entries({
                               visit: s.visit,
@@ -699,11 +700,6 @@ export function RunDetailPage({
                       </tbody>
                     </table>
                   </div>
-                  {modelNotes(measured).map((note) => (
-                    <p key={note} className="mt-2 text-caption text-ink-muted">
-                      {note}
-                    </p>
-                  ))}
                 </details>
               )}
             </section>

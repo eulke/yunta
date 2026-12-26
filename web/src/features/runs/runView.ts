@@ -1,13 +1,5 @@
-import type {
-  DecisionSummaryView,
-  Event,
-  NodeRouteView,
-  RouteStop,
-  RunView,
-  SeatView,
-  SessionView,
-} from "../../protocol/generated";
-import { type InUse, sessionInUse } from "../models/ModelInUse";
+import type { DecisionSummaryView, Event, RouteStop, RunView } from "../../protocol/generated";
+import { cliName, type Figure, labelOf, stepAgents } from "../models/relay";
 export function runDecision(run: RunView, canApprove: boolean) {
   const open = run.decisions.filter((d) => d.open);
   return (canApprove ? open.find((d) => d.can_resolve !== false) : undefined) ?? open[0];
@@ -38,38 +30,11 @@ export function nextAgent(run: RunView): RouteStop | undefined {
 export function onlyRunner({ runners = [] }: RouteStop): string | undefined {
   return runners.length === 1 ? runners[0] : undefined;
 }
-/** A session of a step, or the seat it takes, and the model it runs on. */
-export interface StepAgent {
-  /** Which reviewer it is. `null` when the step has one session. */
-  role: string | null;
-  model: InUse;
-}
-/**
- * What runs the step `node`: the last session of each of its seats in this visit, and what a seat
- * that has none yet starts with. A run whose steps say no seats has its sessions alone.
- */
-export function agentsOf(run: RunView, { path, visits, seats = [] }: NodeRouteView): StepAgent[] {
-  const ran = run.sessions.filter(({ node, visit }) => node === path && visit === visits);
-  const last = ran.at(-1);
-  if (seats.length === 0) return last ? [{ role: null, model: sessionInUse(last) }] : [];
-  const alone = seats.length === 1;
-  const isIn = (seat: SeatView, { runner, accounting }: SessionView) =>
-    alone || (accounting?.review_role ?? runner) === seat.role;
-  return seats.map((seat) => {
-    const session = ran.findLast((each) => isIn(seat, each));
-    return {
-      role: alone ? null : seat.role,
-      model: session
-        ? sessionInUse(session)
-        : { cli: seat.cli ?? null, words: seat.model, others: [] },
-    };
-  });
-}
 /** The model that person talks to, as `onlyRunner` says who it is. */
-export function onlyModel(run: RunView, { label }: RouteStop): InUse | undefined {
+export function onlyModel(run: RunView, { label }: RouteStop): Figure | undefined {
   const step = run.route.nodes.find(({ path }) => path === label);
-  const [agent, ...others] = step ? agentsOf(run, step) : [];
-  return others.length === 0 ? agent?.model : undefined;
+  const [agent, ...others] = step ? stepAgents(run.sessions, step) : [];
+  return others.length === 0 ? agent?.figure : undefined;
 }
 /**
  * The stops as a run on its way shows them. Where the run is stands out, so a gate it has yet to
@@ -109,6 +74,17 @@ export function eventNode(event: Event, run: RunView) {
   if ("session" in b) return run.sessions.find((s) => s.id === b.session)?.node;
   return undefined;
 }
+/** What a CLI said of its model. It moved to another one only when it claims so. */
+function modelSaid(
+  said: Extract<Event["body"], { kind: "session_model_resolved" }>,
+  run: RunView,
+): string {
+  const session = run.sessions.find(({ id }) => id === said.session);
+  const cli = session ? cliName(session) : "The agent";
+  return said.instead_of || said.because
+    ? `${cli} moved to ${said.model_name} · ${labelOf(said)}`
+    : `${cli} says it runs ${said.model_name}`;
+}
 export function eventTitle(event: Event, run: RunView) {
   const b = event.body;
   const node = eventNode(event, run);
@@ -120,7 +96,7 @@ export function eventTitle(event: Event, run: RunView) {
         : b.kind === "run_finished"
           ? `Run finished · ${b.outcome.replaceAll("_", " ")}`
           : b.kind === "session_model_resolved"
-            ? `${b.model_name} answers from here on`
+            ? modelSaid(b, run)
             : b.kind.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
   return [verb, node, "visit" in b && b.visit ? `Visit ${b.visit}` : ""]
     .filter(Boolean)

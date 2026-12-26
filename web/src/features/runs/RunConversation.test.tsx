@@ -37,6 +37,7 @@ const sessions = ["one", "two"].map((id, index) => ({
   model_name: "Opus 5.6",
   effort: "high",
   cli: "claude",
+  provider: "claude",
 }));
 function panel(active = true) {
   const run = {
