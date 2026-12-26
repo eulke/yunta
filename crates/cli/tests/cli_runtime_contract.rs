@@ -703,16 +703,19 @@ nodes:
         let mut child = command.spawn().unwrap();
         let exited = tokio::task::spawn_blocking(move || child.wait().unwrap());
         tokio::pin!(exited);
-        let while_held = within("the run's next session opening", async {
+        let ended = within("the run's next session opening", async {
             tokio::select! {
                 biased;
-                () = hold.opening.notified() => printed(),
-                status = &mut exited => {
-                    panic!("{args:?} ended before a session opened ({status:?}): {}", printed())
-                }
+                () = hold.opening.notified() => None,
+                status = &mut exited => Some(status),
             }
         })
         .await;
+        let while_held = printed();
+        assert!(
+            ended.is_none(),
+            "{args:?} ended before a session opened ({ended:?}): {while_held}"
+        );
         hold.release.notify_one();
         let status = within("the command ending once its run settled", exited)
             .await
