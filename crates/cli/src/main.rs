@@ -3211,9 +3211,10 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     if let Some(cluster) = cluster_runtime {
         cluster.shutdown().await;
     }
+    let stop_by = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     for handle in bg_workers {
-        // best-effort: wait briefly for background webhook and cron workers to exit on shutdown.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        // best-effort: wait briefly for the daemon's background work to end on shutdown.
+        let _ = tokio::time::timeout_at(stop_by, handle).await;
     }
     daemon.stop().await;
     ExitCode::SUCCESS

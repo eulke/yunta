@@ -47,6 +47,7 @@ use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_store::traits::EventStore as _;
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+use yunta_testkit::parity::until;
 
 /// One issue as a reader sees it: code, message, fix.
 type Said = (String, String, String);
@@ -2838,7 +2839,10 @@ async fn a_schedule_is_judged_by_the_version_its_run_fixes() {
     ] {
         save_policy(&fx, allow(allowed)).await;
         let fired = fire(night + nights * day).await.unwrap();
-        let run = fx.engine.get_run(&fired.run_id.expect("it fired")).unwrap();
+        let run_id = fired.run_id.expect("it fired");
+        let run = || fx.engine.get_run(&run_id).unwrap();
+        until("the scheduled run ending", || run().status.is_final()).await;
+        let run = run();
         let ran: Vec<_> = run.sessions.iter().map(|each| &each.model_name).collect();
         assert_eq!(ran, [runs]);
     }

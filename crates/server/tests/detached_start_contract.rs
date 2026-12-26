@@ -6,6 +6,10 @@
 //! run with its fault, as an inline drive does. `run.resume` and `run.sync` take the same field,
 //! and a call that waits for its run does not hold it: the run goes on when the caller hangs up.
 //!
+//! What the daemon moves by itself goes on the same way. A round of its clock that starts a
+//! scheduled run, applies a gate's deadline or hears that a pull request was approved is over
+//! once that is written, and each kind of round comes round on its own.
+//!
 //! A test holds the run's first node with a provider whose session opens only once the test
 //! releases it, so whether the call answered before the node ended needs no clock. Each wait is
 //! bounded, so a start that drives inline or a drive that never ends fails the test instead of
@@ -18,7 +22,9 @@
     clippy::indexing_slicing
 )]
 
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +35,9 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use yunta_domain::event::{RunStatus, StopReason, Surface};
 use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::initiative::{InitiativeSpec, InitiativeStageSpec};
 use yunta_engine::engine::{Clock, Engine};
+use yunta_engine::trust::DaemonCaBundle;
 use yunta_forge::port::{InMemoryForge, PullRequestState};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
@@ -38,6 +46,7 @@ use yunta_protocol::views::{PreflightIssueKind, PreflightReport, RunView, Subscr
 use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
+use yunta_server::outbox::WebhookWorkerConfig;
 use yunta_testkit::agent_double::OpenHold;
 
 /// How long a test waits for a call to answer, a session to open or a run to settle before it
@@ -45,10 +54,20 @@ use yunta_testkit::agent_double::OpenHold;
 /// end reaches it on a loaded machine.
 const WAIT_BOUND: Duration = Duration::from_secs(60);
 
-/// The repository's `.yunta/config.yaml`: the runner `builder` on `claude`, one run at a time,
-/// so a second run of one key would be refused for the place the first holds.
-const PROJECT_CONFIG: &str =
-    "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n";
+/// The instant the engine of a [`Fixture`] writes every event at, long before the wall clock the
+/// daemon's own rounds read.
+const NOW_MS: i64 = 1_780_000_000_000;
+
+/// A minute after [`NOW_MS`], when the gate of [`EXPIRES_WORKFLOW`] answers itself.
+const DEADLINE_MS: i64 = NOW_MS + 60_000;
+
+/// The repository's `.yunta/config.yaml`: the runner `builder` on `claude`, and `places` runs at a
+/// time.
+fn project_config(places: u32) -> String {
+    format!(
+        "version: 1\nlimits:\n  parallel_runs: {places}\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n"
+    )
+}
 
 /// One agent node, `work`, over the run's required request.
 const HELD_WORKFLOW: &str = r#"version: 1
@@ -124,9 +143,32 @@ nodes:
       summary: text
 "#;
 
-/// A repository with the workflows `held`, `calls`, `leaf` and `ships`, served by a dispatcher
-/// that owns itself as a daemon's does, and whose agent sessions open as [`Fixture::hold`] lets
-/// them.
+/// A gate that answers itself after a minute, and the agent node that follows.
+const EXPIRES_WORKFLOW: &str = r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  copy:
+    kind: gate
+    ask: always
+    message: Which text goes in the guide?
+    expires: 1m
+    on_expiry: short
+    options:
+      - { id: short, label: Use the short text }
+      - { id: full, label: Use the full text }
+  announce:
+    kind: agent
+    after: [copy]
+    prompt: Say what changed
+    outputs:
+      summary: text
+"#;
+
+/// A repository with the workflows `held`, `calls`, `leaf`, `ships` and `expires`, served by a
+/// dispatcher that owns itself as a daemon's does, and whose agent sessions open as
+/// [`Fixture::hold`] lets them.
 struct Fixture {
     tmp: TempDir,
     engine: Arc<Engine>,
@@ -135,7 +177,13 @@ struct Fixture {
     hold: OpenHold,
 }
 
+/// A fixture with one place for a run at a time, so a second run of one key would be refused for
+/// the place the first holds.
 fn fixture() -> Fixture {
+    fixture_with_places(1)
+}
+
+fn fixture_with_places(places: u32) -> Fixture {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let person = tmp.path().join("person");
@@ -143,12 +191,13 @@ fn fixture() -> Fixture {
     for dir in [&repo.join(".yunta/workflows"), &person, &data] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    std::fs::write(repo.join(".yunta/config.yaml"), PROJECT_CONFIG).unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), project_config(places)).unwrap();
     for (name, text) in [
         ("held", HELD_WORKFLOW),
         ("calls", CALLS_WORKFLOW),
         ("leaf", LEAF_WORKFLOW),
         ("ships", SHIPS_WORKFLOW),
+        ("expires", EXPIRES_WORKFLOW),
     ] {
         std::fs::write(repo.join(format!(".yunta/workflows/{name}.yaml")), text).unwrap();
     }
@@ -161,7 +210,7 @@ fn fixture() -> Fixture {
     git.run(&repo, &["add", "."]).unwrap();
     git.run(&repo, &["commit", "-m", "initial"]).unwrap();
 
-    let clock: Clock = Arc::new(|| Timestamp::from_millis(1_780_000_000_000));
+    let clock: Clock = Arc::new(|| Timestamp::from_millis(NOW_MS));
     let forge = Arc::new(InMemoryForge::new());
     let engine = Arc::new(
         Engine::open(
@@ -177,15 +226,7 @@ fn fixture() -> Fixture {
     );
     let hold = OpenHold::default();
     engine.set_provider_factory(hold.factory());
-    let disp = Arc::new(
-        Dispatcher::new(
-            Arc::clone(&engine),
-            tmp.path().join("yunta.sock"),
-            "local-admin".into(),
-        )
-        .unwrap(),
-    );
-    disp.attach_self(&disp);
+    let disp = serves(&engine, tmp.path());
     Fixture {
         tmp,
         engine,
@@ -193,6 +234,14 @@ fn fixture() -> Fixture {
         forge,
         hold,
     }
+}
+
+/// A dispatcher over `engine` that owns itself as a daemon's does, its socket under `dir`.
+fn serves(engine: &Arc<Engine>, dir: &Path) -> Arc<Dispatcher> {
+    let socket = dir.join("yunta.sock");
+    let disp = Arc::new(Dispatcher::new(Arc::clone(engine), socket, "local-admin".into()).unwrap());
+    disp.attach_self(&disp);
+    disp
 }
 
 async fn rpc(disp: &Dispatcher, method: &str, params: Value) -> Result<Value, ProtocolError> {
@@ -242,6 +291,27 @@ async fn settled(told: &mut broadcast::Receiver<RpcNotification>, run: &RunId) -
         }
     })
     .await
+}
+
+/// `told` hears that no decision of `run` waits for an answer any more.
+async fn nothing_waits(told: &mut broadcast::Receiver<RpcNotification>, run: &RunId) {
+    within("a subscriber being told that nothing waits", async {
+        loop {
+            let notification = match told.recv().await {
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                received => received.expect("the dispatcher keeps telling its subscribers"),
+            };
+            if let Some(SubscriptionEvent::DecisionsChanged {
+                run_id, decisions, ..
+            }) = SubscriptionEvent::from_notification(&notification)
+            {
+                if run_id == *run && decisions.is_empty() {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
 }
 
 /// The run's first node opening its session, which the test then holds until it releases it.
@@ -616,5 +686,180 @@ async fn a_run_goes_on_when_the_page_that_waits_for_it_hangs_up() {
     fx.hold.release.notify_one();
     let run = fx.engine.list_runs().unwrap().remove(0);
     let finished = settled(&mut told, &run.id).await;
+    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+}
+
+/// Releases the agent `run` waits for, and sees the daemon drive the run to its end.
+async fn goes_on_to_its_end(fx: &Fixture, run: &RunId) {
+    opened(&fx.hold).await;
+    let mut told = fx.disp.subscribe_notifications();
+    fx.hold.release.notify_one();
+    let finished = settled(&mut told, run).await;
+    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+}
+
+/// A scheduled run is started by a round that ends while the run's agent is held, and firing a
+/// schedule by hand answers then too. The daemon drives each run to its end.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_schedule_starts_its_run_without_waiting_for_it() {
+    let fx = fixture();
+    rpc(
+        &fx.disp,
+        "schedule.set",
+        json!({"name": "nightly", "cron": "* * * * *", "workflow": "held", "overlap": "allow"}),
+    )
+    .await
+    .unwrap();
+    let started = within(
+        "the round that starts the scheduled run",
+        fx.disp.tick_schedules_at(NOW_MS),
+    )
+    .await;
+    assert_eq!(started, 1);
+    let run = fx.engine.list_runs().unwrap().remove(0).id;
+    goes_on_to_its_end(&fx, &run).await;
+
+    let fired = within(
+        "a schedule fired by hand answering",
+        rpc(
+            &fx.disp,
+            "schedule.fire",
+            json!({"name": "nightly", "fire_at_ms": NOW_MS + 60_000}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fired["fired"], json!(true), "{fired:#}");
+    let run: RunId = serde_json::from_value(fired["run_id"].clone()).unwrap();
+    goes_on_to_its_end(&fx, &run).await;
+}
+
+/// A gate whose deadline passed is answered by a round that ends while the agent after it is
+/// held, and who follows the open decisions is told that nothing waits there any more.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_deadline_answers_its_gate_without_waiting_for_the_run() {
+    let fx = fixture();
+    let waiting = start(&fx.disp, json!({"workflow": "expires"}))
+        .await
+        .unwrap();
+    assert_eq!(waiting.status, RunStatus::Waiting, "{waiting:#?}");
+    assert_eq!(fx.disp.tick_expired_decisions_at(DEADLINE_MS - 1).await, 0);
+
+    let mut told = fx.disp.subscribe_notifications();
+    let applied = within(
+        "the round that applies the deadline",
+        fx.disp.tick_expired_decisions_at(DEADLINE_MS),
+    )
+    .await;
+    assert_eq!(applied, 1);
+    nothing_waits(&mut told, &waiting.id).await;
+    goes_on_to_its_end(&fx, &waiting.id).await;
+}
+
+/// An approved pull request moves its run in a round that ends while the agent after the gate is
+/// held.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn an_approval_moves_its_run_without_the_round_waiting_for_it() {
+    let fx = fixture();
+    let waiting = start(&fx.disp, json!({"workflow": "ships"})).await.unwrap();
+    let opened_pr = waiting.pull_request.expect("the run opened a pull request");
+    fx.forge
+        .set_state(opened_pr.number, PullRequestState::Approved)
+        .unwrap();
+    let mut told = fx.disp.subscribe_notifications();
+    within(
+        "the round that asks the forge",
+        fx.disp.tick_external_forge_gates(),
+    )
+    .await;
+    nothing_waits(&mut told, &waiting.id).await;
+    goes_on_to_its_end(&fx, &waiting.id).await;
+}
+
+/// Each kind of round comes round on its own: while the round of the initiatives waits for the
+/// run of a stage, whose agent is held, another run's gate is answered at its deadline. Every
+/// kind ends when the daemon shuts down.
+///
+/// Reached by: `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_round_that_waits_for_its_run_holds_no_other_kind_of_round() {
+    let fx = fixture_with_places(2);
+    let spec = InitiativeSpec {
+        id: "rollout".into(),
+        description: "Tell the release".into(),
+        stages: vec![InitiativeStageSpec {
+            id: "notes".into(),
+            project_id: "default".into(),
+            workflow: "held".into(),
+            operation: None,
+            wait_for: Default::default(),
+            after: Vec::new(),
+            on_upstream_no_changes: Default::default(),
+            inputs: BTreeMap::from([("request".into(), "the release notes".into())]),
+        }],
+    };
+    fx.engine.initiative_define(&spec).unwrap();
+    fx.engine.initiative_start(&spec.id).unwrap();
+    let rounds = fx
+        .disp
+        .spawn_background_workers(
+            WebhookWorkerConfig::default(),
+            &DaemonCaBundle::default(),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+    opened(&fx.hold).await;
+
+    let waiting = start(&fx.disp, json!({"workflow": "expires"}))
+        .await
+        .unwrap();
+    opened(&fx.hold).await;
+    let answered = fx.engine.get_run(&waiting.id).unwrap();
+    assert_eq!(answered.status, RunStatus::Running, "{answered:#?}");
+
+    let mut told = fx.disp.subscribe_notifications();
+    fx.hold.release.notify_one();
+    fx.hold.release.notify_one();
+    let finished = settled(&mut told, &waiting.id).await;
+    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+    fx.disp.request_shutdown();
+    for round in rounds {
+        within("a kind of round ending with the daemon", round)
+            .await
+            .unwrap();
+    }
+}
+
+/// A daemon that has just started has told nobody of the gates it found open, and still tells
+/// who follows the open decisions that one closed when the forge answers it.
+///
+/// Reached by: `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_sync_after_a_restart_tells_that_its_gate_closed() {
+    let fx = fixture();
+    let waiting = start(&fx.disp, json!({"workflow": "ships"})).await.unwrap();
+    let opened_pr = waiting.pull_request.expect("the run opened a pull request");
+    fx.forge
+        .set_state(opened_pr.number, PullRequestState::Approved)
+        .unwrap();
+    let restarted = serves(&fx.engine, fx.tmp.path());
+    let mut told = restarted.subscribe_notifications();
+    rpc(
+        &restarted,
+        "run.sync",
+        json!({"run_id": waiting.id, "return_after_commit": true}),
+    )
+    .await
+    .unwrap();
+    nothing_waits(&mut told, &waiting.id).await;
+    opened(&fx.hold).await;
+    fx.hold.release.notify_one();
+    let finished = settled(&mut told, &waiting.id).await;
     assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
 }

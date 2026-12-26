@@ -8,7 +8,12 @@ Its box takes memory, processes and wall time from the workspace's configuration
 ### Runs the daemon starts itself skip the launch report
 Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 
-A schedule (`start_scheduled_run_with_reserved_id`), a merge-queue repair and an initiative stage reach `start_run_internal`, which builds no launch report, so a provider that cannot launch fails the first step instead of refusing the start, and a base that does not resolve starts at a zero commit. An ingested work item builds none either, though it refuses a base that does not resolve. They take the report a person's start takes once one start path serves all of them.
+A schedule (`admit_scheduled_run`), a merge-queue repair and an initiative stage are admitted with no launch report, so a provider that cannot launch fails the first step instead of refusing the start, and a base that does not resolve starts at a zero commit. An ingested work item builds none either, though it refuses a base that does not resolve. They take the report a person's start takes once one start path serves all of them.
+
+### An initiative, a merge repair and a ticket wait for the runs they start
+Paths: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+
+`spawn_running_initiative_stage_runs` drives the run of a stage before it records it, under the lock of its initiative. Two stages that can go at once go one after the other, `initiative.start` answers after both, a run shows in its initiative only once it settles, and no other initiative advances meanwhile. A merge repair holds up the queues of the other projects the same way. `ingest_work_item_with_resolved_route` drives too, so a bridge answers the webhook of a ticket only once its run settles. Each one waits for nothing once it records its run when it is admitted and drives it in a task of its own, as `start_scheduled_run` does.
 
 ### A start reads its files again after its launch report passes
 Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`

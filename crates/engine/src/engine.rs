@@ -7155,17 +7155,18 @@ impl Engine {
         self.next_run_id()
     }
 
-    /// Starts a scheduled run with a durably pre-reserved [`RunId`] and internal idempotency key,
-    /// returning the existing run if another leader or pre-crash attempt already committed it.
-    pub async fn start_scheduled_run_with_reserved_id(
+    /// Writes a scheduled run under its durably pre-reserved [`RunId`] and internal idempotency
+    /// key, and drives nothing. A run another leader or an attempt before a crash already wrote
+    /// under that id comes back as it is.
+    pub async fn admit_scheduled_run(
         &self,
         req: &RunRequest,
         project_key: Option<&str>,
         actor: Actor,
         allow_person: bool,
         reserved_run_id: RunId,
-    ) -> Result<RunView, ProtocolError> {
-        self.start_run_internal(
+    ) -> Result<Admission, ProtocolError> {
+        self.admit_run(
             req,
             project_key,
             actor,
@@ -7174,6 +7175,7 @@ impl Engine {
                 reserved: Some(reserved_run_id),
                 follows: None,
             },
+            |_| std::future::ready(Ok(())),
         )
         .await
     }
@@ -11381,16 +11383,37 @@ impl Engine {
             .await
     }
 
-    /// Scans open decisions whose `expires_at <= now_ms` (optionally restricted to `run_filter`),
-    /// appends `DeadlineReached`, and drives each affected run through its `on_expiry` action.
+    /// Applies the deadlines [`Self::expire_decisions_at`] finds due, drives each run one of them
+    /// answered, and returns how many decisions expired.
     pub async fn tick_expired_decisions_at(
         &self,
         now_ms: i64,
         run_filter: Option<&BTreeSet<RunId>>,
     ) -> Result<usize, ProtocolError> {
+        let expired = self.expire_decisions_at(now_ms, run_filter)?;
+        let answered: BTreeSet<&RunId> = expired
+            .iter()
+            .filter(|decision| decision.answered)
+            .map(|decision| &decision.run)
+            .collect();
+        for run_id in answered {
+            if let Err(err) = self.drive_run(run_id, Actor::engine()).await {
+                tracing::warn!(run=%run_id,error=%err,"cannot advance run after gate expiry");
+            }
+        }
+        Ok(expired.len())
+    }
+
+    /// Records that the open decisions whose `expires_at <= now_ms` (optionally restricted to
+    /// `run_filter`) reached their deadline, answers those `on_expiry` still can, and drives
+    /// nothing: the caller drives the run of each decision it answered.
+    pub fn expire_decisions_at(
+        &self,
+        now_ms: i64,
+        run_filter: Option<&BTreeSet<RunId>>,
+    ) -> Result<Vec<ExpiredDecision>, ProtocolError> {
         let open_rows = self.store.list_open_decisions().map_err(store_err)?;
-        let mut processed = 0usize;
-        let mut touched_runs: BTreeSet<RunId> = BTreeSet::new();
+        let mut expired = Vec::new();
         for row in open_rows {
             if let Some(filter) = run_filter {
                 if !filter.contains(&row.run) {
@@ -11427,22 +11450,15 @@ impl Engine {
             };
             let option = yunta_domain::scheduler::expiry_option(open, &plan);
             match self.commit_expiry(&row.run, &state, open, option) {
-                Ok(true) => {
-                    if option.is_some() {
-                        touched_runs.insert(row.run);
-                    }
-                    processed = processed.saturating_add(1);
-                }
+                Ok(true) => expired.push(ExpiredDecision {
+                    run: row.run,
+                    answered: option.is_some(),
+                }),
                 Ok(false) => {}
                 Err(err) => tracing::warn!(run=%row.run,error=%err,"cannot apply gate expiry"),
             }
         }
-        for run_id in touched_runs {
-            if let Err(err) = self.drive_run(&run_id, Actor::engine()).await {
-                tracing::warn!(run=%run_id,error=%err,"cannot advance run after gate expiry");
-            }
-        }
-        Ok(processed)
+        Ok(expired)
     }
 
     /// Resumes a stopped run and drives it until it settles.
@@ -19572,6 +19588,16 @@ pub enum Admission {
     /// A start before this one wrote the run under the request's idempotency key or reserved
     /// id, and that start drives it.
     AlreadyStarted(Box<RunView>),
+}
+
+/// A decision whose deadline [`Engine::expire_decisions_at`] recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredDecision {
+    /// The run it belongs to.
+    pub run: RunId,
+    /// Whether `on_expiry` answered it, so its run goes on. A decision that holds notes, or whose
+    /// option is not offered any more, waits for a person past its deadline.
+    pub answered: bool,
 }
 
 /// The sessions a preflighted run would start, each a provider under a `loads:`, and the

@@ -28,6 +28,7 @@ mod workspaces;
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -2944,8 +2945,11 @@ impl Dispatcher {
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "sync run")?;
                 let run = if eng.hear_from_the_forge(&p.run_id).await? {
                     let early = p.return_after_commit;
-                    self.drive_on(&eng, &p.run_id, actor, auth.remote, early)
-                        .await?
+                    let run = self
+                        .drive_on(&eng, &p.run_id, actor, auth.remote, early)
+                        .await?;
+                    self.publish_decisions_change(&run);
+                    run
                 } else {
                     let run = eng.get_run(&p.run_id)?;
                     self.tell_after_a_drive(&run, auth.remote);
@@ -7371,8 +7375,9 @@ impl Dispatcher {
         )
     }
 
-    /// Claims `(name, fire_at_ms)` idempotently and executes or queues the scheduled run
-    /// honoring `ScheduleOverlap` (`skip`, `queue`, `allow`) and active organization policy.
+    /// Claims `(name, fire_at_ms)` idempotently and starts or queues the scheduled run honoring
+    /// `ScheduleOverlap` (`skip`, `queue`, `allow`) and active organization policy. The daemon
+    /// drives a run it started in a task of its own.
     pub async fn fire_schedule_slot(
         &self,
         name: &str,
@@ -7528,35 +7533,40 @@ impl Dispatcher {
         {
             return Err(finish_err(err));
         }
-        match target_eng
-            .start_scheduled_run_with_reserved_id(
+        let admission = target_eng
+            .admit_scheduled_run(
                 &req,
                 Some(project_id),
-                actor,
+                actor.clone(),
                 !remote,
                 reserved_run_id,
             )
             .await
-        {
-            Ok(run) => {
-                // best-effort: atomically mark firing started and prune its recovery queue slot.
-                let _ = self.schedules.complete_firing_atomic(
-                    &entry.name,
-                    fire_at_ms,
-                    Some(run.id.as_str()),
-                    "started",
-                    queue_slot_id,
-                );
-                self.outbox.notify_deliveries();
-                self.publish_run_change(&run);
-                Ok(ScheduleFireResult {
-                    fired: true,
-                    skipped_reason: None,
-                    run_id: Some(run.id),
-                })
+            .map_err(finish_err)?;
+        let run_id = match &admission {
+            Admission::Created(run_id) => run_id.clone(),
+            Admission::AlreadyStarted(run) => run.id.clone(),
+        };
+        // best-effort: atomically mark firing started and prune its recovery queue slot.
+        let _ = self.schedules.complete_firing_atomic(
+            &entry.name,
+            fire_at_ms,
+            Some(run_id.as_str()),
+            "started",
+            queue_slot_id,
+        );
+        match admission {
+            Admission::Created(_) => {
+                self.drive_on(&target_eng, &run_id, actor, remote, true)
+                    .await?;
             }
-            Err(err) => Err(finish_err(err)),
+            Admission::AlreadyStarted(run) => self.tell_after_a_drive(&run, remote),
         }
+        Ok(ScheduleFireResult {
+            fired: true,
+            skipped_reason: None,
+            run_id: Some(run_id),
+        })
     }
 
     /// Evaluates queued overlap slots and due cron schedules at `now_ms`, starting runs
@@ -7685,10 +7695,12 @@ impl Dispatcher {
         started
     }
 
-    /// Spawns the daemon's background HTTP webhook delivery worker, cron scheduler loop,
-    /// PR-only merge queue reconciler, and multi-repository initiative coordinator, all bound
-    /// cleanly to [`Self::subscribe_shutdown`] and gated on [`Self::is_active_leader`] so
-    /// Standby Control Plane replicas never duplicate side effects.
+    /// Spawns the daemon's background work: the HTTP webhook delivery worker, and each kind of
+    /// round in a task of its own, so one that waits holds up none of the others. The rounds are
+    /// the cron schedules, the deadlines of open gates, the forge's answers, the PR-only merge
+    /// queue and the multi-repository initiatives. All of it is bound cleanly to
+    /// [`Self::subscribe_shutdown`] and gated on [`Self::is_active_leader`] so Standby Control
+    /// Plane replicas never duplicate side effects.
     pub fn spawn_background_workers(
         self: &Arc<Self>,
         webhook_cfg: WebhookWorkerConfig,
@@ -7709,30 +7721,53 @@ impl Dispatcher {
         )?;
         handles.push(wh_handle);
 
-        let disp = Arc::clone(self);
+        let every = schedule_poll.max(Duration::from_millis(50));
+        handles.extend([
+            self.spawn_rounds(every, |daemon| async move {
+                daemon.tick_schedules_at(now_epoch_ms()).await;
+            }),
+            self.spawn_rounds(every, |daemon| async move {
+                daemon.tick_expired_decisions_at(now_epoch_ms()).await;
+            }),
+            self.spawn_rounds(every, |daemon| async move {
+                daemon.tick_external_forge_gates().await;
+            }),
+            self.spawn_rounds(every, |daemon| async move {
+                daemon.tick_merge_queue_once().await;
+            }),
+            self.spawn_rounds(every, |daemon| async move {
+                daemon.tick_initiatives().await;
+            }),
+        ]);
+        Ok(handles)
+    }
+
+    /// Does `round` once `every` while this daemon leads, in a task of its own that ends with the
+    /// daemon. A round that takes longer puts off only its own next one.
+    fn spawn_rounds<Round>(
+        self: &Arc<Self>,
+        every: Duration,
+        round: impl Fn(Arc<Self>) -> Round + Send + 'static,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        Round: Future<Output = ()> + Send + 'static,
+    {
+        let daemon = Arc::clone(self);
         let mut shutdown_rx = self.subscribe_shutdown();
-        let poll = schedule_poll.max(Duration::from_millis(50));
-        let sched_handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(poll);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(every);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = shutdown_rx.recv() => break,
                     _ = ticker.tick() => {
-                        if disp.is_active_leader() {
-                            let now = now_epoch_ms();
-                            disp.tick_schedules_at(now).await;
-                            disp.tick_expired_decisions_at(now).await;
-                            disp.tick_external_forge_gates().await;
-                            disp.tick_merge_queue_once().await;
-                            disp.tick_initiatives().await;
+                        if daemon.is_active_leader() {
+                            round(Arc::clone(&daemon)).await;
                         }
                     }
                 }
             }
-        });
-        handles.push(sched_handle);
-        Ok(handles)
+        })
     }
 
     /// Broadcasts a live `"merge_queue"` subscription notification locally without
@@ -7836,7 +7871,9 @@ impl Dispatcher {
     }
 
     /// Scans open waiting decisions past their `expires_at` deadline across owning project
-    /// engines, appends `DeadlineReached`, resolves expired gates per `on_expiry`, and broadcasts updates.
+    /// engines, appends `DeadlineReached`, resolves expired gates per `on_expiry`, and broadcasts
+    /// updates. The runs it answered go on in tasks of their own. Returns how many decisions
+    /// expired.
     pub async fn tick_expired_decisions_at(&self, now_ms: i64) -> usize {
         let Ok(runs) = self.engine.list_runs() else {
             return 0;
@@ -7850,30 +7887,32 @@ impl Dispatcher {
                 by_project.entry(proj).or_default().insert(run.id);
             }
         }
-        let mut resolved_total = 0usize;
+        let mut expired_total = 0usize;
         for (proj, run_ids) in by_project {
             let Ok(eng) = self.engine_for_project(&proj) else {
                 continue;
             };
-            if let Ok(resolved) = eng.tick_expired_decisions_at(now_ms, Some(&run_ids)).await {
-                if resolved > 0 {
-                    resolved_total = resolved_total.saturating_add(resolved);
-                    for rid in run_ids {
-                        if let Ok(updated) = eng.get_run(&rid) {
-                            self.publish_decisions_change(&updated);
-                        }
-                    }
-                }
+            let Ok(expired) = eng.expire_decisions_at(now_ms, Some(&run_ids)) else {
+                continue;
+            };
+            expired_total = expired_total.saturating_add(expired.len());
+            let mut runs: BTreeMap<RunId, bool> = BTreeMap::new();
+            for decision in expired {
+                *runs.entry(decision.run).or_default() |= decision.answered;
+            }
+            for (run_id, answered) in runs {
+                self.after_a_round(&eng, &run_id, answered).await;
             }
         }
-        if resolved_total > 0 {
+        if expired_total > 0 {
             self.outbox.notify_deliveries();
         }
-        resolved_total
+        expired_total
     }
 
     /// Polls external forge gates on waiting runs when each owning project's `forge.poll`
-    /// interval has elapsed, advancing runs whose pull requests were approved, merged, or closed.
+    /// interval has elapsed. Runs whose pull requests were approved, merged, or closed go on in
+    /// tasks of their own. Returns how many runs the forge answered about.
     pub async fn tick_external_forge_gates(&self) -> usize {
         let Ok(runs) = self.engine.list_runs() else {
             return 0;
@@ -7911,9 +7950,9 @@ impl Dispatcher {
                 continue;
             }
             for rid in run_ids {
-                if let Ok(updated) = eng.sync_run(&rid, Actor::engine()).await {
+                if let Ok(moved) = eng.hear_from_the_forge(&rid).await {
                     synced += 1;
-                    self.publish_decisions_change(&updated);
+                    self.after_a_round(&eng, &rid, moved).await;
                 }
             }
         }
@@ -9166,6 +9205,29 @@ self.engine.person_root(),
         let run = engine.get_run(run_id)?;
         self.tell_after_a_drive(&run, remote);
         Ok(run)
+    }
+
+    /// What follows a round of the daemon's own that read or answered a gate of `run_id`: a run it
+    /// `moved` is driven on in a task of its own, and who follows `decisions` hears which ones
+    /// wait.
+    async fn after_a_round(
+        &self,
+        engine: &Arc<yunta_engine::engine::Engine>,
+        run_id: &RunId,
+        moved: bool,
+    ) {
+        let run = if moved {
+            self.drive_on(engine, run_id, Actor::engine(), self.is_remote_mode(), true)
+                .await
+        } else {
+            engine.get_run(run_id)
+        };
+        match run {
+            Ok(run) => self.publish_decisions_change(&run),
+            Err(error) => {
+                tracing::warn!(run = %run_id, ?error, "Cannot read a run after a round of the daemon");
+            }
+        }
     }
 
     /// What follows a drive: the verified check of a `remote` caller's run, the deliveries it

@@ -59,6 +59,7 @@ use yunta_server::http::RemoteServer;
 use yunta_server::oidc::{JwkKey, OidcConfig, OidcVerifier};
 use yunta_server::outbox::{sign_webhook_payload, WebhookWorkerConfig};
 use yunta_store::traits::BlobStore;
+use yunta_testkit::parity::until;
 
 const GATE_WORKFLOW: &str = r#"version: 1
 description: Gate workflow for persistence tests
@@ -1649,6 +1650,10 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
         .unwrap();
     assert!(q1.fired);
     let run1_id = q1.run_id.expect("first queued-gate run id");
+    until("the first run waiting at its gate", || {
+        disp.engine().get_run(&run1_id).unwrap().status == RunStatus::Waiting
+    })
+    .await;
 
     let q2 = disp
         .fire_schedule_slot("queued-gate", slot2, Actor::engine(), false)

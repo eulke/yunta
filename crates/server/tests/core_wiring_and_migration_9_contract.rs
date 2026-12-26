@@ -72,6 +72,7 @@ use yunta_server::policy::PolicyManager;
 use yunta_server::socket::LocalDaemon;
 use yunta_store::backend::BlobBackend;
 use yunta_store::traits::BlobStore;
+use yunta_testkit::parity::until;
 use yunta_workspace::git::HermeticGit;
 
 /// Fixed epoch timestamp in milliseconds for deterministic test clocks.
@@ -2889,6 +2890,10 @@ nodes:
         engine.get_run(&cancelled.id).unwrap().status,
         RunStatus::Waiting
     );
+    until("the run of the expired gate finishing", || {
+        engine.get_run(&gate_run.id).unwrap().status == RunStatus::Finished
+    })
+    .await;
     let after_exp_events = engine.events_for_run(&gate_run.id).unwrap();
     assert!(
         after_exp_events
@@ -2905,10 +2910,6 @@ nodes:
     } if decision == &gate_dec_id && option.as_str()=="reject"))
             .count(),
         1
-    );
-    assert_eq!(
-        engine.get_run(&gate_run.id).unwrap().status,
-        RunStatus::Finished
     );
     assert_eq!(
         disp.tick_expired_decisions_at(FIXED_NOW_MS + (SECS_PER_MINUTE + 6) * MS_PER_SEC)
@@ -9955,10 +9956,14 @@ nodes:
 
         let started_after_free = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 2_000).await;
         assert_eq!(started_after_free, 1);
-        let cap_events = engine
-            .events_for_run(&RunId::parse(&cap_candidate).unwrap())
+        let cap_run = RunId::parse(&cap_candidate).unwrap();
+        engine
+            .get_run(&cap_run)
             .expect("capacity-deferred schedule firing must start with its exact reserved run_id");
-        assert!(!cap_events.is_empty());
+        until("the deferred scheduled run finishing", || {
+            engine.get_run(&cap_run).unwrap().status == RunStatus::Finished
+        })
+        .await;
 
         // 3c. Terminal `'started'` must never regress when stale `'queued'` or `'starting'`
         //     updates arrive (verified directly in SQLite immediately after each stale write AND
