@@ -469,7 +469,9 @@ fn the_models_of_a_list_are_more_of_its_rows() {
     driver.app.handle_paste("haiku");
     let found = driver.look().models.unwrap();
     assert_eq!(found.search.as_deref(), Some("haiku"));
-    assert_eq!(found.models().len(), 1, "{found:?}");
+    let found = found.models().into_iter().map(|(_, row)| row.label);
+    let found: Vec<String> = found.collect();
+    assert_eq!(found, ["Haiku 5.5", "Haiku 4.5"], "older versions too");
     driver.press(KeyCode::Down);
     assert_eq!(driver.on_row(), claude("Haiku 5.5"));
 
@@ -483,6 +485,22 @@ fn the_models_of_a_list_are_more_of_its_rows() {
     assert_eq!(driver.on_row(), OnRow::AnotherModel);
     driver.press(KeyCode::Esc);
     assert_eq!(driver.paint().popup, None);
+}
+
+/// A list that fits on the screen opens whole, over the row that opened it where there is no room
+/// under it: every way to fill an empty one is in sight.
+///
+/// Reached by: `crates/tui/src/views/popup.rs`
+#[test]
+fn a_list_that_fits_opens_whole() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let empty = case(&script, "a_run_nobody_takes_over");
+    let mut driver = Driver::new(&script, empty, true, (80, 24), &theme);
+    driver.open_part("builder", KeyCode::Right).unwrap();
+    let rows = driver.paint().rows;
+    let has = |words: &str| rows.iter().any(|row| row.contains(words));
+    assert!(has(ANOTHER_MODEL), "{rows:#?}");
+    assert!(!has(" more "), "{rows:#?}");
 }
 
 /// The key bar names what `Enter` does where the keys are, on every row of the list.

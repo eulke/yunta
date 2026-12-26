@@ -371,20 +371,27 @@ impl<'a> Driver<'a> {
     /// What the keys are on in the open list, which the terminal's own grid shows wherever the
     /// list scrolls to.
     fn on_in_list(&mut self) -> Result<OnRow, String> {
-        let on = |seen: Painted| seen.fallbacks.map(|list| list.on);
-        let on_grid = on(self.paint()).ok_or("no list of fallbacks is open")?;
-        let whole = on(self.look()).flatten();
-        same(&on_grid.is_some(), &whole.is_some())?;
+        let on_grid = self.paint().fallbacks;
+        let on_grid = on_grid.ok_or("no list of fallbacks is open")?;
+        same(&on_grid.shows_keys, &true)?;
+        let whole = self.look().fallbacks.and_then(|list| list.on);
         whole.ok_or_else(|| "the keys are on no row of the list".into())
     }
 
     /// Presses the keys that go to the row of the open list `is_it` takes, up first.
     fn reach_in_list(&mut self, is_it: impl Fn(&OnRow) -> bool) -> Outcome {
         for key in [KeyCode::Up, KeyCode::Down] {
+            let mut before = None;
             for _ in 0..MOST_KEYS {
-                if self.on_in_list().is_ok_and(|on| is_it(&on)) {
+                let on = self.on_in_list()?;
+                if is_it(&on) {
                     return Ok(());
                 }
+                // The end of the list, this way.
+                if before.as_ref() == Some(&on) {
+                    break;
+                }
+                before = Some(on);
                 self.press(key);
             }
         }
@@ -823,6 +830,8 @@ enum OnRow {
 struct PaintedFallbacks {
     shown: ShownFallbacks,
     on: Option<OnRow>,
+    /// Whether the row the keys are on is one of those on screen, whatever it is.
+    shows_keys: bool,
     /// The models that can be added, while they are open.
     models: Option<PaintedPicker>,
 }
@@ -881,6 +890,11 @@ impl PaintedFallbacks {
             foot: foot.collect::<Vec<_>>().join(" "),
             ..ShownFallbacks::default()
         };
+        let marked = |y: usize| {
+            let row = grid.text(y, popup.columns.clone());
+            row.trim_start().starts_with(grid.theme.cursor_glyph())
+        };
+        let shows_keys = writes || list.clone().any(marked);
         let mut on = None;
         let mut models = None;
         while let Some(y) = list.next() {
@@ -947,6 +961,7 @@ impl PaintedFallbacks {
         Some(Self {
             shown,
             on: on.or(of_models),
+            shows_keys,
             models,
         })
     }

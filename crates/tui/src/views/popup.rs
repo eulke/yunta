@@ -59,6 +59,21 @@ impl Region {
         self.lines.extend(other.lines);
     }
 
+    /// The same lines, `cells` further right.
+    pub(super) fn indented(mut self, cells: usize) -> Self {
+        for line in &mut self.lines {
+            // The style of a line covers all of its cells, so it goes to its words alone.
+            let style = std::mem::take(&mut line.style);
+            for span in &mut line.spans {
+                span.style = style.patch(span.style);
+            }
+            line.spans.insert(0, Span::raw(" ".repeat(cells)));
+        }
+        self.focus_column += cells;
+        self.cursor = self.cursor.map(|(row, at)| (row, at + cells));
+        self
+    }
+
     /// The first line to show when only `rows` fit: the top while the focus is there, else as far
     /// down as the focus needs, with a line at each cut end to say how much it leaves out.
     fn first_shown(&self, rows: usize) -> usize {

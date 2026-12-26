@@ -332,6 +332,15 @@ impl TuiTheme {
         }
     }
 
+    /// What follows the words of something that is open and closes (`▴` or `^`).
+    #[must_use]
+    pub const fn closes_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "▴",
+            GlyphSet::Ascii => "^",
+        }
+    }
+
     /// The choice in force in a list (`●` or `*`).
     #[must_use]
     pub const fn in_force_glyph(&self) -> &'static str {

@@ -7,7 +7,7 @@
 //! [`RunnerSettings::runners`]. What a person does goes through [`TuiApp::act_on_runners`], which
 //! gives its edits to the draft the way every other edit gets there.
 
-use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
+use surco_tty::{KeyCode, KeyEvent};
 use yunta_domain::id::Timestamp;
 use yunta_domain::settings::{form, ConfigEdit, ConfigField};
 use yunta_render::runner_settings::{
@@ -18,6 +18,7 @@ use yunta_render::runner_settings::{
 use super::super::model_lists::ask;
 use super::super::model_picker::{ModelKeys, OpenModels, Step};
 use super::super::{ScreenId, SettingsScope, TuiApp, UpdateOutcome};
+use super::fallbacks::FallbackKeys;
 use super::{field, layer, Edit, Edited, Fields};
 use crate::intent::Effect;
 use yunta_render::model_picker::PickerAction;
@@ -54,8 +55,8 @@ pub(crate) struct Runners {
     part: Part,
     /// Where the keys are in the open rule.
     pub(crate) keys: ModelKeys,
-    /// The row the keys are on in the open fallbacks: their entries, then the runners to add.
-    at: usize,
+    /// Where the keys are in the open fallbacks.
+    pub(crate) fallbacks: FallbackKeys,
 }
 
 /// The line of the table `field` stands for, or `None` for a field of the form.
@@ -106,12 +107,6 @@ impl Runners {
             (RunnerRef::Named(_), Part::Name) | (RunnerRef::New, Part::Fallbacks) => Part::Model,
             (_, part) => part,
         }
-    }
-
-    /// The row the keys are on in `list`, from the top.
-    pub(crate) fn at(&self, list: &FallbackList) -> usize {
-        let last = (list.entries.len() + list.others.len()).saturating_sub(1);
-        self.at.min(last)
     }
 
     fn lines(&self) -> Vec<ConfigField> {
@@ -271,7 +266,7 @@ impl TuiApp {
                 Vec::new()
             }
             (Part::Fallbacks, RunnerRef::Named(name)) => {
-                self.runners_mut().at = 0;
+                self.runners_mut().fallbacks = FallbackKeys::default();
                 self.act_on_runners(RunnersAction::OpenFallbacks(name))
             }
             (_, runner) => self.open_rule(runner),
@@ -401,11 +396,18 @@ impl TuiApp {
     }
 
     pub(crate) fn paste_in_runner_view(&mut self, raw: &str) -> UpdateOutcome {
-        let Some(OpenView::Rule(rule)) = self.open_runner_view(Timestamp(0)) else {
-            return UpdateOutcome::ignored();
+        let effects = match self.open_runner_view(Timestamp(0)) {
+            Some(OpenView::Rule(rule)) => {
+                let step = self.runners_mut().keys.paste(raw, &as_open(&rule));
+                self.step_in_rule(step)
+            }
+            Some(OpenView::Fallbacks(list)) => {
+                let action = self.runners_mut().fallbacks.paste(raw, &list);
+                action.map_or_else(Vec::new, |action| self.act_on_runners(action))
+            }
+            None => return UpdateOutcome::ignored(),
         };
-        let step = self.runners_mut().keys.paste(raw, &as_open(&rule));
-        UpdateOutcome::handled(self.step_in_rule(step))
+        UpdateOutcome::handled(effects)
     }
 
     /// Closes the rule or the fallbacks. Says whether they were open.
@@ -457,45 +459,19 @@ impl TuiApp {
     }
 
     fn press_in_fallbacks(&mut self, key: KeyEvent, list: &FallbackList) -> Vec<Effect> {
-        let entries = list.entries.len();
-        let last = (entries + list.others.len()).saturating_sub(1);
-        let runners = self.runners_mut();
-        let at = runners.at(list);
-        let is_entry = at < entries;
-        let sideways = matches!(key.code, KeyCode::Left | KeyCode::Right);
-        let moves =
-            is_entry && list.moves && (sideways || key.modifiers.contains(KeyModifiers::SHIFT));
-        let (at, action) = match key.code {
-            KeyCode::Esc => (at, Some(RunnersAction::Close)),
-            KeyCode::Up | KeyCode::Left if moves => (
-                at.saturating_sub(1),
-                Some(RunnersAction::MoveFallbackUp(at)),
-            ),
-            KeyCode::Down | KeyCode::Right if moves => (
-                (at + 1).min(entries - 1),
-                Some(RunnersAction::MoveFallbackDown(at)),
-            ),
-            KeyCode::Up | KeyCode::Char('k') => (at.saturating_sub(1), None),
-            KeyCode::Down | KeyCode::Char('j') => ((at + 1).min(last), None),
-            KeyCode::Home | KeyCode::PageUp => (0, None),
-            KeyCode::End | KeyCode::PageDown => (last, None),
-            KeyCode::Char('x') | KeyCode::Delete if is_entry => {
-                (at, Some(RunnersAction::RemoveFallback(at)))
+        let action = self.runners_mut().fallbacks.press(key, list);
+        action.map_or_else(Vec::new, |action| self.act_in_fallbacks(action, list))
+    }
+
+    /// Does `action` in the open `list`. The keys go to the entry it adds, which a person can move
+    /// next.
+    fn act_in_fallbacks(&mut self, action: RunnersAction, list: &FallbackList) -> Vec<Effect> {
+        let effects = self.act_on_runners(action);
+        if let Some(OpenView::Fallbacks(now)) = self.open_runner_view(Timestamp(0)) {
+            if now.entries.len() > list.entries.len() {
+                self.runners_mut().fallbacks.go_to_added(&now);
             }
-            KeyCode::Enter | KeyCode::Char(' ' | '+') => {
-                let other = at.checked_sub(entries).and_then(|at| list.others.get(at));
-                match other {
-                    Some(other) => (
-                        entries,
-                        Some(RunnersAction::AddFallback(other.name.clone())),
-                    ),
-                    None if key.code == KeyCode::Char('+') => (at, None),
-                    None => (at, Some(RunnersAction::Close)),
-                }
-            }
-            _ => (at, None),
-        };
-        runners.at = at;
-        action.map_or_else(Vec::new, |action| self.act_on_runners(action))
+        }
+        effects
     }
 }
