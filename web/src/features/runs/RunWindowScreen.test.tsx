@@ -114,6 +114,18 @@ describe("the thread under the person who reads", () => {
     expect(underTheFold()).toBe(0);
   });
 
+  it("starts at its end again when they come back to the run", async () => {
+    const app = await open("building", { pane: ROW * 1.5 });
+    await scrollTo(0);
+    await app.user.click(screen.getByRole("link", { name: "Go elsewhere" }));
+    await settle();
+    await app.user.click(screen.getByRole("link", { name: "Open the run" }));
+    await settle();
+    expect(underTheFold()).toBe(0);
+    await arrive(app);
+    expect(underTheFold()).toBe(0);
+  });
+
   it("shows the first line of what arrives taller than the pane, and stays there", async () => {
     const app = await open("building");
     layout.heights.set(`entry-arrived:${app.daemon.at.run.revision + 1}`, ROW * 3);
