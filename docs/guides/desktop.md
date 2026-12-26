@@ -137,6 +137,7 @@ The line under the box says what the run does and when it asks you. The steps be
 - When a model, or one it falls back to, cannot launch on the daemon's machine, or a step names a runner the configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. **System** opens **Providers**, which lists the models of each one by family, its default and the runners that use it. There, **Probe** checks a provider's setup and **Test with one turn** sends it one paid turn after you confirm.
 - When an administrator adds a runner in Settings, **Back to New run** returns to the request and checks it again.
 - The run takes the place of the screen as soon as the daemon accepts the request, with a box to write to its agent. You can leave the screen or switch daemons meanwhile.
+- A start checks everything again, and can find what the screen had not said, such as a model its provider does not list. The status bar of the run's page says it, on up to three lines.
 - While the app runs, each daemon, workspace and project keeps its own text and choices. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
 
 ### Choose the models of a run
