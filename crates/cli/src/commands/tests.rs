@@ -4116,7 +4116,11 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
         "ok":true,"mode":"launch","workflow":"ticket","base_sha":"abcd","warnings":[],"issues":[],"inputs":[],"project_initialized":true,
         "execution":{"steps":[{"path":"fix/work","loads":"run","seats":[{"role":"cheap","runner":"cheap"}]},
             {"path":"review","loads":"person","seats":[{"role":"dual","runner":"dual"}]}],
-        "runners":[{"name":"cheap","provider":"codex","rule":"Latest GPT Sol","fallback":["spare"],
+        "runners":[{"name":"cheap","provider":"codex","rule":"Latest GPT Sol",
+             "fallback":[{"kind":"runner","name":"spare"},
+                 {"kind":"model","provider":"codex","rule":"Latest GPT Astra","effort":"high",
+                  "model":{"provider":"codex","id":"gpt-6.3-astra","name":"GPT 6.3 Astra","effort":"high"}},
+                 {"kind":"model","provider":"claude","rule":"Latest Opus","effort":"low"}],
              "model":{"provider":"codex","id":"gpt-6.2-sol","name":"GPT 6.2 Sol","effort":"medium"},
              "blocked":{"person":{"code":"person_loads_from_remote","message":"not there","fix":"Load the run's settings."}}},
             {"name":"dual","provider":"claude","rule":"Latest Opus","fallback":[],
@@ -4144,7 +4148,7 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
     for text in [
         "fix/work",
         "Latest GPT Sol on Codex (GPT 6.2 Sol · Medium)",
-        "if it can't run: spare",
+        "if it can't run: spare, then GPT 6.3 Astra · High, then Latest Opus · Low",
         "Codex ran out of quota lately",
         "blocked: policy",
         "credits are unknown",
@@ -4214,8 +4218,9 @@ async fn config_options_use_the_draft_catalog_and_preserve_pipe_output() {
                 "Project requires isolation."
             );
         }
-        // The levels are the ones of the model the runner stands for, which its list says.
-        let asks_for_models = key == "runners.build.effort";
+        // The lists say the levels of the model the runner stands for, and the models that can
+        // take over from it.
+        let asks_for_models = ["runners.build.effort", "runners.build.fallback"].contains(&key);
         assert_eq!(tx.recorded().len(), 2 + usize::from(asks_for_models));
         assert_eq!(tx.recorded()[1].1["edits"], json!([]));
     }
@@ -4700,7 +4705,11 @@ async fn a_runner_chooses_among_what_its_provider_has() {
         ("runners.scout.effort", vec!["  low", "  high"]),
         (
             "runners.build.fallback",
-            vec!["  scout · Latest Gemini Neon"],
+            vec![
+                "  scout · Latest Gemini Neon",
+                "  claude-corp/opus · Latest Opus (Opus 5.6)",
+                "  claude-corp/claude-haiku-5-5 · Haiku 5.5 (not allowed)",
+            ],
         ),
     ] {
         let read = json!({"scope":"project","source":"version: 1\n","revision":"rev"});

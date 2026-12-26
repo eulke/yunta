@@ -13,12 +13,12 @@ use std::sync::Mutex;
 
 use yunta_domain::config::{provider_name, Config, HostConfig, LoadsPolicy, RunnerConfig};
 use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
-use yunta_domain::model::{ExactModel, RunModels};
+use yunta_domain::model::{Candidate, ExactModel, Fallback, Origin, RunModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Seat;
 use yunta_protocol::views::{
-    ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionSeat, ExecutionStep,
-    LaunchIssueView,
+    ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionSeat,
+    ExecutionStep, LaunchIssueView,
 };
 
 use crate::engine::{provider_bindings, validate_launches_against_policy, POLICY_REFUSAL_FIX};
@@ -126,8 +126,12 @@ pub(crate) fn plan(
     }
     let sessions = reached.sessions(cfg, request.models);
     let candidates = sessions.iter().flat_map(|session| &session.candidates);
-    let unsaid = candidates.filter(|start| start.name.is_none());
-    let unsaid: BTreeSet<&RunnerName> = unsaid.map(|start| &start.runner).collect();
+    let unsaid: Vec<&Candidate> = candidates.filter(|start| start.name.is_none()).collect();
+    let said = |runner: &RunnerName, origin: &Origin, model: Option<&ExactModel>| {
+        let its = |start: &&&Candidate| start.runner == *runner && start.origin == *origin;
+        let model = model.filter(|_| !unsaid.iter().any(|start| its(&start)))?;
+        Some(by_its_list(&cfg.host, model))
+    };
     for (name, runner) in &cfg.run.runners {
         let refused_by_policy = |loads| {
             let org = request.policy?;
@@ -146,15 +150,28 @@ pub(crate) fn plan(
             let mut through = |id| Some(stop_through(runner, id, stop(id, loads)?));
             refused_by_policy(loads).or_else(|| providers.iter().find_map(&mut through))
         };
-        let model = request.models.runners.get(name);
+        let versions = request.models.runners.get(name);
+        let takes_over = |each: &Fallback| match each {
+            Fallback::Runner(name) => ExecutionFallback::Runner { name: name.clone() },
+            Fallback::Model(model) => {
+                let runs = model.in_place_of(runner);
+                let exact = versions.and_then(|versions| versions.fallback.get(model));
+                ExecutionFallback::Model {
+                    provider: cfg.host.launches_as(&runs.provider),
+                    rule: request.providers.rule_of(&runs),
+                    model: said(name, &Origin::Fallback(model.clone()), exact),
+                    effort: runs.effort,
+                }
+            }
+        };
+        let own = versions.and_then(|versions| versions.own.as_ref());
         plan.runners.push(ExecutionRunner {
             name: name.clone(),
             provider: cfg.host.launches_as(&runner.provider),
             rule: request.providers.rule_of(runner),
-            model: (model.filter(|_| !unsaid.contains(name)))
-                .map(|model| by_its_list(&cfg.host, model)),
+            model: said(name, &Origin::Runner, own),
             effort: runner.effort.clone(),
-            fallback: runner.fallback.clone(),
+            fallback: runner.fallback.iter().map(takes_over).collect(),
             blocked: (loads.iter())
                 .filter_map(|&loads| Some((loads, stop_at(loads)?)))
                 .collect(),

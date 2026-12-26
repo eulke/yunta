@@ -37,6 +37,9 @@ struct Ran<'e> {
     /// The visit of a step it worked for. A fallback takes over within one.
     turn: Turn<'e>,
     runner: Option<&'e RunnerName>,
+    /// The provider, the ID and the level it was opened with. The list of a runner can put
+    /// several models in its place.
+    asked: (&'e ProviderId, &'e str, Option<&'e str>),
     model: SessionModel,
 }
 
@@ -136,6 +139,9 @@ fn sessions(events: &[Event]) -> Vec<Ran<'_>> {
             visit,
             review_role,
             runner_name,
+            provider,
+            model,
+            effort,
             ..
         } => Some(Ran {
             session,
@@ -146,6 +152,7 @@ fn sessions(events: &[Event]) -> Vec<Ran<'_>> {
                 role: review_role.as_ref(),
             },
             runner: runner_name.as_ref(),
+            asked: (provider, model, effort.as_deref()),
             model: models.take(session)?,
         }),
         _ => None,
@@ -184,7 +191,10 @@ pub(crate) fn takeovers(events: &[Event]) -> BTreeMap<SessionId, TookOverView> {
                     continue;
                 };
                 let before = lost.get(&ran.turn);
-                if let Some((first, cause)) = before.filter(|(lost, _)| lost.runner != ran.runner) {
+                let next = |(lost, _): &&(&Ran<'_>, _)| {
+                    (lost.runner, lost.asked) != (ran.runner, ran.asked)
+                };
+                if let Some((first, cause)) = before.filter(next) {
                     takeovers.insert(session.clone(), handed_over(&first.model, cause));
                 }
             }

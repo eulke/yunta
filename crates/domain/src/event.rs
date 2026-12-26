@@ -20,7 +20,7 @@ use crate::id::{
     OutputName, ProjectId, ProviderId, RunId, RunnerName, Seq, SessionId, SourceId, StepId, TaskId,
     Timestamp, WorkerId, WorkflowName,
 };
-use crate::model::{ExactModel, ModelPick, PickedModel, RunModels};
+use crate::model::{ModelPick, PickedModel, RunModels, RunnerVersions};
 use crate::session_model::ModelSaid;
 
 /// Lifecycle state of a run derived by folding the event log.
@@ -937,9 +937,9 @@ pub enum EventBody {
     RunnerRebound {
         runner: RunnerName,
         config: RunnerConfig,
-        /// The version `config` stood for. Absent when no list said.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<ExactModel>,
+        /// What `config` and the models in its list stood for.
+        #[serde(default, skip_serializing_if = "RunnerVersions::is_empty")]
+        versions: RunnerVersions,
         /// What the person was told of `config` when they applied it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<String>,

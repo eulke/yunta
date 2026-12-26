@@ -31,8 +31,8 @@ use yunta_protocol::methods::{
     WorkerAppendEventsParams, WorkerClaimParams,
 };
 use yunta_protocol::views::{
-    DecisionView, PreflightIssueKind, PreflightReport, RunView, SeatView, SessionView,
-    StoppedSessionView,
+    DecisionView, ExecutionFallback, PreflightIssueKind, PreflightReport, RunView, SeatView,
+    SessionView, StoppedSessionView,
 };
 use yunta_providers::declaration::ProviderKind;
 use yunta_providers::port::{ModelReport, SessionEnd, SessionEvent, SessionFailureCause};
@@ -496,6 +496,120 @@ runners:
     );
     let took = run.sessions[1].took_over.as_ref().expect("a takeover");
     assert_eq!(took.from, "Opus 5.6");
+}
+
+/// A family in a list keeps the version it stood for when the run started. The definition a
+/// person applies with `rebind` takes the one of that moment, for the list as for the runner.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/model_picks.rs`, `crates/domain/src/fold.rs`
+#[tokio::test]
+async fn a_list_keeps_its_versions_until_its_runner_is_rebound() {
+    let project = Project::new(&[("build", BUILD)]);
+    let listing = |next: &str| {
+        project.configure(&format!(
+            "version: 1\nrunners:\n  builder: {{ provider: claude, model: opus, \
+             effort: high, fallback: [{next}] }}\n"
+        ));
+    };
+    listing("codex/gpt-astra");
+    let engine = project.engine(quota_spent(2));
+    let run = start(&engine, "build", &[]).await;
+    let first = [
+        "build: claude-opus-5-6".to_owned(),
+        "build: gpt-6.3-astra".to_owned(),
+    ];
+    assert_eq!(asked_of_the_clis(&engine, &run), first);
+
+    offer(&engine, "codex", &["gpt-6.4-astra", "gpt-6.3-astra"]);
+    from_here_on(&engine, quota_spent(2));
+    let run = answer(&engine, &run, "retry", None).await.unwrap();
+    assert_eq!(asked_of_the_clis(&engine, &run)[2..], first);
+
+    from_here_on(&engine, quota_spent(1));
+    listing("codex/gpt-astra:low, claude");
+    let drift = failure(&engine, &run).config_drift.expect("a changed list");
+    let opus = "Latest Opus · High · if it can't run:";
+    let [change] = &drift.runners[..] else {
+        panic!("{drift:#?}");
+    };
+    assert_eq!(change.from, Some(format!("{opus} Latest GPT Astra · High")));
+    assert_eq!(
+        change.to,
+        format!("{opus} Latest GPT Astra · Low, then claude")
+    );
+    let run = answer(&engine, &run, "rebind", None).await.unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(
+        ran(&run)[4..],
+        [
+            "build builder: Opus 5.6 high",
+            "build builder: GPT 6.4 Astra low"
+        ]
+    );
+}
+
+/// What a list names is checked before the run as a runner is: its provider, what the
+/// organization allows, and what its provider lists. The plan says what each entry stands for.
+///
+/// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/model_picks.rs`, `crates/engine/src/launch_check.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_model_in_a_list_is_checked_as_a_runner_is() {
+    let project = Project::new(&[("build", BUILD)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    only(
+        &engine,
+        &["claude/*", "gpt-6.3-astra", "gpt-9-astra", "nobody/*"],
+    );
+    let unlisted = "Codex does not list `gpt-9-astra`. Yunta passes it as you wrote it.";
+    for (next, stands_for, stops, warns) in [
+        (
+            "codex/gpt-6.3-astra",
+            Some("GPT 6.3 Astra · High"),
+            None,
+            None,
+        ),
+        (
+            "codex/gpt-astra:low",
+            Some("GPT 6.3 Astra · Low"),
+            None,
+            None,
+        ),
+        (
+            "codex/gpt-9-astra",
+            Some("GPT 9 Astra · High"),
+            None,
+            Some(unlisted),
+        ),
+        (
+            "codex/gpt-6.2-sol",
+            Some("GPT 6.2 Sol · High"),
+            Some("policy_model_denied"),
+            None,
+        ),
+        (
+            "nobody/large",
+            Some("large · High"),
+            Some("unknown_provider"),
+            None,
+        ),
+    ] {
+        project.configure(&format!(
+            "version: 1\nrunners:\n  builder: {{ provider: claude, model: opus, \
+             effort: high, fallback: [{next}] }}\n"
+        ));
+        let report = preflight(&engine, &request("build", &[]));
+        let builder = &report.execution.runners[0];
+        let [ExecutionFallback::Model { model, .. }] = &builder.fallback[..] else {
+            panic!("{next}: {builder:#?}");
+        };
+        let model = model.as_ref().map(ToString::to_string);
+        assert_eq!(model.as_deref(), stands_for, "{next}");
+        let refused = engine.start_run(&request("build", &[]), alice()).await;
+        let refused = refused.err().and_then(|refusal| refusal.rule);
+        assert_eq!(refused.as_deref(), stops, "{next}: {report:#?}");
+        assert_eq!(report.ok(), stops.is_none(), "{next}: {report:#?}");
+        assert_eq!(report.warnings, Vec::from_iter(warns), "{next}");
+    }
 }
 
 /// The sessions of Claude Code run in `claude` from here on, and those of the others in `others`.
@@ -1637,7 +1751,9 @@ async fn a_rebind_drops_the_model_picked_for_its_runner() {
     let rebound: Vec<_> = events
         .iter()
         .filter_map(|event| match &event.body {
-            EventBody::RunnerRebound { model, .. } => model.as_ref().map(ToString::to_string),
+            EventBody::RunnerRebound { versions, .. } => {
+                versions.own.as_ref().map(ToString::to_string)
+            }
             _ => None,
         })
         .collect();

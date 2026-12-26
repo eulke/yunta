@@ -29,14 +29,14 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use yunta_domain::config::{KnownCli, LoadsPolicy};
-use yunta_domain::id::{GateId, OptionId, Timestamp};
+use yunta_domain::id::{GateId, OptionId, ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{ExactModel, ModelPick};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{ModelRefresh, PreflightMode, RunRequest};
 use yunta_protocol::views::{
-    ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionStep, LaunchIssueView,
-    PreflightIssue, PreflightReport, ProjectView, ProviderModelsView, RunOutline, RunView,
-    WorkflowSummaryView,
+    ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionStep,
+    LaunchIssueView, PreflightIssue, PreflightReport, ProjectView, ProviderModelsView, RunOutline,
+    RunView, WorkflowSummaryView,
 };
 
 use crate::model_picker::{CaseLists, ListChange, ShownDock, ShownSection};
@@ -533,16 +533,20 @@ impl NewRunScript {
     }
 
     fn reported_runners(&self, verdict: &Verdict) -> Vec<ExecutionRunner> {
-        let blocked = |runner: &ExecutionRunner| {
-            let blocked = verdict.cannot_launch.get(runner.provider.as_str());
+        let blocked = |provider: &ProviderId| {
+            let blocked = verdict.cannot_launch.get(provider.as_str());
             blocked.cloned().unwrap_or_default()
         };
+        let runner_of = |name: &RunnerName| self.runners.iter().find(|each| each.name == *name);
         let mut runners = self.runners.clone();
         for runner in &mut runners {
-            runner.blocked = blocked(runner);
-            for name in &runner.fallback {
-                let fallback = self.runners.iter().find(|each| each.name == *name);
-                for (loads, issue) in fallback.map(blocked).unwrap_or_default() {
+            runner.blocked = blocked(&runner.provider);
+            for next in &runner.fallback {
+                let provider = match next {
+                    ExecutionFallback::Runner { name } => runner_of(name).map(|it| &it.provider),
+                    ExecutionFallback::Model { provider, .. } => Some(provider),
+                };
+                for (loads, issue) in provider.map(blocked).unwrap_or_default() {
                     let through = LaunchIssueView {
                         code: "fallback_cannot_launch".into(),
                         message: format!("its fallback cannot launch: {}", issue.message),
@@ -606,7 +610,11 @@ mod tests {
         for each in &script.runners {
             assert!(provider(&each.provider.to_string()), "{}", each.name);
             for next in &each.fallback {
-                assert!(runner(next.as_str()), "{}: no runner `{next}`", each.name);
+                let known = match next {
+                    ExecutionFallback::Runner { name } => runner(name.as_str()),
+                    ExecutionFallback::Model { provider: id, .. } => provider(&id.to_string()),
+                };
+                assert!(known, "{}: nothing is `{next:?}`", each.name);
             }
         }
         for workflow in &script.workflows {

@@ -125,11 +125,11 @@ yunta resume <run-id> --model opus:high
 - **What Yunta proposes:** The same model while it can still run, or the first one that can. It never proposes a model its provider refused in this run, nor a provider that ran out of quota within the last hour. You can still pick those.
 - **While the question is open:** Stopping the run does not answer it. A resume goes back to the question, so the model of that step goes with `retry`. One for a runner (`--model @builder=opus`) goes with either.
 - **Checks:** The pick passes the checks a start makes: the provider can launch, the organization allows the model, and reviewers that must not share a model or a provider still differ from the ones that finished. A refusal changes nothing in the run and says what to pick instead. What a start only warns about, such as a model its provider does not list, is said before the run goes on.
-- **What stays:** The configuration and the runner's fallbacks stay as the run started with them. A later pick for the same session wins over an earlier one, and `rebind` drops the picks of the runners it changes.
+- **What stays:** The configuration and what takes over from the runner stay as the run started with them. A later pick for the same session wins over an earlier one, and `rebind` drops the picks of the runners it changes.
 
 ### Rebind a runner after an account failure
 
-A runner whose account runs out of quota, or refuses its credential or its model, with no fallback runner left, fails its node. So does one whose CLI moved to a model your organization does not allow. The failure decision offers `retry`, `rebind`, and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same refusal. When you change the runner in your configuration after the failure, the decision shows what changed:
+A runner whose account runs out of quota, or refuses its credential or its model, with nothing left in its `fallback` list, fails its node. So does one whose CLI moved to a model your organization does not allow. The failure decision offers `retry`, `rebind`, and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same refusal. When you change the runner in your configuration after the failure, the decision shows what changed:
 
 ```text
 Claude Code ran out of quota
@@ -141,10 +141,10 @@ The builder step was using Opus 5.6, and builder has no fallback. Wait and retry
   3. stop
 ```
 
-`yunta decide <run-id> rebind` reads your configuration again, applies the definition it gives now to the failed node's runner and to each runner of its fallback chain, records one `runner_rebound` event per runner, and retries the node.
+`yunta decide <run-id> rebind` reads your configuration again, applies the definition it gives now to the failed node's runner and to each runner of its fallback chain, records one `runner_rebound` event per runner, and retries the node. A model you add to the list of a runner is part of its definition, so it takes over from there on, at the version it stands for then.
 
-- **What the answer prints:** Each runner the engine recorded, `from -> to`, read from the run's log. A configuration edited again after the decision showed it prints what was applied, not what was shown.
-- **Checks:** A new definition must pass the organization policy and gateway checks a start applies, and its provider must be one the run's start knew. The policy reads the run as `rebind` leaves it, so a new definition that replaces a model the policy forbids repairs the run. With nothing to apply, or a definition the checks refuse, the answer says why and the decision stays open.
+- **What the answer prints:** Each runner the engine recorded, `from -> to`, read from the run's log. When its list changed, both sides say what takes over: `Latest Opus · High · if it can't run: the run stops -> Latest Opus · High · if it can't run: Latest GPT Astra · High`. A configuration edited again after the decision showed it prints what was applied, not what was shown.
+- **Checks:** A new definition must pass the organization policy and gateway checks a start applies, and its provider and those of the models in its list must be ones the run's start knew. The policy reads the run as `rebind` leaves it, so a new definition that replaces a model the policy forbids repairs the run. With nothing to apply, or a definition the checks refuse, the answer says why and the decision stays open.
 - **Other changes:** When other keys or the workflow changed too, the decision lists them. A live run keeps what it started with, and a new run takes them. Replay reads the recorded definitions, never your files.
 - **Limits:** The decision names only the runners the failed node reaches through its fallbacks, so a change to another runner is neither shown nor applied. Its heading names the file that defines the first runner that changed, even when two files changed runners. A node that names no runner takes the run's first runner by name, so a fallback that `rebind` adds under a name that sorts first becomes the runner of those nodes.
 - **Terminal review:** In `yunta tui`, the review reads the decision again when you return to the terminal window, so an edit made elsewhere shows there (see [Failure and cap decisions](tui.md#failure-and-cap-decisions)).

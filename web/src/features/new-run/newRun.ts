@@ -33,6 +33,7 @@ import type { ProjectChoice } from "../../components/projectChoices";
 import {
   type EarlyAnswer,
   type EarlyDecision,
+  type ExecutionFallback,
   type ExecutionPlan,
   type ExecutionProvider,
   type ExecutionRunner,
@@ -2044,8 +2045,8 @@ export class NewRun {
   }
 
   /**
-   * The name of the model that takes over from the one of `row` when its account has no quota: that
-   * of the first fallback of its runner whose own account has. Reviewers that must differ have none.
+   * The name of the model that takes over from the one of `row` when its account has no quota: the
+   * first one in the list of its runner whose own account has. Reviewers that must differ have none.
    */
   private takesOver(row: SessionRow): string | null {
     if (keepsApart(row)) {
@@ -2053,11 +2054,21 @@ export class NewRun {
     }
     const used = this.modelOf(row)?.model.provider;
     const next = (this.declared(row.runner)?.fallback ?? [])
-      .flatMap((name) => this.declared(name) ?? [])
+      .flatMap((entry) => this.goesOn(entry) ?? [])
       .find(
         ({ provider }) => provider !== used && this.provider(provider)?.out_of_quota_at == null,
       );
-    return (next && this.ownModel(next.name)?.name) ?? null;
+    return next ? (next.model?.name ?? next.rule) : null;
+  }
+
+  /**
+   * What goes on when a runner whose list has `next` cannot: another runner, or a model. `null` for
+   * a runner nobody declares.
+   */
+  private goesOn(
+    next: ExecutionFallback,
+  ): Pick<ExecutionRunner, "provider" | "model" | "rule"> | null {
+    return next.kind === "runner" ? this.declared(next.name) : next;
   }
 
   /** The runs to start again from, newest first, while the person has written nothing. */

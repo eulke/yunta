@@ -364,7 +364,8 @@ pub struct ConfigDriftView {
 
 /// One runner `rebind` would apply, or applied: the definition the run has, or had, and the one
 /// it gets, each as its rule reads (`Latest Opus · High`), with the CLI when that changes too
-/// (`Latest Opus on Claude Code`).
+/// (`Latest Opus on Claude Code`), and with what takes over from it when its list changes
+/// (`Latest Opus · High · if it can't run: spare, then Latest GPT Astra · High`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunnerChangeView {
     pub runner: RunnerName,
@@ -1701,12 +1702,31 @@ pub struct ExecutionRunner {
     /// The effort its configuration asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The runners that take over when this one's provider refuses the account, in order.
-    pub fallback: Vec<RunnerName>,
+    /// What takes over when this one's provider refuses the account, in order.
+    pub fallback: Vec<ExecutionFallback>,
     /// Why no session of this runner starts, by what the step `loads`: the organization's policy
     /// refuses the runner, or this machine cannot launch its provider or one it falls back to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub blocked: BTreeMap<LoadsPolicy, LaunchIssueView>,
+}
+
+/// What takes over from an [`ExecutionRunner`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExecutionFallback {
+    /// Another runner, or the provider of that name.
+    Runner { name: RunnerName },
+    /// One model in the runner's place. Its fields say what those of an [`ExecutionRunner`] do.
+    Model {
+        provider: ProviderId,
+        /// What the list says, in words: `Latest GPT Astra`.
+        rule: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ExactModel>,
+        /// The level the list asks for, or the runner's when it asks for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
 }
 
 /// One provider a session of this request can run on.

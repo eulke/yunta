@@ -3,6 +3,7 @@
 //! step. The project, lists, runners and workflows are the script's, changed where a test says so.
 
 use yunta_domain::config::LoadsPolicy;
+use yunta_domain::model::ExactModel;
 use yunta_protocol::views::{LaunchIssueView, RouteStopKind, RunTargetView};
 use yunta_testkit::model_picker::CaseLists;
 use yunta_testkit::new_run::{NewRunScript, ScriptWorkflow, Verdict};
@@ -1190,13 +1191,30 @@ fn a_pick_leaves_the_second_reviewer_of_a_step_apart_as_it_was() {
     );
 }
 
-/// The provider that takes over is the first fallback on another account that has quota.
+/// What takes over is the first of the list, a runner or a model, on another account that has
+/// quota.
 #[test]
 fn a_spent_quota_names_the_fallback_that_still_has_some() {
     let mut screen = Screen::on("tidy");
-    let fallback = |names: &[&str]| -> Vec<RunnerName> {
-        let names = names.iter().map(|name| name.parse().expect("a runner"));
-        names.collect()
+    let gpt = |model: Option<ExactModel>| ExecutionFallback::Model {
+        provider: "codex".parse().expect("a provider"),
+        rule: "Latest GPT Astra".to_owned(),
+        model,
+        effort: None,
+    };
+    let exact = ExactModel {
+        provider: "codex".parse().expect("a provider"),
+        cli: Some(KnownCli::Codex),
+        id: "gpt-6.3-astra".to_owned(),
+        name: "GPT 6.3 Astra".to_owned(),
+        effort: None,
+    };
+    let entry = |each: &&str| match *each {
+        "a model" => gpt(Some(exact.clone())),
+        "a model nobody listed" => gpt(None),
+        name => ExecutionFallback::Runner {
+            name: name.parse().expect("a runner"),
+        },
     };
     let after = |next: &str| {
         let ran_out = "Claude Code ran out of quota just now. If it still has none,";
@@ -1217,8 +1235,19 @@ fn a_spent_quota_names_the_fallback_that_still_has_some() {
             vec!["claude", "codex"],
             "tidy goes on with Antigravity default",
         ),
+        (
+            vec!["fixer", "a model", "builder"],
+            vec!["claude"],
+            "tidy goes on with GPT 6.3 Astra",
+        ),
+        (
+            vec!["a model nobody listed"],
+            vec!["claude"],
+            "tidy goes on with Latest GPT Astra",
+        ),
+        (vec!["a model"], vec!["claude", "codex"], stops),
     ] {
-        screen.script.runners[1].fallback = fallback(&names);
+        screen.script.runners[1].fallback = names.iter().map(entry).collect();
         let ran_out_ms_ago = spent.iter().map(|id| (id.to_string(), 0)).collect();
         let verdict = Verdict {
             ran_out_ms_ago,

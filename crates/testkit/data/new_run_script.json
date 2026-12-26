@@ -176,7 +176,10 @@
       "name": "reviewer-alt",
       "provider": "antigravity",
       "rule": "Antigravity default",
-      "fallback": ["reviewer", "builder"]
+      "fallback": [
+        { "kind": "runner", "name": "reviewer" },
+        { "kind": "runner", "name": "builder" }
+      ]
     },
     {
       "name": "fixer",
@@ -190,7 +193,7 @@
         "effort": "medium"
       },
       "effort": "medium",
-      "fallback": ["builder"]
+      "fallback": [{ "kind": "runner", "name": "builder" }]
     }
   ],
   "recent_runs": [

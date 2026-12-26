@@ -39,7 +39,7 @@ use yunta_domain::learning::{
 };
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_domain::model::{
-    name_of, same_model, Candidate, ExactModel, Model, ModelRule, RunModels,
+    name_of, same_model, Candidate, ExactModel, Fallback, Model, ModelRule, RunModels,
 };
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::policy::OrgPolicy;
@@ -6663,12 +6663,7 @@ impl Engine {
                 }
                 issues.extend(picked_wrong.iter().map(Problem::issue));
                 let launched = sessions.iter().flat_map(|session| &session.candidates);
-                let by_rule = launched.filter(|candidate| !candidate.picked);
-                warnings.extend(runner_warnings(
-                    by_rule.map(|candidate| &candidate.runner),
-                    &cfg,
-                    &providers,
-                ));
+                warnings.extend(runner_warnings(launched, &cfg, &providers));
                 let check = crate::launch_check::LaunchCheck::new(self, &cfg, is_remote);
                 let request = crate::execution::Request {
                     config: &cfg,
@@ -9587,15 +9582,15 @@ impl Engine {
             let providers = self.providers(&now);
             let in_line = |config: &Config, runner: &RunnerName| {
                 let (run, models) = (&config.run, RunModels::default());
-                let line = models.candidates_without_picks(run, run.default_loads, runner);
-                line.into_iter().map(|next| next.runner).collect::<Vec<_>>()
+                models.candidates_without_picks(run, run.default_loads, runner)
             };
             let rebound = |(runner, config)| {
                 let had = in_line(&before, &runner);
                 let mut has = in_line(&now, &runner);
-                has.retain(|next| *next == runner || !had.contains(next));
+                let is_new = |next: &Candidate| had.iter().all(|tried| tried.runner != next.runner);
+                has.retain(|next| next.runner == runner || is_new(next));
                 EventBody::RunnerRebound {
-                    model: providers.exact(&config),
+                    versions: providers.versions(&config),
                     warnings: runner_warnings(&has, &now, &providers),
                     runner,
                     config,
@@ -11028,19 +11023,22 @@ impl Engine {
             run,
             host: self.run_host_config(state)?,
         };
-        for config in change.values() {
+        let named = change.values().flat_map(|config| {
+            let listed = config.fallback_models().map(|(_, model)| model.provider);
+            std::iter::once(config.provider.clone()).chain(listed)
+        });
+        for provider in named {
             let unknown_to_run = matches!(
-                candidate.host.resolve_provider_config(&config.provider),
+                candidate.host.resolve_provider_config(&provider),
                 Err(yunta_domain::config::ProviderLookupError::UnknownProvider(
                     _
                 ))
             );
-            if unknown_to_run && now.host.resolve_provider_config(&config.provider).is_ok() {
+            if unknown_to_run && now.host.resolve_provider_config(&provider).is_ok() {
                 return Err(ProtocolError::refused(
                     "rebind_provider_not_frozen",
                     format!(
-                        "provider `{}` is declared only in the project's `.yunta/config.yaml` as it is now, not in the file this run started with or in a trusted layer; a live run launches only the providers its start knew, so start a new run to use it",
-                        config.provider
+                        "provider `{provider}` is declared only in the project's `.yunta/config.yaml` as it is now, not in the file this run started with or in a trusted layer; a live run launches only the providers its start knew, so start a new run to use it"
                     ),
                 ));
             }
@@ -11048,7 +11046,7 @@ impl Engine {
         let providers = self.providers(&candidate);
         let mut models = state.models.clone();
         for (runner, config) in change {
-            models.rebind(runner, providers.exact(config));
+            models.rebind(runner, providers.versions(config));
         }
         let (run, loads) = (&candidate.run, candidate.run.default_loads);
         let launches: Vec<Candidate> = (change.keys())
@@ -20057,7 +20055,8 @@ fn show_offered_grant(view: &mut DecisionView, offered: Result<GrantProposal, Pr
 }
 
 /// One runner row a screen paints: the definition the run has, or had, beside the one `rebind`
-/// applies, or applied. Each says its provider when the change is of provider.
+/// applies, or applied. Each says its provider when the change is of provider, and what takes
+/// over from it when the change is of its list.
 fn runner_change_view(
     host: &HostConfig,
     runner: &RunnerName,
@@ -20069,11 +20068,27 @@ fn runner_change_view(
         let rule = rule_in_words(config, cli);
         let provider = yunta_domain::config::provider_name(&config.provider, cli);
         let stays = from.is_none_or(|from| from.provider == to.provider);
-        if stays || rule.contains(&provider) {
+        let mut words = if stays || rule.contains(&provider) {
             rule
         } else {
             format!("{rule} on {provider}")
+        };
+        if from.is_some_and(|from| from.fallback != to.fallback) {
+            let next = config.fallback.iter().map(|each| match each {
+                Fallback::Runner(name) => name.to_string(),
+                Fallback::Model(model) => {
+                    let runs = model.in_place_of(config);
+                    rule_in_words(&runs, host.cli_of(&runs.provider))
+                }
+            });
+            let next: Vec<String> = next.collect();
+            let next = match next.is_empty() {
+                true => "the run stops".to_owned(),
+                false => next.join(", then "),
+            };
+            words.push_str(&format!(" · if it can't run: {next}"));
         }
+        words
     };
     RunnerChangeView {
         runner: runner.clone(),

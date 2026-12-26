@@ -40,8 +40,8 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
-    ExecutionRunner, ExecutionStep, LaunchIssueView, PreflightIssue, PreflightIssueKind,
-    PreflightReport, ProviderStatusView, RunView, WorkflowCheckView,
+    ExecutionFallback, ExecutionRunner, ExecutionStep, LaunchIssueView, PreflightIssue,
+    PreflightIssueKind, PreflightReport, ProviderStatusView, RunView, WorkflowCheckView,
 };
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -326,7 +326,8 @@ async fn preview_execution_distinguishes_two_calls_to_the_same_workflow() {
     assert_eq!(alt.provider.as_str(), "codex");
     assert!(alt.model.is_none());
     assert_eq!(alt.rule, "Codex default");
-    assert_eq!(alt.fallback, [RunnerName::parse("builder").unwrap()]);
+    let name = RunnerName::parse("builder").unwrap();
+    assert_eq!(alt.fallback, [ExecutionFallback::Runner { name }]);
     let changed = RunRequest {
         runners: BTreeMap::from([("left/work".into(), RunnerName::parse("alternate").unwrap())]),
         ..named("pair")
