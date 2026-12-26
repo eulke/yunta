@@ -28,7 +28,7 @@ interface SessionFacts {
   readonly goesOnFrom: string | null;
   readonly node: string;
   readonly task: string | null;
-  /** Which reviewer it is. `null` for a step with one session, and while nobody knows it. */
+  /** Which reviewer it is. `null` for a step with one session. */
   readonly role: string | null;
   readonly provider: string;
   readonly cli: KnownCli | null;
@@ -95,6 +95,16 @@ export type Conversation<T> = readonly [Turn<T>, ...Turn<T>[]];
 
 export function lastOf<T>(conversation: Conversation<T>): T {
   return (conversation.at(-1) ?? conversation[0]).session;
+}
+
+/** `turn` and the ones it goes on from, the nearest first. */
+function* backFrom<T>(conversation: Conversation<T>, turn: Turn<T>): Generator<Turn<T>> {
+  let at: Turn<T> | undefined = turn;
+  while (at) {
+    yield at;
+    const { before }: Turn<T> = at;
+    at = conversation.find(({ session }) => session === before);
+  }
 }
 
 /** The conversations of `sessions`, in the order their first ones come. */
@@ -172,8 +182,7 @@ function linksOf(sessions: readonly SessionFacts[]): (number | null)[] {
 }
 
 function areOfOneSeat(one: SessionFacts, other: SessionFacts): boolean {
-  const isAnotherRole = one.role !== null && other.role !== null && one.role !== other.role;
-  return one.node === other.node && one.task === other.task && !isAnotherRole;
+  return one.node === other.node && one.task === other.task && one.role === other.role;
 }
 
 /**
@@ -414,11 +423,12 @@ export interface Relay {
   /** What happened, in whole sentences. */
   readonly sentence: string;
   /**
-   * Whether a person can choose who takes over the next time. Only for a flagged request that the
-   * CLI gave to a model of its own: no list of Yunta comes before a chain that the person wrote in
-   * the CLI. Never for a reviewer that must differ from the others, which nobody takes over from.
+   * The runner whose list says who takes over the next time, where that list changes anything. Only
+   * for a flagged request that the CLI gave to a model of its own: no list of Yunta comes before a
+   * chain that the person wrote in the CLI. Never for a reviewer that must differ from the others,
+   * which nobody takes over from.
    */
-  readonly offersChoice: boolean;
+  readonly listOf: string | null;
 }
 
 export interface Author {
@@ -496,7 +506,8 @@ export function threadOf<F extends Frame>(
       if (next !== now && !frame && passesOver(steps[place + 1], answers)) return;
       if (answers !== "own" && next !== now) {
         const isBack = givesBack(steps.slice(place + 1), next);
-        lines.push({ kind: "relay", ...swap(turn.session, answers, isBack) });
+        const runner = leads(conversation, turn);
+        lines.push({ kind: "relay", ...swap(turn.session, runner, answers, isBack) });
       }
       now = next;
       along = answers !== "own" || !turn.isPick;
@@ -596,8 +607,20 @@ function authorOf({ session, isPick }: Turn<SessionView>, writer: Writer): Autho
     : { name: writer.model_name, cli, isPick: false };
 }
 
-/** The CLI of `session` went on with `standIn`. */
-function swap(session: SessionView, standIn: StandInView, isBack: boolean): Relay {
+/**
+ * The runner whose list says who takes over from the session of `turn`: the one its step names, or
+ * the one a person has named since. One that took over does so in the place of that runner, and a
+ * session after a restart is where the one before it was.
+ */
+function leads(conversation: Conversation<SessionView>, turn: Turn<SessionView>): string {
+  for (const { session, before } of backFrom(conversation, turn)) {
+    if (!session.took_over && before?.runner !== session.runner) return session.runner;
+  }
+  return conversation[0].session.runner;
+}
+
+/** The CLI of `session`, which `runner` leads, went on with `standIn`. */
+function swap(session: SessionView, runner: string, standIn: StandInView, isBack: boolean): Relay {
   const { model_name: to, from, because } = standIn;
   const cli = session.cli ?? null;
   const chose = cliName(session);
@@ -607,7 +630,7 @@ function swap(session: SessionView, standIn: StandInView, isBack: boolean): Rela
     sentence: because
       ? `${from} ${wordsOf(because)}. ${chose} chose ${to}${isBack ? " for this one" : ""}.`
       : `${chose} answered with ${to} in place of ${from} and gave no reason.`,
-    offersChoice: because === "flagged" && !session.distinct,
+    listOf: because === "flagged" && !session.distinct ? runner : null,
   };
 }
 
@@ -625,7 +648,7 @@ function takeover(role: string, before: SessionView, next: SessionView): Relay {
       labelOfSession(took_over),
     ),
     sentence: `${why} ${role} goes on with ${to}${on}, which gets the files as they are and a summary.`,
-    offersChoice: false,
+    listOf: null,
   };
 }
 
@@ -639,8 +662,8 @@ export function cliName({ provider, cli }: Pick<SessionView, "provider" | "cli">
  * that took over can run another runner, and is still of that role.
  */
 export function roleOf(conversation: Conversation<SessionView>): string {
-  const reviewers = conversation.map(({ session }) => session.accounting?.review_role);
-  return reviewers.find(Boolean) ?? conversation[0].session.runner;
+  const { accounting, runner } = conversation[0].session;
+  return accounting?.review_role ?? runner;
 }
 
 /** `builder · implement · visit 1`, which a conversation keeps whoever takes over. */

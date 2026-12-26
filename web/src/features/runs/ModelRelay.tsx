@@ -15,14 +15,13 @@ export type Line = "on" | "ends" | "fades";
  * once a person opens it.
  */
 export function ModelRelay({
-  relay: { figure, sentence, offersChoice },
+  relay: { figure, sentence, listOf },
   place,
   line,
   isNews,
   open,
   onToggle,
   run,
-  role,
   onLeave,
 }: {
   relay: Relay;
@@ -34,8 +33,6 @@ export function ModelRelay({
   open: boolean;
   onToggle: () => void;
   run: RunView;
-  /** The runner whose list says who takes over. */
-  role: string;
   /** The person takes its link, which stands this far under the top of the page. */
   onLeave: (top: number) => void;
 }) {
@@ -65,13 +62,13 @@ export function ModelRelay({
       </button>
       <p id={id} hidden={!open}>
         {sentence}
-        {offersChoice ? (
+        {listOf ? (
           <>
             {" "}
             <Link
               to="/settings/$scope"
               params={{ scope: "project" }}
-              search={{ takes_over_from: role }}
+              search={{ takes_over_from: listOf }}
               onClick={(event) => {
                 onLeave(event.currentTarget.getBoundingClientRect().top);
                 // Settings writes the project in use, and a run can be of another one.

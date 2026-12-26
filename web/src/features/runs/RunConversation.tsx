@@ -441,7 +441,6 @@ export function RunConversation({
                   open={opened.has(place)}
                   onToggle={() => toggle(place)}
                   run={run}
-                  role={conversation?.[0].session.runner ?? ""}
                   onLeave={(top) => leave(place, top)}
                 />
               );

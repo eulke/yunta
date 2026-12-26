@@ -85,11 +85,11 @@ pub struct Relay {
     pub figure: Figure,
     /// What happened, in whole sentences.
     pub sentence: String,
-    /// Whether a person can choose who takes over the next time. Only for a flagged request that
-    /// the CLI gave to a model of its own: no list of Yunta comes before a chain that the person
-    /// wrote in the CLI. Never for a reviewer that must differ from the others, which nobody takes
-    /// over from.
-    pub offers_choice: bool,
+    /// The runner whose list says who takes over the next time, where that list changes anything.
+    /// Only for a flagged request that the CLI gave to a model of its own: no list of Yunta comes
+    /// before a chain that the person wrote in the CLI. Never for a reviewer that must differ from
+    /// the others, which nobody takes over from.
+    pub list_of: Option<String>,
 }
 
 /// One entry of a conversation.
@@ -193,8 +193,14 @@ impl Thread {
                 }
                 let after = steps.iter().skip(place + 1);
                 let is_back = gives_back(after, next);
+                let runner = leads(conversation, turn);
                 begun.push((next, lines.len()));
-                lines.push(ThreadLine::Relay(swap(turn.session, stand_in, is_back)));
+                lines.push(ThreadLine::Relay(swap(
+                    turn.session,
+                    runner,
+                    stand_in,
+                    is_back,
+                )));
             }
             now = next;
             lines.extend(at.map(|at| {
@@ -401,15 +407,33 @@ fn author(turn: &Turn<'_, SessionView>, writer: Writer<'_>) -> Author {
     }
 }
 
-/// The CLI of `session` went on with `stand_in`.
-fn swap(session: &SessionView, stand_in: &StandInView, is_back: bool) -> Relay {
+/// The runner whose list says who takes over from the session of `turn`: the one its step names, or
+/// the one a person has named since. One that took over does so in the place of that runner, and a
+/// session after a restart is where the one before it was.
+fn leads<'a>(
+    conversation: &Conversation<'a, SessionView>,
+    turn: &Turn<'a, SessionView>,
+) -> &'a str {
+    let is_named = |turn: &Turn<'a, SessionView>| {
+        let runner = &turn.session.runner;
+        turn.session.took_over.is_none() && turn.before.is_none_or(|it| it.runner != *runner)
+    };
+    let named = conversation.back_from(turn).find(is_named);
+    &named
+        .map_or(conversation.first(), |turn| turn.session)
+        .runner
+}
+
+/// The CLI of `session`, which `runner` leads, went on with `stand_in`.
+fn swap(session: &SessionView, runner: &str, stand_in: &StandInView, is_back: bool) -> Relay {
     let from = (stand_in.from.as_str(), session.cli);
     let to = (stand_in.model_name.as_str(), session.cli);
+    let is_flagged = stand_in.because == Some(RelayCause::Flagged);
     Relay {
         session: session.id.clone(),
         figure: Figure::relay(from, to, label_of(stand_in.because)),
         sentence: stand_in.sentence(&cli_name(session), is_back),
-        offers_choice: stand_in.because == Some(RelayCause::Flagged) && session.distinct.is_none(),
+        list_of: (is_flagged && session.distinct.is_none()).then(|| runner.to_owned()),
     }
 }
 
@@ -436,7 +460,7 @@ fn takeover(role: &str, before: &SessionView, next: &SessionView) -> Relay {
         sentence: format!(
             "{why} {role} goes on with {to}{on}, which gets the files as they are and a summary."
         ),
-        offers_choice: false,
+        list_of: None,
     }
 }
 
@@ -453,9 +477,10 @@ fn cli_name(session: &SessionView) -> String {
 /// session that took over can run another runner, and is still of that role.
 #[must_use]
 pub fn role_of<'a>(conversation: &Conversation<'a, SessionView>) -> &'a str {
-    let mut sessions = conversation.sessions();
-    let reviewer = sessions.find_map(|it| it.accounting.as_ref()?.review_role.as_deref());
-    reviewer.unwrap_or(&conversation.first().runner)
+    let first = conversation.first();
+    let accounting = first.accounting.as_ref();
+    let reviewer = accounting.and_then(|it| it.review_role.as_deref());
+    reviewer.unwrap_or(&first.runner)
 }
 
 /// `builder · implement · visit 1`, which a conversation keeps whoever takes over.
@@ -661,7 +686,7 @@ mod tests {
                 "session": number(&relay.session),
                 "figure": relay.figure.to_string(),
                 "sentence": relay.sentence,
-                "offers_choice": relay.offers_choice,
+                "list_of": relay.list_of,
             }),
             ThreadLine::Said(said) => {
                 let along = if said.along() { " ┆" } else { "" };

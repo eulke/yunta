@@ -30,7 +30,7 @@ pub struct SessionFacts<'a> {
     pub goes_on_from: Option<&'a SessionId>,
     pub node: &'a NodePath,
     pub task: Option<&'a str>,
-    /// Which reviewer it is. Absent for a step with one session, and while nobody knows it.
+    /// Which reviewer it is. Absent for a step with one session.
     pub role: Option<&'a str>,
     pub provider: &'a str,
     /// Absent for an agent Yunta knows nothing about.
@@ -156,8 +156,7 @@ fn links<S: SessionRecord>(sessions: &[S]) -> Vec<Option<usize>> {
 }
 
 fn are_of_one_seat(one: &SessionFacts<'_>, other: &SessionFacts<'_>) -> bool {
-    let is_another_role = one.role.zip(other.role).is_some_and(|(a, b)| a != b);
-    one.node == other.node && one.task == other.task && !is_another_role
+    (one.node, one.task, one.role) == (other.node, other.task, other.role)
 }
 
 /// Whether `next`, which goes on from `before`, was asked to run another model.
@@ -250,6 +249,15 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
             is_pick: true,
         };
         std::iter::once(first).chain(self.rest.iter().copied())
+    }
+
+    /// `turn` and the ones it goes on from, the nearest first.
+    pub fn back_from(&self, turn: &Turn<'a, S>) -> impl Iterator<Item = Turn<'a, S>> + '_ {
+        let of = |session: &S| {
+            let mut turns = self.turns();
+            turns.find(|turn| std::ptr::eq(turn.session, session))
+        };
+        std::iter::successors(Some(*turn), move |turn| of(turn.before?))
     }
 
     /// The model a person picked first and the one that answers, for a list, a map and plain

@@ -29,6 +29,7 @@ use yunta_domain::policy::OrgPolicy;
 use yunta_domain::relay::conversations;
 use yunta_domain::session_model::{ModelSaid, RelayCause, StandInView};
 use yunta_engine::engine::{Clock, Engine};
+use yunta_engine::projection::project_run_view;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
@@ -826,6 +827,35 @@ async fn a_session_says_that_its_reviewer_must_differ() {
             "{workflow}"
         );
     }
+}
+
+/// A session says which reviewer it is as it opens, before its CLI says anything, so no screen
+/// joins it to the work of another one, or names it by its runner, until its first turn.
+///
+/// Reached by: `crates/engine/src/projection.rs`, `crates/domain/src/relay.rs`
+#[tokio::test]
+async fn a_session_says_which_reviewer_it_is_as_it_opens() {
+    let project = Project::new(&[("differ", REVIEWED)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    apart(
+        &engine,
+        saying("claude", vec![answers(OPUS)]),
+        saying("codex", vec![answers("gpt-6.3-astra")]),
+    );
+    let run = start(&engine, "differ", &[]).await;
+    let all = events(&engine, &run);
+    let mut roles = Vec::new();
+    for (at, event) in all.iter().enumerate() {
+        let EventBody::SessionOpened { session, .. } = &event.body else {
+            continue;
+        };
+        let so_far = project_run_view(&run.id, &all[..=at], None, None);
+        let opened = so_far.sessions.into_iter().find(|it| it.id == *session);
+        roles.push(opened.unwrap().accounting.unwrap().review_role);
+    }
+    roles.sort();
+    let both = ["reviewer", "reviewer-alt"].map(|role| Some(role.to_owned()));
+    assert_eq!(roles, [&[None], &both[..]].concat());
 }
 
 /// The sessions of Claude Code run in `claude` from here on, and those of the others in `others`.

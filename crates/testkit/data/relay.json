@@ -61,7 +61,7 @@
               "session": 1,
               "figure": "Opus 5.6 → Opus 4.8 (flagged request)",
               "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
-              "offers_choice": true
+              "list_of": "builder"
             },
             "1 ┆ Opus 4.8",
             "2 ┆",
@@ -98,7 +98,7 @@
               "session": 1,
               "figure": "Opus 5.6 → Haiku 5.5 (no reason given)",
               "sentence": "Claude Code answered with Haiku 5.5 in place of Opus 5.6 and gave no reason.",
-              "offers_choice": false
+              "list_of": null
             },
             "0 ┆ Haiku 5.5"
           ],
@@ -139,7 +139,7 @@
               "session": 1,
               "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)",
               "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. Codex chose GPT 6.2 Sol for this one.",
-              "offers_choice": true
+              "list_of": "builder"
             },
             "1 ┆ GPT 6.2 Sol",
             "2 GPT 6.3 Astra (pick)",
@@ -180,21 +180,21 @@
               "session": 1,
               "figure": "Opus 9.9 → Sonnet 5.6 (no answer)",
               "sentence": "Opus 9.9 did not answer. Claude Code chose Sonnet 5.6.",
-              "offers_choice": false
+              "list_of": null
             },
             "0 ┆ Sonnet 5.6",
             {
               "session": 1,
               "figure": "Opus 9.9 → Haiku 5.5 (not available)",
               "sentence": "Opus 9.9 is not available on this account. Claude Code chose Haiku 5.5.",
-              "offers_choice": false
+              "list_of": null
             },
             "1 ┆ Haiku 5.5",
             {
               "session": 1,
               "figure": "Opus 9.9 → Sonnet 5.6 (no answer)",
               "sentence": "Opus 9.9 did not answer. Claude Code chose Sonnet 5.6 for this one.",
-              "offers_choice": false
+              "list_of": null
             },
             "2 ┆ Sonnet 5.6"
           ],
@@ -228,14 +228,14 @@
               "session": 1,
               "figure": "Opus 5.6 → Haiku 5.5 (overloaded)",
               "sentence": "Opus 5.6 is overloaded. Claude Code chose Haiku 5.5.",
-              "offers_choice": false
+              "list_of": null
             },
             "0 ┆ Haiku 5.5",
             {
               "session": 1,
               "figure": "Opus 5.6 → Haiku 5.5 (not available)",
               "sentence": "Opus 5.6 is not available on this account. Claude Code chose Haiku 5.5.",
-              "offers_choice": false
+              "list_of": null
             },
             "1 ┆ Haiku 5.5"
           ],
@@ -277,7 +277,7 @@
               "session": 2,
               "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)",
               "sentence": "Opus 5.6 does not take requests flagged as unsafe. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             "0 ┆ GPT 6.3 Astra"
           ],
@@ -320,7 +320,7 @@
               "session": 2,
               "figure": "GPT 6.3 Astra → Opus 5.6 (flagged request)",
               "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             "1 ┆ Opus 5.6"
           ],
@@ -366,14 +366,14 @@
               "session": 1,
               "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)",
               "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. Codex chose GPT 6.2 Sol.",
-              "offers_choice": true
+              "list_of": "builder"
             },
             "0 ┆ GPT 6.2 Sol",
             {
               "session": 2,
               "figure": "GPT 6.3 Astra → Opus 5.6 (flagged request)",
               "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             "1 ┆ Opus 5.6"
           ],
@@ -409,7 +409,7 @@
               "session": 2,
               "figure": "Opus 5.6 (out of quota)",
               "sentence": "Opus 5.6 ran out of quota. builder goes on with Opus 5.6 on Claude Code (work), which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             }
           ],
           "goes_on": true
@@ -434,6 +434,7 @@
           "id": 3,
           "goes_on_from": 2,
           "node": "review",
+          "review_role": "critic",
           "visit": 2,
           "provider": "acme",
           "cli": null,
@@ -460,14 +461,14 @@
               "session": 2,
               "figure": "Opus 5.6 → GPT 6.3 Astra (not allowed)",
               "sentence": "Opus 5.6 is not allowed by the organization. critic goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             "1 ┆ GPT 6.3 Astra",
             {
               "session": 3,
               "figure": "GPT 6.3 Astra → Corp 2 Large (could not start)",
               "sentence": "GPT 6.3 Astra could not start. critic goes on with Corp 2 Large, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             "2 ┆ Corp 2 Large"
           ],
@@ -501,7 +502,7 @@
               "session": 1,
               "figure": "Opus 5.6 → Opus 4.8 (flagged request)",
               "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
-              "offers_choice": false
+              "list_of": null
             }
           ],
           "goes_on": true
@@ -541,13 +542,13 @@
               "session": 2,
               "figure": "Opus 5.6 → GPT 6.3 Astra (out of quota)",
               "sentence": "Opus 5.6 ran out of quota. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             {
               "session": 2,
               "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)",
               "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. Codex chose GPT 6.2 Sol for this one.",
-              "offers_choice": true
+              "list_of": "builder"
             },
             "0 ┆ GPT 6.2 Sol",
             "1 ┆ GPT 6.3 Astra"
@@ -583,7 +584,7 @@
               "session": 1,
               "figure": "Fable 5.2 → Opus 4.8 (overloaded)",
               "sentence": "Fable 5.2 is overloaded. Claude Code chose Opus 4.8.",
-              "offers_choice": false
+              "list_of": null
             },
             "1 ┆ Opus 4.8"
           ],
@@ -616,7 +617,7 @@
               "session": 1,
               "figure": "Fable 5.2 → Opus 4.8 (flagged request)",
               "sentence": "Fable 5.2 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
-              "offers_choice": true
+              "list_of": "builder"
             }
           ],
           "goes_on": true
@@ -642,7 +643,7 @@
               "session": 1,
               "figure": "Fable 5.2 → Opus 4.8 (flagged request)",
               "sentence": "Fable 5.2 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
-              "offers_choice": true
+              "list_of": "builder"
             },
             "0 ┆ Opus 4.8"
           ],
@@ -687,7 +688,7 @@
               "session": 1,
               "figure": "Opus 5.6 → Opus 4.8 (flagged request)",
               "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8 for this one.",
-              "offers_choice": true
+              "list_of": "builder"
             },
             "0 ┆ Opus 4.8",
             "1 ┆ Opus 4.8",
@@ -750,7 +751,7 @@
               "session": 2,
               "figure": "Opus 5.5 → Opus 5.6 (changed by a person)",
               "sentence": "A person changed the model. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             "1 Opus 5.6 (pick)"
           ],
@@ -788,14 +789,14 @@
               "session": 2,
               "figure": "Opus 5.6 → GPT 6.3 Astra (changed by a person)",
               "sentence": "A person changed the model. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             "0 GPT 6.3 Astra (pick)",
             {
               "session": 2,
               "figure": "GPT 6.3 Astra → GPT 6.2 Sol (no reason given)",
               "sentence": "Codex answered with GPT 6.2 Sol in place of GPT 6.3 Astra and gave no reason.",
-              "offers_choice": false
+              "list_of": null
             },
             "1 ┆ GPT 6.2 Sol"
           ],
@@ -832,18 +833,94 @@
               "session": 2,
               "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)",
               "sentence": "Opus 5.6 does not take requests flagged as unsafe. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             "0 ┆ GPT 6.3 Astra",
             {
               "session": 4,
               "figure": "GPT 6.3 Astra → Opus 5.6 (changed by a person)",
               "sentence": "A person changed the model. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             "1 Opus 5.6 (pick)"
           ],
           "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "a list is of the runner that leads: the one of the step, until a person names another",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "runner": "spare",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" }
+        },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "runner": "spare",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "earlier_stand_ins": [
+            { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+          ]
+        },
+        {
+          "id": 4,
+          "goes_on_from": 3,
+          "runner": "fixer",
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "entries": [
+        { "session": 3, "seq": 1, "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" } },
+        { "session": 4, "seq": 1, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } }
+      ],
+      "reads": [
+        {
+          "name": "builder · build · visit 1",
+          "sessions": [1, 2, 3, 4],
+          "plain": "Opus 5.6 → Opus 4.8 (flagged request)",
+          "spoken": "Opus 5.6 then Opus 4.8",
+          "parts": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
+          "head": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
+          "thread": [
+            {
+              "session": 2,
+              "figure": "Opus 5.6 → GPT 6.3 Astra (out of quota)",
+              "sentence": "Opus 5.6 ran out of quota. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            {
+              "session": 3,
+              "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)",
+              "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. Codex chose GPT 6.2 Sol for this one.",
+              "list_of": "builder"
+            },
+            "0 ┆ GPT 6.2 Sol",
+            {
+              "session": 4,
+              "figure": "GPT 6.3 Astra → Opus 5.6 (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            {
+              "session": 4,
+              "figure": "Opus 5.6 → Opus 4.8 (flagged request)",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "list_of": "fixer"
+            },
+            "1 ┆ Opus 4.8"
+          ],
+          "goes_on": true
         }
       ]
     },
@@ -867,7 +944,7 @@
               "session": 2,
               "figure": "Corp Large → Corp Small (changed by a person)",
               "sentence": "A person changed the model. builder goes on with Corp Small, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             "0 Corp Small (pick)"
           ],
@@ -923,25 +1000,25 @@
               "session": 2,
               "figure": "Opus 5.6 → Sonnet 5.6 (changed by a person)",
               "sentence": "A person changed the model. builder goes on with Sonnet 5.6, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             {
               "session": 2,
               "figure": "Sonnet 5.6 → Haiku 5.5 (overloaded)",
               "sentence": "Sonnet 5.6 is overloaded. Claude Code chose Haiku 5.5.",
-              "offers_choice": false
+              "list_of": null
             },
             {
               "session": 3,
               "figure": "Opus 5.6 → Opus 5.5 (changed by a person)",
               "sentence": "A person changed the model. builder goes on with Opus 5.5, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             },
             {
               "session": 4,
               "figure": "Haiku 5.5 → GPT 6.3 Astra (changed by a person)",
               "sentence": "A person changed the model. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
-              "offers_choice": false
+              "list_of": null
             }
           ],
           "goes_on": false
@@ -975,7 +1052,7 @@
               "session": 1,
               "figure": "Opus 5.6 → Haiku 5.5 (overloaded)",
               "sentence": "Opus 5.6 is overloaded. Claude Code chose Haiku 5.5.",
-              "offers_choice": false
+              "list_of": null
             },
             "0 ┆ Haiku 5.5",
             "1 ┆ Haiku 5.5",
@@ -1013,13 +1090,14 @@
       "conversations": [[1, 4], [2], [3]]
     },
     {
-      "case": "that session is of another reviewer, and one that nobody knows the reviewer of yet",
+      "case": "that session is of another reviewer",
       "sessions": [
         { "id": 1, "review_role": "critic" },
         { "id": 2, "review_role": "reader", "goes_on_from": 1 },
-        { "id": 3, "goes_on_from": 1 }
+        { "id": 3, "goes_on_from": 1 },
+        { "id": 4, "review_role": "critic", "goes_on_from": 1 }
       ],
-      "conversations": [[1, 3], [2]]
+      "conversations": [[1, 4], [2], [3]]
     },
     {
       "case": "a session goes on from itself",

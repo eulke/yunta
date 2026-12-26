@@ -112,7 +112,7 @@ describe("who answers in a run", () => {
               session: Number(line.session),
               figure: plainFigure(line.figure),
               sentence: line.sentence,
-              offers_choice: line.offersChoice,
+              list_of: line.listOf,
             };
           }
           const { frame, author, along } = line;

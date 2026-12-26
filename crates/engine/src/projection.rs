@@ -83,6 +83,7 @@ pub fn project_run_view(
                 cli,
                 runner_name,
                 task,
+                review_role,
                 launch,
                 ..
             } => {
@@ -99,6 +100,7 @@ pub fn project_run_view(
                     SessionView {
                         accounting: Some(yunta_protocol::views::SessionAccounting {
                             task: task.as_ref().map(ToString::to_string),
+                            review_role: review_role.as_ref().map(ToString::to_string),
                             ..Default::default()
                         }),
                         id: session.clone(),
@@ -134,20 +136,15 @@ pub fn project_run_view(
                     .and_then(|s| s.accounting.as_mut())
                 {
                     a.reserved_weighted = grant.tokens;
-                    a.review_role = grant.role.as_ref().map(ToString::to_string);
                 }
             }
             EventBody::ReviewCompleted {
-                session,
-                role,
-                candidate,
-                ..
+                session, candidate, ..
             } => {
                 if let Some(accounting) = sessions_map
                     .get_mut(session)
                     .and_then(|s| s.accounting.as_mut())
                 {
-                    accounting.review_role = Some(role.to_string());
                     accounting.reviewed_commit = Some(candidate.clone());
                 }
             }
