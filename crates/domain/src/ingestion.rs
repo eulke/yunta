@@ -237,6 +237,20 @@ pub struct WorkItemEnvelope {
     pub callback: Option<WorkItemCallback>,
 }
 
+/// Which work an event asks for. Two events with one key ask for the same work, so the second joins
+/// the run of the first. Not the ticket: one ticket can need work in several projects, for several
+/// teams, with several workflows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncidentKey {
+    /// The ticket, or whatever else the event comes from.
+    pub fingerprint: String,
+    pub project_id: String,
+    pub workspace: Option<String>,
+    pub workflow: String,
+    /// Digest of the words of a person the connector or the server knows.
+    pub words: Option<Digest>,
+}
+
 /// Workflow input bindings overlaid onto a [`WorkItemEnvelope`]'s implicit metadata
 /// (`request`, `work_item_id`, `work_item_source`, `work_item_title`, `issue_type`,
 /// `work_item_labels`, and `artifact_*`).

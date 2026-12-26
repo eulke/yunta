@@ -26,7 +26,7 @@ use yunta_domain::id::{
     RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{
-    effective_adoption_level, AdoptionLevel, ContentTrust, UntrustedMode,
+    effective_adoption_level, AdoptionLevel, ContentTrust, IncidentKey, UntrustedMode,
     DEFAULT_INCIDENT_COOLDOWN_MS,
 };
 use yunta_domain::launch::{
@@ -4574,7 +4574,7 @@ impl Engine {
                     accepted: false,
                     deduplicated: true,
                     occurrence_count,
-                    run_id: active_run_id,
+                    run_id: Some(active_run_id),
                     gated_untrusted: prep.gated_untrusted,
                     effective_level: prep.effective_level,
                 },
@@ -4703,21 +4703,6 @@ impl Engine {
                 "ingestion group-commit task terminated unexpectedly",
             )
         })?
-    }
-
-    /// Resolves `(project_id, workflow, priority, input_map)` for `envelope` against
-    /// configured `server.ingestion.routing` rules before falling back to envelope targets.
-    pub fn resolve_envelope_with_routes(
-        &self,
-        env: &yunta_domain::ingestion::WorkItemEnvelope,
-    ) -> (
-        String,
-        String,
-        yunta_domain::ingestion::WorkItemPriority,
-        BTreeMap<String, String>,
-    ) {
-        let cfg = self.load_config_arc();
-        Self::resolve_envelope_with_config(&cfg, env)
     }
 
     /// Pure routing helper resolving `(project_id, workflow, priority, input_map)` from an
@@ -5582,15 +5567,15 @@ impl Engine {
             }
         };
 
-        let prepared = PreparedIngestItem::prepare(
-            env.fingerprint.clone(),
-            now_ms,
-            cooldown,
-            created,
-            &follow_up,
+        let key = IncidentKey {
+            fingerprint: env.fingerprint.clone(),
             project_id,
-        )
-        .map_err(store_err)?;
+            workspace: env.target.workspace.clone(),
+            workflow: wf_name_raw.to_owned(),
+            words: None,
+        };
+        let prepared = PreparedIngestItem::prepare(key, now_ms, cooldown, created, &follow_up)
+            .map_err(store_err)?;
 
         Ok(PreparedIngestion {
             candidate_run_id,

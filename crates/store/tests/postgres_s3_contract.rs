@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use tokio_util::sync::CancellationToken;
 use yunta_domain::cluster::{DeploymentOutcome, DeploymentStatusRecord, LeaderRole};
-use yunta_domain::event::{Actor, Event, EventBody};
+use yunta_domain::event::{Actor, Event, EventBody, RunTarget};
 use yunta_domain::id::{
     DecisionId, Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind, Timestamp,
     WorkflowName,
 };
+use yunta_domain::ingestion::IncidentKey;
+use yunta_store::backend::ControlStore;
 use yunta_store::migrations::{sqlite_migrations, SCHEMA_VERSION};
 use yunta_store::postgres::pubsub::PG_CHANNEL_RUN_EVENTS;
 use yunta_store::postgres::{
@@ -413,13 +415,12 @@ fn postgres_real_migrations_events_concurrency_gc_and_p95() {
                     .enumerate()
                     .map(|(idx, key)| {
                         let id = RunId::from_parts(1_700_000_501_000, batch * 2 + idx as u128);
-                        yunta_store::sqlite::PreparedIngestItem::prepare(
-                            key.into(),
+                        PreparedIngestItem::prepare(
+                            work(key),
                             1_700_000_501_000,
                             60_000,
                             run_created_event(&id),
                             &[],
-                            "default".into(),
                         )
                         .unwrap()
                     })
@@ -435,32 +436,7 @@ fn postgres_real_migrations_events_concurrency_gc_and_p95() {
     });
     assert_eq!(pg_isolated.list_runs().unwrap().len(), 2);
 
-    // 3d. Verify concurrent same-fingerprint incident dedup (advisory lock prevents PK errors)
-    //     and `has_active_deployment_telemetry` requires `outcome = 'deployed'`.
-    let results: Vec<IncidentCheck> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for idx in 0..4u128 {
-            let store_ref = &pg_isolated;
-            handles.push(scope.spawn(move || {
-                let rid = RunId::from_parts(1_700_000_500_000, idx + 1);
-                store_ref
-                    .check_or_record_incident("fp-race-test", &rid, 1_700_000_000_000, 60_000)
-                    .unwrap()
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    let accepted = results
-        .iter()
-        .filter(|r| matches!(r, IncidentCheck::Accepted))
-        .count();
-    let deduped = results
-        .iter()
-        .filter(|r| matches!(r, IncidentCheck::Deduplicated { .. }))
-        .count();
-    assert_eq!(accepted, 1);
-    assert_eq!(deduped, 3);
-
+    // 3d. Verify `has_active_deployment_telemetry` requires `outcome = 'deployed'`.
     pg_isolated
         .record_deployment_event(&DeploymentStatusRecord {
             project_id: "proj-deploy".to_string(),
@@ -643,8 +619,327 @@ fn ticket(key: &str, run: &RunId, at_once: &[(Actor, EventBody)]) -> PreparedIng
     if let EventBody::RunCreated { config, .. } = &mut created.body {
         config.limits.parallel_runs = 1;
     }
-    let (now, project) = (created.at.as_millis(), "default".to_owned());
-    PreparedIngestItem::prepare(key.into(), now, 60_000, created, at_once, project).unwrap()
+    let now = created.at.as_millis();
+    PreparedIngestItem::prepare(work(key), now, 60_000, created, at_once).unwrap()
+}
+
+/// What the ticket `fingerprint` asks for when only the default project has work in it.
+fn work(fingerprint: &str) -> IncidentKey {
+    IncidentKey {
+        fingerprint: fingerprint.to_owned(),
+        project_id: "default".to_owned(),
+        workspace: None,
+        workflow: WorkflowName::example().as_str().to_owned(),
+        words: None,
+    }
+}
+
+/// Asks `store` for the work of `key` with a run `run` of its own.
+fn ask(store: &ControlStore, key: &IncidentKey, run: &RunId) -> IncidentCheck {
+    let mut created = run_created_event(run);
+    if let EventBody::RunCreated { config, .. } = &mut created.body {
+        config.limits.parallel_runs = 100;
+    }
+    let now = created.at.as_millis();
+    let item = PreparedIngestItem::prepare(key.clone(), now, 60_000, created, &[]).unwrap();
+    let mut answers = store
+        .ingest_incident_and_create_run_batch(vec![item])
+        .unwrap();
+    answers.pop().unwrap().unwrap().0
+}
+
+/// One ticket asks for the work of each project, team and workflow, and of each person's words.
+/// Each work gets its run, a repeat of it joins that run and no other, and a run that is deleted
+/// leaves its work free.
+fn check_each_work_of_a_ticket(store: &ControlStore) {
+    let run = |nth: usize| RunId::from_parts(1_700_000_330_000, nth as u128);
+    let ticket = work("github:acme/shop#1");
+    let in_words = |words: &str| Some(Digest::of_bytes(words.as_bytes()));
+    let works = [
+        ticket.clone(),
+        IncidentKey {
+            workflow: "yunta/review".to_owned(),
+            ..ticket.clone()
+        },
+        IncidentKey {
+            workspace: Some("checkout".to_owned()),
+            ..ticket.clone()
+        },
+        IncidentKey {
+            workspace: Some("platform".to_owned()),
+            ..ticket.clone()
+        },
+        IncidentKey {
+            project_id: "mobile".to_owned(),
+            ..ticket.clone()
+        },
+        IncidentKey {
+            words: in_words("Do the shop app"),
+            ..ticket.clone()
+        },
+        IncidentKey {
+            words: in_words("Do the mobile app"),
+            ..ticket.clone()
+        },
+    ];
+    for (nth, key) in works.iter().enumerate() {
+        let answer = ask(store, key, &run(nth));
+        assert_eq!(answer, IncidentCheck::Accepted, "{key:?}");
+    }
+    for (nth, key) in works.iter().enumerate() {
+        let joined = IncidentCheck::Deduplicated {
+            active_run_id: run(nth),
+            occurrence_count: 2,
+        };
+        assert_eq!(ask(store, key, &run(100 + nth)), joined, "{key:?}");
+    }
+
+    let at = Timestamp::from_millis(1_700_000_330_001);
+    let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+    store.append_next_batch(&run(0), at, closed).unwrap();
+    let held = ask(store, &ticket, &run(200));
+    assert!(
+        matches!(held, IncidentCheck::Deduplicated { active_run_id, .. } if active_run_id == run(0))
+    );
+    store
+        .delete_runs_records_with_public_event(&[run(0)], false, None)
+        .unwrap();
+    assert_eq!(ask(store, &ticket, &run(201)), IncidentCheck::Accepted);
+    let other = ask(store, &works[1], &run(202));
+    assert!(
+        matches!(other, IncidentCheck::Deduplicated { active_run_id, .. } if active_run_id == run(1))
+    );
+}
+
+#[test]
+fn sqlite_each_work_of_a_ticket_has_its_run() {
+    on_sqlite(check_each_work_of_a_ticket);
+}
+
+#[test]
+fn postgres_each_work_of_a_ticket_has_its_run() {
+    on_postgres("works", check_each_work_of_a_ticket);
+}
+
+/// Events that ask for one work at the same moment give one run, which the others join.
+fn check_one_work_asked_for_at_once(store: &ControlStore) {
+    let runs = [1, 2, 3, 4].map(|nth| RunId::from_parts(1_700_000_340_000, nth));
+    let barrier = std::sync::Barrier::new(runs.len());
+    let answers = std::thread::scope(|scope| {
+        let asking = runs.each_ref().map(|run| {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                (run, ask(store, &work("github:acme/shop#2"), run))
+            })
+        });
+        asking.map(|thread| thread.join().unwrap())
+    });
+    let started: Vec<_> = answers
+        .iter()
+        .filter(|(_, answer)| *answer == IncidentCheck::Accepted)
+        .map(|(run, _)| *run)
+        .collect();
+    assert_eq!(started.len(), 1, "{answers:?}");
+    for (_, answer) in &answers {
+        if let IncidentCheck::Deduplicated { active_run_id, .. } = answer {
+            assert_eq!(started.first(), Some(&active_run_id));
+        }
+    }
+    assert_eq!(store.count_running_runs().unwrap(), 1);
+}
+
+#[test]
+fn sqlite_one_work_asked_for_at_once_gives_one_run() {
+    on_sqlite(check_one_work_asked_for_at_once);
+}
+
+#[test]
+fn postgres_one_work_asked_for_at_once_gives_one_run() {
+    on_postgres("race", check_one_work_asked_for_at_once);
+}
+
+/// A store whose tickets were kept by project alone goes on: the run of a ticket holds its own
+/// work, and a row that names no run, or says something else than its run does, is left behind.
+/// `lose_first_event` makes the first event of a run unreadable, and `go_back` sets the version
+/// that kept the tickets that way.
+fn check_tickets_kept_by_project(
+    open: impl Fn() -> ControlStore,
+    sql: impl Fn(&str),
+    lose_first_event: impl Fn(&RunId) -> String,
+    go_back: &str,
+) {
+    let run = |nth| RunId::from_parts(1_700_000_350_000, nth);
+    let [of_a_team, alone, unreadable, gone] = [1, 2, 3, 4].map(run);
+    let created = |run: &RunId, project: &str, workspace: Option<&str>| {
+        let mut created = run_created_event(run);
+        if let EventBody::RunCreated {
+            target,
+            spend_project,
+            ..
+        } = &mut created.body
+        {
+            *spend_project = Some(project.to_owned());
+            *target = workspace.map(|workspace| {
+                Box::new(RunTarget {
+                    project_id: project.to_owned(),
+                    repository_id: ProjectId::example(),
+                    repository: None,
+                    workspace: Some(workspace.to_owned()),
+                    work_item: None,
+                    read_mode: None,
+                    read_paths: Vec::new(),
+                    knowledge_sources: Vec::new(),
+                    writable_paths: Vec::new(),
+                    dynamic_scope: false,
+                    protected_paths: Vec::new(),
+                    delivery_conditions: Vec::new(),
+                    changed_paths: Vec::new(),
+                    rejected_paths: Vec::new(),
+                })
+            });
+        }
+        created
+    };
+    {
+        let store = open();
+        for event in [
+            created(&of_a_team, "shop", Some("checkout")),
+            created(&alone, "default", None),
+            created(&unreadable, "default", None),
+        ] {
+            store.append(&event).unwrap();
+        }
+    }
+    sql(&lose_first_event(&unreadable));
+    sql(&format!(
+        "DROP TABLE incidents;
+         CREATE TABLE incidents (
+             fingerprint TEXT PRIMARY KEY,
+             active_run_id TEXT,
+             active_pr_number BIGINT,
+             occurrence_count BIGINT NOT NULL DEFAULT 1,
+             cooldown_until_ms BIGINT
+         );
+         INSERT INTO incidents (fingerprint, active_run_id, occurrence_count, cooldown_until_ms) VALUES
+             ('proj:shop:github:acme/shop#1', '{of_a_team}', 4, 1700000060000),
+             ('proj:default:jira:acme:SHOP-7', '{alone}', 1, NULL),
+             ('proj:default:github:acme/shop#3', '{unreadable}', 1, 1700000060000),
+             ('proj:default:github:acme/shop#4', '{gone}', 1, 1700000060000),
+             ('proj:default:github:acme/shop#5', NULL, 1, NULL),
+             ('proj:mobile:github:acme/shop#1', '{of_a_team}', 1, 1700000060000),
+             ('github:acme/shop#1', '{of_a_team}', 1, 1700000060000);
+         {go_back}"
+    ));
+
+    let store = open();
+    let of_the_team = IncidentKey {
+        project_id: "shop".to_owned(),
+        workspace: Some("checkout".to_owned()),
+        ..work("github:acme/shop#1")
+    };
+    assert_eq!(
+        ask(&store, &of_the_team, &run(10)),
+        IncidentCheck::Deduplicated {
+            active_run_id: of_a_team,
+            occurrence_count: 5,
+        }
+    );
+    assert_eq!(
+        ask(&store, &work("jira:acme:SHOP-7"), &run(11)),
+        IncidentCheck::Deduplicated {
+            active_run_id: alone,
+            occurrence_count: 2,
+        }
+    );
+    let left_behind = [
+        work("github:acme/shop#3"),
+        work("github:acme/shop#4"),
+        work("github:acme/shop#5"),
+        IncidentKey {
+            project_id: "mobile".to_owned(),
+            ..of_the_team
+        },
+    ];
+    for (nth, key) in left_behind.iter().enumerate() {
+        let answer = ask(&store, key, &run(20 + nth as u128));
+        assert_eq!(answer, IncidentCheck::Accepted, "{key:?}");
+    }
+}
+
+/// Reached by: `crates/store/src/migrations.rs`
+#[test]
+fn sqlite_tickets_kept_by_project_keep_their_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("yunta.db");
+    let open = || ControlStore::open_sqlite(path.clone()).unwrap();
+    let sql = |batch: &str| {
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(batch)
+            .unwrap()
+    };
+    let go_back = |version: u32| {
+        format!(
+            "UPDATE meta SET value = '{version}' WHERE key = 'schema_version';
+             PRAGMA user_version = {version};"
+        )
+    };
+    check_tickets_kept_by_project(
+        open,
+        sql,
+        |run| format!("UPDATE events SET body_json = '{{' WHERE run_id = '{run}'"),
+        &go_back(13),
+    );
+
+    // An older marker over the table of today keeps its rows.
+    for version in [13, 8] {
+        sql(&go_back(version));
+        let again = IncidentKey {
+            project_id: "shop".to_owned(),
+            workspace: Some("checkout".to_owned()),
+            ..work("github:acme/shop#1")
+        };
+        let answer = ask(&open(), &again, &RunId::from_parts(1_700_000_360_000, 1));
+        assert!(
+            matches!(&answer, IncidentCheck::Deduplicated { active_run_id, .. }
+                if *active_run_id == RunId::from_parts(1_700_000_350_000, 1)),
+            "from {version}: {answer:?}"
+        );
+    }
+}
+
+/// Reached by: `crates/store/src/postgres/migrations.rs`
+#[test]
+fn postgres_tickets_kept_by_project_keep_their_runs() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("tickets");
+    let sql = |batch: &str| {
+        let batch = format!("SET search_path TO {schema}; {batch}");
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (client, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            client.batch_execute(&batch).await.unwrap();
+        });
+    };
+    check_tickets_kept_by_project(
+        || {
+            ControlStore::connect_postgres(PostgresConfig {
+                dsn: dsn.clone(),
+                schema: schema.clone(),
+                ..PostgresConfig::default()
+            })
+            .unwrap()
+        },
+        sql,
+        |run| format!("DELETE FROM events WHERE run_id = '{run}'"),
+        "UPDATE meta SET value = '9' WHERE key = 'schema_version';
+         DELETE FROM schema_migrations WHERE version = 10;",
+    );
 }
 
 fn check_run_admission(store: &yunta_store::backend::ControlStore) {

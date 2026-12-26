@@ -24,9 +24,7 @@ use crate::server_state::{
     ClaimScheduleSlotResult, PersistedAuditRow, PersistedOutboxDelivery, PersistedPublicEventRow,
     PersistedTokenRow, PersistedWebhookRow, QueuedScheduleSlot,
 };
-use crate::sqlite::{
-    IncidentCheck, IngestItemOutcome, PreparedIngestItem, RunStatusCounts, SqliteStore,
-};
+use crate::sqlite::{IngestItemOutcome, PreparedIngestItem, RunStatusCounts, SqliteStore};
 use crate::traits::{
     ActiveWorkerLeaseRow, BlobStore, EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry,
     PublicEventRow, RunSummary, StoreError, WorkerQueueRow,
@@ -252,19 +250,6 @@ impl ControlStore {
 
     pub fn latest_branch_for_run(&self, run: &RunId) -> Result<Option<String>, StoreError> {
         dispatch_store!(self, latest_branch_for_run(run))
-    }
-
-    pub fn check_or_record_incident(
-        &self,
-        fingerprint: &str,
-        candidate_run_id: &RunId,
-        now_ms: i64,
-        cooldown_ms: i64,
-    ) -> Result<IncidentCheck, StoreError> {
-        dispatch_store!(
-            self,
-            check_or_record_incident(fingerprint, candidate_run_id, now_ms, cooldown_ms)
-        )
     }
 
     pub fn ingest_incident_and_create_run_batch(

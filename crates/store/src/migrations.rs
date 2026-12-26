@@ -27,7 +27,7 @@ pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 
 /// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 /// Current derived-projection format version stored in `meta.projection_version`. Three, because
 /// a stored run snapshot says which checks of a delivery are red and at which step a person
@@ -605,6 +605,57 @@ CREATE TABLE IF NOT EXISTS side_chat_spending (
 CREATE INDEX IF NOT EXISTS idx_side_chat_spending_day
     ON side_chat_spending(person, at);";
 
+/// Keeps a ticket by the work it asks for, where a row said only its project. Each row takes the
+/// team and the workflow of its run. A row that names no run, or another project than its run's,
+/// says nothing about any work and is left behind.
+pub(crate) const INCIDENTS_BY_WORK_SQL: &str = "CREATE TABLE incidents_moving AS
+SELECT
+    substr(i.fingerprint, length('proj:' || s.project_id || ':') + 1) AS fingerprint,
+    s.project_id AS project_id,
+    COALESCE(e.body_json -> 'target' ->> 'workspace', '') AS workspace,
+    r.workflow AS workflow,
+    i.active_run_id AS active_run_id,
+    i.occurrence_count AS occurrence_count,
+    COALESCE(i.cooldown_until_ms, 0) AS cooldown_until_ms
+FROM incidents i
+JOIN runs r ON r.run_id = i.active_run_id
+JOIN events e ON e.run_id = i.active_run_id AND e.seq = 1
+JOIN run_starters s ON s.run_id = i.active_run_id
+    AND substr(i.fingerprint, 1, length('proj:' || s.project_id || ':'))
+        = 'proj:' || s.project_id || ':';
+
+DROP TABLE incidents;
+
+CREATE TABLE incidents (
+    fingerprint TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    workspace TEXT NOT NULL DEFAULT '',
+    workflow TEXT NOT NULL,
+    words TEXT NOT NULL DEFAULT '',
+    active_run_id TEXT NOT NULL,
+    occurrence_count BIGINT NOT NULL DEFAULT 1,
+    cooldown_until_ms BIGINT NOT NULL,
+    PRIMARY KEY (fingerprint, project_id, workspace, workflow, words)
+);
+
+CREATE INDEX idx_incidents_active_run_id
+    ON incidents(active_run_id);
+
+INSERT INTO incidents (fingerprint, project_id, workspace, workflow, active_run_id,
+                       occurrence_count, cooldown_until_ms)
+SELECT fingerprint, project_id, workspace, workflow, active_run_id, occurrence_count,
+       cooldown_until_ms
+FROM incidents_moving;
+
+DROP TABLE incidents_moving;";
+
+/// Takes out the rows whose run has a first event SQLite cannot read as JSON, which would stop the
+/// whole migration. PostgreSQL never stores one.
+const UNREADABLE_INCIDENTS_SQL: &str = "DELETE FROM incidents WHERE EXISTS (
+    SELECT 1 FROM events e
+    WHERE e.run_id = incidents.active_run_id AND e.seq = 1 AND NOT json_valid(e.body_json)
+);";
+
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
     &[MIGRATION_2_SQL],
@@ -633,6 +684,7 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[WORKSPACE_EVENTS_SQL],
     &[RUN_VOICE_SQL],
     &[SIDE_CHAT_SQL],
+    &[UNREADABLE_INCIDENTS_SQL, "\n", INCIDENTS_BY_WORK_SQL],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -655,6 +707,7 @@ pub fn sqlite_migrations() -> Migrations<'static> {
         M::up(WORKSPACE_EVENTS_SQL),
         M::up(RUN_VOICE_SQL),
         M::up(SIDE_CHAT_SQL),
+        M::up_with_hook("", key_incidents_by_work),
     ])
 }
 
@@ -665,6 +718,15 @@ fn add_gateway_reservation_column(
 ) -> rusqlite_migration::HookResult {
     if !table_has_column(tx, "gateway_run_usage", "reserved_tokens")? {
         tx.execute_batch(MIGRATION_10_SQL)?;
+    }
+    Ok(())
+}
+
+// An older schema marker can come back over the table of today, whose rows stay as they are.
+fn key_incidents_by_work(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
+    if !table_has_column(tx, "incidents", "workflow")? {
+        tx.execute_batch(UNREADABLE_INCIDENTS_SQL)?;
+        tx.execute_batch(INCIDENTS_BY_WORK_SQL)?;
     }
     Ok(())
 }
@@ -685,7 +747,10 @@ fn schema_9_add_worker_lease_heartbeat_hook(
         tx.execute_batch(MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL)?;
         tx.execute_batch(MIGRATION_9_SCHEDULE_QUEUE_BACKFILL_SQL)?;
     }
-    tx.execute_batch(MIGRATION_9_INCIDENTS_BACKFILL_SQL)?;
+    // A table that keeps the project in a column of its own takes no project in the fingerprint.
+    if !table_has_column(tx, "incidents", "project_id")? {
+        tx.execute_batch(MIGRATION_9_INCIDENTS_BACKFILL_SQL)?;
+    }
     Ok(())
 }
 
@@ -2053,6 +2118,7 @@ mod tests {
             "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
             "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
             "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
+            "5daf6c08c407bdd0c48c6d08dd518f596b1e799dbd824cb050cd93cf51815cc2",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());
@@ -2748,7 +2814,7 @@ mod tests {
                 [],
             )
             .unwrap();
-            sqlite_migrations().to_latest(&mut conn).unwrap();
+            sqlite_migrations().to_version(&mut conn, 9).unwrap();
             let fps: Vec<String> = {
                 let mut stmt = conn
                     .prepare("SELECT fingerprint FROM incidents ORDER BY fingerprint ASC")

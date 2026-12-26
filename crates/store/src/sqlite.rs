@@ -19,6 +19,7 @@ use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
     DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
+use yunta_domain::ingestion::IncidentKey;
 
 use crate::migrations::{
     check_and_advance_sqlite_projection_version, migrate, write_projection_version,
@@ -81,14 +82,15 @@ pub(crate) fn add_worker_slots(
     *slots = slots.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
 }
 
-/// Result of checking and recording an inbound work-item fingerprint in `incidents`.
+/// What became of an event that asked for the work of an [`IncidentKey`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncidentCheck {
-    /// New or cooldown-expired incident accepted and bound to `run_id`.
+    /// Nothing was doing that work, or what did is over and its cooldown passed: the event's own run
+    /// does it.
     Accepted,
-    /// Duplicate delivery suppressed while an active run exists or cooldown is active.
+    /// `active_run_id` does that work, or did it a moment ago.
     Deduplicated {
-        active_run_id: Option<RunId>,
+        active_run_id: RunId,
         occurrence_count: u64,
     },
 }
@@ -96,28 +98,22 @@ pub enum IncidentCheck {
 /// Outcome for one item committed inside [`SqliteStore::ingest_incident_and_create_run_batch`].
 pub type IngestItemOutcome = Result<(IncidentCheck, Vec<Event>), StoreError>;
 
-/// Normalizes blank or zero-ULID sentinel project identifiers to `"default"`.
-pub(crate) fn normalize_incident_project(project_id: &str) -> &str {
-    let trimmed = project_id.trim();
-    if trimmed.is_empty() || trimmed == "01J00000000000000000000000" {
-        "default"
-    } else {
-        trimmed
-    }
-}
-
-/// Computes the project-scoped `incidents` primary key so identical fingerprints across
-/// distinct repositories never suppress each other or disclose cross-project run identity.
-pub(crate) fn scoped_incident_key(project_id: &str, fingerprint: &str) -> String {
-    let proj = normalize_incident_project(project_id);
-    format!("proj:{proj}:{fingerprint}")
+/// `key` as the columns of the primary key of `incidents`, in their order. What a key leaves out is
+/// the empty string there, because two `NULL`s never are the same row.
+pub(crate) fn incident_columns(key: &IncidentKey) -> [&str; 5] {
+    [
+        &key.fingerprint,
+        &key.project_id,
+        key.workspace.as_deref().unwrap_or_default(),
+        &key.workflow,
+        key.words.as_ref().map(Digest::as_str).unwrap_or_default(),
+    ]
 }
 
 /// Pre-serialized payload for one work item participating in a group-committed
 /// [`SqliteStore::ingest_incident_and_create_run_batch`] transaction.
 pub struct PreparedIngestItem {
-    pub(crate) project_id: String,
-    pub(crate) fingerprint: String,
+    pub(crate) key: IncidentKey,
     pub(crate) now_ms: i64,
     pub(crate) cooldown_ms: i64,
     pub(crate) created: Event,
@@ -131,22 +127,18 @@ impl PreparedIngestItem {
     /// Validates follow-up event ordering and pre-serializes event JSON outside the
     /// SQLite connection lock.
     pub fn prepare(
-        fingerprint: String,
+        key: IncidentKey,
         now_ms: i64,
         cooldown_ms: i64,
         mut created: Event,
         follow_up: &[(Actor, EventBody)],
-        starter_project_id: String,
     ) -> Result<Self, StoreError> {
-        let project_id = normalize_incident_project(&starter_project_id).to_string();
         if let EventBody::RunCreated {
             ref mut spend_project,
             ..
         } = created.body
         {
-            if spend_project.is_none() && !starter_project_id.trim().is_empty() {
-                *spend_project = Some(starter_project_id.trim().to_string());
-            }
+            spend_project.get_or_insert_with(|| key.project_id.clone());
         }
         let created_ser = SerializedEvent::from_event(&created)?;
         let mut next_seq = created.seq.get().saturating_add(1);
@@ -174,8 +166,7 @@ impl PreparedIngestItem {
             next_seq = next_seq.saturating_add(1);
         }
         Ok(Self {
-            project_id,
-            fingerprint,
+            key,
             now_ms,
             cooldown_ms,
             created,
@@ -610,29 +601,6 @@ impl SqliteStore {
             EventBody::BranchBound { branch_name, .. } => Some(branch_name),
             _ => None,
         })
-    }
-
-    /// Atomically checks `incidents` for deduplication and either suppresses the duplicate
-    /// (incrementing `occurrence_count`) or reserves `fingerprint` for `candidate_run_id`.
-    pub fn check_or_record_incident(
-        &self,
-        fingerprint: &str,
-        candidate_run_id: &RunId,
-        now_ms: i64,
-        cooldown_ms: i64,
-    ) -> Result<IncidentCheck, StoreError> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let res = check_or_record_incident_in_tx(
-            &tx,
-            "default",
-            fingerprint,
-            candidate_run_id,
-            now_ms,
-            cooldown_ms,
-        )?;
-        tx.commit()?;
-        Ok(res)
     }
 
     /// Commits a batch of pre-serialized ingestion items inside one immediate SQLite
@@ -4307,8 +4275,7 @@ fn apply_prepared_ingest_in_tx(
 ) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
     let res = check_or_record_incident_in_tx(
         tx,
-        &item.project_id,
-        &item.fingerprint,
+        &item.key,
         &item.created.run,
         item.now_ms,
         item.cooldown_ms,
@@ -4343,84 +4310,52 @@ fn apply_prepared_ingest_in_tx(
 
 fn check_or_record_incident_in_tx(
     tx: &Connection,
-    project_id: &str,
-    fingerprint: &str,
+    key: &IncidentKey,
     candidate_run_id: &RunId,
     now_ms: i64,
     cooldown_ms: i64,
 ) -> Result<IncidentCheck, StoreError> {
-    let norm_proj = normalize_incident_project(project_id);
-    let scoped_fp = scoped_incident_key(norm_proj, fingerprint);
-    let existing: Option<(Option<String>, i64, Option<i64>)> = tx
+    let [fingerprint, project, workspace, workflow, words] = incident_columns(key);
+    let joined: Option<(String, i64)> = tx
         .prepare_cached(
-            "SELECT active_run_id, occurrence_count, cooldown_until_ms
-             FROM incidents WHERE fingerprint = ?1",
+            "UPDATE incidents SET occurrence_count = occurrence_count + 1
+             WHERE fingerprint = ?1 AND project_id = ?2 AND workspace = ?3 AND workflow = ?4
+               AND words = ?5
+               AND EXISTS (
+                   SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
+                     AND (r.status IN ('running', 'waiting', 'stopped')
+                          OR incidents.cooldown_until_ms > ?6))
+             RETURNING active_run_id, occurrence_count",
         )?
-        .query_row([scoped_fp.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        .query_row(
+            params![fingerprint, project, workspace, workflow, words, now_ms],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?;
-
-    if let Some((active_run, count, cooldown_until)) = existing {
-        let (run_still_active, active_belongs_to_project) = if let Some(ref rid) = active_run {
-            let row: Option<(String, String)> = tx
-                .prepare_cached(
-                    "SELECT r.status, COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default')
-                     FROM runs r
-                     LEFT JOIN run_starters rs ON rs.run_id = r.run_id
-                     WHERE r.run_id = ?1",
-                )?
-                .query_row([rid.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?;
-            match row {
-                Some((status, run_proj)) => (
-                    run_proj == norm_proj
-                        && matches!(status.as_str(), "running" | "waiting" | "stopped"),
-                    run_proj == norm_proj,
-                ),
-                None => (true, true),
-            }
-        } else {
-            (false, false)
-        };
-        let within_cooldown = cooldown_until.is_some_and(|until| now_ms < until);
-        if run_still_active || within_cooldown {
-            let next_count = count.saturating_add(1);
-            tx.prepare_cached("UPDATE incidents SET occurrence_count = ?2 WHERE fingerprint = ?1")?
-                .execute(params![scoped_fp.as_str(), next_count])?;
-            let active_id = if active_belongs_to_project {
-                active_run.and_then(|s| RunId::parse(s).ok())
-            } else {
-                None
-            };
-            return Ok(IncidentCheck::Deduplicated {
-                active_run_id: active_id,
-                occurrence_count: u64::try_from(next_count).unwrap_or(1),
-            });
-        }
-        let next_until = now_ms.saturating_add(cooldown_ms);
-        tx.prepare_cached(
-            "UPDATE incidents
-             SET active_run_id = ?2, occurrence_count = occurrence_count + 1, cooldown_until_ms = ?3
-             WHERE fingerprint = ?1",
-        )?
-        .execute(params![
-            scoped_fp.as_str(),
-            candidate_run_id.as_str(),
-            next_until
-        ])?;
-    } else {
-        let next_until = now_ms.saturating_add(cooldown_ms);
-        tx.prepare_cached(
-            "INSERT INTO incidents (fingerprint, active_run_id, active_pr_number, occurrence_count, cooldown_until_ms)
-             VALUES (?1, ?2, NULL, 1, ?3)",
-        )?
-        .execute(params![
-            scoped_fp.as_str(),
-            candidate_run_id.as_str(),
-            next_until
-        ])?;
+    if let Some((run, count)) = joined {
+        return Ok(IncidentCheck::Deduplicated {
+            active_run_id: RunId::parse(run)?,
+            occurrence_count: u64::try_from(count).unwrap_or(1),
+        });
     }
+    tx.prepare_cached(
+        "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,
+                                active_run_id, cooldown_until_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (fingerprint, project_id, workspace, workflow, words) DO UPDATE
+         SET active_run_id = excluded.active_run_id,
+             occurrence_count = incidents.occurrence_count + 1,
+             cooldown_until_ms = excluded.cooldown_until_ms",
+    )?
+    .execute(params![
+        fingerprint,
+        project,
+        workspace,
+        workflow,
+        words,
+        candidate_run_id.as_str(),
+        now_ms.saturating_add(cooldown_ms),
+    ])?;
     Ok(IncidentCheck::Accepted)
 }
 
@@ -5394,34 +5329,38 @@ mod tests {
             },
         )];
 
+        let work = |fingerprint: &str| IncidentKey {
+            fingerprint: fingerprint.to_string(),
+            project_id: "proj-a".to_string(),
+            workspace: None,
+            workflow: WorkflowName::example().as_str().to_string(),
+            words: None,
+        };
         // Item 1 (accepted) + Item 2 (same fingerprint -> deduplicated in same tx)
         // + Item 3 (invalid seq 2 -> savepoint rolled back without harming Item 1 or Item 2).
         let items = vec![
             PreparedIngestItem::prepare(
-                "fp-shared".to_string(),
+                work("fp-shared"),
                 1_700_000_000_000,
                 60_000,
                 make_created(&r1, 1),
                 &follow,
-                "proj-a".to_string(),
             )
             .unwrap(),
             PreparedIngestItem::prepare(
-                "fp-shared".to_string(),
+                work("fp-shared"),
                 1_700_000_000_000,
                 60_000,
                 make_created(&r2, 1),
                 &[],
-                "proj-a".to_string(),
             )
             .unwrap(),
             PreparedIngestItem::prepare(
-                "fp-bad-seq".to_string(),
+                work("fp-bad-seq"),
                 1_700_000_000_000,
                 60_000,
                 make_created(&r3, 2),
                 &[],
-                "proj-a".to_string(),
             )
             .unwrap(),
         ];
@@ -5435,7 +5374,7 @@ mod tests {
         assert_eq!(
             *c2,
             IncidentCheck::Deduplicated {
-                active_run_id: Some(r1.clone()),
+                active_run_id: r1.clone(),
                 occurrence_count: 2,
             }
         );
@@ -5462,12 +5401,18 @@ mod tests {
         );
         assert!(store.events_for_run(&r2).unwrap().is_empty());
         assert!(store.events_for_run(&r3).unwrap().is_empty());
-        assert_eq!(
-            store
-                .check_or_record_incident("fp-bad-seq", &r3, 1_700_000_000_000, 60_000)
-                .unwrap(),
-            IncidentCheck::Accepted
-        );
+        let again = PreparedIngestItem::prepare(
+            work("fp-bad-seq"),
+            1_700_000_000_000,
+            60_000,
+            make_created(&r3, 1),
+            &[],
+        )
+        .unwrap();
+        let outcomes = store
+            .ingest_incident_and_create_run_batch(vec![again])
+            .unwrap();
+        assert_eq!(outcomes[0].as_ref().unwrap().0, IncidentCheck::Accepted);
     }
 
     #[test]

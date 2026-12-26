@@ -48,6 +48,7 @@ use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
     DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
+use yunta_domain::ingestion::IncidentKey;
 
 use crate::migrations::PROJECTION_VERSION;
 use crate::postgres::migrations::{
@@ -55,7 +56,8 @@ use crate::postgres::migrations::{
 };
 use crate::postgres::pubsub::{MAX_PG_NOTIFY_BYTES, PG_CHANNEL_RUN_EVENTS};
 use crate::sqlite::{
-    deserialize_event_body, IncidentCheck, IngestItemOutcome, PreparedIngestItem, RunStatusCounts,
+    deserialize_event_body, incident_columns, IncidentCheck, IngestItemOutcome, PreparedIngestItem,
+    RunStatusCounts,
 };
 use crate::traits::{
     EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
@@ -1819,7 +1821,7 @@ impl PostgresStore {
             // before any item takes the public-event lock, in the same order on all pods.
             let fingerprints: Vec<_> = items
                 .iter()
-                .map(|item| crate::sqlite::scoped_incident_key(&item.project_id, &item.fingerprint))
+                .map(|item| item.key.fingerprint.as_str())
                 .collect();
             lock_incident_fingerprints(&tx, &fingerprints).await?;
             let mut outcomes = Vec::with_capacity(items.len());
@@ -1840,31 +1842,6 @@ impl PostgresStore {
             tx.commit().await.map_err(pg_err)?;
             run_counts.store(counts.0, counts.1);
             Ok(outcomes)
-        })
-    }
-
-    /// Atomically checks `incidents` for deduplication and either suppresses the duplicate
-    /// or reserves `fingerprint` for `candidate_run_id`.
-    pub fn check_or_record_incident(
-        &self,
-        fingerprint: &str,
-        candidate_run_id: &RunId,
-        now_ms: i64,
-        cooldown_ms: i64,
-    ) -> Result<IncidentCheck, StoreError> {
-        let pool = self.pool.clone();
-        let fp = fingerprint.to_string();
-        let run_id = candidate_run_id.clone();
-        self.block_on(async move {
-            let mut client = get_client(&pool).await?;
-            let tx = client.transaction().await.map_err(pg_err)?;
-            lock_incident_fingerprints(&tx, &[crate::sqlite::scoped_incident_key("default", &fp)])
-                .await?;
-            let res =
-                check_or_record_incident_pg(&tx, "default", &fp, &run_id, now_ms, cooldown_ms)
-                    .await?;
-            tx.commit().await.map_err(pg_err)?;
-            Ok(res)
         })
     }
 
@@ -3208,8 +3185,7 @@ async fn apply_prepared_ingest_pg(
 ) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
     let check = check_or_record_incident_pg(
         tx,
-        &item.project_id,
-        &item.fingerprint,
+        &item.key,
         &item.created.run,
         item.now_ms,
         item.cooldown_ms,
@@ -3263,19 +3239,19 @@ async fn apply_prepared_ingest_pg(
 
 async fn lock_incident_fingerprints(
     tx: &deadpool_postgres::Transaction<'_>,
-    keys: &[String],
+    fingerprints: &[&str],
 ) -> Result<(), StoreError> {
     tx.execute(
         "SELECT pg_advisory_xact_lock(k) FROM
             (SELECT DISTINCT hashtextextended(fp, 1) AS k FROM unnest($1::text[]) AS t(fp) ORDER BY k) AS keys",
-        &[&keys],
+        &[&fingerprints],
     ).await.map_err(pg_err)?;
     // A prune deletes incidents in run order before publishing its outbox event.
     // Take the same row locks before any item in this batch can publish.
     tx.execute(
         "SELECT 1 FROM incidents WHERE fingerprint = ANY($1::text[])
          ORDER BY active_run_id, fingerprint FOR UPDATE",
-        &[&keys],
+        &[&fingerprints],
     )
     .await
     .map_err(pg_err)?;
@@ -3284,87 +3260,57 @@ async fn lock_incident_fingerprints(
 
 async fn check_or_record_incident_pg(
     tx: &deadpool_postgres::Transaction<'_>,
-    project_id: &str,
-    fingerprint: &str,
+    key: &IncidentKey,
     candidate_run_id: &RunId,
     now_ms: i64,
     cooldown_ms: i64,
 ) -> Result<IncidentCheck, StoreError> {
-    let norm_proj = crate::sqlite::normalize_incident_project(project_id);
-    let scoped_fp = crate::sqlite::scoped_incident_key(norm_proj, fingerprint);
-    let existing = tx
+    let [fingerprint, project, workspace, workflow, words] = incident_columns(key);
+    let joined = tx
         .query_opt(
-            "SELECT active_run_id, occurrence_count, cooldown_until_ms
-             FROM incidents WHERE fingerprint = $1 FOR UPDATE",
-            &[&scoped_fp],
+            "UPDATE incidents SET occurrence_count = occurrence_count + 1
+             WHERE fingerprint = $1 AND project_id = $2 AND workspace = $3 AND workflow = $4
+               AND words = $5
+               AND EXISTS (
+                   SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
+                     AND (r.status IN ('running', 'waiting', 'stopped')
+                          OR incidents.cooldown_until_ms > $6))
+             RETURNING active_run_id, occurrence_count",
+            &[
+                &fingerprint,
+                &project,
+                &workspace,
+                &workflow,
+                &words,
+                &now_ms,
+            ],
         )
         .await
         .map_err(pg_err)?;
-    let next_cooldown = now_ms.saturating_add(cooldown_ms);
-    if let Some(row) = existing {
-        let active_run: Option<String> = row.get(0);
-        let count_i: i64 = row.get(1);
-        let cooldown_until: Option<i64> = row.get(2);
-        let (active_is_live, active_belongs_to_project) = if let Some(ref rid) = active_run {
-            let run_row = tx
-                .query_opt(
-                    "SELECT r.status, COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default')
-                     FROM runs r
-                     LEFT JOIN run_starters rs ON rs.run_id = r.run_id
-                     WHERE r.run_id = $1",
-                    &[&rid],
-                )
-                .await
-                .map_err(pg_err)?;
-            match run_row {
-                Some(r) => {
-                    let st: String = r.get(0);
-                    let run_proj: String = r.get(1);
-                    (
-                        run_proj == norm_proj
-                            && matches!(st.as_str(), "running" | "waiting" | "stopped"),
-                        run_proj == norm_proj,
-                    )
-                }
-                None => (true, true),
-            }
-        } else {
-            (false, false)
-        };
-        let in_cooldown = cooldown_until.is_some_and(|until| now_ms < until);
-        if active_is_live || in_cooldown {
-            let next_count = count_i.saturating_add(1);
-            tx.execute(
-                "UPDATE incidents SET occurrence_count = $2 WHERE fingerprint = $1",
-                &[&scoped_fp, &next_count],
-            )
-            .await
-            .map_err(pg_err)?;
-            let active_id = if active_belongs_to_project {
-                active_run.and_then(|s| RunId::parse(s).ok())
-            } else {
-                None
-            };
-            return Ok(IncidentCheck::Deduplicated {
-                active_run_id: active_id,
-                occurrence_count: u64::try_from(next_count).unwrap_or(1),
-            });
-        }
-        tx.execute(
-            "UPDATE incidents
-             SET active_run_id = $2, occurrence_count = occurrence_count + 1, cooldown_until_ms = $3
-             WHERE fingerprint = $1",
-            &[&scoped_fp, &candidate_run_id.as_str(), &next_cooldown],
-        )
-        .await
-        .map_err(pg_err)?;
-        return Ok(IncidentCheck::Accepted);
+    if let Some(row) = joined {
+        let count: i64 = row.get(1);
+        return Ok(IncidentCheck::Deduplicated {
+            active_run_id: RunId::parse(row.get::<_, &str>(0))?,
+            occurrence_count: u64::try_from(count).unwrap_or(1),
+        });
     }
-
     tx.execute(
-        "INSERT INTO incidents (fingerprint, active_run_id, occurrence_count, cooldown_until_ms)
-         VALUES ($1, $2, 1, $3)",
-        &[&scoped_fp, &candidate_run_id.as_str(), &next_cooldown],
+        "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,
+                                active_run_id, cooldown_until_ms)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (fingerprint, project_id, workspace, workflow, words) DO UPDATE
+         SET active_run_id = excluded.active_run_id,
+             occurrence_count = incidents.occurrence_count + 1,
+             cooldown_until_ms = excluded.cooldown_until_ms",
+        &[
+            &fingerprint,
+            &project,
+            &workspace,
+            &workflow,
+            &words,
+            &candidate_run_id.as_str(),
+            &now_ms.saturating_add(cooldown_ms),
+        ],
     )
     .await
     .map_err(pg_err)?;
