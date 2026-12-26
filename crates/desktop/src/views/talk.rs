@@ -4,23 +4,21 @@
 //! with the agent it is for. One box shows on the page of a run and one in the agent dock, both
 //! over the same draft, so a person goes on in one where they left the other.
 
-use std::collections::BTreeMap;
-
 use gpui::{
     div, prelude::*, AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable,
-    FontWeight, HighlightStyle, Render, SharedString, Stateful, StyledText, Subscription, Window,
+    FontWeight, Render, SharedString, Subscription, Window,
 };
 use yunta_domain::id::RunId;
 use yunta_protocol::views::RunView;
-use yunta_render::session_model::{AnswerAuthor, AnswerAuthors, SessionModelWords};
+use yunta_render::relay::{conversation_of, role_of, Said, Thread, ThreadLine};
 
-use super::components::agent_mark;
+use super::components::{agent_mark, figure_parts};
 use super::text_input::{TextInput, TextInputEvent};
 use super::writing_box::{send_button, writing_box, SendFace, LETTER, LINE, MOST_HEIGHT};
 use crate::actions::SendMessage;
 use crate::connection::DaemonConnection;
 use crate::theme::DesktopTheme;
-use crate::workspace::{DesktopStore, Recipient, VoiceEntry, VoiceEntryKind};
+use crate::workspace::{DesktopStore, Recipient, VoiceEntryKind};
 
 /// Two rows: a message to an agent is mostly shorter than what a run begins with.
 const LEAST_HEIGHT: f32 = 48.;
@@ -226,46 +224,47 @@ impl Render for MessageBoxView {
     }
 }
 
-/// What the agent of `run` and the person said last, or that the agent is still to say something.
-/// `None` when no agent is at work and none comes.
+/// Who answers in the conversation with the agent of `run`, and what was said last there, or that
+/// the agent is still to say something. `None` when no agent is at work and none comes.
 pub(crate) fn last_said(
     store: &DesktopStore,
     run: &RunView,
     t: &DesktopTheme,
 ) -> Option<AnyElement> {
-    let (who, others, agent) = match store.recipient(run) {
+    let (who, conversation) = match store.recipient(run) {
         Recipient::Live(agent) => {
-            let SessionModelWords { pick, others } = SessionModelWords::of(agent);
-            (format!("{} · {pick}", agent.runner), others, Some(agent))
+            let conversation = conversation_of(&run.sessions, &agent.id)?;
+            (role_of(&conversation).to_owned(), Some(conversation))
         }
         Recipient::Coming(stop) => {
             let runner = stop.only_runner().map(ToString::to_string);
-            let who = runner.unwrap_or_else(|| stop.label.clone());
-            (who, Vec::new(), None)
+            (runner.unwrap_or_else(|| stop.label.clone()), None)
         }
         Recipient::Unchosen | Recipient::Nobody => return None,
     };
+    let figure = conversation.as_ref().map(|it| it.head());
     let stream = store.voice_streams.get(&run.id);
-    let said = || {
-        let entries = stream.into_iter().flatten().rev();
-        entries.filter(|entry| agent.is_some_and(|agent| entry.source.as_ref() == Some(&agent.id)))
+    let stream = stream.map_or(&[][..], Vec::as_slice);
+    let entries = stream.iter().enumerate();
+    let entries = entries.filter_map(|(at, entry)| entry.of_conversation(at));
+    let entries: Vec<_> = entries.collect();
+    let thread = conversation.map(|it| Thread::of(&it, &entries));
+    let is = |said: &Said, kind: fn(&VoiceEntryKind) -> bool| {
+        stream.get(said.at).is_some_and(|entry| kind(&entry.kind))
     };
-    let heard = said().any(|entry| !matches!(entry.kind, VoiceEntryKind::OperatorSteer));
-    let is_call = |entry: &&VoiceEntry| matches!(entry.kind, VoiceEntryKind::ToolCall { .. });
-    let mut last: Vec<&VoiceEntry> = said()
-        .filter(|entry| !is_call(entry))
-        .take(LAST_SAID)
-        .collect();
-    last.reverse();
-    // A call that something was said after is over.
-    let at_work = said().next().filter(is_call);
-    let mut before = AnswerAuthors::default();
-    let authors = stream.into_iter().flatten().filter_map(|entry| {
-        let author = entry.author(&mut before)?;
-        Some((entry.seq, author))
+    let is_call = |said: &Said| is(said, |kind| matches!(kind, VoiceEntryKind::ToolCall { .. }));
+    let lines = thread.iter().flat_map(|thread| &thread.lines);
+    let mut said = lines.filter_map(|line| match line {
+        ThreadLine::Said(said) => Some(said),
+        ThreadLine::Relay(_) => None,
     });
-    // Of all it said, because the first of a stretch says more than the rest.
-    let authors: BTreeMap<u64, AnswerAuthor> = authors.collect();
+    let heard = said
+        .clone()
+        .any(|said| !is(said, |kind| matches!(kind, VoiceEntryKind::OperatorSteer)));
+    // A call that something was said after is over.
+    let at_work = said.next_back().filter(|said| is_call(said));
+    let at_work = at_work.and_then(|said| Some((said.at, stream.get(said.at)?)));
+    let last = thread.map(|thread| thread.last(LAST_SAID, |said| !is_call(said)));
     let muted = |id: ElementId, words: String| {
         div()
             .mt(t.scaled(6.))
@@ -288,76 +287,80 @@ pub(crate) fn last_said(
             .text_color(t.ink_body())
             .child(
                 div()
+                    .id("run-talk-who")
+                    .role(gpui::Role::Label)
+                    .aria_label(SharedString::from(figure.as_ref().map_or_else(
+                        || who.clone(),
+                        |figure| format!("{who} · {}", figure.spoken()),
+                    )))
                     .flex()
-                    .items_center()
-                    .gap(t.scaled(8.))
+                    .flex_wrap()
+                    .gap_x(t.scaled(6.))
                     .text_size(t.scaled(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.ink_primary())
-                    .child(agent_mark(
-                        agent.and_then(|a| a.cli),
-                        t,
-                        16.,
-                        t.ink_primary(),
-                    ))
-                    .child(gpui::Text::new("run-talk-who".into(), who.into())),
+                    .when(figure.is_none(), |head| {
+                        head.child(agent_mark(None, t, 16., t.ink_primary()))
+                    })
+                    .child(SharedString::from(who))
+                    .when_some(figure, |head, figure| {
+                        head.child("·").children(figure_parts(&figure, 21., t))
+                    }),
             )
-            .children(others.into_iter().enumerate().map(|(at, sentence)| {
-                let id = ElementId::NamedInteger("run-talk-other".into(), at as u64);
-                div()
-                    .text_size(t.scaled(13.))
-                    .text_color(t.ink_muted())
-                    .child(gpui::Text::new(id, sentence.into()))
-            }))
             .when(!heard, |talk| {
                 talk.child(muted(
                     "run-talk-waiting".into(),
                     "Waiting for the first update from this agent.".into(),
                 ))
             })
-            .children(last.into_iter().map(|entry| {
-                let id = said_id(entry);
-                match entry.kind {
-                    VoiceEntryKind::OperatorSteer => own_words(id, &entry.text, t),
-                    VoiceEntryKind::AgentProse => div()
-                        .mt(t.scaled(6.))
-                        .children(authors.get(&entry.seq).map(|author| {
-                            let id = ElementId::NamedInteger("run-talk-author".into(), entry.seq);
-                            written_by(id, author, t).text_size(t.scaled(13.))
-                        }))
-                        .child(gpui::Text::new(id, entry.text.clone().into())),
-                    VoiceEntryKind::ToolCall { .. } | VoiceEntryKind::SystemNotice => {
-                        muted(id, entry.text.clone())
-                    }
-                }
-            }))
-            .children(at_work.map(|call| muted(said_id(call), call.text.clone()).truncate()))
+            .children(
+                last.into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(place, line)| {
+                        let said = match line {
+                            ThreadLine::Said(said) => said,
+                            ThreadLine::Relay(relay) => {
+                                let id =
+                                    ElementId::NamedInteger("run-talk-relay".into(), place as u64);
+                                return Some(muted(id, relay.sentence).text_size(t.scaled(13.)));
+                            }
+                        };
+                        let entry = stream.get(said.at)?;
+                        let id = said_id(said.at);
+                        Some(match entry.kind {
+                            VoiceEntryKind::OperatorSteer => own_words(id, &entry.text, t),
+                            VoiceEntryKind::AgentProse => {
+                                let author = said.author.filter(|author| !author.is_pick);
+                                div()
+                                    .mt(t.scaled(6.))
+                                    .children(author.map(|author| {
+                                        let id = "run-talk-author".into();
+                                        let id = ElementId::NamedInteger(id, said.at as u64);
+                                        written_by(id, &author.name, t).text_size(t.scaled(13.))
+                                    }))
+                                    .child(gpui::Text::new(id, entry.text.clone().into()))
+                            }
+                            VoiceEntryKind::ToolCall { .. } | VoiceEntryKind::SystemNotice => {
+                                muted(id, entry.text.clone())
+                            }
+                        })
+                    }),
+            )
+            .children(at_work.map(|(at, call)| muted(said_id(at), call.text.clone()).truncate()))
             .into_any_element(),
     )
 }
 
-/// The line above an answer that another model wrote. Its name reads in full ink and the rest
-/// muted.
-pub(crate) fn written_by(
-    id: ElementId,
-    author: &AnswerAuthor,
-    t: &DesktopTheme,
-) -> Stateful<gpui::Div> {
-    let words = SharedString::from(author.to_string());
-    let name = HighlightStyle {
-        color: Some(t.ink_primary()),
-        ..HighlightStyle::default()
-    };
-    div()
-        .id(id)
-        .role(gpui::Role::Label)
-        .aria_label(words.clone())
-        .text_color(t.ink_muted())
-        .child(StyledText::new(words).with_highlights([(0..author.name.len(), name)]))
+/// The name above an answer, when a person did not pick the model that wrote it.
+pub(crate) fn written_by(id: ElementId, name: &str, t: &DesktopTheme) -> gpui::Div {
+    let name = gpui::Text::new(id, name.to_owned().into());
+    div().text_color(t.ink_primary()).child(name)
 }
 
-fn said_id(entry: &VoiceEntry) -> ElementId {
-    ElementId::NamedInteger("run-talk-said".into(), entry.seq)
+/// By its place in the stream, because two sessions repeat a `seq`.
+fn said_id(at: usize) -> ElementId {
+    ElementId::NamedInteger("run-talk-said".into(), at as u64)
 }
 
 /// A message of the person, on their side of the column.

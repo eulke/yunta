@@ -13,12 +13,12 @@ use gpui::{
 };
 use yunta_domain::event::RunStatus;
 use yunta_protocol::methods::Method;
-use yunta_protocol::views::RunView;
-use yunta_render::session_model::{AnswerAuthor, AnswerAuthors, SessionModelWords};
+use yunta_protocol::views::{RunView, SessionView};
+use yunta_render::relay::{conversation_of, Beside, Relay};
 
 use crate::connection::DaemonConnection;
 use crate::theme::{mono_font_family, DesktopTheme};
-use crate::views::components::agent_mark;
+use crate::views::components::model_figure;
 use crate::views::talk::{written_by, MessageBoxView};
 use crate::workspace::{DesktopStore, FocusedPane, Recipient, VoiceEntry, VoiceEntryKind};
 use yunta_render::voice::Group;
@@ -37,8 +37,11 @@ enum DockRow {
         sequence: u64,
         expanded: bool,
         length: usize,
-        author: Option<AnswerAuthor>,
+        /// Who wrote it, when a person did not pick that model.
+        author: Option<String>,
     },
+    /// Another model comes in here, and why.
+    Relay { sentence: String },
     Group {
         index: usize,
         stats: Group,
@@ -46,9 +49,14 @@ enum DockRow {
     },
 }
 
-fn dock_rows(stream: &[VoiceEntry]) -> Vec<DockRow> {
+fn dock_rows(stream: &[VoiceEntry], sessions: &[SessionView]) -> Vec<DockRow> {
     let mut rows = Vec::with_capacity(stream.len());
-    let mut authors = AnswerAuthors::default();
+    let entries = stream.iter().enumerate();
+    let entries = entries.filter_map(|(at, entry)| entry.of_conversation(at));
+    let beside = Beside::of(sessions, &entries.collect::<Vec<_>>());
+    let relay = |relay: &Relay| DockRow::Relay {
+        sentence: relay.sentence.clone(),
+    };
     let mut start = 0;
     while let Some(first) = stream.get(start) {
         let mut end = start + 1;
@@ -64,6 +72,7 @@ fn dock_rows(stream: &[VoiceEntry]) -> Vec<DockRow> {
         let Some(group) = stream.get(start..end) else {
             break;
         };
+        rows.extend(beside.relays_before(start).iter().map(relay));
         if group.len() > 1 {
             let mut stats = Group::default();
             for row in group {
@@ -92,11 +101,14 @@ fn dock_rows(stream: &[VoiceEntry]) -> Vec<DockRow> {
                 sequence: row.cursor.as_ref().map_or(row.seq, |c| c.sequence()),
                 expanded: row.expanded,
                 length: row.text.len(),
-                author: row.author(&mut authors),
+                author: beside
+                    .other_author(start + offset)
+                    .map(|author| author.name.clone()),
             });
         }
         start = end;
     }
+    rows.extend(beside.at_the_end.iter().map(relay));
     rows
 }
 
@@ -170,8 +182,7 @@ impl Render for AgentDockView {
             let run = s.active_run().cloned();
             let rows = run
                 .as_ref()
-                .and_then(|r| s.voice_streams.get(&r.id))
-                .map(|stream| dock_rows(stream))
+                .and_then(|r| Some(dock_rows(s.voice_streams.get(&r.id)?, &r.sessions)))
                 .unwrap_or_default();
             (
                 s.theme,
@@ -215,10 +226,16 @@ impl Render for AgentDockView {
             || "Live".into(),
             |a| format!("{} · visit {}", a.node, a.visit),
         );
-        let words = active_agent.map(SessionModelWords::of);
-        let (model_caption, others) = words.map_or_else(
-            || ("No agent selected".to_owned(), Vec::new()),
-            |words| (words.pick, words.others),
+        let sessions = active_run.as_ref().map(|run| run.sessions.as_slice());
+        let conversation = sessions
+            .zip(active_agent)
+            .and_then(|(sessions, agent)| conversation_of(sessions, &agent.id));
+        let model = conversation.map_or_else(
+            || div().child("No agent selected").into_any_element(),
+            |conversation| {
+                model_figure("agent-dock-model", &conversation.head(), 16., &theme)
+                    .into_any_element()
+            },
         );
 
         let conn_interrupt = self.connection.clone();
@@ -252,15 +269,11 @@ impl Render for AgentDockView {
                             })
                             .child(SharedString::from(header_title)),
                     )
-                    .children(
-                        active_agent
-                            .map(|agent| agent_mark(agent.cli, &theme, 14., theme.ink_muted())),
-                    )
                     .child(
                         div()
                             .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
-                            .child(SharedString::from(model_caption)),
+                            .child(model),
                     ),
             )
             .child(
@@ -289,20 +302,6 @@ impl Render for AgentDockView {
                         }
                     }),
             );
-
-        let who_else_answered = (!others.is_empty()).then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(theme.space(surco_tokens::Space::Xxs))
-                .px(theme.space(surco_tokens::Space::Md))
-                .py(theme.space(surco_tokens::Space::Xs))
-                .border_b_1()
-                .border_color(theme.border_subtle())
-                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                .text_color(theme.ink_muted())
-                .children(others.into_iter().map(SharedString::from))
-        });
 
         let worker_recovery_banner = active_run.as_ref().and_then(|run| {
             let rec = run.worker_recovery.as_ref()?;
@@ -392,7 +391,7 @@ impl Render for AgentDockView {
                                     render_voice_row(
                                         index,
                                         entry,
-                                        author.as_ref(),
+                                        author.as_deref(),
                                         &run_id,
                                         &list_theme,
                                         store_for_list.clone(),
@@ -401,6 +400,13 @@ impl Render for AgentDockView {
                                 },
                             )
                         }
+                        Some(DockRow::Relay { sentence }) => div()
+                            .px(list_theme.space(surco_tokens::Space::Md))
+                            .py(list_theme.space(surco_tokens::Space::Xs))
+                            .text_size(list_theme.scaled(12.))
+                            .text_color(list_theme.ink_muted())
+                            .child(SharedString::from(sentence))
+                            .into_any_element(),
                         Some(DockRow::Group { index, stats, open }) => {
                             let rid = run_id.clone();
                             let store = store_for_list.clone();
@@ -489,7 +495,6 @@ impl Render for AgentDockView {
                 }),
             )
             .child(header)
-            .children(who_else_answered)
             .children(worker_recovery_banner)
             .child(stream_body)
             .children(message_box)
@@ -499,7 +504,7 @@ impl Render for AgentDockView {
 fn render_voice_row(
     idx: usize,
     entry: &crate::workspace::VoiceEntry,
-    author: Option<&AnswerAuthor>,
+    author: Option<&str>,
     run_id: &yunta_domain::id::RunId,
     theme: &DesktopTheme,
     store: Entity<DesktopStore>,
@@ -700,7 +705,7 @@ mod tests {
             })
             .collect();
         assert!(matches!(
-            dock_rows(&calls).as_slice(),
+            dock_rows(&calls, &[]).as_slice(),
             [
                 DockRow::Group { open: false, .. },
                 DockRow::Entry { index: 3, .. }
@@ -712,6 +717,6 @@ mod tests {
             );
             first.expanded = true;
         }
-        assert_eq!(dock_rows(&calls).len(), 5);
+        assert_eq!(dock_rows(&calls, &[]).len(), 5);
     }
 }

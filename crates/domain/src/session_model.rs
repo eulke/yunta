@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::event::SessionFailureCause;
-use crate::model::{at_effort, name_of, names_a_model, same_model, ExactModel};
+use crate::model::{name_of, names_a_model, same_model, ExactModel};
 
 /// Why a model stopped answering and another one took its place, whether its CLI says it or Yunta
 /// does.
@@ -150,22 +150,6 @@ impl StandInView {
         let because = because.words();
         format!("{from} {because}. {cli} chose {model_name}{once}.")
     }
-}
-
-/// A sentence for each model that a CLI put in the place of a session's own, to read after the name
-/// of that one: `Opus 4.8 took over, because Fable 5.2 did not answer`. `stand_in`, which runs or
-/// ran last, comes before the `earlier` ones. None ends in a full stop.
-#[must_use]
-pub fn who_else_answered(stand_in: Option<&StandInView>, earlier: &[StandInView]) -> Vec<String> {
-    let says = |it: &StandInView, did: &str| {
-        let name = at_effort(&it.model_name, it.effort.as_deref());
-        let why = it.because.map(RelayCause::words);
-        let why = why.map(|because| format!(", because {} {because}", it.from));
-        format!("{name} {did}{}", why.unwrap_or_default())
-    };
-    let runs = stand_in.map(|it| says(it, "took over"));
-    let earlier = earlier.iter().map(|it| says(it, "answered part of it"));
-    runs.into_iter().chain(earlier).collect()
 }
 
 /// The model of one session, read from what its CLI said.

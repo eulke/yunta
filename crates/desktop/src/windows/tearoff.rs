@@ -20,9 +20,8 @@ use gpui::{
 };
 
 use surco_tokens::{RadiusStep, Space, TypeRole};
-use yunta_domain::config::KnownCli;
-use yunta_protocol::views::{NodeRouteView, RunView, SeatView};
-use yunta_render::session_model::SessionModelWords;
+use yunta_domain::relay::Figure;
+use yunta_render::relay::step_agents;
 
 use crate::actions::{
     ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, FocusComposer, NewSession,
@@ -941,26 +940,6 @@ fn render_state_panel(
     panel.into_any_element()
 }
 
-/// The models the agents of `node` were asked to run, each with the CLI of its mark and who else
-/// answered: those of its last visit, or those it starts with when nothing ran yet.
-fn step_models(run: &RunView, node: &NodeRouteView) -> Vec<(Option<KnownCli>, SessionModelWords)> {
-    let ran = run.sessions.iter().filter(|a| a.node == node.path);
-    let last = ran.clone().map(|a| a.visit).max();
-    let ran = ran.filter(|a| Some(a.visit) == last);
-    let mut models: Vec<_> = ran.map(|a| (a.cli, SessionModelWords::of(a))).collect();
-    if models.is_empty() {
-        let seats = node.seats.iter();
-        let starts_with = |seat: &SeatView| SessionModelWords {
-            pick: seat.model.clone(),
-            others: Vec::new(),
-        };
-        models = seats.map(|seat| (seat.cli, starts_with(seat))).collect();
-    }
-    let mut shown = BTreeSet::new();
-    models.retain(|(_, model)| shown.insert(model.to_string()));
-    models
-}
-
 fn render_session_pane(
     run_id: &yunta_domain::id::RunId,
     store: &Entity<DesktopStore>,
@@ -969,7 +948,7 @@ fn render_session_pane(
     theme: &DesktopTheme,
     cx: &App,
 ) -> gpui::AnyElement {
-    use crate::views::components::{agent_mark, badge, heading, plural, run_identity, Icon};
+    use crate::views::components::{badge, heading, model_figure, plural, run_identity, Icon};
     use crate::views::route_rail::route_rail;
     use crate::workspace::{format_run_progress, format_run_status, short_decision_id};
     use yunta_domain::event::RunStatus;
@@ -1220,6 +1199,12 @@ fn render_session_pane(
                     },
                 )
             });
+        let mut models: Vec<Figure> = Vec::new();
+        for agent in step_agents(&run.sessions, node) {
+            if !models.contains(&agent.figure) {
+                models.push(agent.figure);
+            }
+        }
         let (icon, color) = match node.status.as_str() {
             "done" | "finished" => (Icon::Done, theme.tone_success_fg()),
             "running" if !parked => (Icon::Active, theme.tone_accent_fg()),
@@ -1241,26 +1226,12 @@ fn render_session_pane(
                         .flex_1()
                         .min_w_0()
                         .child(heading(node.path.to_string(), 13., theme))
-                        .children(step_models(run, node).into_iter().enumerate().map(
-                            |(at, (cli, model))| {
-                                let lines = model.lines().enumerate().map(|(line, words)| {
-                                    let id = format!("run-model-{}-{at}-{line}", node.path);
-                                    let words = SharedString::from(words.to_owned());
-                                    gpui::Text::new(SharedString::from(id).into(), words)
-                                });
-                                let line = theme.scaled(19.);
-                                let mark = agent_mark(cli, theme, 14., theme.ink_muted());
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap(theme.scaled(6.))
-                                    .text_size(theme.scaled(12.))
-                                    .line_height(line)
-                                    .text_color(theme.ink_muted())
-                                    .child(div().h(line).flex().items_center().child(mark))
-                                    .child(div().flex_1().min_w_0().children(lines))
-                            },
-                        ))
+                        .children(models.iter().enumerate().map(|(at, figure)| {
+                            let id = SharedString::from(format!("run-model-{}-{at}", node.path));
+                            model_figure(id, figure, 19., theme)
+                                .text_size(theme.scaled(12.))
+                                .text_color(theme.ink_muted())
+                        }))
                         .children(details.into_iter().map(|text| {
                             div()
                                 .text_size(theme.scaled(12.))

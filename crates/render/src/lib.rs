@@ -14,7 +14,6 @@
 //! - `project_runners`: The runners a project has, for who writes a workflow: the rule of each and what it runs here.
 //! - `relay`: What a screen draws of a run where its model changes: who wrote each answer of a conversation, the relay before it, and who runs each step.
 //! - `runner_settings`: The runners in Settings: the rule and the fallbacks of each, and the edits a person's changes make.
-//! - `session_model`: What people read of the model of a session: the one a person picked, and who answered.
 //! - `voice`: Shared live activity labels, grouped outcomes and tool disclosures for native clients.
 //! - `views`: Human prose glossary, canonical `WorkflowGraphView` to `GraphSpec` topology converter, and `Document` builders for core protocol views and errors.
 //! - `method_views`: Protocol-wide `Document` dispatch covering every non-internal RPC method.
@@ -30,7 +29,6 @@ pub mod plan;
 pub mod project_runners;
 pub mod relay;
 pub mod runner_settings;
-pub mod session_model;
 pub mod stories;
 pub mod views;
 pub mod voice;
