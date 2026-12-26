@@ -2165,6 +2165,24 @@
       "type": "object"
     },
     {
+      "description": "The reviews of a step are not by the different models or providers its `independence` asks\nfor, or nobody can tell. Not `Guards`: no check of the project broke.",
+      "properties": {
+        "kind": {
+          "const": "independence",
+          "type": "string"
+        },
+        "reason": {
+          "description": "In words that follow `review failed: `, such as `both logic and compatibility ran on\nHaiku 5.5, and this step asks for different models.`",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "reason"
+      ],
+      "type": "object"
+    },
+    {
       "properties": {
         "criterion": {
           "type": "string"

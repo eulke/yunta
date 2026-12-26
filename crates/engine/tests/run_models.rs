@@ -2132,7 +2132,7 @@ async fn two_reviews_that_ended_on_one_model_do_not_count_as_two() {
         assert_eq!(
             asks.question,
             format!(
-                "review failed: {first} and {last} both ran on Haiku 5.5, and this step asks for \
+                "review failed: both {first} and {last} ran on Haiku 5.5, and this step asks for \
                  different models."
             )
         );
@@ -2161,7 +2161,7 @@ async fn the_reviewer_whose_cli_moved_is_the_one_that_runs_again() {
     assert_eq!(asks.stopped_on.unwrap().runner.as_str(), "reviewer");
     assert_eq!(
         asks.question,
-        "review failed: reviewer-alt and reviewer both ran on Haiku 5.5, and this step asks for \
+        "review failed: both reviewer-alt and reviewer ran on Haiku 5.5, and this step asks for \
          different models."
     );
     from_here_on(&engine, saying("claude", vec![answers(OPUS)]));
@@ -2191,10 +2191,12 @@ async fn a_review_by_a_model_nobody_can_place_does_not_count() {
         EventBody::NodeFailed { failure, .. } => Some(failure),
         _ => None,
     });
-    let unconfirmed = Failure::Guards {
-        red: vec!["The provider did not confirm the required review model".to_owned()],
+    let nobody_knows = Failure::Independence {
+        reason: "Yunta cannot tell which model reviewer ran on, and this step asks for different \
+                 models."
+            .to_owned(),
     };
-    assert_eq!(failures.collect::<Vec<_>>(), [&unconfirmed]);
+    assert_eq!(failures.collect::<Vec<_>>(), [&nobody_knows]);
 }
 
 /// A review that finished stays, so its reviewer is what it ran, for the answer and for the
@@ -3735,7 +3737,7 @@ async fn a_review_is_by_every_model_that_wrote_part_of_it() {
     let asks = failure(&engine, &run);
     assert_eq!(
         asks.question,
-        "review failed: reviewer-alt and reviewer both ran on Claude Haiku 5.5, and this step asks \
+        "review failed: both reviewer-alt and reviewer ran on Claude Haiku 5.5, and this step asks \
          for different models."
     );
     assert_eq!(asks.stopped_on.unwrap().runner.as_str(), "reviewer");

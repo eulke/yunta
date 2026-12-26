@@ -8,8 +8,8 @@ use yunta_domain::document::{
     TasksDocument,
 };
 use yunta_domain::event::{
-    CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, NoteKey,
-    RunOutcome,
+    CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, Failure,
+    NoteKey, RunOutcome,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::GrantProposal;
@@ -29,7 +29,7 @@ use yunta_protocol::views::{
 use yunta_store::traits::BlobStore;
 
 use crate::model_views::{
-    models_run, nobody_left, reviews_alike, reviews_done, seat_views, sessions_that_went_on,
+    models_run, nobody_left, reviews_done, seat_views, sessions_that_went_on,
 };
 use crate::next_steps::NextSteps;
 use crate::notes::{
@@ -512,7 +512,6 @@ pub fn project_run_view(
                 failure,
                 retry_at,
             } => {
-                use yunta_domain::event::Failure;
                 interrupted_non_repeatable |= matches!(failure, Failure::Interrupted { .. });
                 failures.push(yunta_protocol::views::NodeFailureView {
                     node: node.clone(),
@@ -1024,9 +1023,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     draft: &AnswerDraft,
 ) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
     let mut request_question = None;
-    let mut infrastructure = BTreeMap::new();
-    let mut launch_refusals = BTreeMap::new();
-    let mut session_failures = BTreeMap::new();
+    let mut last_failures = BTreeMap::new();
     let mut launch_issues = Vec::new();
     let mut caps = BTreeMap::new();
     let mut session_tasks = BTreeMap::new();
@@ -1142,24 +1139,10 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 failure,
                 ..
             } => {
-                if let yunta_domain::event::Failure::Cap { cap, used, allowed } = failure {
+                if let Failure::Cap { cap, used, allowed } = failure {
                     caps.insert(node, (*cap, *used, *allowed));
                 }
-                if let yunta_domain::event::Failure::Infra { detail, .. } = failure {
-                    infrastructure.insert(node, detail);
-                } else {
-                    infrastructure.remove(node);
-                }
-                if let yunta_domain::event::Failure::LaunchRefused { issues } = failure {
-                    launch_refusals.insert(node, issues);
-                } else {
-                    launch_refusals.remove(node);
-                }
-                if let yunta_domain::event::Failure::Session { cause } = failure {
-                    session_failures.insert(node, cause);
-                } else {
-                    session_failures.remove(node);
-                }
+                last_failures.insert(node, failure);
                 if let Some((sid, _, _)) = sessions_by_node_visit.get(&(node.clone(), *visit)) {
                     failed_sessions.insert(sid.clone());
                 }
@@ -1172,7 +1155,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 }
             }
             EventBody::NodeStarted { node, .. } => {
-                infrastructure.remove(node);
+                last_failures.remove(node);
             }
             EventBody::DocumentAccepted {
                 node,
@@ -1307,17 +1290,19 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                 });
                             }
                         }
-                        DecisionKind::Failure => {
-                            if let Some(detail) = infrastructure.get(node) {
+                        DecisionKind::Failure => match last_failures.get(node) {
+                            Some(Failure::Infra { detail, .. }) => {
                                 request_question =
                                     Some(format!("Check unavailable on {node}. {detail}"));
-                            } else if let Some(issues) = launch_refusals.get(node) {
+                            }
+                            Some(Failure::LaunchRefused { issues }) => {
                                 request_question = Some(format!("{node} could not launch"));
                                 launch_issues = issues
                                     .iter()
                                     .map(yunta_protocol::views::LaunchIssueView::from)
                                     .collect();
-                            } else if let Some(cause) = session_failures.get(node) {
+                            }
+                            Some(Failure::Session { cause }) => {
                                 let before = events.get(..at).unwrap_or_default();
                                 let message = cause.message();
                                 request_question =
@@ -1328,17 +1313,18 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                         }
                                         (None, None) => format!("{node} failed: {message}"),
                                     });
-                            } else if let Some(alike) = events
-                                .get(..at)
-                                .and_then(|before| reviews_alike(before, node))
-                            {
-                                request_question = Some(format!("{node} failed: {alike}"));
-                            } else if let [stop] = menu.as_slice() {
-                                if stop.id.as_str() == "stop" {
-                                    request_question = Some(stop.label.clone());
+                            }
+                            Some(Failure::Independence { reason }) => {
+                                request_question = Some(format!("{node} failed: {reason}"));
+                            }
+                            _ => {
+                                if let [stop] = menu.as_slice() {
+                                    if stop.id.as_str() == "stop" {
+                                        request_question = Some(stop.label.clone());
+                                    }
                                 }
                             }
-                        }
+                        },
                         DecisionKind::Scope => {
                             if let Some((paths, reason)) = parked_session.as_ref().and_then(|s| {
                                 scope_requests

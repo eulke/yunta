@@ -55,6 +55,7 @@ A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-deci
 | `x` | Stop the run |
 | `u`, `o` | Go on with a stopped run or a failed step, or pick its model first |
 | `g` | Raise a limit |
+| `f` | Choose who takes over from a model that was flagged, while its line is in sight |
 | `y` | Refresh the pull request |
 | `c`, `D` | Close or delete the run |
 | `e`, `l`, `I` | Open the workflow, copy the link or copy the run ID |

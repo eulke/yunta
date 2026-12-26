@@ -8,7 +8,7 @@ use yunta_domain::session_model::RelayCause;
 use yunta_protocol::methods::RunResumeParams;
 use yunta_providers::port::SessionFailureCause;
 
-use crate::cast::{says, stays_in, submits, Act, Scene};
+use crate::cast::{says, stays_in, submits, Act, Scene, Script};
 use crate::project::{ana, lines, Project};
 use crate::stories::SMALL_REQUEST;
 
@@ -142,4 +142,65 @@ async fn an_answer_that_applies_the_configuration_says_what_its_runner_runs() {
         format!("{ASKED} | builder goes on with Sonnet 5.6 · High, you chose it"),
         "{told:#?}"
     );
+}
+
+const REVIEWED: &str = "version: 1
+defaults: { runner: builder, on_failure: { \"*\": ask } }
+inputs: { request: { type: text } }
+nodes:
+  review: { kind: agent, permissions: read, runners: [reviewer, reviewer-alt], independence: model, prompt: Review the wait., outputs: { summary: text } }
+";
+
+/// Both CLIs say which model answers. The one of the first reviewer says `not_opus`.
+fn reviews(scene: &Scene<'_>, not_opus: &'static str) -> Vec<Act> {
+    let answers = if scene.model == "claude-opus-5-6" {
+        not_opus
+    } else {
+        "claude-sonnet-5-6"
+    };
+    vec![
+        Act::AnswersAs(answers),
+        submits("summary", json!("It stops growing.")),
+        says(DONE),
+    ]
+}
+
+/// No check of the project failed when the reviews of a step are not by the different models it
+/// asks for, or nobody can tell. So the step does not say that one did.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/thread/words.rs`, `crates/engine/src/projection.rs`
+#[tokio::test]
+async fn a_step_that_wants_different_models_says_why_its_reviews_do_not_count() {
+    let sonnet_too: Script = |scene| reviews(scene, "claude-sonnet-5-6");
+    let nobody_knows: Script = |scene| reviews(scene, "corp-small");
+    let alike = "Both reviewer-alt and reviewer ran on Sonnet 5.6, and this step asks for \
+                 different models.";
+    let unknown = "Yunta cannot tell which model reviewer ran on, and this step asks for \
+                   different models.";
+    for (script, why, first) in [
+        (
+            sonnet_too,
+            alike,
+            "Opus 5.6 → Sonnet 5.6) done: No findings".to_owned(),
+        ),
+        (
+            nobody_knows,
+            unknown,
+            format!("Opus 5.6 · High) failed: {unknown}"),
+        ),
+    ] {
+        let mut at = Project::with(&[("review", REVIEWED)], script);
+        let run = at.runs("review", Some(SMALL_REQUEST)).await;
+        assert_eq!(
+            lines(&at.thread(&run))[1..],
+            [
+                format!("review · reviewer (reviewer · {first}"),
+                "review · reviewer-alt (reviewer-alt · Sonnet 5.6 · High) done: No findings".into(),
+                format!(
+                    "review failed. How should the run go on? | {why} Retry runs the same step \
+                     again on the same commit. | open"
+                ),
+            ]
+        );
+    }
 }

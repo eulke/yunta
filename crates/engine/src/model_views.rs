@@ -15,9 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use yunta_domain::config::{provider_name, HostConfig, KnownCli, LoadsPolicy, RunnerConfig};
-use yunta_domain::event::{
-    DecisionKind, Event, EventBody, Failure, SessionFailureCause, StopReason,
-};
+use yunta_domain::event::{DecisionKind, Event, EventBody, SessionFailureCause, StopReason};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{Digest, NodePath, OutputName, ProviderId, RunnerName, SessionId, TaskId};
 use yunta_domain::model::{name_of, same_model, ExactModel, ModelRule, ProviderModels};
@@ -459,7 +457,7 @@ impl<'e> Reviews<'e> {
             let same = these.counted.iter().find_map(shared);
             if let Some((first, model)) = same.filter(|_| must_differ) {
                 these.alike.get_or_insert(format!(
-                    "{first} and {} both ran on {model}, and this step asks for different models.",
+                    "both {first} and {} ran on {model}, and this step asks for different models.",
                     review.role
                 ));
             } else {
@@ -722,17 +720,6 @@ fn refused_models(events: &[Event], step: &NodePath) -> Vec<ExactModel> {
     refused
 }
 
-/// Why `step` failed last in `events` when two of its reviews are by one model. `None` when it
-/// failed on anything else.
-pub(crate) fn reviews_alike(events: &[Event], step: &NodePath) -> Option<String> {
-    let state = events.iter().fold(RunState::default(), fold);
-    let Some(Failure::Guards { red }) = &state.nodes.get(step)?.last_failed else {
-        return None;
-    };
-    let alike = reviews_done(events, &state, step, Some(Distinct::Model)).alike?;
-    red.contains(&alike).then_some(alike)
-}
-
 /// What a person reads when a step failed and nobody was left to go on with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NobodyLeft {
@@ -855,7 +842,7 @@ mod tests {
             let counted: Vec<_> = differ.counted.iter().map(|review| review.role).collect();
             assert_eq!(counted.len(), 1);
             assert_ne!(counted[0], again, "{done:?}");
-            assert!(differ.alike.unwrap().contains(" both ran on Haiku 5.5"));
+            assert!(differ.alike.unwrap().contains(" ran on Haiku 5.5"));
             assert_eq!(count(None).counted.len(), 2);
         }
     }

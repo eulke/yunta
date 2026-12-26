@@ -684,8 +684,8 @@ pub async fn execute_run_agent(
                 EventBody::NodeFailed {
                     node,
                     visit,
-                    failure: Failure::Guards {
-                        red: vec![problem.message],
+                    failure: Failure::Independence {
+                        reason: problem.message,
                     },
                     retry_at: None,
                 },
@@ -828,7 +828,7 @@ pub async fn execute_run_agent(
                 EventBody::NodeFailed {
                     node,
                     visit,
-                    failure: Failure::Guards { red: vec![alike] },
+                    failure: Failure::Independence { reason: alike },
                     retry_at: None,
                 },
             )?;
@@ -4404,8 +4404,12 @@ async fn run_assigned_session(
                     let end = open
                         .close_with_reason(engine, "identity_unconfirmed")
                         .await?;
-                    let failed = VisitOutcome::Failed(Failure::Guards {
-                        red: vec!["The provider did not confirm the required review model".into()],
+                    let failed = VisitOutcome::Failed(Failure::Independence {
+                        reason: format!(
+                            "Yunta cannot tell which model {} ran on, and this step asks for \
+                             different models.",
+                            review.role
+                        ),
                     });
                     return Ok(end.settle(failed, false).await);
                 }

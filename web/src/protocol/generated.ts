@@ -1387,6 +1387,9 @@ export type Failure = {
   cause: SessionFailureCause;
   kind: "session";
 } | {
+  kind: "independence";
+  reason: string;
+} | {
   criterion: string;
   kind: "contested";
   reason: string;
@@ -1413,7 +1416,7 @@ export type Failure = {
   kind: "launch_refused";
 };
 
-export type FailureKind = "criteria" | "guards" | "scope" | "protected" | "silenced" | "document" | "findings" | "notes" | "command" | "merge" | "forge" | "session" | "contested" | "cap" | "checkout" | "interrupted" | "infra" | "launch_refused";
+export type FailureKind = "criteria" | "guards" | "scope" | "protected" | "silenced" | "document" | "findings" | "notes" | "command" | "merge" | "forge" | "session" | "independence" | "contested" | "cap" | "checkout" | "interrupted" | "infra" | "launch_refused";
 
 export type Fallback = string;
 

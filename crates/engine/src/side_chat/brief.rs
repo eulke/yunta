@@ -1601,6 +1601,10 @@ fn failure_words(failure: &Failure, quotes: Quotes<'_>) -> String {
             "the agent's session ended: {}",
             quotes.start_of(&cause.message(), LONG_TEXT)
         ),
+        Failure::Independence { reason } => format!(
+            "its reviews do not count: {}",
+            quotes.start_of(reason, LONG_TEXT)
+        ),
         Failure::Contested { criterion, reason } => format!(
             "the agent says the check {} is wrong: {}",
             quotes.of(criterion),

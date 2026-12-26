@@ -204,6 +204,7 @@ pub enum FailureKind {
     Merge,
     Forge,
     Session,
+    Independence,
     Contested,
     Cap,
     Checkout,
@@ -228,6 +229,7 @@ impl FailureKind {
             Self::Merge => "merge",
             Self::Forge => "forge",
             Self::Session => "session",
+            Self::Independence => "independence",
             Self::Contested => "contested",
             Self::Cap => "cap",
             Self::Checkout => "checkout",
@@ -252,6 +254,7 @@ impl FailureKind {
             "merge" => Some(Self::Merge),
             "forge" => Some(Self::Forge),
             "session" => Some(Self::Session),
+            "independence" => Some(Self::Independence),
             "contested" => Some(Self::Contested),
             "cap" => Some(Self::Cap),
             "checkout" => Some(Self::Checkout),
@@ -264,7 +267,8 @@ impl FailureKind {
 
     /// Declares who owns routing for this failure kind. Any step can have its launch refused, so
     /// `check` asks no workflow to route `launch_refused`; with no route the failure decision
-    /// opens.
+    /// opens. It asks for none of `independence` either: which models the reviewers of a step have
+    /// is up to the configuration and to the person, who picks another one there.
     pub fn routed_by(self) -> FailureRouteOwner {
         match self {
             Self::Criteria
@@ -279,6 +283,7 @@ impl FailureKind {
             | Self::Forge => FailureRouteOwner::Workflow,
             Self::Session | Self::Infra => FailureRouteOwner::EngineThenWorkflow,
             Self::Notes
+            | Self::Independence
             | Self::Contested
             | Self::Cap
             | Self::Checkout
@@ -554,6 +559,13 @@ pub enum Failure {
     Session {
         cause: SessionFailureCause,
     },
+    /// The reviews of a step are not by the different models or providers its `independence` asks
+    /// for, or nobody can tell. Not `Guards`: no check of the project broke.
+    Independence {
+        /// In words that follow `review failed: `, such as `both logic and compatibility ran on
+        /// Haiku 5.5, and this step asks for different models.`
+        reason: String,
+    },
     Contested {
         criterion: String,
         reason: String,
@@ -602,6 +614,7 @@ impl Failure {
             Self::Merge { .. } => FailureKind::Merge,
             Self::Forge { .. } => FailureKind::Forge,
             Self::Session { .. } => FailureKind::Session,
+            Self::Independence { .. } => FailureKind::Independence,
             Self::Contested { .. } => FailureKind::Contested,
             Self::Cap { .. } => FailureKind::Cap,
             Self::Checkout { .. } => FailureKind::Checkout,
@@ -1938,6 +1951,10 @@ mod tests {
     fn failure_kind_routing_ownership_covers_all_variants() {
         assert_eq!(FailureKind::Forge.routed_by(), FailureRouteOwner::Workflow);
         assert_eq!(FailureKind::Checkout.routed_by(), FailureRouteOwner::Engine);
+        assert_eq!(
+            FailureKind::Independence.routed_by(),
+            FailureRouteOwner::Engine
+        );
         assert_eq!(
             FailureKind::Session.routed_by(),
             FailureRouteOwner::EngineThenWorkflow
