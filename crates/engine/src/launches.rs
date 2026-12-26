@@ -163,8 +163,8 @@ impl Engine {
     }
 
     /// [`Self::ask_for_models_of`] for what `params` gives a stopped run to go on with: a model,
-    /// or a runner and the ones that take over from it. A run at work takes neither, so it is
-    /// refused before anyone is asked.
+    /// or a runner and the ones that take over from it. A run at work takes neither, so it refuses
+    /// before anyone is asked.
     pub async fn ask_for_models_of_a_resume(
         &self,
         params: &RunResumeParams,
@@ -175,7 +175,6 @@ impl Engine {
             return Ok(());
         }
         let (events, state) = self.run_to_resume(params)?;
-        self.sets_going(params, &events, &state)?;
         let config = self.run_launch_config(&state)?;
         let mut providers = BTreeSet::new();
         if let Some(pick) = model {

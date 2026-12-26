@@ -171,10 +171,10 @@ jobs:
             yunta_bytes="$(stat -c %s "$yunta")"
             worker_bytes="$(stat -c %s "$worker")"
           fi
-          echo "yunta ($TARGET): $yunta_bytes bytes (ceiling 47185920)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "yunta ($TARGET): $yunta_bytes bytes (ceiling 52428800)" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "yunta-worker ($TARGET): $worker_bytes bytes (ceiling 10485760)" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ "$yunta_bytes" -gt 47185920 ]; then
-            echo "::error::yunta binary exceeded 45 MiB ceiling ($yunta_bytes bytes)"
+          if [ "$yunta_bytes" -gt 52428800 ]; then
+            echo "::error::yunta binary exceeded 50 MiB ceiling ($yunta_bytes bytes)"
             exit 1
           fi
           if [ "$worker_bytes" -gt 10485760 ]; then

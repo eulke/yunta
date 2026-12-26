@@ -896,7 +896,8 @@ pub(crate) fn runners_picks_define(
 /// What a person should know of `line`, the candidates `config` puts there, and does not stop a
 /// run that launches with them: an effort the model lacks, a model its provider does not list.
 /// Each sentence once, whoever it is about. What a person picked is judged as it is read
-/// ([`read`]), and what stops a launch is no warning ([`what_stops`]).
+/// ([`read`]), and what stops a launch is no warning ([`what_stops`]). A run that goes on launches
+/// the version and the level it fixed, so a list that came since says nothing of them.
 pub(crate) fn runner_warnings<'c>(
     line: impl IntoIterator<Item = &'c Candidate>,
     config: &Config,
@@ -930,24 +931,23 @@ pub(crate) fn runner_warnings<'c>(
             continue;
         }
         let rule = ModelRule::read(runner.model.as_deref(), &provider.offered);
-        let Some(model) = provider.offered.today(&rule) else {
+        if provider.offered.today(&rule).is_none() {
             if let ModelRule::Fixed { id, .. } = &rule {
                 warn(unlisted_warning(&provider.name, id));
             }
             continue;
-        };
-        let Some(asked) = asked else {
+        }
+        let (Some(asked), Some(model)) = (asked, &candidate.name) else {
             continue;
         };
-        let runs = model.effort_for(Some(asked));
+        let runs = candidate.effort.as_deref();
         if runs == Some(asked) {
             continue;
         }
         let at = runs.map_or_else(|| "its own level".to_owned(), effort_name);
         warn(format!(
-            "{whose} asks for {}, which {} does not have. It runs at {at}.",
-            effort_name(asked),
-            model.name
+            "{whose} asks for {}, which {model} does not have. It runs at {at}.",
+            effort_name(asked)
         ));
     }
     warnings
@@ -1803,6 +1803,29 @@ runners:
             "a level it takes from its runner and its own are no mistake of the list, and one \
              written wrong is refused"
         );
+    }
+
+    /// A run that goes on launches the version and the level it fixed, whatever its provider lists
+    /// since then.
+    #[test]
+    fn a_warning_is_of_the_version_that_launches() {
+        let config = config(
+            "version: 1\nrunners: {builder: {provider: claude, model: opus, effort: high}}\n",
+        );
+        let models_then = Providers::new(&config.host, offered).fixed(&config, Vec::new());
+        let loads = config.run.default_loads;
+        let line = models_then.line_of_a_runner(&config, loads, &name("builder"));
+        let cli = Some(KnownCli::Claude);
+        for since in ["claude-opus-5-7", "claude-opus-5-6"] {
+            let now = |_: &ProviderId| ProviderModels {
+                cli,
+                default_model: None,
+                models: models(cli, vec![listed(since, &["low", "medium"], None)]),
+            };
+            let providers = Providers::new(&config.host, now);
+            let said = runner_warnings(&line, &config, &providers);
+            assert_eq!(said, [""; 0], "{since}");
+        }
     }
 
     /// Two runners can ask for the same model, and the sentence about it names neither.

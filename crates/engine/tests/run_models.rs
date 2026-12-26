@@ -16,6 +16,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use futures_util::FutureExt;
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use yunta_domain::config::{HostConfig, KnownCli};
@@ -138,7 +139,20 @@ impl Project {
 
     /// [`Self::engine`] while nobody has asked Codex for its models.
     fn engine_before_codex_lists(&self, mode: ProtocolTestMode) -> Engine {
-        let clock: Clock = Arc::new(|| Timestamp::from_millis(1_780_000_000_000));
+        self.engine_that_tells_time(mode, || ())
+    }
+
+    /// [`Self::engine_before_codex_lists`], with `meanwhile` done each time somebody asks it the
+    /// time. A write asks it once it looked at its run, so this comes between the two.
+    fn engine_that_tells_time(
+        &self,
+        mode: ProtocolTestMode,
+        meanwhile: impl Fn() + Send + Sync + 'static,
+    ) -> Engine {
+        let clock: Clock = Arc::new(move || {
+            meanwhile();
+            Timestamp::from_millis(1_780_000_000_000)
+        });
         let engine = Engine::open(
             self.dir("repo"),
             self.dir("person"),
@@ -2069,6 +2083,85 @@ async fn the_same_resume_sent_again_is_one_resume() {
         let recorded = events(&engine, &stopped);
         assert_eq!(resumes(), first);
         assert_eq!(events(&engine, &stopped), recorded, "{params:?}");
+    }
+}
+
+/// A pick that nobody takes writes no pick, and is one resume all the same when it is sent again.
+/// Whoever asks hears both times why nobody takes it.
+///
+/// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_pick_nobody_takes_sent_again_is_one_resume() {
+    let review_after_a_gate = r#"version: 1
+defaults: { on_failure: { "*": ask } }
+nodes:
+  approve: { kind: gate, options: [{ id: go }] }
+  review:
+    kind: agent
+    after: [approve]
+    permissions: read
+    runners: [reviewer, reviewer-alt]
+    independence: model
+    prompt: Review it
+    outputs: { summary: text }
+"#;
+    let project = Project::new(&[("gated", review_after_a_gate)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let waits = start(&engine, "gated", &[]).await;
+    let params = to_resume(&waits, None, Some(HAIKU));
+    let resumes = || engine.commit_resume(&params, alice(), None).unwrap();
+
+    let first = resumes();
+    let kept = "review keeps its own models: its reviewers must not share one.";
+    assert_eq!(
+        (&first.model, &first.warnings[..]),
+        (&None, &[kept.to_owned()][..])
+    );
+    let recorded = events(&engine, &waits);
+    assert_eq!(resumes(), first);
+    assert_eq!(events(&engine, &waits), recorded);
+}
+
+/// A resume can come again while the first one sets the run going, before the run did anything.
+/// Somebody drives it by then, because of that very resume, so it is answered as the first one was
+/// and not refused as another model or runner would be. A daemon that stopped in the middle of a
+/// session left this run going with nobody at work.
+///
+/// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/launches.rs`
+#[tokio::test]
+async fn a_resume_sent_again_as_the_first_sets_the_run_going_gets_its_answer() {
+    type Meanwhile = Box<dyn FnOnce() + Send>;
+    for (runner, model) in [(Some("spare"), None), (None, Some("claude-haiku-5-5"))] {
+        let project = Project::new(&[("build", BUILD)]);
+        let cut = project.engine(ProtocolTestMode::WaitForSteerOrInterrupt);
+        let run = stop_the_daemon_in(&cut, start(&cut, "build", &[])).await;
+        drop(cut);
+
+        let meanwhile = Arc::new(Mutex::new(None::<Meanwhile>));
+        let next = Arc::clone(&meanwhile);
+        let engine = project.engine_that_tells_time(ProtocolTestMode::AutoFulfill, move || {
+            let now = next.lock().unwrap().take();
+            now.into_iter().for_each(|sends| sends());
+        });
+        offer(&engine, "codex", &[ASTRA, SOL]);
+        let engine = Arc::new(engine);
+        let params = to_resume(&engine.get_run(&run).unwrap(), runner, model);
+        let first = engine.commit_resume(&params, alice(), None).unwrap();
+
+        let (answers, answered) = std::sync::mpsc::channel();
+        let (at_the_daemon, again) = (Arc::clone(&engine), params.clone());
+        *meanwhile.lock().unwrap() = Some(Box::new(move || {
+            let asked = at_the_daemon.ask_for_models_of_a_resume(&again, false);
+            let asked = asked.now_or_never().expect("the lists are there");
+            let resumed = asked.and_then(|()| at_the_daemon.commit_resume(&again, alice(), None));
+            answers.send(resumed).unwrap();
+        }));
+        engine.drive_run(&run, alice()).await.unwrap();
+        assert_eq!(answered.recv().unwrap().unwrap(), first, "{params:?}");
+        let resumed = |event: &&Event| matches!(event.body, EventBody::RunResumed { .. });
+        let recorded = engine.events_for_run(&run).unwrap();
+        assert_eq!(recorded.iter().filter(resumed).count(), 1, "{params:?}");
+        assert_eq!(engine.get_run(&run).unwrap().status, RunStatus::Finished);
     }
 }
 

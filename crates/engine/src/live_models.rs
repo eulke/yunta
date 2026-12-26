@@ -19,10 +19,10 @@
 //! - A reviewer that finished opens no session. Its review stays, so a pick is for the others, and
 //!   they must differ from what it ran.
 //! - A resume sent again before the run did anything is judged on the run as the first one found it
-//!   ([`at_the_same_resume`]). The first one moved what both ask about: the run says no longer
+//!   ([`at_the_last_resume`]). The first one moved what both ask about: the run says no longer
 //!   which step it stopped on, and has the versions it lacked. When it would write what the first
-//!   one wrote, both are one. When a list changed meanwhile it would write another version, so it
-//!   is another resume, judged on the run as it is now.
+//!   one wrote, both are one. When it would write anything else, such as the version of a list that
+//!   changed meanwhile, it is another resume, judged on the run as it is now.
 //!
 //! Nothing here writes. The caller appends the picks with the answer or the resume that carries
 //! them, so a refusal leaves the run as it was.
@@ -105,10 +105,10 @@ impl ToGoOn {
     }
 }
 
-/// Splits the `events` of a run before the resume that `params` asks for again: the last thing the
-/// run was told is what that request wrote. `None` for any other request, and for one that brings
-/// more tokens, because they would count again.
-pub(crate) fn at_the_same_resume<'e>(
+/// Splits the `events` of a run before the resume that ends them, which `params` may ask for again:
+/// what it would write there says so. `None` when it cannot be that one, because it names another
+/// runner, or because it brings more tokens, which would count again.
+pub(crate) fn at_the_last_resume<'e>(
     params: &RunResumeParams,
     events: &'e [Event],
 ) -> Option<(&'e [Event], &'e [Event])> {
@@ -122,22 +122,23 @@ pub(crate) fn at_the_same_resume<'e>(
     let model = params.model.as_ref();
     let is_its_pick = |event: &&Event| matches!(&event.body, EventBody::ModelPicked { asked, .. } if Some(asked) == model);
     let picks = before.iter().rev().take_while(is_its_pick).count();
-    let is_the_same = *runner_override == params.runner_override
-        && (picks > 0) == model.is_some()
-        && params.grant_tokens.is_none();
-    is_the_same.then(|| events.split_at(before.len().saturating_sub(picks)))
+    let may_be_the_same =
+        *runner_override == params.runner_override && params.grant_tokens.is_none();
+    may_be_the_same.then(|| events.split_at(before.len().saturating_sub(picks)))
 }
 
 impl Engine {
-    /// The run `params` resumes, as its resume reads it. The same one, sent again before the run
-    /// did anything, reads the run as the first did, so both get one answer.
+    /// The run `params` resumes, as its resume reads it. One sent again before the run did anything
+    /// reads the run as the first did, so both get one answer. Any other is refused here when the
+    /// run goes on and cannot take it.
     pub(crate) fn run_to_resume(
         &self,
         params: &RunResumeParams,
     ) -> Result<(Vec<Event>, RunState), ProtocolError> {
         let (mut events, state) = self.existing_run(&params.run_id)?;
-        let Some(before) = at_the_same_resume(params, &events).map(|(before, _)| before.len())
+        let Some(before) = at_the_last_resume(params, &events).map(|(before, _)| before.len())
         else {
+            self.sets_going(params, &events, &state)?;
             return Ok((events, state));
         };
         events.truncate(before);

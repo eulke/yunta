@@ -89,7 +89,7 @@ use crate::exec_loop::{
 use crate::follow::{self, FollowedRun, NoStartPoint};
 use crate::knowledge::KnowledgeRegistry;
 use crate::launch_check::LoopbackGateway;
-use crate::live_models::{at_the_same_resume, ToGoOn};
+use crate::live_models::{at_the_last_resume, ToGoOn};
 use crate::merge_queue::QueueJudgment;
 use crate::model_picks::{
     launches_judged, runner_warnings, what_stops, Asked, Problem, Providers, StartModels,
@@ -11105,20 +11105,14 @@ impl Engine {
     }
 
     /// What `params` gives the run of `events` and `state` to go on with, once policy, pack
-    /// signatures, the runner override, the picked model and the token cap ceilings allow it.
-    /// `None` when the run goes on as it is, so there is nothing to record.
+    /// signatures, the runner override and the picked model allow it.
     fn checked_resume(
         &self,
         params: &RunResumeParams,
         events: &[Event],
         state: &RunState,
-    ) -> Result<Option<ToGoOn>, ProtocolError> {
+    ) -> Result<ToGoOn, ProtocolError> {
         let run_id = &params.run_id;
-        // Before the refusal that says to grant them instead, which would be refused in turn.
-        if let Some(amount) = params.grant_tokens {
-            self.check_grant(run_id, state, events, CapKind::Tokens, amount, None)?;
-        }
-        let sets_going = self.sets_going(params, events, state)?;
         let given = self.picks_of_a_resume(params, events, state)?;
         let launch_config = self.run_launch_config(state)?;
         if params.runner_override.is_none() {
@@ -11130,23 +11124,28 @@ impl Engine {
             let remote = self.is_remote_mode();
             validate_launches_against_policy(&launches, &launch_config, &org, remote)?;
         }
-        Ok(sets_going.then_some(given))
+        Ok(given)
     }
 
     /// Whether `params` sets the run of `events` and `state` going, so its resume is recorded. A
     /// run that already goes on takes a plain resume without a trace: sent twice, or sent by two
     /// people at once, it counts once. It refuses a resume that would also raise a limit, which
     /// would count again each time it is sent, or that would change who works, while they work.
+    /// The organization's ceiling is judged before that refusal, which says to grant the tokens
+    /// instead.
     pub(crate) fn sets_going(
         &self,
         params: &RunResumeParams,
         events: &[Event],
         state: &RunState,
     ) -> Result<bool, ProtocolError> {
+        let run_id = &params.run_id;
+        if let Some(amount) = params.grant_tokens {
+            self.check_grant(run_id, state, events, CapKind::Tokens, amount, None)?;
+        }
         if !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
             return Ok(true);
         }
-        let run_id = &params.run_id;
         let leased = self.store.get_worker_lease(run_id.as_str());
         let at_work = self.is_driven(run_id) || leased.map_err(store_err)?.is_some();
         if !at_work && yunta_domain::cluster::waits_for_a_worker(events) {
@@ -11574,23 +11573,22 @@ impl Engine {
         };
         let writes = |events: &[Event], state: &RunState| {
             let given = self.checked_resume(params, events, state)?;
-            Ok::<_, ProtocolError>(given.map(|given| {
-                let said = (given.model.clone(), given.warnings.clone());
-                (given.resumes(params), said)
-            }))
+            let said = (given.model.clone(), given.warnings.clone());
+            Ok::<_, ProtocolError>((given.resumes(params), said))
         };
         let recorded = self.record_checked(&params.run_id, Some(&admission), |events, state| {
-            if let Some((before, written)) = at_the_same_resume(params, events) {
+            if let Some((before, written)) = at_the_last_resume(params, events) {
                 let as_it_was = before.iter().fold(RunState::default(), fold);
-                if let Some((again, said)) = writes(before, &as_it_was)? {
-                    if written.iter().map(|event| &event.body).eq(&again) {
-                        return Ok((Vec::new(), said));
-                    }
+                let (again, said) = writes(before, &as_it_was)?;
+                if written.iter().map(|event| &event.body).eq(&again) {
+                    return Ok((Vec::new(), said));
                 }
             }
-            let Some((batch, said)) = writes(events, state)? else {
+            let sets_going = self.sets_going(params, events, state)?;
+            let (batch, said) = writes(events, state)?;
+            if !sets_going {
                 return Ok(Default::default());
-            };
+            }
             let batch = batch.into_iter().map(|body| (actor.clone(), body));
             Ok((batch.collect(), said))
         });
