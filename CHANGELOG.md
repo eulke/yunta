@@ -10,6 +10,8 @@ All notable product releases of Yunta are documented here.
 - A task, a file, a finding and the record of the run open beside the thread. The window replaces the run's tabs, the list of its sessions and the decision's own screen, and every link to a decision opens the run at it.
 - `run.thread` returns the thread in the words every screen shows, `run.plan` the plan with what is known of each proof, and `run.changes` the files and their lines. `yunta read <run-id>` prints the thread, a step with `--step <node>` and the plan with `--plan`. `yunta changes <run-id> [path]` prints the files, or the lines of one. MCP has `run_thread`, `run_plan` and `run_changes`.
 - `session.steer` takes an `idempotency_key`, as `run.start` does. A message sent again under its key is recorded once.
+- The daemon carries out each request it receives, even when whoever sent it goes away. Before, reloading the page that resumed a run left that run with nobody driving it.
+- `run.resume` takes `return_after_commit`, as `run.start` does. The screens use it, so a run that goes on shows at once. `yunta resume` waits for the run to finish, stop or need a decision.
 - The steps New run shows stay under the run's title and say how far it is: which one works, which one waits for you, which one failed, and where a stopped run was.
 - A finding opens with what its reviewer wrote about it. The screens showed its title alone.
 - An agent of a step starts and works while another agent of the same step waits for an answer. Before, its start failed the step.
@@ -60,6 +62,7 @@ All notable product releases of Yunta are documented here.
 - **Runs and events:** `run_created` holds `models`, `runner_rebound` holds `model`, and `model_picked` is new. `session_opened` holds `model_name`, `cli` and `effort`, and a lost session says its `refusal`. A run whose log lacks them shows the model as its configuration writes it.
 - **Runs from an earlier release:** a run whose log holds a `run_correction_linked` event, or a `pull_request_opened` event without its two branches, opens for inspection and is never driven. Every run of an earlier release that opened a pull request or corrected another one holds such an event. Finish or stop those runs before you upgrade.
 - **Corrections:** pass `--follows` where you passed `--corrects`, and `follows` where a client sent `corrects` to `run.start`.
+- **Notes of a task:** a task in a run's view no longer has `carried_notes`. `run.thread` returns the notes of each answer in its decision.
 - **Reading outside your home:** with `permissions.read.mode: allowlist`, a session reads no directory at the top of the file system but the ones the operating system runs from. Mounted disks and directories of your own, such as `/Volumes` or `/data`, were readable. Name one in `permissions.read.allow` of a trusted layer if a session needs it.
 - **Stored state:** a store gains the tables that hold what agents say and each person's side chat, its projections carry version 3 and are rebuilt, and an earlier release does not open it after that. Back it up before you upgrade.
 - **Protocol version:** `protocol_version` is `5`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`. Build a client of your own again from the published schemas or SDK.
