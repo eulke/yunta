@@ -16,6 +16,7 @@ import type {
   InitializeResult,
   RouteStop,
   RunView,
+  SessionView,
 } from "../../protocol/generated";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
 import * as queries from "../../protocol/queries";
@@ -461,5 +462,25 @@ describe("the model of a step", () => {
     );
     expect(review).toContain("reviewer Opus 5.6 · High");
     expect(review).toContain("reviewer-2 Antigravity default");
+  });
+
+  it("stays alone in its cell of the usage table, which says below who else answered", async () => {
+    const [one] = LOOPBACK_RUN.sessions;
+    const stand_in = {
+      model_name: "Haiku 5.5",
+      from: "Opus 5.6",
+      because: "is not available on this account",
+    };
+    const session = (id: string, more: Partial<SessionView>) => ({ ...one, id, ...more });
+    const alike = { stand_in, model_name: "Opus 5.6", effort: "high" };
+    renderRun({
+      ...LOOPBACK_RUN,
+      sessions: [session("a", {}), session("b", alike), session("c", alike)] as SessionView[],
+    });
+    fireEvent.click(await screen.findByText("Token usage by session"));
+    expect(screen.getAllByRole("cell", { name: "Opus 5.6 · High" })).toHaveLength(3);
+    const note =
+      "abstract: Opus 5.6 · High. Haiku 5.5 took over, because Opus 5.6 is not available on this account";
+    expect(screen.getAllByText(/took over/).map((line) => line.textContent)).toEqual([note]);
   });
 });

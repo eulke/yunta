@@ -28,7 +28,7 @@ import {
 import { formatDurationMs } from "../health/healthData";
 import { baselineCents } from "../health/healthHistory";
 import { ContinueWith } from "../models/ContinueWith";
-import { ModelInUse, sessionInUse } from "../models/ModelInUse";
+import { ModelInCell, modelNotes } from "../models/ModelInUse";
 import { modelWords } from "../models/model";
 import { sameModelButton } from "../models/nextModel";
 import { RunActivity } from "./RunActivity";
@@ -174,9 +174,11 @@ export function RunDetailPage({
   const resolution = run.decisions.findLast(
     (d) => !d.open && d.kind === "failure",
   )?.resolved_option;
-  const measured = run.sessions.flatMap((s) =>
-    s.accounting ? [{ session: s, totals: s.accounting }] : [],
-  );
+  const measured = run.sessions.flatMap((session) => {
+    const totals = session.accounting;
+    if (!totals) return [];
+    return [{ session, totals, label: totals.task ?? totals.review_role ?? session.node }];
+  });
   const live = measured.reduce((sum, s) => sum + s.totals.in_flight_weighted, 0);
   const roles = run.route.nodes
     .filter((node) => node.in_walk)
@@ -639,24 +641,27 @@ export function RunDetailPage({
                             "Prompt bytes",
                             "Tools / errors",
                           ].map((label) => (
-                            <th key={label} className="px-2 py-1.5 font-medium first:text-left">
+                            <th
+                              key={label}
+                              className="px-2 py-1.5 font-medium nth-[-n+2]:text-left"
+                            >
                               {label}
                             </th>
                           ))}
                         </tr>
                       </thead>
                       <tbody>
-                        {measured.map(({ session: s, totals: a }) => (
+                        {measured.map(({ session: s, totals: a, label }) => (
                           <tr key={s.id} className="border-t border-line-subtle">
                             <th className="px-2 py-2 text-left font-medium" title={s.id}>
-                              {a.task ?? a.review_role ?? s.node}
+                              {label}
                               {a.reviewed_commit === run.head_commit && a.reviewed_commit
                                 ? " · reviewed"
                                 : ""}
                               {a.uncertain ? " · uncertain" : ""}
                             </th>
-                            <td className="px-2">
-                              <ModelInUse of={sessionInUse(s)} />
+                            <td className="px-2 text-left">
+                              <ModelInCell of={s} />
                             </td>
                             {Object.entries({
                               visit: s.visit,
@@ -694,6 +699,11 @@ export function RunDetailPage({
                       </tbody>
                     </table>
                   </div>
+                  {modelNotes(measured).map((note) => (
+                    <p key={note} className="mt-2 text-caption text-ink-muted">
+                      {note}
+                    </p>
+                  ))}
                 </details>
               )}
             </section>

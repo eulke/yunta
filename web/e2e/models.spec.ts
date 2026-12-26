@@ -200,6 +200,35 @@ test("runs a model of another provider when the CLI of the runner is not here, f
   await expect(stops).toBeVisible();
 });
 
+test("keeps the model a person picked when its CLI goes on with another, and says who wrote what", async ({
+  page,
+  yunta,
+}) => {
+  await yunta.start({ flagged: "claude-opus-5-6" });
+  await newRunOf(page, "tidy");
+  await start(page);
+  const because = "because Opus 5.6 could not take a request flagged as unsafe";
+  await finishedOn(page, { tidy: `Opus 5.6 · HighHaiku 5.5 took over, ${because}` });
+
+  // A cell that gives its room away to the other columns breaks a name by its letters.
+  await page.getByText("Token usage by session").click();
+  const cell = page.getByRole("cell", { name: "Opus 5.6 · High", exact: true });
+  const lines = await cell.getByText("Opus 5.6 · High").evaluate((it) => {
+    const words = document.createRange();
+    words.selectNodeContents(it.lastChild ?? it);
+    return words.getClientRects().length;
+  });
+  expect(lines).toBe(1);
+  await expect(
+    page.getByText(`tidy: Opus 5.6 · High. Haiku 5.5 took over, ${because}`),
+  ).toBeVisible();
+
+  await page.getByRole("tab", { name: "Live" }).click();
+  const answers = page.getByRole("tabpanel", { name: "Live" });
+  await expect(answers).toContainText("tidy · Opus 5.6I read the request.");
+  await expect(answers).toContainText(`tidy · Haiku 5.5, ${because}The summary is in.`);
+});
+
 test("goes on with another model when the one in use runs out of quota", async ({
   page,
   yunta,

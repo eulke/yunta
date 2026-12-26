@@ -1,4 +1,5 @@
 import type { KnownCli, SessionView } from "../../protocol/generated";
+import { modelWords } from "./model";
 import { ProviderMark } from "./ProviderMark";
 import { sessionModelWords } from "./sessionModel";
 
@@ -23,8 +24,8 @@ export function sessionInUse(session: SessionView): InUse {
  */
 export function ModelInUse({ of: { cli, words, others } }: { of: InUse }) {
   return (
-    <span className="inline-flex min-w-0 items-baseline gap-1.5">
-      <ProviderMark cli={cli} size={14} />
+    <span className="inline-flex min-w-0 items-start gap-1.5">
+      <Mark cli={cli} />
       <span className="min-w-0 whitespace-normal">
         {words}
         {others.map((sentence) => (
@@ -33,6 +34,37 @@ export function ModelInUse({ of: { cli, words, others } }: { of: InUse }) {
           </span>
         ))}
       </span>
+    </span>
+  );
+}
+
+/** The model a session was asked to run, on one line: a cell has no room for who else answered. */
+export function ModelInCell({ of: { cli, model_name, effort } }: { of: SessionView }) {
+  return (
+    <span className="inline-flex items-start gap-1.5 whitespace-nowrap">
+      <Mark cli={cli ?? null} />
+      {modelWords({ name: model_name, effort })}
+    </span>
+  );
+}
+
+/** What a cell leaves out of `sessions`, a line each: why one took over, and who else answered. */
+export function modelNotes(
+  sessions: readonly { readonly label: string; readonly session: SessionView }[],
+): string[] {
+  const notes = sessions.flatMap(({ label, session }) => {
+    const { pick, others } = sessionModelWords(session);
+    if (!session.took_over && others.length === 0) return [];
+    return [`${label}: ${[pick, ...others].join(". ")}`];
+  });
+  return [...new Set(notes)];
+}
+
+/** The mark of a CLI in the middle of the first line of what it stands beside. */
+function Mark({ cli }: { cli: KnownCli | null }) {
+  return (
+    <span className="flex h-lh shrink-0 items-center">
+      <ProviderMark cli={cli} size={14} />
     </span>
   );
 }
