@@ -1167,6 +1167,218 @@
       "conversations": [[1], [2, 4], [3]]
     }
   ],
+  "rows": [
+    {
+      "case": "the line goes along a stretch, a tool call too, to where another model comes in or to its last thing",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1 },
+        {
+          "session": 1,
+          "seq": 2,
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        },
+        { "session": 1, "seq": 3, "is_tool": true },
+        { "session": 1, "seq": 4 },
+        {
+          "session": 1,
+          "seq": 5,
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "row": [1],
+      "shows": [
+        "0",
+        "Opus 5.6 → Opus 4.8 #0 ┆",
+        "1 ┆",
+        "2 ┴",
+        "3",
+        "Opus 5.6 → Opus 4.8 #1 ┆",
+        "4 …"
+      ]
+    },
+    {
+      "case": "the line of an earlier visit ends with it",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+          "earlier_stand_ins": [
+            { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+          ],
+          "is_over": true
+        },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "visit": 2
+        }
+      ],
+      "entries": [{ "session": 2, "seq": 1 }, { "session": 2, "seq": 2 }],
+      "row": [1, 2],
+      "shows": ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 ┆", "1 ┴"]
+    },
+    {
+      "case": "a later visit begins with the relay of its session, not with what the CLI did with one answer",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+          "earlier_stand_ins": [
+            { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+          ],
+          "is_over": true
+        },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "visit": 2
+        }
+      ],
+      "entries": [{ "session": 3, "seq": 1 }],
+      "row": [3],
+      "shows": ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 …"]
+    },
+    {
+      "case": "a later visit where nobody said anything",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+          "earlier_stand_ins": [
+            { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+          ],
+          "is_over": true
+        },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "visit": 2
+        }
+      ],
+      "entries": [],
+      "row": [3],
+      "shows": []
+    },
+    {
+      "case": "a later visit begins on the model of its session, whoever answered last in the one before",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" },
+          "is_over": true
+        },
+        { "id": 2, "goes_on_from": 1, "visit": 2, "model_name": "Opus 5.6" }
+      ],
+      "entries": [{ "session": 2, "seq": 1, "is_tool": true }, { "session": 2, "seq": 2 }],
+      "row": [2],
+      "shows": ["0", "1"]
+    },
+    {
+      "case": "the first thing of a later visit is of the model that took over, whoever its CLI had put there",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+          "stand_in": {
+            "model_name": "GPT 6.2 Sol",
+            "from": "GPT 6.3 Astra",
+            "because": "flagged"
+          },
+          "is_over": true
+        },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "visit": 2
+        }
+      ],
+      "entries": [{ "session": 3, "seq": 1, "is_tool": true }, { "session": 3, "seq": 2 }],
+      "row": [3],
+      "shows": ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 ┆", "1 …"]
+    },
+    {
+      "case": "the first answer of a later visit is of the one that answered last in the visit before",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" },
+          "is_over": true
+        },
+        { "id": 2, "goes_on_from": 1, "visit": 2, "model_name": "Opus 5.6" }
+      ],
+      "entries": [
+        {
+          "session": 2,
+          "seq": 1,
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        },
+        { "session": 2, "seq": 2 }
+      ],
+      "row": [2],
+      "shows": ["Opus 5.6 → Opus 4.8 #0 ┆", "0 ┴", "1"]
+    },
+    {
+      "case": "the same one comes in again after the first thing of a later visit",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" },
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "visit": 2,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "entries": [
+        { "session": 2, "seq": 1, "is_tool": true },
+        {
+          "session": 2,
+          "seq": 2,
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "row": [2],
+      "shows": ["0", "Opus 5.6 → Opus 4.8 #0 ┆", "1 …"]
+    }
+  ],
   "steps": [
     {
       "case": "nobody opened it yet",
@@ -1286,6 +1498,114 @@
       "seats": [],
       "sessions": [],
       "agents": []
+    },
+    {
+      "case": "a reviewer whose review of the visit before stays",
+      "visits": 2,
+      "seats": [
+        { "role": "critic", "cli": "claude", "model": "Opus 5.6 · High" },
+        { "role": "reader", "cli": "codex", "model": "GPT 6.3 Astra · Medium" }
+      ],
+      "review_roles": { "critic": null, "reader": 2 },
+      "sessions": [
+        {
+          "id": 1,
+          "review_role": "critic",
+          "runner": "critic",
+          "model_name": "Opus 5.6",
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "review_role": "reader",
+          "runner": "reader",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+        },
+        {
+          "id": 3,
+          "review_role": "critic",
+          "runner": "critic",
+          "visit": 2,
+          "model_name": "Haiku 5.5"
+        }
+      ],
+      "agents": [
+        { "role": "critic", "figure": "Haiku 5.5" },
+        { "role": "reader", "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)" }
+      ]
+    },
+    {
+      "case": "the same once the step is over, whatever the run changed since",
+      "visits": 2,
+      "seats": [
+        { "role": "critic", "cli": "claude", "model": "Opus 5.6 · High" },
+        { "role": "reader", "cli": "codex", "model": "GPT 6.3 Astra · Medium" }
+      ],
+      "status": "finished",
+      "review_roles": { "critic": null, "reader": null },
+      "sessions": [
+        {
+          "id": 1,
+          "review_role": "critic",
+          "runner": "critic",
+          "model_name": "Opus 5.6",
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "review_role": "reader",
+          "runner": "reader",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+        },
+        {
+          "id": 3,
+          "review_role": "critic",
+          "runner": "critic",
+          "visit": 2,
+          "model_name": "Haiku 5.5"
+        }
+      ],
+      "agents": [
+        { "role": "critic", "figure": "Haiku 5.5" },
+        { "role": "reader", "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)" }
+      ]
+    },
+    {
+      "case": "a reviewer that starts again, and nobody opened it yet",
+      "visits": 2,
+      "seats": [
+        { "role": "critic", "cli": "claude", "model": "Opus 5.6 · High" },
+        { "role": "reader", "cli": "codex", "model": "GPT 6.3 Astra · Medium" }
+      ],
+      "review_roles": { "critic": null, "reader": null },
+      "sessions": [
+        {
+          "id": 1,
+          "review_role": "critic",
+          "runner": "critic",
+          "model_name": "Opus 5.6",
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "review_role": "reader",
+          "runner": "reader",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+        }
+      ],
+      "agents": [
+        { "role": "critic", "figure": "Opus 5.6 · High" },
+        { "role": "reader", "figure": "GPT 6.3 Astra · Medium" }
+      ]
     }
   ]
 }

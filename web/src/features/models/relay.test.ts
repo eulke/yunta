@@ -10,10 +10,13 @@ import type {
 } from "../../protocol/generated";
 import { modelWords } from "./model";
 import {
+  type Along,
   conversations,
   type Figure,
+  figureNames,
   figureOf,
   headOf,
+  inARow,
   labelOf,
   nameOf,
   plainFigure,
@@ -49,9 +52,23 @@ interface Cases {
   causes: Record<RelayCause, [label: string, words: string]>;
   conversations: { case: string; sessions: SaidOfSession[]; entries: Heard[]; reads: unknown[] }[];
   links: { case: string; sessions: SaidOfSession[]; conversations: number[][] }[];
+  /**
+   * What a row that has the sessions `row` shows of the conversation of `sessions`: each relay by
+   * its models and its number, and each thing said by its place, with how far the line goes beside
+   * it.
+   */
+  rows: {
+    case: string;
+    sessions: SaidOfSession[];
+    entries: Heard[];
+    row: number[];
+    shows: string[];
+  }[];
   steps: {
     case: string;
     visits: number;
+    status?: string;
+    review_roles?: Record<string, number | null>;
     seats: Pick<SeatView, "role" | "cli" | "model">[];
     sessions: SaidOfSession[];
     agents: { role?: string; figure: string }[];
@@ -78,6 +95,17 @@ function sessionOf({ id, goes_on_from, is_over, task, review_role, ...said }: Sa
   } as SessionView;
 }
 
+function entriesOf(heard: readonly Heard[]) {
+  return heard.map(({ session, seq, is_tool, stand_in = "own" as const }, at) => ({
+    at,
+    session: String(session),
+    seq,
+    writer: is_tool ? null : stand_in,
+  }));
+}
+
+const ALONG: Record<Along, string> = { through: " ┆", ends: " ┴", goes_on: " …" };
+
 function partsOf({ parts }: Figure): string[] {
   return parts.map((part) => {
     const joint = part.joint ? `${part.joint} ` : "";
@@ -90,12 +118,7 @@ function partsOf({ parts }: Figure): string[] {
 // `crates/domain/src/relay.rs`
 describe("who answers in a run", () => {
   it.each(cases.conversations)("a conversation: $case", ({ sessions, entries: heard, reads }) => {
-    const entries = heard.map(({ session, seq, is_tool, stand_in = "own" as const }, at) => ({
-      at,
-      session: String(session),
-      seq,
-      writer: is_tool ? null : stand_in,
-    }));
+    const entries = entriesOf(heard);
     const read = conversations(sessions.map(sessionOf)).map((conversation) => {
       const figure = figureOf(conversation);
       const { lines, goesOn } = threadOf(conversation, entries);
@@ -130,6 +153,19 @@ describe("who answers in a run", () => {
     expect(read.map((turns) => turns.map(({ session }) => Number(session.id)))).toEqual(joined);
   });
 
+  it.each(cases.rows)("a row: $case", ({ sessions, entries, row, shows }) => {
+    const [conversation, ...others] = conversations(sessions.map(sessionOf));
+    if (!conversation) throw new Error("a row is of a conversation");
+    expect(others).toEqual([]);
+    const shown = inARow(conversation, entriesOf(entries), (id) => row.includes(Number(id)));
+    const words = shown.map((line) => {
+      const said =
+        line.kind === "relay" ? `${figureNames(line.figure)} #${line.nth}` : line.entry.at;
+      return `${said}${line.along === null ? "" : ALONG[line.along]}`;
+    });
+    expect(words).toEqual(shows);
+  });
+
   it("says each cause in one label and one sentence", () => {
     const causes = Object.entries(cases.causes) as [RelayCause, [string, string]][];
     for (const [because, said] of causes) {
@@ -137,8 +173,17 @@ describe("who answers in a run", () => {
     }
   });
 
-  it.each(cases.steps)("a step: $case", ({ visits, seats, sessions, agents }) => {
-    const node = { path: "build", visits, seats: seats as SeatView[] };
+  it.each(cases.steps)("a step: $case", ({ sessions, agents, ...step }) => {
+    const reviews = Object.entries(step.review_roles ?? {});
+    const node = {
+      path: "build",
+      visits: step.visits,
+      seats: step.seats as SeatView[],
+      status: step.status ?? "running",
+      review_roles: Object.fromEntries(
+        reviews.map(([role, session]) => [role, session === null ? null : String(session)]),
+      ),
+    };
     const read = stepAgents(sessions.map(sessionOf), node).map(({ role, figure }) => ({
       ...(role === null ? {} : { role }),
       figure: plainFigure(figure),

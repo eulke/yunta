@@ -527,6 +527,8 @@ export function threadOf<E extends Entry>(
   // Two answers in a row with one key are one stretch.
   const beganAt = new Map<string, number>();
   let now = ownStretch(conversation[0]);
+  /** The session of the last thing that says who answers. */
+  let heard: string | null = null;
   const begin = (relay: Omit<Relay, "nth">) => {
     const nth = had.get(relay.session) ?? 0;
     had.set(relay.session, nth + 1);
@@ -544,6 +546,7 @@ export function threadOf<E extends Entry>(
     }
     const { answers, entry } = step;
     if (answers) {
+      heard = turn.session.id;
       const before = now;
       now = stretchOf(turn, answers);
       isPick = answers === "own" && turn.isPick;
@@ -551,6 +554,10 @@ export function threadOf<E extends Entry>(
         const isBack = givesBack(steps.slice(place + 1), now);
         begin(swap(turn.session, leads(conversation, turn), answers, isBack));
       }
+    } else if (heard !== turn.session.id) {
+      // A session begins on its own model, whoever answered last in the one before.
+      now = ownStretch(turn);
+      isPick = turn.isPick;
     }
     if (entry) {
       const author = answers ? authorOf(turn, answers) : null;
@@ -771,24 +778,33 @@ export interface StepAgent {
  * not read the same.
  *
  * A conversation can begin on an earlier visit: the answer to a question and a restart of the
- * daemon each open a visit of their own.
+ * daemon each open a visit of their own. A reviewer whose review of an earlier visit stays opens
+ * none in this one, so it is who made that review.
  */
 export function stepAgents(
   sessions: readonly SessionView[],
-  { path, visits, seats = [] }: Pick<NodeRouteView, "path" | "visits" | "seats">,
+  {
+    path,
+    visits,
+    status,
+    seats = [],
+    review_roles = {},
+  }: Pick<NodeRouteView, "path" | "visits" | "status" | "seats" | "review_roles">,
 ): StepAgent[] {
-  const ran = conversations(sessions).filter((it) => {
-    const last = lastOf(it);
-    return last.node === path && last.visit === visits;
-  });
+  const ofTheStep = conversations(sessions).filter((it) => lastOf(it).node === path);
+  const isOfThisVisit = (it: Conversation<SessionView>) => lastOf(it).visit === visits;
   const starts = ({ model, cli }: SeatView) => modelFigure(model, cli ?? null);
   if (seats.length > 1) {
     return seats.map((seat) => {
+      const opensNoMore = status === "finished" || review_roles[seat.role] != null;
       // One that had to start again works in the last of its conversations.
-      const own = ran.findLast((it) => roleOf(it) === seat.role);
+      const own = ofTheStep.findLast(
+        (it) => roleOf(it) === seat.role && (opensNoMore || isOfThisVisit(it)),
+      );
       return { role: seat.role, figure: own ? figureOf(own) : starts(seat) };
     });
   }
+  const ran = ofTheStep.filter(isOfThisVisit);
   const figures = ran.map(figureOf);
   const [first] = figures;
   if (!first) return seats.map((seat) => ({ role: null, figure: starts(seat) }));

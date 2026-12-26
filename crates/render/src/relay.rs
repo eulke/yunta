@@ -255,6 +255,8 @@ impl Thread {
             since: 0,
             is_pick: true,
         };
+        // The session of the last thing that says who answers.
+        let mut heard: Option<&SessionId> = None;
         for (place, step) in steps.iter().enumerate() {
             let (turn, at, answers) = match step {
                 Step::TakesOver { before, turn } => {
@@ -265,7 +267,15 @@ impl Thread {
                 }
                 Step::Moment { turn, at, answers } => (turn, *at, *answers),
             };
-            let next = answers.map_or(now, |writer| stretch_of(turn, writer));
+            let next = match answers {
+                Some(writer) => {
+                    heard = Some(&turn.session.id);
+                    stretch_of(turn, writer)
+                }
+                None if heard == Some(&turn.session.id) => now,
+                // A session begins on its own model, whoever answered last in the one before.
+                None => Stretch::of_own(turn),
+            };
             if let Some(Writer::StandIn(stand_in)) = answers.filter(|_| next != now) {
                 let after = steps.iter().skip(place + 1);
                 let is_back = gives_back(after, next);
@@ -533,11 +543,13 @@ pub struct StepAgent {
 /// not read the same.
 ///
 /// A conversation can begin on an earlier visit: the answer to a question and a restart of the
-/// daemon each open a visit of their own.
+/// daemon each open a visit of their own. A reviewer whose review of an earlier visit stays opens
+/// none in this one, so it is who made that review.
 #[must_use]
 pub fn step_agents(sessions: &[SessionView], node: &NodeRouteView) -> Vec<StepAgent> {
     let mut ran = conversations(sessions);
-    ran.retain(|it| it.last().node == node.path && it.last().visit == node.visits);
+    ran.retain(|it| it.last().node == node.path);
+    let is_of_this_visit = |it: &Conversation<'_, SessionView>| it.last().visit == node.visits;
     let agent = |role: Option<&str>, figure| StepAgent {
         role: role.map(str::to_owned),
         figure,
@@ -545,13 +557,18 @@ pub fn step_agents(sessions: &[SessionView], node: &NodeRouteView) -> Vec<StepAg
     let starts = |seat: &SeatView| Figure::model(&seat.model, seat.cli);
     if node.seats.len() > 1 {
         let agents = node.seats.iter().map(|seat| {
+            let review = node.review_roles.get(seat.role.as_str());
+            let opens_no_more = node.status == "finished" || review.is_some_and(Option::is_some);
             // One that had to start again works in the last of its conversations.
-            let own = ran.iter().rfind(|it| role_of(it) == seat.role.as_str());
+            let own = ran.iter().rfind(|it| {
+                role_of(it) == seat.role.as_str() && (opens_no_more || is_of_this_visit(it))
+            });
             let figure = own.map_or_else(|| starts(seat), Conversation::figure);
             agent(Some(seat.role.as_str()), figure)
         });
         return agents.collect();
     }
+    ran.retain(is_of_this_visit);
     let mut figures = ran.iter().map(Conversation::figure);
     let Some(first) = figures.next() else {
         let seats = node.seats.iter();
@@ -583,6 +600,7 @@ mod tests {
         causes: BTreeMap<String, (String, String)>,
         conversations: Vec<Case>,
         links: Vec<Links>,
+        rows: Vec<Row>,
         steps: Vec<Step>,
     }
 
@@ -624,10 +642,26 @@ mod tests {
         conversations: Vec<Vec<u8>>,
     }
 
+    /// What a row that has the sessions `row` shows of the conversation of `sessions`: each relay
+    /// by its models and its number, and each thing said by its place, with how far the line goes
+    /// beside it.
+    #[derive(Deserialize)]
+    struct Row {
+        case: String,
+        sessions: Vec<Value>,
+        entries: Vec<Heard>,
+        row: Vec<u8>,
+        shows: Vec<String>,
+    }
+
     #[derive(Deserialize)]
     struct Step {
         case: String,
         visits: u32,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        review_roles: BTreeMap<String, Option<u8>>,
         seats: Vec<Value>,
         sessions: Vec<Value>,
         agents: Vec<Value>,
@@ -777,112 +811,46 @@ mod tests {
         }
     }
 
-    /// What a row shows, in the words of a case: each relay by its models and each thing said by
-    /// its place, with how far the line goes beside it.
-    fn row(sessions: &[SessionView], entries: &[Entry<'_>], has: &[u8]) -> Vec<String> {
-        let conversations = conversations(sessions);
-        let has = |id: &SessionId| has.contains(&number(id));
-        let shown = Shown::in_a_row(&conversations[0], entries, has).into_iter();
-        let line = |shown| {
-            let (words, along) = match shown {
-                Shown::Relay(relay, along) => (
-                    format!("{} #{}", relay.figure.names(), relay.nth),
-                    Some(along),
-                ),
-                Shown::Said(said, along) => (said.at.to_string(), along),
-            };
-            let along = match along {
-                None => "",
-                Some(Along::Through) => " ┆",
-                Some(Along::Ends) => " ┴",
-                Some(Along::GoesOn) => " …",
-            };
-            format!("{words}{along}")
-        };
-        shown.map(line).collect()
-    }
-
-    /// A line goes along everything of a stretch, a tool call too, to where another model comes in
-    /// or to the last thing of it, and each relay of a session has a number of its own.
-    ///
-    /// Reached by: `crates/render/src/run_window/listening.rs`
-    #[test]
-    fn a_line_goes_along_its_stretch() {
-        let opus = json!({ "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" });
-        let sessions = [session(&json!({ "id": 1, "stand_in": opus }))];
-        let own = Some(Writer::OwnModel);
-        let by_opus = Some(Writer::of_answer(sessions[0].stand_in.as_ref()));
-        let writers = [own, by_opus, None, own, by_opus];
-        let entries = writers.into_iter().enumerate().map(|(at, writer)| Entry {
-            at,
-            session: &sessions[0].id,
-            seq: at as u64,
-            writer,
-        });
-        assert_eq!(
-            row(&sessions, &entries.collect::<Vec<_>>(), &[1]),
-            [
-                "0",
-                "Opus 5.6 → Opus 4.8 #0 ┆",
-                "1 ┆",
-                "2 ┴",
-                "3",
-                "Opus 5.6 → Opus 4.8 #1 ┆",
-                "4 …",
-            ]
-        );
-    }
-
-    /// The row of a later visit begins with the relay that its first answer is of, which is the
-    /// one of its session and not of what the CLI did with one answer. The line of an earlier row
-    /// ends with it.
-    ///
-    /// Reached by: `crates/render/src/run_window/listening.rs`
-    #[test]
-    fn a_row_begins_with_the_relay_of_its_stretch() {
-        let sol =
-            json!({ "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" });
-        let astra = |id: u8, more: Value| {
-            let mut of = json!({
-                "id": id,
-                "goes_on_from": id - 1,
-                "provider": "codex",
-                "model_name": "GPT 6.3 Astra",
-            });
-            let more = more.as_object().cloned().unwrap_or_default();
-            of.as_object_mut().expect("a session").extend(more);
-            session(&of)
-        };
-        let sessions = [
-            session(&json!({ "id": 1, "is_over": true })),
-            astra(
-                2,
-                json!({
-                    "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
-                    "earlier_stand_ins": [sol],
-                    "is_over": true,
-                }),
+    fn in_words(shown: Shown) -> String {
+        let (words, along) = match shown {
+            Shown::Relay(relay, along) => (
+                format!("{} #{}", relay.figure.names(), relay.nth),
+                Some(along),
             ),
-            astra(3, json!({})),
-        ];
-        let said = |of: usize, places: &[usize]| {
-            let entries = places.iter().map(|at| Entry {
-                at: *at,
-                session: &sessions[of].id,
-                seq: *at as u64,
-                writer: Some(Writer::OwnModel),
-            });
-            entries.collect::<Vec<_>>()
+            Shown::Said(said, along) => (said.at.to_string(), along),
         };
-        assert_eq!(
-            row(&sessions, &said(1, &[0, 1]), &[1, 2]),
-            ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 ┆", "1 ┴"]
-        );
-        assert_eq!(
-            row(&sessions, &said(2, &[0]), &[3]),
-            ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 …"]
-        );
-        assert!(row(&sessions, &[], &[3]).is_empty());
+        let along = match along {
+            None => "",
+            Some(Along::Through) => " ┆",
+            Some(Along::Ends) => " ┴",
+            Some(Along::GoesOn) => " …",
+        };
+        format!("{words}{along}")
+    }
+
+    /// A screen shows a conversation in rows, one for each visit of its step.
+    ///
+    /// Reached by: `crates/domain/src/relay.rs`, `crates/testkit/data/relay.json`,
+    /// `web/src/features/models/relay.ts`
+    #[test]
+    fn a_row_shows_its_part_of_a_conversation() {
+        for of in cases().rows {
+            let sessions: Vec<_> = of.sessions.iter().map(session).collect();
+            let ids: Vec<_> = of.entries.iter().map(|entry| id(entry.session)).collect();
+            let entries = entries_of(&of.entries, &ids);
+            let has = |id: &SessionId| of.row.contains(&number(id));
+            let conversations = conversations(&sessions);
+            let [conversation] = conversations.as_slice() else {
+                panic!("{}: one conversation", of.case);
+            };
+            let shown = Shown::in_a_row(conversation, &entries, has).into_iter();
+            assert_eq!(
+                shown.map(in_words).collect::<Vec<_>>(),
+                of.shows,
+                "{}",
+                of.case
+            );
+        }
     }
 
     /// A worker sends its own events, so a link can say anything.
@@ -925,11 +893,14 @@ mod tests {
                 seat["picked"] = json!(false);
                 seat
             });
+            let reviews = of.review_roles.into_iter();
+            let reviews = reviews.map(|(role, session)| (role, session.map(id)));
             let node = json!({
                 "path": "build",
                 "kind": "agent",
                 "in_walk": true,
-                "status": "running",
+                "status": of.status.unwrap_or_else(|| "running".to_owned()),
+                "review_roles": reviews.collect::<BTreeMap<_, _>>(),
                 "visits": of.visits,
                 "seats": seats.collect::<Vec<_>>(),
             });
