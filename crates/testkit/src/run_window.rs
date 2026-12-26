@@ -926,6 +926,20 @@ fn named<'a, T>(all: &'a BTreeMap<String, T>, name: &str) -> Result<&'a T, Strin
 mod tests {
     use super::*;
 
+    /// The moment a step names, whether the run goes there or an answer comes from it.
+    fn moment_of(step: &Step) -> Option<&str> {
+        match step {
+            Step::RunMoves { to }
+            | Step::Answered { to, .. }
+            | Step::Acted { to }
+            | Step::Granted { to, .. }
+            | Step::NoteKept { to }
+            | Step::AnswerReads { as_at: Some(to) }
+            | Step::LateAnswer { of: to } => Some(to),
+            _ => None,
+        }
+    }
+
     /// A name a step or a moment gives is one the script declares, and the run a moment says is
     /// one the protocol reads: a misspelled one is a step no screen can take.
     #[test]
@@ -951,16 +965,9 @@ mod tests {
                 .unwrap_or_else(|why| panic!("{at}: {why}"));
             for step in &case.steps {
                 let found = match step {
-                    Step::RunMoves { to }
-                    | Step::Answered { to, .. }
-                    | Step::Acted { to }
-                    | Step::Granted { to, .. }
-                    | Step::NoteKept { to }
-                    | Step::AnswerReads { as_at: Some(to) }
-                    | Step::LateAnswer { of: to } => script.moment(to).map(drop),
                     Step::Keeps { voice, .. } => script.voice(voice).map(drop),
                     Step::ChatIs { chat } => script.chat(chat).map(drop),
-                    _ => Ok(()),
+                    _ => moment_of(step).map_or(Ok(()), |to| script.moment(to).map(drop)),
                 };
                 found.unwrap_or_else(|why| panic!("{at}: {step:?}: {why}"));
             }
@@ -979,14 +986,7 @@ mod tests {
         let script = RunWindowScript::load().expect("the script of a run's window parses");
         let steps = || script.cases.iter().flat_map(|case| &case.steps);
         for name in script.moments.keys() {
-            let used = |step: &Step| match step {
-                Step::RunMoves { to }
-                | Step::Answered { to, .. }
-                | Step::Acted { to }
-                | Step::Granted { to, .. }
-                | Step::LateAnswer { of: to } => to == name,
-                _ => false,
-            };
+            let used = |step: &Step| moment_of(step) == Some(name);
             let starts = script.cases.iter().any(|case| case.at == *name);
             assert!(starts || steps().any(used), "no case is at `{name}`");
         }

@@ -1275,22 +1275,29 @@ nodes:
   await expect(text).toHaveValue(written);
   await expect(text).toBeInViewport();
 
-  // Nothing is signed out of touch, nor over a run that moved meanwhile.
+  // Nothing is signed out of touch. What was read still stands when the connection comes back, unless
+  // the run moved meanwhile.
   const sign = await asks("Approve");
-  await page.context().setOffline(true);
-  try {
-    // Nothing is left to sign with: the way on is to read the run again.
-    await expect(sign).toHaveText("Read again");
-    await expect(page.getByText(/^Disconnected/).first()).toBeVisible();
-    await rpcCall("decision.note", {
+  const outOfTouch = async (meanwhile: () => Promise<unknown>) => {
+    await page.context().setOffline(true);
+    try {
+      await expect(sign).toBeDisabled();
+      await expect(page.getByText(/^Disconnected/).first()).toBeVisible();
+      await meanwhile();
+    } finally {
+      await page.context().setOffline(false);
+    }
+  };
+  await outOfTouch(async () => {});
+  await expect(confirmation.getByRole("button", { name: /^Approve/ })).toBeEnabled();
+  await outOfTouch(() =>
+    rpcCall("decision.note", {
       run_id: SEEDED_RUN_ID,
       decision_id: SEEDED_DECISION_ID,
       part: { kind: "changed_file", path: SEEDED_PLACE.slice(5) },
       text: "Recheck this diff before approval.",
-    });
-  } finally {
-    await page.context().setOffline(false);
-  }
+    }),
+  );
   await expect(
     confirmation.getByText("The run moved while this was open. Read it again before you sign."),
   ).toBeVisible();
