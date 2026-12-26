@@ -10,16 +10,17 @@ use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 use surco_tokens::Tone;
-use yunta_render::model_picker::{Footer, CHOOSE_A_MODEL};
+use yunta_render::model_picker::{Footer, Row, CHOOSE_A_MODEL, SEARCH_MODELS};
 use yunta_render::runner_settings::{
-    FallbackKind, FallbackList, FallbackRow, OpenView, RulePicker, RuleState, RunnerRef, RunnerRow,
-    Tab, FALLBACKS_IN_ORDER, IF_IT_CANNOT_RUN,
+    FallbackKind, FallbackList, FallbackModels, FallbackRow, OpenView, RulePicker, RuleState,
+    RunnerRef, RunnerRow, Tab, ANOTHER_MODEL, FALLBACKS_IN_ORDER, IF_IT_CANNOT_RUN,
 };
 
-use super::model_picker::{self, Extras};
+use super::model_picker::{self, Extras, Mark, Sections};
 use super::popup::{ends, on_border, paint_with_keys, rule, Popup, Region};
 use super::text_box::wrapped;
 use crate::geometry::{display_width, pad_to_width, truncate_to_width};
+use crate::state::settings::fallbacks::Stop;
 use crate::state::settings::runners::{as_open, Part, Runners};
 use crate::state::TuiApp;
 use crate::theme::TuiTheme;
@@ -36,10 +37,6 @@ const NAME_CELLS: usize = 20;
 
 /// The cells of the column of fallbacks: two names of the length a runner has.
 const FALLBACK_CELLS: usize = 26;
-
-/// The rows of the open fallbacks that stay in view beside what opened them: an entry, the
-/// heading and a runner to add, each with its model.
-const LIST_ROWS: usize = 6;
 
 /// The columns of the table.
 pub(super) struct Columns {
@@ -310,20 +307,44 @@ fn fallback_keys(
     list: &FallbackList,
     theme: &TuiTheme,
 ) -> Vec<(&'static str, &'static str)> {
-    let mut hints = vec![(theme.up_down_keys(), "select")];
-    if runners.at(list) < list.entries.len() {
-        if list.moves {
-            hints.push((theme.left_right_keys(), "move"));
-        }
-        hints.push(("x", "remove"));
-        hints.push(("Enter", "done"));
-    } else {
-        let enter = if list.others.is_empty() {
-            "done"
+    let keys = &runners.fallbacks;
+    let on = keys.on(list);
+    let opens = |is_open: bool| if is_open { "close" } else { "open" };
+    if on == Stop::Search {
+        let esc = if keys.search.is_empty() {
+            "back"
         } else {
-            "add"
+            "clear"
         };
-        hints.push(("Enter", enter));
+        return vec![
+            ("Enter", "first match"),
+            (theme.down_key(), "list"),
+            ("Esc", esc),
+        ];
+    }
+    let mut hints = vec![(theme.up_down_keys(), "select")];
+    let enter = match on {
+        Stop::Runner(at) if at < list.entries.len() => {
+            hints.extend(list.moves.then(|| (theme.left_right_keys(), "move")));
+            hints.push(("x", "remove"));
+            "done"
+        }
+        Stop::Runner(_) | Stop::Model(_) => "add",
+        Stop::AnotherModel => opens(list.models.is_some()),
+        Stop::Older(provider) => {
+            let models = list.models.iter().flat_map(|models| &models.sections);
+            let mut folds = models.filter(|section| section.provider == provider);
+            let fold = folds.next().and_then(|section| section.older.as_ref());
+            opens(fold.is_some_and(|older| older.open))
+        }
+        Stop::Search => "first match",
+    };
+    hints.push(("Enter", enter));
+    if list.models.is_some() {
+        hints.push(("/", "search"));
+        hints.push(("r", "look for new"));
+        hints.push(("Esc", "back"));
+    } else if enter != "done" {
         hints.push(("Esc", "done"));
     }
     hints
@@ -336,7 +357,7 @@ fn fallbacks_popup(
     theme: &TuiTheme,
 ) -> Popup {
     let inside = Popup::inside(width);
-    let at = runners.at(fallbacks);
+    let on = runners.fallbacks.on(fallbacks);
     let mut head = Region::default();
     let heading = on_border(&fallbacks.title, width);
     if heading.is_empty() {
@@ -348,15 +369,27 @@ fn fallbacks_popup(
     }
     for (place, entry) in fallbacks.entries.iter().enumerate() {
         let sign = format!("{}", place + 1);
-        list.append(fallback(&sign, entry, place == at, inside, theme));
+        let on = on == Stop::Runner(place);
+        list.append(fallback(&sign, entry, on, inside, theme));
     }
-    if !fallbacks.others.is_empty() {
-        list.gap();
-        list.push(Line::styled(fallbacks.add, theme.muted()));
-    }
+    list.gap();
+    list.push(Line::styled(fallbacks.add, theme.muted()));
     for (place, other) in fallbacks.others.iter().enumerate() {
-        let on = fallbacks.entries.len() + place == at;
+        let on = on == Stop::Runner(fallbacks.entries.len() + place);
         list.append(fallback("+", other, on, inside, theme));
+    }
+    let opener = list.lines.len();
+    list.push(another_model(
+        fallbacks.models.is_some(),
+        on == Stop::AnotherModel,
+        theme,
+    ));
+    if let Some(models) = &fallbacks.models {
+        list.append(models_to_add(runners, models, &on, inside, theme));
+    }
+    if on == Stop::AnotherModel {
+        // What it opens comes into view with it.
+        list.focus = Some(opener..list.lines.len());
     }
     let mut foot = Region::default();
     foot.push(rule(inside, theme));
@@ -368,9 +401,61 @@ fn fallbacks_popup(
         list,
         foot,
         width,
-        least: fixed + LIST_ROWS,
+        least: fixed + model_picker::LIST_ROWS,
         covers: true,
     }
+}
+
+/// The row that opens the models, and closes them.
+fn another_model(is_open: bool, on: bool, theme: &TuiTheme) -> Line<'static> {
+    let (cursor, style) = if on {
+        (theme.cursor_glyph(), theme.selected())
+    } else {
+        (" ", theme.body())
+    };
+    let chevron = if is_open {
+        theme.closes_glyph()
+    } else {
+        theme.opens_glyph()
+    };
+    Line::from(Span::styled(
+        format!("{cursor} {ANOTHER_MODEL} {chevron}"),
+        style,
+    ))
+}
+
+/// The models the list can take, under the row that opens them.
+fn models_to_add(
+    runners: &Runners,
+    models: &FallbackModels,
+    on: &Stop,
+    width: usize,
+    theme: &TuiTheme,
+) -> Region {
+    let width = width.saturating_sub(SIGN_CELLS);
+    let writes = *on == Stop::Search;
+    let search = &runners.fallbacks.search;
+    let mut region = model_picker::search(search, SEARCH_MODELS, writes, width, theme);
+    if writes {
+        region.focus = Some(0..1);
+    }
+    region.gap();
+    let marks = |row: &Row| match on {
+        Stop::Model(model) if *model == row.picks => Mark::Cursor,
+        _ => Mark::None,
+    };
+    let on_fold = match on {
+        Stop::Older(provider) => Some(provider),
+        _ => None,
+    };
+    let sections = Sections {
+        marks: &marks,
+        on_fold,
+        theme,
+        width,
+    };
+    region.append(sections.paint(&models.sections, models.no_match.as_deref()));
+    region.indented(SIGN_CELLS)
 }
 
 /// A row of the open list: its sign, then a runner with its model at the right, or a model with

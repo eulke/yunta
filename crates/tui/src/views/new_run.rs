@@ -195,12 +195,6 @@ impl View<'_> {
             .collect()
     }
 
-    /// What the engine says, as a terminal shows it. The backticks mark code for a surface that has
-    /// a typeface for it.
-    fn said(&self, words: &str) -> String {
-        self.theme.words(&words.replace('`', ""))
-    }
-
     /// The width inside the box.
     fn text_cells(&self) -> usize {
         self.cols.saturating_sub(2 * BOX_SIDE)
@@ -315,7 +309,7 @@ impl View<'_> {
         region.extend(
             text.words
                 .iter()
-                .flat_map(|words| wrapped(&self.said(words), width)),
+                .flat_map(|words| wrapped(&self.theme.said(words), width)),
             self.theme.tone(Tone::Warning),
         );
         while region.lines.len() < least {
@@ -384,7 +378,7 @@ impl View<'_> {
             field
                 .words
                 .iter()
-                .flat_map(|words| wrapped(&self.said(words), width)),
+                .flat_map(|words| wrapped(&self.theme.said(words), width)),
             theme.tone(Tone::Warning),
         );
         for (at, line) in value.lines.iter_mut().enumerate() {
@@ -415,7 +409,7 @@ impl View<'_> {
             ways_out: Vec::new(),
         });
         for says in &says {
-            let (lead, text) = (self.said(&says.lead), self.said(&says.text));
+            let (lead, text) = (self.theme.said(&says.lead), self.theme.said(&says.text));
             let words = format!("{lead} {text}");
             let lead_cells = display_width(&lead);
             let mut before = 0;
@@ -552,7 +546,7 @@ impl View<'_> {
     fn warnings(&self, under: &mut Region, width: usize) {
         for warning in self.screen.run.warnings(self.app.now) {
             let room = width.saturating_sub(WARNING_SIGN_CELLS);
-            let rows = wrapped(&self.said(&warning), room);
+            let rows = wrapped(&self.theme.said(&warning), room);
             for (at, row) in rows.into_iter().enumerate() {
                 let sign = if at == 0 { WARNING_SIGN } else { "" };
                 let sign = pad_to_width(sign, WARNING_SIGN_CELLS, "");
@@ -793,7 +787,7 @@ impl View<'_> {
             region.extend(indented(rows), theme.muted());
         }
         if let Some(words) = &row.words {
-            let rows = wrapped(&self.said(words), room);
+            let rows = wrapped(&self.theme.said(words), room);
             region.extend(indented(rows), theme.tone(Tone::Warning));
         }
         region
@@ -823,7 +817,7 @@ impl View<'_> {
             option
                 .words
                 .iter()
-                .flat_map(|words| wrapped(&self.said(words), width)),
+                .flat_map(|words| wrapped(&self.theme.said(words), width)),
             theme.tone(Tone::Warning),
         );
         region

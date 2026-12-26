@@ -34,8 +34,8 @@ use yunta_protocol::methods::{
     ProjectParams, ProviderModelsParams, ProviderProbeParams, ProviderProbeResult, Role,
     RunDeleteParams, RunGrantParams, RunGrantResult, RunListParams, RunPreflightParams,
     RunPruneParams, RunPruneResult, RunResumeParams, RunResumeResult, RunStartParams,
-    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
-    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
+    RunStartResult, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -795,11 +795,12 @@ impl Effect {
                     },
                 )
             }
-            Self::StartRun { screen, .. } => decode_or_map::<RunView>(
+            Self::StartRun { screen, .. } => decode_or_map::<RunStartResult>(
                 val,
-                |run| News::RunStarted {
+                |started| News::RunStarted {
                     screen: screen.clone(),
-                    run,
+                    run: started.run,
+                    warnings: started.warnings,
                 },
                 |error| News::StartRunFailed {
                     screen: screen.clone(),
@@ -1094,6 +1095,8 @@ pub enum News {
     RunStarted {
         screen: NewRunId,
         run: RunView,
+        /// What the check of the start warns of, which its screen can have shown already.
+        warnings: Vec<String>,
     },
     RunLoaded(RunView),
     RunUpdated(RunView),

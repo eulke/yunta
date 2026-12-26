@@ -63,7 +63,16 @@ impl Driver<'_> {
             .entries
             .into_iter()
             .filter_map(|entry| entry.name);
-        (names.collect(), seen.on)
+        let on = seen.on.and_then(|on| match on {
+            OnRow::Listed(name) => Some(name),
+            _ => None,
+        });
+        (names.collect(), on)
+    }
+
+    fn on_row(&mut self) -> OnRow {
+        self.on_in_list()
+            .expect("the keys are on a row of the list")
     }
 }
 
@@ -399,6 +408,8 @@ fn the_fallbacks_of_a_runner_take_the_keys_of_a_list_with_an_order() {
     driver.shifted(KeyCode::Up);
     assert_eq!(driver.fallbacks(), seen(&["reviewer", "fixer"], "reviewer"));
     driver.press(KeyCode::End);
+    assert_eq!(driver.on_row(), OnRow::AnotherModel);
+    driver.press(KeyCode::Up);
     assert_eq!(driver.fallbacks().1.as_deref(), Some("triage"));
     driver.press(KeyCode::Home);
     driver.press(KeyCode::Char('x'));
@@ -414,6 +425,111 @@ fn the_fallbacks_of_a_runner_take_the_keys_of_a_list_with_an_order() {
         draft["runners"]["builder"]["fallback"],
         serde_json::json!(["fixer"])
     );
+}
+
+/// The models of a list open under the row that opens them, and its keys go through all of it: the
+/// row, the search, each model that can be added and each fold. `Esc` goes one level back.
+///
+/// Reached by: `crates/render/src/runner_settings.rs`
+#[test]
+fn the_models_of_a_list_are_more_of_its_rows() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on(&script, "another_model_takes_over", &theme);
+    let claude = |model: &str| OnRow::Model("Claude Code".into(), model.into());
+    driver.open_part("builder", KeyCode::Right).unwrap();
+    driver.press(KeyCode::End);
+    assert_eq!(driver.on_row(), OnRow::AnotherModel);
+    driver.press(KeyCode::Enter);
+    assert_eq!(driver.on_row(), OnRow::AnotherModel, "the keys stay there");
+
+    driver.press(KeyCode::Down);
+    assert_eq!(driver.on_row(), OnRow::Search);
+    driver.press(KeyCode::Up);
+    assert_eq!(driver.on_row(), OnRow::AnotherModel);
+    for on in [
+        OnRow::Search,
+        claude("Sonnet 5.6"),
+        claude("Haiku 5.5"),
+        OnRow::Older("Claude Code".into()),
+        OnRow::Model("Codex".into(), "GPT 6.2 Sol".into()),
+    ] {
+        driver.press(KeyCode::Down);
+        assert_eq!(driver.on_row(), on);
+    }
+    let before = driver.look().fallbacks.unwrap().shown;
+    driver.press(KeyCode::Char('x'));
+    driver.press(KeyCode::Left);
+    let after = driver.look().fallbacks.unwrap().shown;
+    assert_eq!(
+        after, before,
+        "a model that is not in the list has no order"
+    );
+
+    driver.press(KeyCode::Char('/'));
+    driver.app.handle_paste("haiku");
+    let found = driver.look().models.unwrap();
+    assert_eq!(found.search.as_deref(), Some("haiku"));
+    let found = found.models().into_iter().map(|(_, row)| row.label);
+    let found: Vec<String> = found.collect();
+    assert_eq!(found, ["Haiku 5.5", "Haiku 4.5"], "older versions too");
+    driver.press(KeyCode::Down);
+    assert_eq!(driver.on_row(), claude("Haiku 5.5"));
+
+    driver.press(KeyCode::Char('/'));
+    driver.press(KeyCode::Esc);
+    let whole = driver.look().models.unwrap();
+    assert_eq!(whole.search.as_deref(), Some("Search models"));
+    assert_eq!(driver.on_row(), OnRow::Search);
+    driver.press(KeyCode::Esc);
+    assert_eq!(driver.look().models, None);
+    assert_eq!(driver.on_row(), OnRow::AnotherModel);
+    driver.press(KeyCode::Esc);
+    assert_eq!(driver.paint().popup, None);
+}
+
+/// A list that fits on the screen opens whole, over the row that opened it where there is no room
+/// under it: every way to fill an empty one is in sight.
+///
+/// Reached by: `crates/tui/src/views/popup.rs`
+#[test]
+fn a_list_that_fits_opens_whole() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let empty = case(&script, "a_run_nobody_takes_over");
+    let mut driver = Driver::new(&script, empty, true, (80, 24), &theme);
+    driver.open_part("builder", KeyCode::Right).unwrap();
+    let rows = driver.paint().rows;
+    let has = |words: &str| rows.iter().any(|row| row.contains(words));
+    assert!(has(ANOTHER_MODEL), "{rows:#?}");
+    assert!(!has(" more "), "{rows:#?}");
+}
+
+/// The key bar names what `Enter` does where the keys are, on every row of the list.
+///
+/// Reached by: `crates/render/src/runner_settings.rs`
+#[test]
+fn the_keys_of_a_list_say_what_enter_does_on_each_row() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on(&script, "another_model_takes_over", &theme);
+    driver.open_part("builder", KeyCode::Right).unwrap();
+    let says = |driver: &mut Driver<'_>, words: &str| {
+        let keys = driver.key_bar();
+        assert!(keys.contains(words), "{words}\n{keys}");
+    };
+    says(&mut driver, "Enter done");
+    driver.press(KeyCode::End);
+    says(&mut driver, "Enter open");
+    driver.press(KeyCode::Enter);
+    says(&mut driver, "Enter close");
+    says(&mut driver, "/ search");
+    driver.press(KeyCode::Down);
+    says(&mut driver, "Enter first match");
+    driver.press(KeyCode::Down);
+    says(&mut driver, "Enter add");
+    driver.press(KeyCode::Down);
+    driver.press(KeyCode::Down);
+    says(&mut driver, "Enter open");
+    driver.press(KeyCode::Enter);
+    says(&mut driver, "Enter close");
 }
 
 /// Tab goes to the other kind of rule, so Shift+Tab alone walks the parts of the open rule.

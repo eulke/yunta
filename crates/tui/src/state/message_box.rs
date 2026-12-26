@@ -11,6 +11,7 @@ use surco_tty::{KeyCode, KeyEvent};
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{RunId, SessionId};
 use yunta_domain::outline::RouteStop;
+use yunta_domain::relay::Figure;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::SessionView;
 use yunta_render::relay::{conversation_of, role_of};
@@ -49,8 +50,8 @@ enum Addressee {
 pub(crate) struct Recipient {
     pub(crate) step: String,
     pub(crate) runner: Option<String>,
-    /// `Opus 5.6 · High`, once the run says it, or `Opus 5.6 → Opus 4.8` when another one answers.
-    pub(crate) model: Option<String>,
+    /// Who answers it, once the run says so.
+    pub(crate) model: Option<Figure>,
     /// Which visit of the step this is, from 1.
     pub(crate) visit: u32,
 }
@@ -169,11 +170,11 @@ impl TuiApp {
     }
 
     /// The model the one agent of `first` starts with.
-    fn first_model(&self, first: &RouteStop) -> Option<String> {
+    fn first_model(&self, first: &RouteStop) -> Option<Figure> {
         let mut nodes = self.active_run.as_ref()?.route.nodes.iter();
         let node = nodes.find(|node| node.path.as_str() == first.label)?;
         match node.seats.as_slice() {
-            [seat] => Some(seat.model.clone()),
+            [seat] => Some(Figure::model(&seat.model, seat.cli)),
             _ => None,
         }
     }
@@ -190,7 +191,7 @@ impl TuiApp {
         Some(Recipient {
             step: session.node.to_string(),
             runner: Some(role_of(&conversation).to_owned()),
-            model: Some(conversation.head().names()),
+            model: Some(conversation.head()),
             visit: session.visit,
         })
     }

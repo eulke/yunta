@@ -244,7 +244,7 @@ impl Thread {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Beside {
     relays: BTreeMap<usize, Vec<Relay>>,
-    authors: BTreeMap<usize, Author>,
+    said: BTreeMap<usize, Said>,
     /// Where another model came in and has said nothing yet.
     pub at_the_end: Vec<Relay>,
 }
@@ -262,8 +262,7 @@ impl Beside {
                         if !waiting.is_empty() {
                             beside.relays.insert(said.at, std::mem::take(&mut waiting));
                         }
-                        let author = said.author.map(|author| (said.at, author));
-                        beside.authors.extend(author);
+                        beside.said.insert(said.at, said);
                     }
                 }
             }
@@ -281,10 +280,18 @@ impl Beside {
         self.relays.get(&at).map_or(&[], Vec::as_slice)
     }
 
+    /// What its conversation says of the entry `at`: who wrote it, and whether another model than
+    /// the pick is at work there. `None` for one of no session of the run.
+    #[must_use]
+    pub fn said(&self, at: usize) -> Option<&Said> {
+        self.said.get(&at)
+    }
+
     /// Who wrote the answer `at`, when a person did not pick that model.
     #[must_use]
     pub fn other_author(&self, at: usize) -> Option<&Author> {
-        self.authors.get(&at).filter(|author| !author.is_pick)
+        let author = self.said(at)?.author.as_ref();
+        author.filter(|author| !author.is_pick)
     }
 }
 
@@ -616,6 +623,18 @@ mod tests {
         SessionId::from_parts(7, number.into())
     }
 
+    /// `heard` as a screen gives it, where `ids` has the session of each.
+    fn entries_of<'a>(heard: &'a [Heard], ids: &'a [SessionId]) -> Vec<Entry<'a>> {
+        let entries = heard.iter().zip(ids).enumerate();
+        let entries = entries.map(|(at, (entry, session))| Entry {
+            at,
+            session,
+            seq: entry.seq,
+            writer: (!entry.is_tool).then(|| Writer::of_answer(entry.stand_in.as_ref())),
+        });
+        entries.collect()
+    }
+
     /// The number a case gives the session `id`.
     fn number(id: &SessionId) -> u8 {
         let mut numbers = 0..=u8::MAX;
@@ -709,14 +728,7 @@ mod tests {
         for of in cases().conversations {
             let sessions: Vec<_> = of.sessions.iter().map(session).collect();
             let ids: Vec<_> = of.entries.iter().map(|entry| id(entry.session)).collect();
-            let entries = of.entries.iter().zip(&ids).enumerate();
-            let entries = entries.map(|(at, (entry, session))| Entry {
-                at,
-                session,
-                seq: entry.seq,
-                writer: (!entry.is_tool).then(|| Writer::of_answer(entry.stand_in.as_ref())),
-            });
-            let entries: Vec<_> = entries.collect();
+            let entries = entries_of(&of.entries, &ids);
             let reads = conversations(&sessions).into_iter().map(|conversation| {
                 let figure = conversation.figure();
                 let thread = Thread::of(&conversation, &entries);
@@ -732,6 +744,33 @@ mod tests {
                 }
             });
             assert_eq!(reads.collect::<Vec<_>>(), of.reads, "{}", of.case);
+        }
+    }
+
+    /// A screen that has the entries of a whole run as they came reads of each one what its
+    /// conversation says.
+    ///
+    /// Reached by: `crates/testkit/data/relay.json`
+    #[test]
+    fn beside_a_run_an_entry_says_what_it_says_in_its_conversation() {
+        for of in cases().conversations {
+            let sessions: Vec<_> = of.sessions.iter().map(session).collect();
+            let ids: Vec<_> = of.entries.iter().map(|entry| id(entry.session)).collect();
+            let entries = entries_of(&of.entries, &ids);
+            let beside = Beside::of(&sessions, &entries);
+            let mut in_order: Vec<Value> = Vec::new();
+            for reads in of.reads {
+                in_order.extend(reads.thread.into_iter().filter(Value::is_string));
+            }
+            let place = |said: &Value| {
+                let said = said.as_str().unwrap_or_default();
+                let at = said.split(' ').next().unwrap_or_default();
+                at.parse::<usize>().expect("an entry has its place")
+            };
+            in_order.sort_by_key(place);
+            let said = (0..entries.len() + 1).filter_map(|at| beside.said(at));
+            let said = said.map(|said| line(&ThreadLine::Said(said.clone())));
+            assert_eq!(said.collect::<Vec<_>>(), in_order, "{}", of.case);
         }
     }
 
