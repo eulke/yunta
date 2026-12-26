@@ -659,6 +659,144 @@
           "goes_on": true
         }
       ]
+    },
+    {
+      "case": "a session that goes on runs another model, and neither name has a version",
+      "sessions": [
+        { "id": 1, "model": "corp-large", "model_name": "Corp Large", "is_over": true },
+        { "id": 2, "goes_on_from": 1, "model": "corp-small", "model_name": "Corp Small" }
+      ],
+      "entries": [{ "session": 2, "seq": 1 }],
+      "reads": [
+        {
+          "name": "builder · build · visit 1",
+          "sessions": [1, 2],
+          "plain": "Corp Large → Corp Small (no reason given)",
+          "spoken": "Corp Large then Corp Small",
+          "parts": ["[claude] Corp Large (muted)", "then Corp Small"],
+          "head": ["[claude] Corp Large (muted)", "then Corp Small"],
+          "thread": [
+            {
+              "session": 2,
+              "figure": "Corp Large → Corp Small (no reason given)",
+              "sentence": "builder goes on with Corp Small, which gets the files as they are and a summary.",
+              "offers_choice": false
+            },
+            "0 ┆ Corp Small"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "a name with no version can be the version that the next session was asked for",
+      "sessions": [
+        { "id": 1, "model": "opus", "model_name": "Opus", "is_over": true },
+        { "id": 2, "goes_on_from": 1, "model": "claude-opus-5-6", "model_name": "Opus 5.6" }
+      ],
+      "entries": [{ "session": 2, "seq": 1 }],
+      "reads": [
+        {
+          "name": "builder · build · visit 1",
+          "sessions": [1, 2],
+          "plain": "Opus",
+          "spoken": "Opus",
+          "parts": ["[claude] Opus"],
+          "head": ["[claude] Opus"],
+          "thread": ["0 Opus 5.6 (pick)"],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "two sessions go on from the same one, and one more goes on where a CLI had put another model",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "model_name": "Sonnet 5.6",
+          "is_over": true,
+          "stand_in": { "model_name": "Haiku 5.5", "from": "Sonnet 5.6", "because": "overloaded" }
+        },
+        { "id": 3, "goes_on_from": 1, "model_name": "Opus 5.5", "is_over": true },
+        { "id": 4, "goes_on_from": 2, "provider": "codex", "model_name": "GPT 6.3 Astra" }
+      ],
+      "entries": [],
+      "reads": [
+        {
+          "name": "builder · build · visit 1",
+          "sessions": [1, 2, 3, 4],
+          "plain": "Opus 5.6 → GPT 6.3 Astra (no reason given)",
+          "spoken": "Opus 5.6 then GPT 6.3 Astra",
+          "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
+          "head": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
+          "thread": [
+            {
+              "session": 2,
+              "figure": "Opus 5.6 → Sonnet 5.6 (no reason given)",
+              "sentence": "builder goes on with Sonnet 5.6, which gets the files as they are and a summary.",
+              "offers_choice": false
+            },
+            {
+              "session": 2,
+              "figure": "Sonnet 5.6 → Haiku 5.5 (overloaded)",
+              "sentence": "Sonnet 5.6 is overloaded. Claude Code chose Haiku 5.5.",
+              "offers_choice": false
+            },
+            {
+              "session": 3,
+              "figure": "Opus 5.6 → Opus 5.5 (no reason given)",
+              "sentence": "builder goes on with Opus 5.5, which gets the files as they are and a summary.",
+              "offers_choice": false
+            },
+            {
+              "session": 4,
+              "figure": "Haiku 5.5 → GPT 6.3 Astra (no reason given)",
+              "sentence": "builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "offers_choice": false
+            }
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "the reason comes after the first answer of the one it brought in",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "overloaded" }
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1, "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6" } },
+        { "session": 1, "seq": 2, "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "overloaded" } },
+        { "session": 1, "seq": 3, "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6" } }
+      ],
+      "reads": [
+        {
+          "name": "builder · build · visit 1",
+          "sessions": [1],
+          "plain": "Opus 5.6 → Haiku 5.5 (overloaded)",
+          "spoken": "Opus 5.6 then Haiku 5.5",
+          "parts": ["[claude] Opus 5.6 (muted)", "then Haiku 5.5"],
+          "head": ["[claude] Opus 5.6 (muted)", "then Haiku 5.5"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "Opus 5.6 → Haiku 5.5 (overloaded)",
+              "sentence": "Opus 5.6 is overloaded. Claude Code chose Haiku 5.5.",
+              "offers_choice": false
+            },
+            "0 ┆ Haiku 5.5",
+            "1 ┆ Haiku 5.5",
+            "2 ┆ Haiku 5.5"
+          ],
+          "goes_on": true
+        }
+      ]
     }
   ],
   "links": [

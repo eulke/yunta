@@ -60,7 +60,12 @@ describe("Run status and evidence", () => {
     );
   });
   it("says who answered in each conversation of a receipt, each figure once, and why", () => {
-    const opus = { node: "draft", provider: "claude", model_name: "Opus 9.9" };
+    const opus = {
+      node: "draft",
+      provider: "claude",
+      model: "claude-opus-9-9",
+      model_name: "Opus 9.9",
+    };
     const stand_in = {
       model_name: "Haiku 5.5",
       from: "Opus 9.9",
@@ -70,6 +75,7 @@ describe("Run status and evidence", () => {
       ...opus,
       id: "e",
       provider: "codex",
+      model: "gpt-6.2-sol",
       model_name: "GPT 6.2 Sol",
       goes_on_from: "d",
       took_over: { from: "Opus 9.9", because: "out_of_quota" },

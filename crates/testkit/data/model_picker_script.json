@@ -2684,6 +2684,48 @@
       ]
     },
     {
+      "name": "a_level_a_model_does_not_have",
+      "rule": "A runner and a model of a list show the level they run at, which is the model's own when it does not have the one the file writes.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "claude",
+              "model": "haiku",
+              "effort": "max",
+              "fallback": ["agy/gemini-carbon:xhigh", "claude/claude-haiku-4-5:low", "codex/gpt-6.4-astra:max"]
+            },
+            "triage": { "provider": "codex", "model": "gpt-sol", "effort": "persistent" }
+          }
+        }
+      },
+      "steps": [
+        {
+          "step": "runner_shows",
+          "name": "builder",
+          "model": "Latest Haiku · Medium",
+          "provider": "Claude Code",
+          "today": "5.5",
+          "fallbacks": "Gemini Carbon, Haiku 4.5, GPT 6.4 Astra"
+        },
+        { "step": "open_fallbacks", "runner": "builder" },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [
+            { "model": "Gemini Carbon · High" },
+            { "model": "Haiku 4.5" },
+            { "model": "GPT 6.4 Astra · Max" }
+          ],
+          "moves": true,
+          "add": "Then try",
+          "others": [{ "name": "triage", "model": "Latest GPT Sol · Low" }],
+          "foot": "In order, also when a request is flagged."
+        }
+      ]
+    },
+    {
       "name": "a_runner_that_starts_like_another",
       "rule": "What refused a model refuses the same one again, so a runner that starts with what its list already tried takes over from nobody, and says it as a model does.",
       "place": {

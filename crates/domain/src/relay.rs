@@ -20,7 +20,7 @@ use std::fmt;
 use crate::config::KnownCli;
 use crate::document::ReceiptSession;
 use crate::id::{NodePath, SessionId};
-use crate::model::at_effort;
+use crate::model::{at_effort, says_default};
 use crate::session_model::{RelayCause, StandInView, TookOverView};
 
 /// What a conversation reads of one of its sessions.
@@ -80,6 +80,8 @@ pub struct Conversation<'a, S> {
 #[derive(Debug)]
 pub struct Turn<'a, S> {
     pub session: &'a S,
+    /// The one whose work it goes on with. Absent for the first.
+    pub before: Option<&'a S>,
     /// The place in the conversation of the session where the model it was asked to run came in:
     /// 0 for the one a person picked. Two sessions in a row of one model share it.
     pub model_since: usize,
@@ -158,14 +160,20 @@ fn are_of_one_seat(one: &SessionFacts<'_>, other: &SessionFacts<'_>) -> bool {
 /// Whether `next`, which goes on from `before`, was asked to run another model.
 ///
 /// Most say what they took over from. One that does not can still run another model, as after a
-/// change of the configuration, and two IDs that say no model are never two of them: a CLI that
-/// chooses by itself says which one later.
+/// change of the configuration.
 fn changes_model(before: &SessionFacts<'_>, next: &SessionFacts<'_>) -> bool {
-    let says_a_model = |id: &str| id.contains(|letter: char| letter.is_ascii_digit());
-    let is_another = before.model_name != next.model_name
-        && says_a_model(before.model)
-        && says_a_model(next.model);
-    next.took_over.is_some() || before.provider != next.provider || is_another
+    let can_be_one = can_be(before, next) || can_be(next, before);
+    next.took_over.is_some() || before.provider != next.provider || !can_be_one
+}
+
+/// Whether the model `one` was asked to run can be the one of `other`: by its name, because the
+/// CLI chooses and says which one later, or because it says no version, as `Opus` for `Opus 5.6`.
+fn can_be(one: &SessionFacts<'_>, other: &SessionFacts<'_>) -> bool {
+    let says_a_version = one.model.contains(|letter: char| letter.is_ascii_digit());
+    let is_in_it = |word: &str| other.model_name.split(' ').any(|it| it == word);
+    one.model_name == other.model_name
+        || says_default(one.model)
+        || (!says_a_version && one.model_name.split(' ').all(is_in_it))
 }
 
 /// A model that wrote part of a conversation, or was asked to.
@@ -192,6 +200,7 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
         let same = from.filter(|from| !changes_model(&from.session.facts(), &session.facts()));
         self.rest.push(Turn {
             session,
+            before: from.map(|from| from.session),
             model_since: same.map_or(self.rest.len() + 1, |from| from.model_since),
         });
     }
@@ -231,6 +240,7 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
     pub fn turns(&self) -> impl Iterator<Item = Turn<'a, S>> + '_ {
         let first = Turn {
             session: self.first,
+            before: None,
             model_since: 0,
         };
         std::iter::once(first).chain(self.rest.iter().copied())

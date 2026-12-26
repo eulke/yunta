@@ -1391,10 +1391,14 @@ impl RunnerSettings {
         self.lists.is_checking() && list.is_none_or(|list| list.models.is_empty())
     }
 
-    /// The model `rule` stands for, at `effort` or the level of the model.
+    /// The model `rule` stands for, at the level that a session of it runs at when `effort` is
+    /// asked for.
     fn choice(&self, rule: &ProviderRule, effort: Option<&str>) -> ModelChoice {
         let today = self.today(rule);
-        let own = || today.as_ref()?.default_effort.clone();
+        let effort = match &today {
+            Some(model) => model.effort_for(effort),
+            None => effort,
+        };
         let id = match &rule.rule {
             ModelRule::Fixed { id, .. } => Some(id.clone()),
             _ => today.as_ref().map(|model| model.id.clone()),
@@ -1405,7 +1409,7 @@ impl RunnerSettings {
                 id,
             },
             cli: self.cli_of(&rule.provider),
-            effort: effort.map(str::to_owned).or_else(own),
+            effort: effort.map(str::to_owned),
             name: match today {
                 Some(model) => model.name,
                 None => rule.rule.label(&self.name_of(&rule.provider)),
@@ -1456,7 +1460,7 @@ impl RunnerSettings {
         Some(self.words(&self.rule_of(entry)?, entry.effort.as_deref()))
     }
 
-    /// `rule` in words, at `effort` or the level of its model.
+    /// `rule` in words, at the level it runs at when `effort` is asked for.
     fn words(&self, rule: &ProviderRule, effort: Option<&str>) -> RuleWords {
         let provider = self.name_of(&rule.provider);
         let effort = self.choice(rule, effort).effort;

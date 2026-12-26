@@ -39,6 +39,7 @@ import type {
   ProviderStatusView,
 } from "../../protocol/generated";
 import {
+  effortFor,
   type Fallback,
   type FallbackModel,
   fallbackOf,
@@ -1202,7 +1203,10 @@ export class RunnerSettings {
     return this.lists.isChecking() && !this.lists.of(provider)?.models.length;
   }
 
-  /** The model a rule stands for, at `effort` or the level of the model. */
+  /**
+   * The model a rule stands for, at the level that a session of it runs at when `effort` is asked
+   * for.
+   */
   private choice(of: ProviderRule, effort: string | null): ModelChoice {
     const { provider, rule } = of;
     const today = this.today(of);
@@ -1210,7 +1214,7 @@ export class RunnerSettings {
       model: { provider, id: rule.kind === "fixed" ? rule.id : (today?.id ?? null) },
       cli: this.cliOf(provider),
       name: today?.name ?? ruleLabel(rule, this.nameOf(provider)),
-      effort: effort ?? today?.default_effort ?? null,
+      effort: today ? effortFor(today, effort) : effort,
     };
   }
 
@@ -1249,7 +1253,7 @@ export class RunnerSettings {
     return rule && this.words(rule, entry.effort);
   }
 
-  /** `rule` in words, at `asked` or the level of its model. */
+  /** `rule` in words, at the level it runs at when `asked` is asked for. */
   private words(rule: ProviderRule, asked: string | null): RuleWords {
     const provider = this.nameOf(rule.provider);
     const { effort } = this.choice(rule, asked);

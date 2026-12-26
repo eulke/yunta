@@ -272,15 +272,9 @@ fn steps_of<'a>(
     entries: &[Entry<'a>],
 ) -> Vec<Step<'a>> {
     let mut steps = Vec::new();
-    let mut before = None;
     for (place, turn) in conversation.turns().enumerate() {
-        let begins = turn.model_since == place;
-        steps.extend(
-            before
-                .filter(|_| begins)
-                .map(|before| Step::TakesOver { before, turn }),
-        );
-        before = Some(turn.session);
+        let before = turn.before.filter(|_| turn.model_since == place);
+        steps.extend(before.map(|before| Step::TakesOver { before, turn }));
 
         let own = entries.iter().filter(|it| it.session == &turn.session.id);
         let mut own: Vec<_> = own.collect();
@@ -298,7 +292,34 @@ fn steps_of<'a>(
             answers: Some(runs_now(turn.session, last_answer)),
         });
     }
+    // A reason stands for the whole stretch, wherever in it the CLI said it.
+    fill_reasons(steps.iter_mut());
+    fill_reasons(steps.iter_mut().rev());
     steps
+}
+
+/// Gives each answer with no reason the one that came before it in its stretch.
+fn fill_reasons<'a: 's, 's>(steps: impl Iterator<Item = &'s mut Step<'a>>) {
+    let mut last: Option<&'a StandInView> = None;
+    for step in steps {
+        let Step::Moment { answers, .. } = step else {
+            last = None;
+            continue;
+        };
+        match answers {
+            None => {}
+            Some(Writer::OwnModel) => last = None,
+            Some(Writer::StandIn(it)) => {
+                let same = |last: &&StandInView| {
+                    (&last.model_name, &last.from) == (&it.model_name, &it.from)
+                };
+                match last.filter(same) {
+                    Some(last) if it.because.is_none() => *it = last,
+                    _ => last = Some(it),
+                }
+            }
+        }
+    }
 }
 
 /// The model that `session` runs, where `last` wrote its last answer.
@@ -370,7 +391,9 @@ fn swap(session: &SessionView, stand_in: &StandInView, is_back: bool) -> Relay {
 /// `next` goes on with the work of `before` on another model.
 fn takeover(role: &str, before: &SessionView, next: &SessionView) -> Relay {
     let took_over = next.took_over.as_ref();
-    let from = took_over.map_or(&before.model_name, |it| &it.from);
+    let stand_in = before.stand_in.as_ref();
+    let answered = stand_in.map_or(&before.model_name, |it| &it.model_name);
+    let from = took_over.map_or(answered, |it| &it.from);
     let because = took_over.map(|it| it.because);
     let to = &next.model_name;
     let on = if from == to {

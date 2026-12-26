@@ -20,7 +20,7 @@ import type {
   TookOverView,
   VoiceMessage,
 } from "../../protocol/generated";
-import { knownCli, modelWords, providerName } from "./model";
+import { knownCli, modelWords, providerName, saysDefault } from "./model";
 
 /** What a conversation reads of one of its sessions. */
 interface SessionFacts {
@@ -76,6 +76,8 @@ function factsOf(session: SessionRecord): SessionFacts {
 /** One session of a conversation. */
 export interface Turn<T> {
   readonly session: T;
+  /** The one whose work it goes on with. `null` for the first. */
+  readonly before: T | null;
   /**
    * The place in the conversation of the session where the model it was asked to run came in: 0
    * for the one a person picked. Two sessions in a row of one model share it.
@@ -103,7 +105,7 @@ export function conversations<T extends SessionRecord>(sessions: readonly T[]): 
   return joined.flatMap(([first, chain]) => {
     const session = sessions[first];
     if (!session) return [];
-    const turns: [Turn<T>, ...Turn<T>[]] = [{ session, modelSince: 0 }];
+    const turns: [Turn<T>, ...Turn<T>[]] = [...alone(session)];
     const placed = new Map([[first, turns[0]]]);
     const rest = chain.filter(({ at }) => at !== first);
     for (const { at } of rest.sort((a, b) => a.depth - b.depth || a.at - b.at)) {
@@ -111,7 +113,8 @@ export function conversations<T extends SessionRecord>(sessions: readonly T[]): 
       const before = placed.get(links[at] ?? -1);
       if (!next || !before) continue;
       const changes = changesModel(factsOf(before.session), factsOf(next));
-      const turn = { session: next, modelSince: changes ? turns.length : before.modelSince };
+      const modelSince = changes ? turns.length : before.modelSince;
+      const turn = { session: next, before: before.session, modelSince };
       placed.set(at, turn);
       turns.push(turn);
     }
@@ -129,7 +132,7 @@ export function conversationOf<T extends SessionRecord>(
 
 /** The conversation of `session` alone, for what says one session. */
 export function alone<T extends SessionRecord>(session: T): Conversation<T> {
-  return [{ session, modelSince: 0 }];
+  return [{ session, before: null, modelSince: 0 }];
 }
 
 /** The places `at` goes on from, one after the other. */
@@ -171,13 +174,23 @@ function areOfOneSeat(one: SessionFacts, other: SessionFacts): boolean {
  * Whether `next`, which goes on from `before`, was asked to run another model.
  *
  * Most say what they took over from. One that does not can still run another model, as after a
- * change of the configuration, and two IDs that say no model are never two of them: a CLI that
- * chooses by itself says which one later.
+ * change of the configuration.
  */
 function changesModel(before: SessionFacts, next: SessionFacts): boolean {
-  const isAnother =
-    before.name !== next.name && /[0-9]/.test(before.model) && /[0-9]/.test(next.model);
-  return next.tookOver !== null || before.provider !== next.provider || isAnother;
+  const canBeOne = canBe(before, next) || canBe(next, before);
+  return next.tookOver !== null || before.provider !== next.provider || !canBeOne;
+}
+
+/**
+ * Whether the model `one` was asked to run can be the one of `other`: by its name, because the CLI
+ * chooses and says which one later, or because it says no version, as `Opus` for `Opus 5.6`.
+ */
+function canBe(one: SessionFacts, other: SessionFacts): boolean {
+  const words = other.name.split(" ");
+  const isPartOfIt = one.name.split(" ").every((word) => words.includes(word));
+  return (
+    one.name === other.name || saysDefault(one.model) || (!/[0-9]/.test(one.model) && isPartOfIt)
+  );
 }
 
 /** A model that wrote part of a conversation, or was asked to. */
@@ -463,9 +476,8 @@ function stepsOf<F extends Frame>(
   conversation: Conversation<SessionView>,
   frames: readonly F[],
 ): Step<F>[] {
-  return conversation.flatMap((turn, place): Step<F>[] => {
-    const { session, modelSince } = turn;
-    const before = conversation[place - 1]?.session;
+  const steps = conversation.flatMap((turn, place): Step<F>[] => {
+    const { session, before, modelSince } = turn;
     const own = frames.filter(({ session_id }) => session_id === session.id);
     const said = own
       .sort((a, b) => a.seq - b.seq)
@@ -477,6 +489,25 @@ function stepsOf<F extends Frame>(
       // The model it runs now may have answered nothing yet.
       { turn, answers: runsNow(session, last) },
     ];
+  });
+  // A reason stands for the whole stretch, wherever in it the CLI said it.
+  return withReasons(withReasons(steps).reverse()).reverse();
+}
+
+/** `steps` where each answer with no reason has the one that came before it in its stretch. */
+function withReasons<F>(steps: readonly Step<F>[]): Step<F>[] {
+  let last: StandInView | null = null;
+  return steps.map((step) => {
+    const answers = step.takesOver ? "own" : step.answers;
+    if (answers === null) return step;
+    if (answers === "own") {
+      last = null;
+      return step;
+    }
+    const isSame = last?.model_name === answers.model_name && last.from === answers.from;
+    if (isSame && !answers.because) return { ...step, answers: last };
+    last = answers;
+    return step;
   });
 }
 
@@ -537,7 +568,7 @@ function swap(session: SessionView, standIn: StandInView, isBack: boolean): Rela
 /** `next` goes on with the work of `before` on another model. */
 function takeover(role: string, before: SessionView, next: SessionView): Relay {
   const { took_over, model_name: to } = next;
-  const from = took_over?.from ?? before.model_name;
+  const from = took_over?.from ?? before.stand_in?.model_name ?? before.model_name;
   const why = took_over ? `${from} ${wordsOf(took_over.because)}. ` : "";
   const on = from === to ? ` on ${cliName(next)}` : "";
   const between = change(

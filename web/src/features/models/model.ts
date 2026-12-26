@@ -178,13 +178,18 @@ export interface Offered {
   readonly models: ReadonlyArray<Model>;
 }
 
+/** Whether `text`, a runner's `model:`, leaves the model to the provider. */
+export function saysDefault(text: string): boolean {
+  return text === "" || text.toLowerCase() === "auto";
+}
+
 /**
  * What `text`, a runner's `model:`, says for a provider that offers `offered`. A provider that
  * lists nothing is read by the text alone: a family has no version in it.
  */
 export function ruleOf(text: string | null, offered: Offered): ModelRule {
   const written = text?.trim() ?? "";
-  if (written === "" || written.toLowerCase() === "auto") {
+  if (saysDefault(written)) {
     return { kind: "provider_default" };
   }
   const listed = offered.models.find((model) => model.id === written);
@@ -356,6 +361,6 @@ class ModelId {
   }
 }
 
-function capitalWord(word: string): string {
-  return word.charAt(0).toUpperCase() + word.slice(1);
+function capitalWord([first = "", ...rest]: string): string {
+  return first.toUpperCase() + rest.join("");
 }
