@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 use yunta_domain::config::ConfigScope;
 use yunta_domain::id::Digest;
-use yunta_domain::model::{Fallback, Model, ModelRule};
+use yunta_domain::model::{Fallback, Model, ModelRule, ProviderModels};
 use yunta_domain::settings::{form, ConfigForm, ConfigProviderChoice, ConfigRunnerChoice};
 use yunta_protocol::methods::{
     ConfigEditParams, ConfigSaveParams, Method, ModelRefresh, ProviderModelsParams,
@@ -242,11 +242,15 @@ fn stands_for(
     today(provider, model, lists)
 }
 
+/// What `lists` say that `provider`, by the name a runner writes, offers.
+fn offered_by(provider: &str, lists: &[ProviderModelsView]) -> Option<ProviderModels> {
+    let list = lists.iter().find(|list| list.answers_to(provider));
+    list.map(ProviderModelsView::offered)
+}
+
 /// The model that `text`, as a runner of `provider` writes it, is today, when `lists` say it.
 fn today(provider: &str, text: Option<&str>, lists: &[ProviderModelsView]) -> Option<Model> {
-    let mut lists = lists.iter();
-    let list = lists.find(|list| list.answers_to(provider))?;
-    let offered = list.offered();
+    let offered = offered_by(provider, lists)?;
     offered.today(&ModelRule::read(text, &offered)).cloned()
 }
 
@@ -374,10 +378,11 @@ pub fn review_settings(
                 let had = list_of(previous);
                 let mut seen = BTreeSet::new();
                 for read in list_of(Some(runner)) {
+                    let no_form = format!(
+                        "Write each fallback of runner {name} as a runner, a provider or {FALLBACK_MODEL}."
+                    );
                     let Ok(entry) = read.clone() else {
-                        return Err(format!(
-                            "Write each fallback of runner {name} as a runner, a provider or {FALLBACK_MODEL}."
-                        ));
+                        return Err(no_form);
                     };
                     let is_itself =
                         matches!(&entry, Fallback::Runner(runner) if runner.as_str() == name);
@@ -402,14 +407,21 @@ pub fn review_settings(
                     let Fallback::Model(model) = entry else {
                         continue;
                     };
-                    if let (Some(provider), Some(effort), false) =
-                        (provider, model.level(), had.contains(&read))
-                    {
-                        let runs = today(model.provider.as_str(), Some(&model.model), lists);
-                        let whose = format!("a fallback of runner {name}");
-                        if let Some(why) = wrong_effort(&whose, effort, runs.as_ref(), provider) {
-                            return Err(why);
-                        }
+                    let Some(provider) = provider.filter(|_| !had.contains(&read)) else {
+                        continue;
+                    };
+                    let whose = format!("the fallback `{model}` of runner {name}");
+                    let offered = offered_by(model.provider.as_str(), lists).unwrap_or_default();
+                    if let Some(meant) = offered.meant_as_level(&model.model) {
+                        let why = wrong_effort(&whose, &meant.level, Some(meant.model), provider);
+                        return Err(why.unwrap_or(no_form));
+                    }
+                    let Some(effort) = model.level() else {
+                        continue;
+                    };
+                    let runs = today(model.provider.as_str(), Some(&model.model), lists);
+                    if let Some(why) = wrong_effort(&whose, effort, runs.as_ref(), provider) {
+                        return Err(why);
                     }
                 }
             }

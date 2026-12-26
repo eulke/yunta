@@ -122,6 +122,17 @@ pub struct ProviderModels {
     pub models: Vec<Model>,
 }
 
+/// What a text that names no model was meant to ask for: `opus:hgih` is Opus at a level that
+/// was written wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeantAsLevel<'a> {
+    pub model: &'a Model,
+    /// How the text names the model: `opus`.
+    pub model_as_written: &'a str,
+    /// The level it asks for, in lowercase. It can be one the model has.
+    pub level: String,
+}
+
 /// What the configuration of a runner says about its model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -658,6 +669,25 @@ impl ProviderModels {
             ModelRule::Latest { family } => self.newest_of(&family.id),
             ModelRule::Fixed { id, .. } => self.model(id),
         }
+    }
+
+    /// What `text`, as a runner's `model:` or an entry of a list writes it, was meant to ask for
+    /// when it is no model listed here and what stands before its last `:` is one: the rest would
+    /// reach the CLI as part of an ID. `None` too for an agent whose levels nobody says, which
+    /// may well have an ID like it.
+    #[must_use]
+    pub fn meant_as_level<'a>(&'a self, text: &'a str) -> Option<MeantAsLevel<'a>> {
+        let listed = |text| self.today(&ModelRule::read(Some(text), self));
+        if listed(text).is_some() {
+            return None;
+        }
+        let (model_as_written, level) = text.rsplit_once(':')?;
+        let model = listed(model_as_written)?;
+        (model.efforts.is_some() || self.cli.is_some()).then(|| MeantAsLevel {
+            model,
+            model_as_written,
+            level: level.trim().to_lowercase(),
+        })
     }
 
     /// The newest version of the family of a fixed model, when that model is an older one.
