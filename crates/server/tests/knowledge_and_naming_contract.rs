@@ -430,6 +430,7 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
         ..Default::default()
     };
     let ctx = NamingContext {
+        project_slug: "payments".into(),
         run_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
         workflow_name: "ship".into(),
         work_item_key: Some("PAY-42".into()),
@@ -441,8 +442,8 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
         &dispatcher,
         "workspace.preview",
         serde_json::to_value(WorkspacePreviewParams {
-            config: cfg,
-            context: ctx,
+            config: cfg.clone(),
+            context: ctx.clone(),
             existing_branches: Vec::new(),
             existing_worktrees: Vec::new(),
         })
@@ -452,7 +453,7 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
     assert_eq!(preview.branch_name, "feature/PAY-42-add-idempotency-keys");
     assert!(!preview.used_fallback);
 
-    // Start a run, bind its custom branch, create worktree at `r/<short_run_id>`,
+    // Start a run, bind its custom branch, claim its worktree,
     // manually rename the branch in git, detect rebind, and verify `run.get` (`status`)!
     let run: RunView = rpc_ok(
         &dispatcher,
@@ -465,15 +466,13 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
     )
     .await;
     let base_sha = run.base_sha.clone();
-    let wt_path = dispatcher
+    let claimed = dispatcher
         .engine()
         .workspace()
-        .prepare_named_run_tree(
-            &preview.worktree_rel_path,
-            &base_sha,
-            Some(&preview.branch_name),
-        )
-        .expect("prepare named tree");
+        .claim_run_tree(&cfg, &ctx, &base_sha)
+        .expect("claim the names of the preview");
+    assert_eq!(claimed.branch, preview.branch_name);
+    let wt_path = claimed.path;
 
     // Simulate a running run's branch binding + external rename in git!
     // Use a separate open-gate workflow? Even simpler: bind/rebind on an active worktree test:

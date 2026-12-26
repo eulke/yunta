@@ -98,11 +98,15 @@ Optional variables marked with `?` (for example `feature/${work_item.key?}-${slu
 
 ## Collision handling and branch rebinding
 
+Each run works in a folder and on a branch of its own, also when your templates name both after a ticket and several runs work on it. A run leaves every name in use alone. It can belong to a run of any project of the daemon, live or over, or be a folder or a branch you made yourself.
+
 Every resolved branch passes through a seven-step Git reference sanitizer enforcing `git check-ref-format`, protected-branch exclusions, and reference-hierarchy collision checks (`feature/a` vs `feature/a/b`):
 
 1. Try the primary `branch.template`.
 2. On collision with an existing branch, try `branch.fallback_template`.
 3. On a second collision, apply `final_tiebreaker` (`ulid` suffix or explicit `fail`).
+
+The folder follows the same steps. It takes the name that `workspace.worktree` gives, then `${project.slug}/${run.short_id}-wt`, and then that name with the run's short ID after it. A preview counts the folders and branches in use, so it shows the names the next run gets.
 
 If someone manually renames a run's branch in Git, Yunta detects the rename, appends a `branch_rebound` event to the run log, updates `active_branches`, and keeps `yunta status` and replay accurate.
 

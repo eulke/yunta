@@ -14,7 +14,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use crate::expr::slugify;
 use crate::expr::{
     eval_expr as eval_domain_expr, extract_template_spans, parse_expr, Expr, ExprValue, RefPath,
     ValueEnv,
@@ -25,9 +24,6 @@ pub const DEFAULT_MAX_BRANCH_LEN: usize = 120;
 
 /// Short run identifier length used in default templates and tiebreakers.
 const SHORT_ID_LEN: usize = 8;
-
-/// Short project identifier suffix length ensuring collision-free project slugs.
-const PROJECT_SLUG_SUFFIX_LEN: usize = 6;
 
 /// Collision strategy for branch or worktree naming.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -182,29 +178,6 @@ pub enum NamingError {
     WorktreeCollision(String),
 }
 
-/// Builds a collision-free lowercase `project.slug`:
-/// `${owner}/${repo}-${short6}` when a forge owner is known, or `${dir}-${short6}` locally.
-#[must_use]
-pub fn build_project_slug(owner: Option<&str>, repo_or_dir: &str, project_id: &str) -> String {
-    let suffix: String = project_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(PROJECT_SLUG_SUFFIX_LEN)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let suffix = if suffix.is_empty() {
-        "local0".to_string()
-    } else {
-        suffix
-    };
-    let repo_clean = slugify(repo_or_dir, 40);
-    if let Some(own) = owner.filter(|s| !s.trim().is_empty()) {
-        format!("{}/{repo_clean}-{suffix}", slugify(own, 32))
-    } else {
-        format!("{repo_clean}-{suffix}")
-    }
-}
-
 /// Resolves branch and worktree names through the 7-step normalization pipeline
 /// and collision fallback rules.
 pub fn resolve_workspace_names(
@@ -292,6 +265,9 @@ pub fn resolve_workspace_names(
                     used_tiebreaker = true;
                     let tied = format!("{fb}-{}", short_ulid(&ctx.run_id));
                     validate_worktree_rel_path(&tied)?;
+                    if active_worktrees.contains(&tied) {
+                        return Err(NamingError::WorktreeCollision(tied));
+                    }
                     tied
                 }
             }
@@ -660,7 +636,7 @@ mod tests {
             ..WorkspaceNamingConfig::default()
         };
         let ctx = NamingContext {
-            project_slug: build_project_slug(Some("acme"), "Payments API", "01ARZ3NDEK"),
+            project_slug: "payments-api".into(),
             workflow_name: "fragua".into(),
             run_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
             edit_id: None,

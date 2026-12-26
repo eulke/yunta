@@ -2422,23 +2422,23 @@ impl Engine {
     }
 
     /// Returns the bound worktree path for `run_id`, rehydrating lazily from the durable
-    /// event log across daemon restarts so uncommitted worktrees are preserved.
+    /// event log across daemon restarts so uncommitted worktrees are preserved. A folder that is
+    /// gone and that another run made again since is not this run's.
     pub(crate) fn run_worktree_path(&self, run_id: &RunId) -> Option<PathBuf> {
+        let is_its_own =
+            |p: &PathBuf| p.is_dir() && !self.workspace.is_of_another_run(p, run_id.as_str());
         if let Some(p) = self
             .run_worktrees
             .lock()
             .ok()
             .and_then(|m| m.get(run_id).map(|(p, _)| p.clone()))
         {
-            if p.is_dir() {
+            if is_its_own(&p) {
                 return Some(p);
             }
         }
         let leased_trees = self.store.leased_trees_for_run(run_id).unwrap_or_default();
-        let tree_from_log = leased_trees
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_dir());
+        let tree_from_log = leased_trees.into_iter().map(PathBuf::from).find(is_its_own);
         let short_candidate = self
             .workspace
             .worktrees_root()
@@ -4128,8 +4128,17 @@ impl Engine {
         store.purge_learning_by_actor(actor_id).map_err(store_err)
     }
 
-    /// Resolves a workspace branch and worktree naming preview against live local branches
-    /// plus any caller-supplied existing names.
+    /// The name of this project in the templates that name a run's folder and branch.
+    pub(crate) fn project_slug(&self) -> String {
+        self.project_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("repo")
+            .to_string()
+    }
+
+    /// Resolves a workspace branch and worktree naming preview against live local branches and
+    /// the folders in use, plus any caller-supplied existing names.
     pub fn preview_workspace(
         &self,
         params: &WorkspacePreviewParams,
@@ -4144,20 +4153,11 @@ impl Engine {
         if let Ok(active) = self.store.active_branches() {
             existing_branches.extend(active.into_iter().map(|(b, _)| b));
         }
-        let existing_worktrees: BTreeSet<String> =
+        let mut existing_worktrees: BTreeSet<String> =
             params.existing_worktrees.iter().cloned().collect();
         let mut ctx = params.context.clone();
         if ctx.project_slug.trim().is_empty() {
-            let repo_name = self
-                .project_root
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("project");
-            ctx.project_slug = yunta_domain::naming::build_project_slug(
-                None,
-                repo_name,
-                &self.project_root.to_string_lossy(),
-            );
+            ctx.project_slug = self.project_slug();
         }
         let active_ws = self.load_config().run.workspace;
         let mut effective_cfg = params.config.clone();
@@ -4181,15 +4181,21 @@ impl Engine {
         if effective_cfg.worktree == yunta_domain::naming::WorktreeNamingConfig::default() {
             effective_cfg.worktree.rel_path = active_ws.worktree_template;
         }
-        resolve_workspace_names(
-            &effective_cfg,
-            &ctx,
-            &existing_branches,
-            &existing_worktrees,
-        )
-        .map_err(|e| {
-            ProtocolError::new(ErrorCode::Invalid, Some("workspace_naming"), e.to_string())
-        })
+        loop {
+            let names = resolve_workspace_names(
+                &effective_cfg,
+                &ctx,
+                &existing_branches,
+                &existing_worktrees,
+            )
+            .map_err(|e| {
+                ProtocolError::new(ErrorCode::Invalid, Some("workspace_naming"), e.to_string())
+            })?;
+            if self.workspace.is_free_for_a_run(&names.worktree_rel_path) {
+                return Ok(names);
+            }
+            existing_worktrees.insert(names.worktree_rel_path);
+        }
     }
 
     /// Records a `EventBody::BranchRebound` event when a run's branch is renamed externally.
@@ -10178,6 +10184,7 @@ impl Engine {
         raw_paths
             .into_iter()
             .filter_map(|p| self.workspace.confine_existing_run_tree(&p))
+            .filter(|p| !self.workspace.is_of_another_run(p, run_id.as_str()))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()

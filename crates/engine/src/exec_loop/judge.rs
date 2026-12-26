@@ -23,8 +23,8 @@ use yunta_domain::id::{
 };
 use yunta_domain::launch::LaunchIssue;
 use yunta_domain::naming::{
-    resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
-    WorkspaceVarSpec, WorktreeNamingConfig,
+    BranchNamingConfig, NamingContext, WorkspaceNamingConfig, WorkspaceVarSpec,
+    WorktreeNamingConfig,
 };
 use yunta_domain::workflow::{NetworkSpec, NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
@@ -36,6 +36,7 @@ use yunta_sandbox::process::ProcessMark;
 use yunta_sandbox::proxy::EgressProxy;
 use yunta_store::traits::BlobStore;
 use yunta_workspace::lease::LeaseKind;
+use yunta_workspace::run_tree::ClaimError;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
@@ -63,13 +64,13 @@ pub fn ensure_run_tree_leased(
     node: &NodePath,
     writable: bool,
 ) -> Result<(), ProtocolError> {
-    if engine.run_worktree_path(run_id).is_some() && !state.active_leases.is_empty() {
+    if !state.active_leases.is_empty() {
         let has_live_lease = if writable {
             engine.has_exclusive_lease(run_id)
         } else {
             engine.has_active_lease(run_id)
         };
-        if has_live_lease {
+        if has_live_lease && engine.run_worktree_path(run_id).is_some() {
             return Ok(());
         }
         execute_release_tree(engine, run_id, state)?;
@@ -80,9 +81,9 @@ pub fn ensure_run_tree_leased(
     execute_lease_tree(engine, run_id, state, node, writable)
 }
 
-/// Executes `Step::LeaseTree`: prepares a real named worktree (and branch) under
-/// `worktrees_root`, acquires the lease in [`yunta_workspace::manager::WorktreeManager::leases`],
-/// and appends `TreeLeased` + `BranchBound`.
+/// Executes `Step::LeaseTree`: claims a folder and a branch for the run when it has none, acquires
+/// the lease in [`yunta_workspace::manager::WorktreeManager::leases`], and appends `TreeLeased` +
+/// `BranchBound`.
 pub fn execute_lease_tree(
     engine: &Engine,
     run_id: &RunId,
@@ -96,12 +97,6 @@ pub fn execute_lease_tree(
     let (tree_path, newly_bound_branch) = if let Some(path) = existing_tree.filter(|p| p.is_dir()) {
         (path, None)
     } else {
-        let project_slug = engine
-            .project_root()
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("repo")
-            .to_string();
         let workflow_name = state
             .workflow
             .as_ref()
@@ -137,7 +132,7 @@ pub fn execute_lease_tree(
             },
         };
         let naming_ctx = NamingContext {
-            project_slug,
+            project_slug: engine.project_slug(),
             workflow_name,
             run_id: run_id.to_string(),
             edit_id: None,
@@ -149,42 +144,23 @@ pub fn execute_lease_tree(
                 .cloned(),
             work_item_issue_type: state.inputs.get("issue_type").cloned(),
         };
-        let local_branches: BTreeSet<String> = engine
-            .workspace()
-            .local_branches()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        let resolved =
-            resolve_workspace_names(&naming_cfg, &naming_ctx, &local_branches, &BTreeSet::new())
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("naming"), e.to_string())
-                })?;
-
         let commit = if state.head_commit.is_empty() {
             state.base_sha.as_str()
         } else {
             state.head_commit.as_str()
         };
-        let (prepared, bound_branch) = if engine.project_root().join(".git").exists() {
-            let p = engine
-                .workspace()
-                .prepare_named_run_tree(
-                    &resolved.worktree_rel_path,
-                    commit,
-                    Some(&resolved.branch_name),
-                )
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
-                })?;
-            engine.register_run_worktree(run_id, p.clone(), resolved.branch_name.clone());
-            (p, Some(resolved.branch_name))
-        } else {
-            let p = engine.project_root().to_path_buf();
-            engine.register_run_worktree(run_id, p.clone(), resolved.branch_name.clone());
-            (p, Some(resolved.branch_name))
-        };
-        (prepared, bound_branch)
+        let claimed = engine
+            .workspace()
+            .claim_run_tree(&naming_cfg, &naming_ctx, commit)
+            .map_err(|err| {
+                let rule = match err {
+                    ClaimError::Naming(_) => "naming",
+                    ClaimError::Workspace(_) => "workspace",
+                };
+                ProtocolError::new(ErrorCode::Internal, Some(rule), err.to_string())
+            })?;
+        engine.register_run_worktree(run_id, claimed.path.clone(), claimed.branch.clone());
+        (claimed.path, Some(claimed.branch))
     };
 
     let lease_kind = if writable {

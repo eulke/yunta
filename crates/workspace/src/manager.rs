@@ -13,6 +13,7 @@ use yunta_domain::id::LeaseId;
 
 use crate::git::{HermeticGit, WorkspaceError};
 use crate::lease::{LeaseKind, LeaseTable, TreeLease};
+use crate::run_tree::run_of;
 
 /// Monotonic lease sequence for judgment worktrees managed by [`WorktreeManager`].
 static JUDGMENT_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -149,32 +150,6 @@ impl WorktreeManager {
     /// Lists all local branches in `repo_root`, the one with the newest commit first.
     pub fn local_branches(&self) -> Result<Vec<String>, WorkspaceError> {
         self.git.list_local_branches(&self.repo_root)
-    }
-
-    /// Prepares a run worktree at a validated relative path (such as `r/<short_run_id>`),
-    /// optionally binding `branch_name` inside the worktree.
-    pub fn prepare_named_run_tree(
-        &self,
-        rel_path: &str,
-        base_sha: &str,
-        branch_name: Option<&str>,
-    ) -> Result<PathBuf, WorkspaceError> {
-        yunta_domain::naming::validate_worktree_rel_path(rel_path).map_err(|e| {
-            WorkspaceError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                e.to_string(),
-            ))
-        })?;
-        let tree_path = self.worktrees_root.join(rel_path);
-        if tree_path.exists() {
-            self.git.remove_worktree(&self.repo_root, &tree_path)?;
-        }
-        self.git
-            .add_worktree(&self.repo_root, &tree_path, base_sha)?;
-        if let Some(branch) = branch_name {
-            self.git.checkout_branch(&tree_path, branch, base_sha)?;
-        }
-        Ok(tree_path)
     }
 
     /// Inspects the current branch checked out in `tree_path` (returns `Some(new_branch)`
@@ -982,6 +957,10 @@ impl WorktreeManager {
             if self.leases.active_count(&path) > 0 {
                 continue;
             }
+            // The name of a folder does not have to say whose it is.
+            if run_of(&path).is_some_and(|run| keep_runs.contains(&run)) {
+                continue;
+            }
             let judge_tokens: Vec<String> = if let Some(rest) = leaf_name.strip_prefix("judge-") {
                 rest.split('-').map(|s| s.to_ascii_uppercase()).collect()
             } else {
@@ -1433,11 +1412,12 @@ fn path_has_overlay_option_chars(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::run_tree::tests::claim;
     use tempfile::TempDir;
 
-    fn init_temp_repo() -> (TempDir, PathBuf) {
+    pub(crate) fn init_temp_repo() -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -1696,21 +1676,14 @@ mod tests {
             &yunta_testkit::host::path_var(),
         )
         .unwrap();
-        let base = wm.resolve_base(None).unwrap();
 
         let active_id = "run12345abcdef";
         let stale_id = "stale999000000";
         let dirty_id = "dirty777000000";
 
-        let active_tree = wm
-            .prepare_named_run_tree("r/run12345", &base, Some("yunta/active"))
-            .unwrap();
-        let stale_tree = wm
-            .prepare_named_run_tree("r/stale999", &base, Some("yunta/stale"))
-            .unwrap();
-        let dirty_tree = wm
-            .prepare_named_run_tree("r/dirty777", &base, Some("yunta/dirty"))
-            .unwrap();
+        let active_tree = claim(&wm, active_id, "r/run12345", "yunta/active").path;
+        let stale_tree = claim(&wm, stale_id, "r/stale999", "yunta/stale").path;
+        let dirty_tree = claim(&wm, dirty_id, "r/dirty777", "yunta/dirty").path;
         std::fs::write(dirty_tree.join("uncommitted.txt"), "keep me\n").unwrap();
 
         let mut keep = BTreeSet::new();
@@ -1737,7 +1710,6 @@ mod tests {
         assert!(active_tree.exists());
         assert!(!dirty_tree.exists());
         assert_eq!(report2.removed_trees.len(), 1);
-        let _ = (stale_id, dirty_id);
     }
 
     /// Reached by: `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/judge.rs`
@@ -1803,9 +1775,7 @@ mod tests {
             .unwrap();
 
         let base = wm.resolve_base(None).unwrap();
-        let tree = wm
-            .prepare_named_run_tree("r/push0001", &base, Some("yunta/fix-1"))
-            .unwrap();
+        let tree = claim(&wm, "push0001", "r/push0001", "yunta/fix-1").path;
         std::fs::write(tree.join("hello.txt"), "updated\n").unwrap();
         let head = wm
             .engine_commit(&tree, "push0001", "build", "update hello")
@@ -1855,9 +1825,7 @@ mod tests {
         )
         .unwrap();
         let base = wm.resolve_base(None).unwrap();
-        let tree = wm
-            .prepare_named_run_tree("r/audit-invalid-glob", &base, None)
-            .unwrap();
+        let tree = claim(&wm, "audit", "r/audit-invalid-glob", "audit").path;
         std::fs::write(tree.join("Cargo.lock"), "lock\n").unwrap();
         std::fs::write(tree.join("[bracket].txt"), "literal\n").unwrap();
 
@@ -1947,9 +1915,7 @@ mod tests {
 
         // Exercise real `git` status, diff_name_only, changed_files_between, and diff_files
         // on filenames with spaces, literal ` -> `, and non-ASCII UTF-8.
-        let tree = wm
-            .prepare_named_run_tree("r/utf8-spaces", &cli_head, Some("yunta/utf8-spaces"))
-            .unwrap();
+        let tree = claim(&wm, "utf8", "r/utf8-spaces", "yunta/utf8-spaces").path;
         let spaced = "my dir/file name.rs";
         let utf8 = "src/café naïve.rs";
         let arrow = "a -> b.txt";
@@ -2055,7 +2021,8 @@ mod tests {
         assert_eq!(wm.resolve_base(None).unwrap(), sha3);
 
         // Switching to a new branch at sha1 must immediately reflect sha1.
-        wm.git().checkout_branch(&repo, "alt", &sha1).unwrap();
+        let on_alt = ["checkout", "-b", "alt", &sha1];
+        wm.git().run(&repo, &on_alt).unwrap();
         assert_eq!(wm.resolve_base(None).unwrap(), sha1);
 
         // Detaching HEAD to sha2 must immediately reflect sha2.
