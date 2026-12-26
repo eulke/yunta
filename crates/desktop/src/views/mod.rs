@@ -22,7 +22,6 @@ pub mod new_run;
 pub mod palette;
 pub(crate) mod picker;
 pub(crate) mod project_setup;
-pub(crate) mod relay;
 pub(crate) mod route_rail;
 pub mod run_window;
 pub mod text_input;

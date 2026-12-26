@@ -1,33 +1,13 @@
-//! Sample runs whose model changes: a CLI that goes on with another one by itself, one that gives
-//! the first one back, somebody who takes over, and one that has said nothing yet. The words of
-//! each agent are here too, because an answer says which model wrote it.
+//! Sessions of the sample runs whose model changes: a CLI that goes on with another one by itself,
+//! and somebody who takes over.
 
 use yunta_domain::config::KnownCli;
-use yunta_domain::event::RunStatus;
-use yunta_domain::id::{NodePath, RunId, SessionId};
-use yunta_domain::outline::{RouteStopKind as Kind, RouteStopMark as Mark};
+use yunta_domain::id::{NodePath, SessionId};
 use yunta_domain::session_model::{RelayCause, StandInView, TookOverView};
-use yunta_protocol::views::{Distinct, NodeRouteView, RouteView, RunView, SessionView};
+use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody, ThreadTask};
+use yunta_protocol::views::{SessionView, ToolCallView, VoiceMessage};
 
-use super::{models, sample_run, stop};
-use crate::workspace::VoiceEntry;
-
-/// The CLI of the builder answers a flagged request with a model of its own, and that one is at
-/// work.
-const FLAGGED: &str = "01ARZ3NDEKTSV4RRFFQ69G5FS1";
-/// Its model was overloaded for one request and answers again.
-const BACK: &str = "01ARZ3NDEKTSV4RRFFQ69G5FS2";
-/// The list of a role gave the work to a model of another CLI, which has said nothing.
-const QUIET: &str = "01ARZ3NDEKTSV4RRFFQ69G5FS3";
-/// Two reviewers that must run different models, one of them through a gateway.
-const REVIEW: &str = "01ARZ3NDEKTSV4RRFFQ69G5FS4";
-
-const GATEWAY_OPUS: &str = "corp/anthropic-claude-opus-5-6-eu-west";
-
-/// Each run with what its agents said.
-pub(crate) fn runs() -> Vec<(RunView, Vec<VoiceEntry>)> {
-    vec![flagged(), back(), quiet(), review()]
-}
+use super::run_window::RecordedRun;
 
 /// A session of `step` on a model of `cli`, at work.
 pub(crate) fn session(
@@ -87,185 +67,184 @@ pub(crate) fn stand_in(session: &SessionView, name: &str, because: RelayCause) -
     }
 }
 
-/// `entries` as the agent of `session` said them, with `by` for the ones another model wrote.
-pub(crate) fn said(
-    session: &SessionView,
-    by: Option<&StandInView>,
-    entries: Vec<VoiceEntry>,
-) -> Vec<VoiceEntry> {
-    let said = entries.into_iter().map(|entry| VoiceEntry {
-        source: Some(session.id.clone()),
-        stand_in: by.cloned().map(Box::new),
-        ..entry
-    });
-    said.collect()
+/// `run`, with the three ways another model answers in it: one that answered for a while, one that
+/// is at work since a request was flagged, and a runner that took over from an account out of
+/// quota.
+pub(super) fn answered_by_others(mut run: RecordedRun) -> RecordedRun {
+    run.state = "another_model".to_owned();
+    came_and_went(&mut run);
+    goes_on_after_a_flag(&mut run);
+    hands_over(&mut run);
+    run
 }
 
-fn flagged() -> (RunView, Vec<VoiceEntry>) {
-    let mut agent = session(
-        "01ARZ3NDEKTSV4RRFFQ69G5FT1",
-        "implement",
-        "builder",
-        KnownCli::Claude,
-        "Opus 5.6",
-    );
-    let other = stand_in(&agent, "Opus 4.8", RelayCause::Flagged);
-    agent.stand_in = Some(other.clone());
-    let own = vec![
-        VoiceEntry::agent(1, "The export builds the whole file in memory before it sends a byte. I am moving it to a stream, one page of rows at a time."),
-        VoiceEntry::tool(2, "Read", "src/export/csv.rs", "finished", "pub fn export(rows: Vec<Row>) -> Vec<u8> {"),
-        VoiceEntry::tool(3, "Edit", "src/export/csv.rs +41 -17", "finished", "The writer takes a page of rows and flushes it."),
-    ];
-    let others = vec![
-        VoiceEntry::agent(4, "The stream is in place. The token of the download goes in a header now and not in the address, so it stays out of the logs of the proxy."),
-        VoiceEntry::tool(5, "Edit", "src/export/token.rs +12 -3", "finished", "Reads the token from the Authorization header."),
-        VoiceEntry::agent(6, "Running the tests of the export before I touch the button."),
-        VoiceEntry::tool(7, "Bash", "cargo test -p export", "running", ""),
-    ];
-    let said = [said(&agent, None, own), said(&agent, Some(&other), others)];
-    let request = "Stream the CSV export and keep its download token out of the logs.";
-    (run(FLAGGED, request, vec![agent]), said.concat())
-}
-
-fn back() -> (RunView, Vec<VoiceEntry>) {
-    let mut agent = session(
-        "01ARZ3NDEKTSV4RRFFQ69G5FT2",
-        "implement",
-        "fixer",
-        KnownCli::Claude,
-        "Opus 5.5",
-    );
-    let other = stand_in(&agent, "Sonnet 5.6", RelayCause::Overloaded);
-    agent.earlier_stand_ins = vec![other.clone()];
-    let said = [
-        said(
-            &agent,
-            None,
-            vec![VoiceEntry::agent(
-                1,
-                "The total rounds each line and then the sum. I am changing it to round once, at the end.",
-            )],
-        ),
-        said(
-            &agent,
+/// The step at rest that answered the notes of a person.
+fn came_and_went(run: &mut RecordedRun) {
+    let at = "step:plan:2";
+    let Some((session, said)) = says(run, at, "builder · Opus 5.6 + Opus 4.8") else {
+        return;
+    };
+    let other = stand_in(session, "Opus 4.8", RelayCause::Flagged);
+    session.earlier_stand_ins = vec![other.clone()];
+    let Some(first) = said.first().cloned() else {
+        return;
+    };
+    *said = vec![
+        after(&first, 0, "I read your two notes.", None),
+        after(
+            &first,
+            1,
+            "One of them asks for a proof that short waits stay the same. I add it.",
             Some(&other),
-            vec![
-                VoiceEntry::agent(2, "Rounding happens once now. The test of an invoice with three lines at 0.335 covers it."),
-                VoiceEntry::tool(3, "Bash", "cargo test -p invoice", "finished", "test result: ok. 31 passed; 0 failed"),
-            ],
         ),
-        said(
-            &agent,
+        after(
+            &first,
+            2,
+            "The first task now proves that the short waits stay as they are.",
             None,
-            vec![VoiceEntry::agent(
-                4,
-                "The credit note reads the same total, so it needs no change of its own.",
-            )],
         ),
     ];
-    let request = "The total of an invoice is off by a cent when it has many lines.";
-    (run(BACK, request, vec![agent]), said.concat())
 }
 
-fn quiet() -> (RunView, Vec<VoiceEntry>) {
-    let mut first = session(
-        "01ARZ3NDEKTSV4RRFFQ69G5FT3",
-        "implement",
-        "builder",
-        KnownCli::Claude,
-        "Opus 5.6",
-    );
-    let next = session(
-        "01ARZ3NDEKTSV4RRFFQ69G5FT4",
-        "implement",
-        "builder",
-        KnownCli::Antigravity,
-        "Gemini 4 Neon",
-    );
-    let next = takes_over(&mut first, RelayCause::OutOfQuota, next);
-    let said = said(
-        &first,
-        None,
+fn goes_on_after_a_flag(run: &mut RecordedRun) {
+    let at = "step:implement:1:overflow";
+    let Some((session, said)) = says(run, at, "builder · Opus 5.6 → Opus 4.8") else {
+        return;
+    };
+    let other = stand_in(session, "Opus 4.8", RelayCause::Flagged);
+    session.stand_in = Some(other.clone());
+    let Some(first) = said.first().cloned() else {
+        return;
+    };
+    *said =
         vec![
-            VoiceEntry::agent(1, "The reminder goes out from two places. I am leaving the scheduled one and deleting the other."),
-            VoiceEntry::tool(2, "Bash", "rg send_reminder src", "finished", "src/jobs/reminder.rs:18\nsrc/checkout/done.rs:77"),
-        ],
-    );
-    let request = "Customers get the renewal reminder twice.";
-    (run(QUIET, request, vec![first, next]), said)
-}
-
-fn review() -> (RunView, Vec<VoiceEntry>) {
-    let mut gateway = SessionView {
-        model: GATEWAY_OPUS.to_owned(),
-        distinct: Some(Distinct::Model),
-        ..session(
-            "01ARZ3NDEKTSV4RRFFQ69G5FT5",
-            "review",
-            "reviewer-alt",
-            KnownCli::Claude,
-            GATEWAY_OPUS,
-        )
-    };
-    let other = stand_in(
-        &gateway,
-        "corp/anthropic-claude-opus-4-8-eu-west",
-        RelayCause::Flagged,
-    );
-    gateway.stand_in = Some(other.clone());
-    let mut astra = SessionView {
-        distinct: Some(Distinct::Model),
-        active: false,
-        ..session(
-            "01ARZ3NDEKTSV4RRFFQ69G5FT6",
-            "review",
-            "reviewer",
-            KnownCli::Codex,
-            "GPT 6.3 Astra",
-        )
-    };
-    let sol = stand_in(&astra, "GPT 6.2 Sol", RelayCause::Flagged);
-    astra.stand_in = Some(sol.clone());
-    let one = |seq, text| vec![VoiceEntry::agent(seq, text)];
-    let said = [
-        said(&gateway, None, one(1, "Reading the change to the session cookie first.")),
-        said(&astra, None, one(1, "The middleware reads the cookie before it checks the origin.")),
-        said(&gateway, Some(&other), one(2, "The cookie is `Lax` and the sign-in answers a POST from another site, so it does not reach it.")),
-        said(&astra, Some(&sol), one(2, "The order is fine: a request from another origin is refused before the handler. I have no findings.")),
-        said(&gateway, Some(&other), one(3, "I am checking the two places that write it.")),
+        first.clone(),
+        after(
+            &first,
+            1,
+            "The product saturates now, and the cap comes after it.",
+            Some(&other),
+        ),
+        runs(&first, 2, "sh tests/attempt_64_stays_bounded.sh", Some(1_400)),
+        after(
+            &first,
+            3,
+            "Attempt 64 waits 30 seconds, like every one before it from the ninth on. I run every \
+             test once more, because the short waits share that function.",
+            Some(&other),
+        ),
+        runs(&first, 4, "cargo test retry", None),
     ];
-    let request = "Move the sign-in cookie to `SameSite=Lax`.";
-    (run(REVIEW, request, vec![gateway, astra]), said.concat())
 }
 
-/// A run at work on the step of `sessions`.
-fn run(id: &str, request: &str, sessions: Vec<SessionView>) -> RunView {
-    let step = sessions.first().map(|it| it.node.clone());
-    let step = step.unwrap_or_else(NodePath::example);
-    let seats = sessions.iter().filter(|it| it.goes_on_from.is_none());
-    let seats = seats.map(|it| models::seat(&it.runner)).collect();
-    let id = RunId::parse(id).unwrap_or_else(|_| RunId::example());
-    RunView {
-        status: RunStatus::Running,
-        route: RouteView {
-            stops: vec![
-                stop(Kind::Agent, step.as_str(), Mark::Running),
-                stop(Kind::Command, "verify", Mark::Ahead),
-                stop(Kind::PullRequest, "pr", Mark::Ahead),
-            ],
-            nodes: vec![NodeRouteView {
-                review_roles: std::collections::BTreeMap::new(),
-                seats,
-                path: step,
-                kind: "agent".to_owned(),
-                in_walk: true,
-                excluded_reason: None,
-                status: "running".to_owned(),
-                visits: 1,
-                parked_by: None,
-            }],
-        },
+fn hands_over(run: &mut RecordedRun) {
+    let at = "step:implement:1:docs";
+    let Some((session, said)) = says(run, at, "builder · Opus 5.6 → GPT 6.3 Astra") else {
+        return;
+    };
+    let next = self::session(
+        "01KZDTMM80TAKES0VERTHED0CS",
+        session.node.as_str(),
+        &session.runner,
+        KnownCli::Codex,
+        "GPT 6.3 Astra",
+    );
+    let next = SessionView {
+        accounting: session.accounting.clone(),
+        ..takes_over(session, RelayCause::OutOfQuota, next)
+    };
+    let of_next = |message: VoiceMessage| VoiceMessage {
+        session_id: next.id.clone(),
+        ..message
+    };
+    let tool = said.pop();
+    let words = "The guide says 30 seconds now, with the attempt where the wait stops growing.";
+    let first = said.first().map(|first| after(first, 0, words, None));
+    let goes_on = first.into_iter().chain(tool).map(of_next).collect();
+    run.voice.insert(next.id.clone(), goes_on);
+    if let Some(ThreadEntryBody::Step { sessions, .. }) = body_of(run, at) {
+        sessions.push(next.id.clone());
+    }
+    let before = next.goes_on_from.as_ref();
+    for task in tasks(run).filter(|task| task.sessions.last() == before) {
+        task.sessions.push(next.id.clone());
+    }
+    run.run.sessions.push(next);
+}
+
+/// The tasks of each plan of `run`.
+fn tasks(run: &mut RecordedRun) -> impl Iterator<Item = &mut ThreadTask> {
+    let entries = run.thread.entries.iter_mut();
+    let plans = entries.filter_map(|entry| match &mut entry.body {
+        ThreadEntryBody::Plan { tasks, .. } => Some(tasks),
+        _ => None,
+    });
+    plans.flatten()
+}
+
+fn body_of<'a>(run: &'a mut RecordedRun, at: &str) -> Option<&'a mut ThreadEntryBody> {
+    let mut entries = run.thread.entries.iter_mut();
+    let is_it = |entry: &&mut ThreadEntry| entry.id == at;
+    entries.find(is_it).map(|entry| &mut entry.body)
+}
+
+/// The session of the step `at`, with what it said. `by` is who works in that step and in its task.
+fn says<'a>(
+    run: &'a mut RecordedRun,
+    at: &str,
+    by: &str,
+) -> Option<(&'a mut SessionView, &'a mut Vec<VoiceMessage>)> {
+    let ThreadEntryBody::Step {
+        by: works,
+        model_changed,
         sessions,
-        ..sample_run(id, request)
+        ..
+    } = body_of(run, at)?
+    else {
+        return None;
+    };
+    *works = Some(by.to_owned());
+    *model_changed = true;
+    let id = sessions.first()?.clone();
+    for task in tasks(run).filter(|task| task.sessions.contains(&id)) {
+        task.by = Some(by.to_owned());
+    }
+    let mut held = run.run.sessions.iter_mut();
+    let session = held.find(|session| session.id == id)?;
+    Some((session, run.voice.get_mut(&id)?))
+}
+
+/// What the agent of `message` says `later` than that, by another model when `by` says one.
+fn after(message: &VoiceMessage, later: u64, text: &str, by: Option<&StandInView>) -> VoiceMessage {
+    let seq = message.seq + later;
+    VoiceMessage {
+        seq,
+        first_seq: seq,
+        text: text.to_owned(),
+        stand_in: by.cloned().map(Box::new),
+        ..message.clone()
+    }
+}
+
+/// The command that the agent of `message` runs `later` than that, which ends in `took`
+/// milliseconds or goes on.
+fn runs(message: &VoiceMessage, later: u64, command: &str, took: Option<u64>) -> VoiceMessage {
+    let kind = if took.is_some() {
+        "tool_finished"
+    } else {
+        "tool_started"
+    };
+    VoiceMessage {
+        kind: kind.to_owned(),
+        tool_call: Some(Box::new(ToolCallView {
+            id: message.seq + later,
+            name: "Bash".to_owned(),
+            command: Some(command.to_owned()),
+            arguments: None,
+            result: None,
+            exit_code: took.map(|_| 0),
+            duration_ms: took,
+        })),
+        ..after(message, later, "", None)
     }
 }

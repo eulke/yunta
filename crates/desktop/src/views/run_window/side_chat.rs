@@ -72,6 +72,9 @@ fn exchange(tell: &mut Telling, it: &ExchangeView, copied: Option<&str>) {
     if let Some(reading) = &it.reading {
         tell.put("reading", NEXT, Piece::Reading(reading.clone().into()));
     }
+    if let Some(by) = &it.by {
+        tell.put("by", NEXT, Piece::By(by.clone().into()));
+    }
     if !it.cites.is_empty() {
         let cites: Vec<(SharedString, Option<Does>)> = (it.cites.iter())
             .map(|cite| (cite.label.clone().into(), goes_to(&cite.to)))

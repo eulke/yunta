@@ -64,6 +64,7 @@ A run opens in one window, with the same thread, box and side chat as [in the br
 
 - What you write stays while the app is open. Quitting the app drops it.
 - When you come back to the window from another one, it reads the open decision again. A change to your configuration shows without a restart.
+- **Choose who takes over** opens **Settings** in the main window, also from a run in a window of its own. To return, choose the run in the sidebar. The window is as you left it, with the same rows open.
 - **⋯ › Copy link** is there when you are connected to a server. A local daemon has no address to share.
 - If a start over is refused, choose **Set it up in New run** to open the full form with your words. **Continue correction** in **Inbox** returns to that form.
 

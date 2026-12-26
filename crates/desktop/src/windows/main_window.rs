@@ -183,7 +183,6 @@ pub struct MainWindow {
     was_compact: bool,
     explorer: bool,
     focus_mode: bool,
-    relays_told: Teller,
     active_drag: Option<DockResizeDrag>,
     tab_overflow_open: bool,
     _bounds_persist_task: Option<gpui::Task<()>>,
@@ -422,7 +421,6 @@ impl MainWindow {
             was_compact: initial_compact,
             explorer: false,
             focus_mode: false,
-            relays_told: Teller::default(),
             active_drag: None,
             tab_overflow_open: false,
             _bounds_persist_task: None,
@@ -2535,9 +2533,6 @@ impl Render for MainWindow {
         });
         let status_bar = self.render_status_bar(cx);
         let popover = self.render_popovers(cx);
-        let store = self.store.read(cx);
-        let told_here = store.told_in_the_main_window(right_open);
-        let relay_told = told(self.relays_told.tells(told_here, store));
 
         let root = div().id("yunta-main-window-root").key_context("Workspace");
         let root = hands_to_the_run(root, Self::run_on_show, cx)
@@ -2794,7 +2789,6 @@ impl Render for MainWindow {
                 cx.quit();
             }))
             .child(titlebar)
-            .children(relay_told)
             .children(maintenance_banner)
             .child(
                 div()
@@ -2805,12 +2799,13 @@ impl Render for MainWindow {
                     .overflow_hidden()
                     .children(left_dock)
                     .children(left_splitter)
-                    .child(center),
+                    .child(center)
+                    // The bar of the title and the line under the page stay in sight and in reach.
+                    .children(mask)
+                    .children(left_drawer),
             )
             .child(status_bar)
             .children(notice)
-            .children(mask)
-            .children(left_drawer)
             .children(popover)
             .child(self.palette.clone())
             .child(self.confirmation.clone());

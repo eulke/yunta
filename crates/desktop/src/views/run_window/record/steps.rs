@@ -3,15 +3,17 @@
 
 use yunta_domain::event::{Event, EventBody};
 use yunta_protocol::views::{DecisionSummaryView, NodeRouteView, RunView};
+use yunta_render::relay::{step_agents, StepAgent};
 use yunta_render::run_window::record::{
-    agents_of, at_event, decision_came, failed_attempt, failed_attempts_title, how_it_failed,
-    step_says, steps_in_order, task_says, tasks_title, visits_say, StepAgent,
+    at_event, decision_came, failed_attempt, failed_attempts_title, how_it_failed, step_says,
+    steps_in_order, task_says, tasks_title, visits_say,
 };
 use yunta_render::run_window::{Action, LineTone};
 
 use super::on_the_clock;
 use crate::views::run_window::evidence::entries;
-use crate::views::run_window::piece::{Aside, Does, Piece, Telling, Voice, SECTION};
+use crate::views::run_window::paint::relay::heard;
+use crate::views::run_window::piece::{Aside, Does, Piece, Telling, Voice, Who, SECTION};
 
 pub(super) fn steps(tell: &mut Telling, run: &RunView) {
     let events = &tell.screen.shelf.events.held;
@@ -55,13 +57,18 @@ fn one_step(tell: &mut Telling, run: &RunView, node: &NodeRouteView, events: &[E
     }
     let says = step_says(run, node);
     tell.say(&format!("{name}/state"), 0., Voice::Soft, says);
-    for (at, StepAgent { role, cli, model }) in agents_of(run, node).into_iter().enumerate() {
-        let words = match role {
-            Some(role) => format!("{role}: {model}").into(),
-            None => model.into(),
+    let agents = step_agents(&run.sessions, node).into_iter();
+    for (at, StepAgent { role, figure }) in agents.enumerate() {
+        let before = role.map(|role| format!("{role}:")).unwrap_or_default();
+        let heard = [before.clone(), heard(&figure)].join(" ");
+        let who = Who {
+            before: before.into(),
+            titles: false,
+            after: figure.label().unwrap_or_default().to_string().into(),
+            heard: heard.trim_start().to_string().into(),
+            figure,
         };
-        let name = format!("{name}/model/{at}");
-        tell.put(&name, 0., Piece::Model { cli, words });
+        tell.put(&format!("{name}/model/{at}"), 0., Piece::Who(Box::new(who)));
     }
     let began = events.iter().filter_map(|event| match &event.body {
         EventBody::NodeStarted {

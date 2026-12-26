@@ -7,6 +7,7 @@
 
 pub(crate) mod models;
 pub(crate) mod new_run;
+mod relays;
 pub(crate) mod run_window;
 mod stopped;
 
@@ -1299,7 +1300,6 @@ nodes:
         runs: [waiting_run, running_run]
             .into_iter()
             .chain(stopped::runs())
-            .chain(changing)
             .collect(),
         workflows: new_run::workflows(),
         workflow_sources: vec![WorkflowSourceView {
@@ -1325,47 +1325,6 @@ nodes:
         packs,
         providers: models::statuses(),
         migration_plan,
-    }
-}
-
-/// A run of the sample project at the start of its work, which each one changes.
-fn sample_run(id: RunId, request: &str) -> RunView {
-    RunView {
-        id,
-        target: None,
-        revision: 3,
-        workflow: "yunta/fragua".to_owned(),
-        project: Some(new_run::PROJECT.to_owned()),
-        status: RunStatus::Running,
-        stop_reason: None,
-        stopped_on: None,
-        outcome: None,
-        request: Some(request.to_owned()),
-        base_sha: "4a91c8e".to_owned(),
-        head_commit: "4a91c8e".to_owned(),
-        branch: None,
-        route: RouteView {
-            stops: Vec::new(),
-            nodes: Vec::new(),
-        },
-        tasks: Vec::new(),
-        decisions: Vec::new(),
-        failures: Vec::new(),
-        corrects: None,
-        findings: Vec::new(),
-        sessions: Vec::new(),
-        usage: UsageView {
-            tokens: TokenTotals::default(),
-            weighted_tokens: 0,
-            cap: 1_000_000,
-            cache_hit_rate: 0.,
-        },
-        trees: Vec::new(),
-        delivery: Vec::new(),
-        pull_request: None,
-        receipt: None,
-        worker_recovery: None,
-        work_item_fingerprint: None,
     }
 }
 

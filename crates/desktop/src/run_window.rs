@@ -778,6 +778,22 @@ impl DesktopStore {
         }
     }
 
+    /// A person started the run of `place` just now. Its window says the `warnings` of the start
+    /// when they come to it.
+    pub(crate) fn run_began_with(&mut self, place: RunPlace, warnings: &[String]) {
+        if warnings.is_empty() {
+            return;
+        }
+        let role = self.run_role(&place.run).unwrap_or(Role::Viewer);
+        let run = place.run.clone();
+        let screens = &mut self.run_windows.screens;
+        let screen = screens
+            .entry(place)
+            .or_insert_with(|| RunScreen::new(run, role));
+        screen.window.began_with(warnings);
+        screen.changed();
+    }
+
     /// `run` is gone, and nothing written about it has anywhere to go.
     pub(crate) fn forget_run_window(&mut self, run: &RunId) {
         let place = self.run_place(run);
