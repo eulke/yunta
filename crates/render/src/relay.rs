@@ -188,6 +188,9 @@ impl Thread {
             };
             let next = answers.map_or(now, |writer| stretch_of(turn, writer));
             if let Some(Writer::StandIn(stand_in)) = answers.filter(|_| next != now) {
+                if at.is_none() && passes_over(steps.get(place + 1), stand_in) {
+                    continue;
+                }
                 let after = steps.iter().skip(place + 1);
                 let is_back = gives_back(after, next);
                 begun.push((next, lines.len()));
@@ -357,6 +360,16 @@ const fn stretch_of<'a>(turn: &Turn<'a, SessionView>, writer: Writer<'a>) -> Str
             because: stand_in.because,
         },
     }
+}
+
+/// Whether `step` gives the work to another session for the model that `stand_in` came in for, so
+/// `stand_in`, which has said nothing, is no part of what a person follows.
+fn passes_over(step: Option<&Step<'_>>, stand_in: &StandInView) -> bool {
+    let Some(Step::TakesOver { turn, .. }) = step else {
+        return false;
+    };
+    let took_over = turn.session.took_over.as_ref();
+    took_over.is_some_and(|it| it.from == stand_in.from)
 }
 
 /// Whether `stretch`, which the steps `after` go on with, ends where the model it came in for

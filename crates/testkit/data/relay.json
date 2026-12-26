@@ -286,6 +286,102 @@
       ]
     },
     {
+      "case": "the next of a role goes on before the one its CLI chose said anything",
+      "sessions": [
+        {
+          "id": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" },
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "model_name": "Opus 5.6",
+          "took_over": { "from": "GPT 6.3 Astra", "because": "flagged" }
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1 },
+        { "session": 2, "seq": 1 }
+      ],
+      "reads": [
+        {
+          "name": "builder · build · visit 1",
+          "sessions": [1, 2],
+          "plain": "GPT 6.3 Astra → Opus 5.6 (flagged request)",
+          "spoken": "GPT 6.3 Astra then Opus 5.6",
+          "parts": ["[codex] GPT 6.3 Astra (muted)", "then [claude] Opus 5.6"],
+          "head": ["[codex] GPT 6.3 Astra (muted)", "then [claude] Opus 5.6"],
+          "thread": [
+            "0 GPT 6.3 Astra (pick)",
+            {
+              "session": 2,
+              "figure": "GPT 6.3 Astra → Opus 5.6 (flagged request)",
+              "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
+              "offers_choice": false
+            },
+            "1 ┆ Opus 5.6"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "the next of a role goes on after the one its CLI chose said something",
+      "sessions": [
+        {
+          "id": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" },
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "model_name": "Opus 5.6",
+          "took_over": { "from": "GPT 6.3 Astra", "because": "flagged" }
+        }
+      ],
+      "entries": [
+        {
+          "session": 1,
+          "seq": 1,
+          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+        },
+        { "session": 2, "seq": 1 }
+      ],
+      "reads": [
+        {
+          "name": "builder · build · visit 1",
+          "sessions": [1, 2],
+          "plain": "GPT 6.3 Astra → Opus 5.6 (flagged request)",
+          "spoken": "GPT 6.3 Astra then Opus 5.6",
+          "parts": ["[codex] GPT 6.3 Astra (muted)", "then [claude] Opus 5.6"],
+          "head": ["[codex] GPT 6.3 Astra (muted)", "then [claude] Opus 5.6"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)",
+              "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. Codex chose GPT 6.2 Sol.",
+              "offers_choice": true
+            },
+            "0 ┆ GPT 6.2 Sol",
+            {
+              "session": 2,
+              "figure": "GPT 6.3 Astra → Opus 5.6 (flagged request)",
+              "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
+              "offers_choice": false
+            },
+            "1 ┆ Opus 5.6"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
       "case": "a second account of one provider goes on with the same model",
       "sessions": [
         { "id": 1, "model_name": "Opus 5.6", "effort": "high", "is_over": true },

@@ -493,6 +493,7 @@ export function threadOf<F extends Frame>(
     const { answers, frame } = step;
     if (answers) {
       const next = stretchOf(turn, answers);
+      if (next !== now && !frame && passesOver(steps[place + 1], answers)) return;
       if (answers !== "own" && next !== now) {
         const isBack = givesBack(steps.slice(place + 1), next);
         lines.push({ kind: "relay", ...swap(turn.session, answers, isBack) });
@@ -569,6 +570,15 @@ function ownStretch({ modelSince }: Turn<SessionView>): string {
 function stretchOf(turn: Turn<SessionView>, writer: Writer): string {
   if (writer === "own") return ownStretch(turn);
   return JSON.stringify([writer.model_name, writer.from, writer.because ?? null]);
+}
+
+/**
+ * Whether `step` gives the work to another session for the model that `writer` came in for, so
+ * `writer`, which has said nothing, is no part of what a person follows.
+ */
+function passesOver<F>(step: Step<F> | undefined, writer: Writer): boolean {
+  const tookOver = step?.takesOver && step.turn.session.took_over;
+  return writer !== "own" && tookOver?.from === writer.from;
 }
 
 /** Whether `stretch`, which `after` goes on with, ends where the session's own model is back. */
