@@ -1,0 +1,42 @@
+.model-figure {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 6px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--s-ink-muted);
+}
+.model-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.model-name > svg {
+  flex: none;
+}
+.model-name[data-muted="false"] {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.model-figure[data-alone="true"] > .model-name {
+  font-weight: 500;
+  color: var(--s-ink-body);
+}
+/* What a screen reader alone is told stays with its sign: loose, it would make a list that scrolls
+   longer than what it shows. */
+.model-joint {
+  position: relative;
+  color: var(--s-border-strong);
+}
+.model-joint > svg {
+  width: 13px;
+  height: 13px;
+}
+.model-joint[data-joint="and"] > svg {
+  width: 11px;
+  height: 11px;
+  color: var(--s-ink-muted);
+}

@@ -7,6 +7,7 @@ import {
   createRouter,
   Outlet,
   RouterProvider,
+  useSearch,
 } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -176,11 +177,15 @@ function renderRun(
     createRoute({ getParentRoute: () => rootRoute, path, component });
   const router = createRouter({
     routeTree: rootRoute.addChildren([
-      page("/runs/$runId", () => <RunDetailPage runId={run.id} tab={tab} />),
+      page("/runs/$runId", () => (
+        <RunDetailPage runId={run.id} tab={useSearch({ strict: false }).tab as RunDetailTab} />
+      )),
       page("/runs/$runId/decisions/$decisionId", () => null),
       page("/settings/$scope", () => <p>Settings</p>),
     ]),
-    history: createMemoryHistory({ initialEntries: [`/runs/${run.id}`] }),
+    history: createMemoryHistory({
+      initialEntries: [`/runs/${run.id}${tab ? `?tab=${tab}` : ""}`],
+    }),
   });
   render(
     <ThemeProvider>
@@ -496,7 +501,7 @@ describe("the model of a step", () => {
     );
     const steps = within(await screen.findByRole("region", { name: "Steps" }));
     const [draft, review] = steps.getAllByRole("listitem").map((item) => item.textContent);
-    expect(draft).toContain("Haiku 5.5 → GPT 6.2 Mini");
+    expect(draft).toContain("Haiku 5.5 then GPT 6.2 Mini");
     expect(draft).not.toContain("GPT 6.2 Sol");
     expect(review).toContain("reviewer Opus 5.6 · High");
     expect(review).toContain("reviewer-2 Antigravity default");

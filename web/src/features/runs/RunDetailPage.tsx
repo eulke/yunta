@@ -28,7 +28,7 @@ import {
 import { formatDurationMs } from "../health/healthData";
 import { baselineCents } from "../health/healthHistory";
 import { ContinueWith } from "../models/ContinueWith";
-import { ModelInUse } from "../models/ModelInUse";
+import { ModelFigure } from "../models/ModelFigure";
 import { modelWords } from "../models/model";
 import { sameModelButton } from "../models/nextModel";
 import { alone, figureOf } from "../models/relay";
@@ -54,7 +54,7 @@ export function RunDetailPage({
   tab?: RunDetailTab | undefined;
 }) {
   const navigate = useNavigate();
-  const source = useLocation({ select: (l) => l.state.runList });
+  const { runList: source, talk } = useLocation({ select: (l) => l.state });
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const policy = usePolicyStatus(workspaceReady);
   const showCost =
@@ -93,7 +93,8 @@ export function RunDetailPage({
     return { run: run.id };
   })();
 
-  const [initial, setInitial] = useState<RunDetailTab>();
+  // Who comes back to a place in a conversation comes back to it, whatever the run does by now.
+  const [initial, setInitial] = useState<RunDetailTab | undefined>(talk && "logs");
   const [eventStep, setEventStep] = useState<string>();
   const hasDecision = run?.decisions.some((d) => d.open);
   const hasAgent =
@@ -662,7 +663,7 @@ export function RunDetailPage({
                               {a.uncertain ? " · uncertain" : ""}
                             </th>
                             <td className="px-2 text-left whitespace-nowrap">
-                              <ModelInUse of={figureOf(alone(s))} />
+                              <ModelFigure of={figureOf(alone(s))} />
                             </td>
                             {Object.entries({
                               visit: s.visit,

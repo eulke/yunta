@@ -402,7 +402,7 @@ it("keeps the author of each answer, and says who answers now at the head", () =
   };
   const view = render(talk({ stand_in: { ...HAIKU, effort: "low" } }));
   theyKeepTheirAuthors();
-  expect(screen.getByText("Low", { exact: false }).textContent).toBe(
+  expect(screen.getByText("· Low").parentElement?.textContent).toBe(
     "Opus 5.6 then Haiku 5.5 · Low",
   );
   frames.push(says(5, "Opus is back"));
