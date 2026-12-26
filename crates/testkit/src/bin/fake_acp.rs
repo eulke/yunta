@@ -162,7 +162,7 @@ fn main() -> ExitCode {
                 );
                 turn_idx += 1;
 
-                let mut interrupted = false;
+                let mut stop_reason = "end_turn";
                 let mut failed_msg: Option<String> = None;
 
                 for action in actions {
@@ -514,7 +514,7 @@ fn main() -> ExitCode {
                                     if v.get("method").and_then(Value::as_str)
                                         == Some("session/cancel")
                                     {
-                                        interrupted = true;
+                                        stop_reason = "cancelled";
                                         break;
                                     }
                                 }
@@ -523,9 +523,7 @@ fn main() -> ExitCode {
                         TurnAction::FailTurn { message } => {
                             failed_msg = Some(message);
                         }
-                        TurnAction::RefuseRequest => {
-                            failed_msg = Some("This request was flagged as unsafe.".to_string());
-                        }
+                        TurnAction::RefuseRequest => stop_reason = "refusal",
                         // Refused before any turn, by `session/set_model`.
                         TurnAction::RefuseModel => {}
                         TurnAction::SwapModel { to, .. } => {
@@ -557,9 +555,7 @@ fn main() -> ExitCode {
                             &json!({
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "result": {
-                                    "stopReason": if interrupted { "cancelled" } else { "end_turn" }
-                                }
+                                "result": { "stopReason": stop_reason }
                             }),
                         );
                     }

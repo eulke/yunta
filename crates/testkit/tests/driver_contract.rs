@@ -2945,6 +2945,60 @@ done
         }
     }
 
+    /// A model that does not take a request flagged as unsafe is said as that cause, whatever the
+    /// CLI calls it, so another model can take the work over. The process stays.
+    ///
+    /// Reached by: `crates/providers/src/claude.rs`, `crates/providers/src/codex.rs`, `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn a_flagged_request_is_said_as_one_across_all_drivers() {
+        for kind in ALL_KINDS {
+            let h = Harness::new().await;
+            let script = DoubleScript {
+                session_id: "unsafe".to_string(),
+                turns: vec![vec![
+                    TurnAction::Voice {
+                        text: "the first words".to_string(),
+                    },
+                    TurnAction::RefuseRequest,
+                ]],
+                ..DoubleScript::default()
+            };
+            let name = format!("dc-unsafe-{}-{}", kind.as_str(), std::process::id());
+            let mark = ProcessMark::new(&h.data_dir, &name);
+            let mut session = h
+                .open_with_options(
+                    kind,
+                    &script,
+                    &mark,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    None,
+                    None,
+                )
+                .await;
+            let turn = Turn {
+                id: "unsafe".into(),
+                prompt: "go".into(),
+            };
+            session.control.send(turn).await.unwrap();
+            let (_, stop, text) = collect_until_turn_end(&mut session.events).await;
+            assert!(
+                matches!(
+                    stop,
+                    StopReason::Failed(SessionFailureCause::FlaggedRequest { .. })
+                ),
+                "{kind:?}: {stop:?}"
+            );
+            assert_eq!(text, "the first words", "{kind:?}");
+            assert!(
+                sample_marked_processes(&mark).process_count > 0,
+                "{kind:?}: its process stays"
+            );
+            session.control.close().await.unwrap();
+        }
+    }
+
     /// Only Claude Code has a switch to turn off, and only a session that hands its work over
     /// turns it off: it reads it in the environment that Yunta builds for the session.
     ///

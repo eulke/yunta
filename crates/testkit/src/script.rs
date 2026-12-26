@@ -252,8 +252,8 @@ pub enum TurnAction {
         #[serde(default)]
         trigger: Option<String>,
     },
-    /// The model does not take the request because it is flagged as unsafe, and Claude Code goes
-    /// on with no other one: it ends the turn there, and stays. The other CLIs fail the turn.
+    /// The model does not take the request because it is flagged as unsafe, and its CLI goes on
+    /// with no other one: it ends the turn there, as each protocol names it, and stays.
     RefuseRequest,
     ExitWithCode {
         code: i32,

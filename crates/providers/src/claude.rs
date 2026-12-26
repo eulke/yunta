@@ -150,8 +150,6 @@ impl SessionControl for ClaudeControl {
 /// when it is whole.
 #[derive(Default)]
 struct ClaudeModel {
-    /// The level the session was asked for.
-    effort: Option<String>,
     /// What the last `init` said.
     set_to: Option<String>,
     /// The same, until something says who answers its turn.
@@ -186,14 +184,14 @@ impl ClaudeModel {
                     _ => None,
                 },
             },
-            // A flagged request moves the session for good, and at the level it had. One of a
-            // side request does not touch the session, and `revert` undoes a move.
+            // A flagged request moves the session for good. One of a side request does not touch
+            // the session, and `revert` undoes a move.
             ("system", Some("model_refusal_fallback"))
                 if says("/scope") != Some("local") && says("/direction") != Some("revert") =>
             {
                 ModelReport {
                     model: name_at(frame, "/fallback_model")?,
-                    effort: self.effort.clone(),
+                    effort: None,
                     instead_of: name_at(frame, "/original_model"),
                     because: Some(RelayCause::Flagged),
                 }
@@ -390,10 +388,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
     let writer_bg = writer.clone();
     let killer_bg = killer.clone();
     let resume_bg = Arc::clone(&resume_arc);
-    let mut model = ClaudeModel {
-        effort: spec.effort.clone(),
-        ..ClaudeModel::default()
-    };
+    let mut model = ClaudeModel::default();
     let turn_id_bg = Arc::clone(&turn_id_arc);
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
@@ -1131,10 +1126,6 @@ mod tests {
             because,
             ..other()
         };
-        let session_swap = ModelReport {
-            effort: Some("high".to_owned()),
-            ..swap(Some(RelayCause::Flagged))
-        };
         for (case, frames, expected) in [
             (
                 "every turn and every answer name it",
@@ -1214,7 +1205,7 @@ mod tests {
                 vec![own(), swap(None)],
             ),
             (
-                "a flagged request moves the session, at the level it had",
+                "a flagged request moves the session",
                 vec![
                     init(OPUS),
                     flagged("session", "retry"),
@@ -1222,7 +1213,7 @@ mod tests {
                     init(HAIKU),
                     answer(HAIKU),
                 ],
-                vec![own(), session_swap],
+                vec![own(), swap(Some(RelayCause::Flagged))],
             ),
             (
                 "a flagged side request, and a move undone",
@@ -1240,10 +1231,7 @@ mod tests {
                 vec![own(), other()],
             ),
         ] {
-            let mut model = ClaudeModel {
-                effort: Some("high".to_owned()),
-                ..ClaudeModel::default()
-            };
+            let mut model = ClaudeModel::default();
             let heard = frames.iter().filter_map(|frame| model.hears(frame));
             assert_eq!(heard.collect::<Vec<_>>(), expected, "{case}");
         }

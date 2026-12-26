@@ -639,12 +639,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                         .unwrap_or("codex turn failed");
                                     let redacted = redactor.redact(err_msg);
                                     let named = turn.pointer("/error/codexErrorInfo");
-                                    let cause = match named.and_then(Value::as_str) {
-                                        Some("modelNotFound") => {
-                                            SessionFailureCause::RefusedModel { message: redacted }
-                                        }
-                                        _ => classify_provider_error(&redacted),
-                                    };
+                                    let code = named.and_then(Value::as_str);
+                                    let cause = why_a_turn_failed(code, redacted);
                                     // best-effort: emit failed turn end.
                                     let _ = tx_bg
                                         .send(SessionEvent::TurnEnded {
@@ -1177,6 +1173,19 @@ fn is_escalation_field_present(params: &Value, key: &str) -> bool {
     }
 }
 
+/// Why a turn failed: by the `codexErrorInfo` of its error, else by the words of its `message`.
+///
+/// The API itself refuses a request with one of the two policies, wherever Codex reached it, so
+/// they are evidence behind a gateway too. A misalignment block is no flagged request: Codex lets
+/// the person go on once they read why, and a model that took over would skip them.
+fn why_a_turn_failed(code: Option<&str>, message: String) -> SessionFailureCause {
+    match code {
+        Some("modelNotFound") => SessionFailureCause::RefusedModel { message },
+        Some("cyberPolicy" | "bioPolicy") => SessionFailureCause::FlaggedRequest { message },
+        _ => classify_provider_error(&message),
+    }
+}
+
 fn tool_event(item: &Value, redactor: &SecretRedactor, finished: bool) -> Option<SessionEvent> {
     use crate::activity::{content, input, preview};
     let kind = item.get("type")?.as_str()?;
@@ -1462,6 +1471,23 @@ fn parse_codex_usage_delta(params: &Value, prev: &mut Usage) -> Option<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex says by a code that the API refused a request as unsafe. Not every policy is one: a
+    /// person can go on after a misalignment block, and spare capacity comes back.
+    #[test]
+    fn a_failed_turn_says_whether_its_request_was_flagged() {
+        for (code, is_flagged) in [
+            ("cyberPolicy", true),
+            ("bioPolicy", true),
+            ("misalignmentPolicyViolation", false),
+            ("policyCapacityUnavailable", false),
+            ("other", false),
+        ] {
+            let cause = why_a_turn_failed(Some(code), "It was refused.".to_owned());
+            let is_one = matches!(cause, SessionFailureCause::FlaggedRequest { .. });
+            assert_eq!(is_one, is_flagged, "{code}: {cause:?}");
+        }
+    }
 
     /// Codex moves one turn to another model. Its reason is evidence only when the models are
     /// OpenAI's own, and another thread is not this session's.

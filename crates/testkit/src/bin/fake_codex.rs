@@ -802,6 +802,7 @@ fn main() -> ExitCode {
                         }
                         TurnAction::RefuseRequest => {
                             failed_msg = Some("This request was flagged as unsafe.".to_string());
+                            error_info = json!("cyberPolicy");
                         }
                         TurnAction::SwapModel { to, .. } => {
                             emit(

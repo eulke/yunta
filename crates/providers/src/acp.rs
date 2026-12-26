@@ -241,6 +241,11 @@ impl SessionControl for AcpControl {
                         let stop_reason = match resp.stop_reason {
                             acp_schema::StopReason::Cancelled => StopReason::Interrupted,
                             acp_schema::StopReason::MaxTokens => StopReason::MaxTokens,
+                            acp_schema::StopReason::Refusal => {
+                                StopReason::Failed(SessionFailureCause::FlaggedRequest {
+                                    message: "the agent refused to continue".to_owned(),
+                                })
+                            }
                             _ => StopReason::EndTurn,
                         };
                         let trailing_voice = voice_redactor_arc
