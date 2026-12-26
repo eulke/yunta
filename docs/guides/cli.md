@@ -93,6 +93,7 @@ The failure menu shows the correction preflight to operators who can start a run
 - `Opus 5.6 → Opus 4.8 (flagged request)`: Opus 4.8 answers now, or answered last.
 - `Opus 5.6 + Opus 4.8 (flagged request)`: Opus 4.8 answered a part, and Opus 5.6 is back.
 - `(no reason given)`: the CLI moved to another model and did not say why.
+- `Opus 5.6 → GPT 6.3 Astra (changed by a person)`: somebody picked another model while the work was half done.
 
 Sessions that go on with the same work have one row in the **Sessions** table, whoever takes over. The **Session** column has the ID of the last one. `--json` keeps every session and [the fields of each change](../reference/protocol.md#exact-models). [When a CLI changes the model](../reference/language.md#when-a-cli-changes-the-model).
 

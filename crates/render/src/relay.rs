@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{ProviderId, SessionId};
-use yunta_domain::relay::{conversations, Conversation, Figure, Turn};
+use yunta_domain::relay::{conversations, label_of, label_of_session, Conversation, Figure, Turn};
 use yunta_domain::session_model::{RelayCause, StandInView};
 use yunta_protocol::views::{NodeRouteView, SessionView, VoiceMessage};
 
@@ -125,7 +125,7 @@ pub struct Author {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stretch<'a> {
     /// The model of a session, by the place in the conversation where it came in.
-    Own(usize),
+    Own { since: usize, is_pick: bool },
     StandIn {
         name: &'a str,
         from: &'a str,
@@ -134,7 +134,16 @@ enum Stretch<'a> {
 }
 
 impl Stretch<'_> {
-    const PICK: Self = Self::Own(0);
+    const fn of_own(turn: &Turn<'_, SessionView>) -> Self {
+        Self::Own {
+            since: turn.model_since,
+            is_pick: turn.is_pick,
+        }
+    }
+
+    const fn is_pick(self) -> bool {
+        matches!(self, Self::Own { is_pick: true, .. })
+    }
 }
 
 /// A step of a conversation.
@@ -161,13 +170,16 @@ impl Thread {
         let role = role_of(conversation);
         let steps = steps_of(conversation, entries);
         let mut lines = Vec::new();
-        // The place of each relay, with the stretch it began. The one of the pick has none.
+        // The place of each relay, with the stretch it began.
         let mut begun: Vec<(Stretch<'_>, usize)> = Vec::new();
-        let mut now = Stretch::PICK;
+        let mut now = Stretch::Own {
+            since: 0,
+            is_pick: true,
+        };
         for (place, step) in steps.iter().enumerate() {
             let (turn, at, answers) = match step {
                 Step::TakesOver { before, turn } => {
-                    now = Stretch::Own(turn.model_since);
+                    now = Stretch::of_own(turn);
                     begun.push((now, lines.len()));
                     lines.push(ThreadLine::Relay(takeover(role, before, turn.session)));
                     continue;
@@ -184,7 +196,7 @@ impl Thread {
             now = next;
             lines.extend(at.map(|at| {
                 let mut begun = begun.iter().rev();
-                let relay = begun.find(|(stretch, _)| *stretch == now);
+                let relay = begun.find(|(stretch, _)| *stretch == now && !now.is_pick());
                 ThreadLine::Said(Said {
                     at,
                     author: answers.map(|writer| author(turn, writer)),
@@ -194,7 +206,7 @@ impl Thread {
         }
         Self {
             lines,
-            goes_on: conversation.last().active && now != Stretch::PICK,
+            goes_on: conversation.last().active && !now.is_pick(),
         }
     }
 
@@ -338,7 +350,7 @@ fn runs_now<'a>(session: &'a SessionView, last: Option<Writer<'a>>) -> Writer<'a
 
 const fn stretch_of<'a>(turn: &Turn<'a, SessionView>, writer: Writer<'a>) -> Stretch<'a> {
     match writer {
-        Writer::OwnModel => Stretch::Own(turn.model_since),
+        Writer::OwnModel => Stretch::of_own(turn),
         Writer::StandIn(stand_in) => Stretch::StandIn {
             name: stand_in.model_name.as_str(),
             from: stand_in.from.as_str(),
@@ -366,7 +378,7 @@ where
 
 fn author(turn: &Turn<'_, SessionView>, writer: Writer<'_>) -> Author {
     let (name, is_pick) = match writer {
-        Writer::OwnModel => (&turn.session.model_name, turn.model_since == 0),
+        Writer::OwnModel => (&turn.session.model_name, turn.is_pick),
         Writer::StandIn(stand_in) => (&stand_in.model_name, false),
     };
     Author {
@@ -382,7 +394,7 @@ fn swap(session: &SessionView, stand_in: &StandInView, is_back: bool) -> Relay {
     let to = (stand_in.model_name.as_str(), session.cli);
     Relay {
         session: session.id.clone(),
-        figure: Figure::relay(from, to, stand_in.because),
+        figure: Figure::relay(from, to, label_of(stand_in.because)),
         sentence: stand_in.sentence(&cli_name(session), is_back),
         offers_choice: stand_in.because == Some(RelayCause::Flagged) && session.distinct.is_none(),
     }
@@ -394,20 +406,22 @@ fn takeover(role: &str, before: &SessionView, next: &SessionView) -> Relay {
     let stand_in = before.stand_in.as_ref();
     let answered = stand_in.map_or(&before.model_name, |it| &it.model_name);
     let from = took_over.map_or(answered, |it| &it.from);
-    let because = took_over.map(|it| it.because);
     let to = &next.model_name;
     let on = if from == to {
         format!(" on {}", cli_name(next))
     } else {
         String::new()
     };
-    let why = because.map(|because| format!("{from} {}. ", because.words()));
-    let why = why.unwrap_or_default();
+    let why = match took_over {
+        Some(it) => format!("{from} {}.", it.because.words()),
+        None => "A person changed the model.".to_owned(),
+    };
+    let label = label_of_session(took_over);
     Relay {
         session: next.id.clone(),
-        figure: Figure::relay((from, before.cli), (to, next.cli), because),
+        figure: Figure::relay((from, before.cli), (to, next.cli), label),
         sentence: format!(
-            "{why}{role} goes on with {to}{on}, which gets the files as they are and a summary."
+            "{why} {role} goes on with {to}{on}, which gets the files as they are and a summary."
         ),
         offers_choice: false,
     }
@@ -494,7 +508,7 @@ pub fn step_agents(sessions: &[SessionView], node: &NodeRouteView) -> Vec<StepAg
 mod tests {
     use serde::Deserialize;
     use serde_json::{json, Value};
-    use yunta_domain::relay::{label_of, Part};
+    use yunta_domain::relay::Part;
     use yunta_domain::session_model::StandInView;
 
     use super::*;

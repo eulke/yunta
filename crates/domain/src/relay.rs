@@ -82,9 +82,12 @@ pub struct Turn<'a, S> {
     pub session: &'a S,
     /// The one whose work it goes on with. Absent for the first.
     pub before: Option<&'a S>,
-    /// The place in the conversation of the session where the model it was asked to run came in:
-    /// 0 for the one a person picked. Two sessions in a row of one model share it.
+    /// The place in the conversation of the session where the model it was asked to run came in.
+    /// Two sessions in a row of one model share it.
     pub model_since: usize,
+    /// Whether a person picked that model: the first one, and one that goes on with the work of
+    /// another that could go on.
+    pub is_pick: bool,
 }
 
 impl<S> Clone for Turn<'_, S> {
@@ -182,7 +185,8 @@ struct Speaker<'a> {
     name: &'a str,
     effort: Option<&'a str>,
     cli: Option<KnownCli>,
-    because: Option<RelayCause>,
+    /// Why it came in, beside it. Absent where nothing asks.
+    label: Option<&'static str>,
 }
 
 impl<'a, S: SessionRecord> Conversation<'a, S> {
@@ -202,6 +206,7 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
             session,
             before: from.map(|from| from.session),
             model_since: same.map_or(self.rest.len() + 1, |from| from.model_since),
+            is_pick: same.map_or(session.facts().took_over.is_none(), |from| from.is_pick),
         });
     }
 
@@ -242,22 +247,23 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
             session: self.first,
             before: None,
             model_since: 0,
+            is_pick: true,
         };
         std::iter::once(first).chain(self.rest.iter().copied())
     }
 
-    /// The model a person picked and the one that answers, for a list, a map and plain text. Only
-    /// a model alone has its level.
+    /// The model a person picked first and the one that answers, for a list, a map and plain
+    /// text. Only a model alone has its level.
     #[must_use]
     pub fn figure(&self) -> Figure {
-        let pick = self.pick();
+        let pick = asked(&self.first.facts());
         if let Some(answers) = self.taker() {
             return Figure::change(&pick, &answers)
                 .with_level_alone(answers.effort)
-                .labeled(Some(label_of(answers.because)));
+                .labeled(answers.label);
         }
         let others = self.others();
-        let label = others.last().map(|other| label_of(other.because));
+        let label = others.last().and_then(|other| other.label);
         let mut figure = Figure::alone(Part::of(&pick, false));
         let mut named = BTreeSet::from([pick.name]);
         for other in others.iter().filter(|other| named.insert(other.name)) {
@@ -266,22 +272,24 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
         figure.with_level_alone(pick.effort).labeled(label)
     }
 
-    /// The same for the head of the conversation, with the level of the one that answers. One that
-    /// a person picked stands there alone: who else answered is said below, where it did.
+    /// The same for the head of the conversation, from the last model that a person picked and
+    /// with the level of the one that answers. That pick stands there alone while it answers: who
+    /// else did is said below, where it did.
     #[must_use]
     pub fn head(&self) -> Figure {
-        let pick = self.pick();
-        match self.taker() {
+        let picked = self.turns().filter(|turn| turn.is_pick).last();
+        let picked = picked.and_then(|turn| self.turns().nth(turn.model_since));
+        let pick = asked(&picked.map_or(self.first, |turn| turn.session).facts());
+        let last = self.last().facts();
+        let took_over = self.turns().last().is_some_and(|turn| !turn.is_pick);
+        let stand_in = last.stand_in.map(|it| put_there(&last, it));
+        match stand_in.or_else(|| took_over.then(|| asked(&last))) {
             Some(answers) => Figure::change(&pick, &answers).with_level(answers.effort),
             None => Figure::alone(Part::of(&pick, false)).with_level(pick.effort),
         }
     }
 
-    fn pick(&self) -> Speaker<'a> {
-        asked(&self.first.facts(), None)
-    }
-
-    /// The model that answers now, or answered last, when it is not the one a person picked.
+    /// The model that answers now, or answered last, when it is not the one a person picked first.
     fn taker(&self) -> Option<Speaker<'a>> {
         let last = self.turns().last()?;
         let facts = last.session.facts();
@@ -289,7 +297,7 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
         stand_in.or_else(|| self.own_taker(&last))
     }
 
-    /// Everyone but the pick, in the order they came in, as many times as they did.
+    /// Everyone but the first pick, in the order they came in, as many times as they did.
     fn others(&self) -> Vec<Speaker<'a>> {
         let mut others = Vec::new();
         for (at, turn) in self.turns().enumerate() {
@@ -301,20 +309,25 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
         others
     }
 
-    /// The model `turn` was asked to run, when it is not the one a person picked.
+    /// The model `turn` was asked to run, when it is not the one a person picked first.
     fn own_taker(&self, turn: &Turn<'a, S>) -> Option<Speaker<'a>> {
-        let came_in = self.turns().nth(turn.model_since)?.session.facts();
-        let because = came_in.took_over.map(|it| it.because);
-        (turn.model_since > 0).then(|| asked(&turn.session.facts(), because))
+        let came_in = self.turns().nth(turn.model_since)?.session;
+        let (first, session) = (self.first.facts(), turn.session.facts());
+        let is_back = turn.is_pick
+            && (first.provider, first.model_name) == (session.provider, session.model_name);
+        (turn.model_since > 0 && !is_back).then(|| Speaker {
+            label: Some(label_of_session(came_in.facts().took_over)),
+            ..asked(&session)
+        })
     }
 }
 
-fn asked<'a>(session: &SessionFacts<'a>, because: Option<RelayCause>) -> Speaker<'a> {
+fn asked<'a>(session: &SessionFacts<'a>) -> Speaker<'a> {
     Speaker {
         name: session.model_name,
         effort: session.effort,
         cli: session.cli,
-        because,
+        label: None,
     }
 }
 
@@ -323,14 +336,21 @@ fn put_there<'a>(session: &SessionFacts<'a>, stand_in: &'a StandInView) -> Speak
         name: &stand_in.model_name,
         effort: stand_in.effort.as_deref(),
         cli: session.cli,
-        because: stand_in.because,
+        label: Some(label_of(stand_in.because)),
     }
 }
 
-/// Why a model came in, beside it.
+/// Why a CLI put another model there, beside it.
 #[must_use]
 pub fn label_of(because: Option<RelayCause>) -> &'static str {
     because.map_or("no reason given", RelayCause::label)
+}
+
+/// Why a session goes on with another model, beside it. Yunta says what each one took over from,
+/// so one that says nothing is there because a person changed the model.
+#[must_use]
+pub fn label_of_session(took_over: Option<&TookOverView>) -> &'static str {
+    took_over.map_or("changed by a person", |it| it.because.label())
 }
 
 /// Who answers, in the parts a screen draws: `Opus 5.6 → Opus 4.8`, `GPT 6.3 Astra + GPT 6.2 Sol`,
@@ -406,20 +426,20 @@ impl Part {
 }
 
 impl Figure {
-    /// A relay from the model `from` of `cli` to `to` of `next_cli`.
+    /// A relay from the model `from` of `cli` to `to` of `next_cli`, with why in `label`.
     #[must_use]
     pub fn relay(
         (from, cli): (&str, Option<KnownCli>),
         (to, next_cli): (&str, Option<KnownCli>),
-        because: Option<RelayCause>,
+        label: &'static str,
     ) -> Self {
         let speaker = |name, cli| Speaker {
             name,
             effort: None,
             cli,
-            because,
+            label: None,
         };
-        Self::change(&speaker(from, cli), &speaker(to, next_cli)).labeled(Some(label_of(because)))
+        Self::change(&speaker(from, cli), &speaker(to, next_cli)).labeled(Some(label))
     }
 
     /// The model `words` of `cli` alone, as something says it already with its level.

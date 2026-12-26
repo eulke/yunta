@@ -79,10 +79,15 @@ export interface Turn<T> {
   /** The one whose work it goes on with. `null` for the first. */
   readonly before: T | null;
   /**
-   * The place in the conversation of the session where the model it was asked to run came in: 0
-   * for the one a person picked. Two sessions in a row of one model share it.
+   * The place in the conversation of the session where the model it was asked to run came in. Two
+   * sessions in a row of one model share it.
    */
   readonly modelSince: number;
+  /**
+   * Whether a person picked that model: the first one, and one that goes on with the work of
+   * another that could go on.
+   */
+  readonly isPick: boolean;
 }
 
 /** The sessions that go on with one piece of work, in order. */
@@ -112,9 +117,10 @@ export function conversations<T extends SessionRecord>(sessions: readonly T[]): 
       const next = sessions[at];
       const before = placed.get(links[at] ?? -1);
       if (!next || !before) continue;
-      const changes = changesModel(factsOf(before.session), factsOf(next));
-      const modelSince = changes ? turns.length : before.modelSince;
-      const turn = { session: next, before: before.session, modelSince };
+      const { modelSince, isPick } = changesModel(factsOf(before.session), factsOf(next))
+        ? { modelSince: turns.length, isPick: !next.took_over }
+        : before;
+      const turn = { session: next, before: before.session, modelSince, isPick };
       placed.set(at, turn);
       turns.push(turn);
     }
@@ -132,7 +138,7 @@ export function conversationOf<T extends SessionRecord>(
 
 /** The conversation of `session` alone, for what says one session. */
 export function alone<T extends SessionRecord>(session: T): Conversation<T> {
-  return [{ session, before: null, modelSince: 0 }];
+  return [{ session, before: null, modelSince: 0, isPick: true }];
 }
 
 /** The places `at` goes on from, one after the other. */
@@ -193,12 +199,17 @@ function canBe(one: SessionFacts, other: SessionFacts): boolean {
   );
 }
 
-/** A model that wrote part of a conversation, or was asked to. */
-interface Speaker {
+/** A model as a figure names it. */
+interface Named {
   readonly name: string;
-  readonly effort?: string | null | undefined;
   readonly cli: KnownCli | null;
-  readonly because?: RelayCause | null | undefined;
+}
+
+/** A model that wrote part of a conversation, or was asked to. */
+interface Speaker extends Named {
+  readonly effort?: string | null | undefined;
+  /** Why it came in, beside it. Absent where nothing asks. */
+  readonly label?: string;
 }
 
 /**
@@ -231,31 +242,37 @@ export interface Figure {
 }
 
 /**
- * The model a person picked and the one that answers, for a list, a map and plain text. Only a
- * model alone has its level.
+ * The model a person picked first and the one that answers, for a list, a map and plain text. Only
+ * a model alone has its level.
  */
 export function figureOf<T extends SessionRecord>(conversation: Conversation<T>): Figure {
   const pick = asked(factsOf(conversation[0].session));
   const answers = takerOf(conversation);
-  if (answers) return { ...levelAlone(change(pick, answers), answers), label: labelOf(answers) };
+  if (answers) {
+    return { ...levelAlone(change(pick, answers), answers), label: answers.label ?? null };
+  }
   const others = othersOf(conversation);
-  const last = others.at(-1);
   const named = new Set([pick.name]);
   const rest = others.filter(({ name }) => !named.has(name) && named.add(name));
   const figure: Figure = {
     parts: [part(pick), ...rest.map((other) => joined(pick, other, "and", true))],
-    label: last ? labelOf(last) : null,
+    label: others.at(-1)?.label ?? null,
   };
   return levelAlone(figure, pick);
 }
 
 /**
- * The same for the head of the conversation, with the level of the one that answers. One that a
- * person picked stands there alone: who else answered is said below, where it did.
+ * The same for the head of the conversation, from the last model that a person picked and with the
+ * level of the one that answers. That pick stands there alone while it answers: who else did is
+ * said below, where it did.
  */
 export function headOf<T extends SessionRecord>(conversation: Conversation<T>): Figure {
-  const pick = asked(factsOf(conversation[0].session));
-  const answers = takerOf(conversation);
+  const since = conversation.findLast(({ isPick }) => isPick)?.modelSince ?? 0;
+  const pick = asked(factsOf((conversation[since] ?? conversation[0]).session));
+  const last = conversation.at(-1) ?? conversation[0];
+  const facts = factsOf(last.session);
+  const own = last.isPick ? null : asked(facts);
+  const answers = facts.standIn ? putThere(facts, facts.standIn) : own;
   return answers
     ? withLevel(change(pick, answers), answers)
     : withLevel({ parts: [part(pick)], label: null }, pick);
@@ -289,16 +306,21 @@ function inWords({ parts }: Figure, say: (joint: Joint) => string): string {
   return parts.map((it) => (it.joint ? `${say(it.joint)} ` : "") + modelWords(it)).join(" ");
 }
 
-function part({ name, cli }: Speaker, muted = false): Part {
+function part({ name, cli }: Named, muted = false): Part {
   return { joint: null, marked: true, cli, name, effort: null, muted };
 }
 
-function joined(first: Speaker, next: Speaker, joint: Joint, muted: boolean): Part {
+function joined(first: Named, next: Named, joint: Joint, muted: boolean): Part {
   return { ...part(next, muted), joint, marked: next.cli !== first.cli };
 }
 
+/** A relay from one model to another, with why in `label`. */
+function relay(from: Named, to: Named, label: string): Figure {
+  return { ...change(from, to), label };
+}
+
 /** `from`, then `to`, or the name once when both have the same one. */
-function change(from: Speaker, to: Speaker): Figure {
+function change(from: Named, to: Named): Figure {
   const parts: Figure["parts"] =
     from.name === to.name ? [part(to)] : [part(from, true), joined(from, to, "then", false)];
   return { parts, label: null };
@@ -317,32 +339,34 @@ function levelAlone(figure: Figure, speaker: Speaker): Figure {
   return figure.parts.length === 1 ? withLevel(figure, speaker) : figure;
 }
 
-function asked({ name, effort, cli }: SessionFacts, because?: RelayCause): Speaker {
-  return { name, effort, cli, because };
+function asked({ name, effort, cli }: SessionFacts): Speaker {
+  return { name, effort, cli };
 }
 
 function putThere({ cli }: SessionFacts, standIn: StandInView): Speaker {
-  return { name: standIn.model_name, effort: standIn.effort, cli, because: standIn.because };
+  return { name: standIn.model_name, effort: standIn.effort, cli, label: labelOf(standIn) };
 }
 
-/** The model that answers now, or answered last, when it is not the one a person picked. */
+/** The model that answers now, or answered last, when it is not the one a person picked first. */
 function takerOf<T extends SessionRecord>(conversation: Conversation<T>): Speaker | null {
   const last = conversation.at(-1) ?? conversation[0];
   const facts = factsOf(last.session);
   return facts.standIn ? putThere(facts, facts.standIn) : ownTaker(conversation, last);
 }
 
-/** The model `turn` was asked to run, when it is not the one a person picked. */
+/** The model `turn` was asked to run, when it is not the one a person picked first. */
 function ownTaker<T extends SessionRecord>(
   conversation: Conversation<T>,
-  { session, modelSince }: Turn<T>,
+  { session, modelSince, isPick }: Turn<T>,
 ): Speaker | null {
   const cameIn = conversation[modelSince];
-  if (modelSince === 0 || !cameIn) return null;
-  return asked(factsOf(session), factsOf(cameIn.session).tookOver?.because);
+  const [first, own] = [factsOf(conversation[0].session), factsOf(session)];
+  const isBack = isPick && first.provider === own.provider && first.name === own.name;
+  if (modelSince === 0 || !cameIn || isBack) return null;
+  return { ...asked(own), label: labelOfSession(factsOf(cameIn.session).tookOver) };
 }
 
-/** Everyone but the pick, in the order they came in, as many times as they did. */
+/** Everyone but the first pick, in the order they came in, as many times as they did. */
 function othersOf<T extends SessionRecord>(conversation: Conversation<T>): Speaker[] {
   return conversation.flatMap((turn, at) => {
     const facts = factsOf(turn.session);
@@ -363,9 +387,17 @@ const CAUSES: Readonly<Record<RelayCause, { label: string; words: string }>> = {
   could_not_start: { label: "could not start", words: "could not start" },
 };
 
-/** Why a model came in, beside it. */
+/** Why a CLI put another model there, beside it. */
 export function labelOf({ because }: { because?: RelayCause | null | undefined }): string {
   return because ? CAUSES[because].label : "no reason given";
+}
+
+/**
+ * Why a session goes on with another model, beside it. Yunta says what each one took over from, so
+ * one that says nothing is there because a person changed the model.
+ */
+function labelOfSession(tookOver: TookOverView | null | undefined): string {
+  return tookOver ? CAUSES[tookOver.because].label : "changed by a person";
 }
 
 /** `did not answer`, after the name of the model that stopped. */
@@ -448,28 +480,32 @@ export function threadOf<F extends Frame>(
   const steps = stepsOf(conversation, frames);
   const lines: ThreadLine<F>[] = [];
   // Two answers in a row with one key are one stretch.
-  const pick = ownStretch(0);
-  let now = pick;
+  let now = ownStretch(conversation[0]);
+  let along = false;
   steps.forEach((step, place) => {
     const { turn } = step;
     if (step.takesOver) {
       lines.push({ kind: "relay", ...takeover(role, step.takesOver, turn.session) });
-      now = ownStretch(turn.modelSince);
+      now = ownStretch(turn);
+      along = !turn.isPick;
       return;
     }
     const { answers, frame } = step;
-    const next = answers ? stretchOf(turn, answers) : now;
-    if (answers && answers !== "own" && next !== now) {
-      const isBack = givesBack(steps.slice(place + 1), next);
-      lines.push({ kind: "relay", ...swap(turn.session, answers, isBack) });
+    if (answers) {
+      const next = stretchOf(turn, answers);
+      if (answers !== "own" && next !== now) {
+        const isBack = givesBack(steps.slice(place + 1), next);
+        lines.push({ kind: "relay", ...swap(turn.session, answers, isBack) });
+      }
+      now = next;
+      along = answers !== "own" || !turn.isPick;
     }
-    now = next;
     if (frame) {
       const author = answers ? authorOf(turn, answers) : null;
-      lines.push({ kind: "said", frame, author, along: now !== pick });
+      lines.push({ kind: "said", frame, author, along });
     }
   });
-  return { lines, goesOn: lastOf(conversation).active && now !== pick };
+  return { lines, goesOn: lastOf(conversation).active && along };
 }
 
 function stepsOf<F extends Frame>(
@@ -526,12 +562,12 @@ function runsNow({ stand_in, earlier_stand_ins = [] }: SessionView, last: Writer
   return isNews ? last : "own";
 }
 
-function ownStretch(modelSince: number): string {
+function ownStretch({ modelSince }: Turn<SessionView>): string {
   return `own ${modelSince}`;
 }
 
-function stretchOf({ modelSince }: Turn<SessionView>, writer: Writer): string {
-  if (writer === "own") return ownStretch(modelSince);
+function stretchOf(turn: Turn<SessionView>, writer: Writer): string {
+  if (writer === "own") return ownStretch(turn);
   return JSON.stringify([writer.model_name, writer.from, writer.because ?? null]);
 }
 
@@ -543,10 +579,10 @@ function givesBack<F>(after: readonly Step<F>[], stretch: string): boolean {
   return end !== undefined && !end.takesOver && end.answers === "own";
 }
 
-function authorOf({ session, modelSince }: Turn<SessionView>, writer: Writer): Author {
+function authorOf({ session, isPick }: Turn<SessionView>, writer: Writer): Author {
   const cli = session.cli ?? null;
   return writer === "own"
-    ? { name: session.model_name, cli, isPick: modelSince === 0 }
+    ? { name: session.model_name, cli, isPick }
     : { name: writer.model_name, cli, isPick: false };
 }
 
@@ -557,7 +593,7 @@ function swap(session: SessionView, standIn: StandInView, isBack: boolean): Rela
   const chose = cliName(session);
   return {
     session: session.id,
-    figure: { ...change({ name: from, cli }, { name: to, cli }), label: labelOf(standIn) },
+    figure: relay({ name: from, cli }, { name: to, cli }, labelOf(standIn)),
     sentence: because
       ? `${from} ${wordsOf(because)}. ${chose} chose ${to}${isBack ? " for this one" : ""}.`
       : `${chose} answered with ${to} in place of ${from} and gave no reason.`,
@@ -569,16 +605,16 @@ function swap(session: SessionView, standIn: StandInView, isBack: boolean): Rela
 function takeover(role: string, before: SessionView, next: SessionView): Relay {
   const { took_over, model_name: to } = next;
   const from = took_over?.from ?? before.stand_in?.model_name ?? before.model_name;
-  const why = took_over ? `${from} ${wordsOf(took_over.because)}. ` : "";
+  const why = took_over ? `${from} ${wordsOf(took_over.because)}.` : "A person changed the model.";
   const on = from === to ? ` on ${cliName(next)}` : "";
-  const between = change(
-    { name: from, cli: before.cli ?? null },
-    { name: to, cli: next.cli ?? null },
-  );
   return {
     session: next.id,
-    figure: { ...between, label: labelOf(took_over ?? {}) },
-    sentence: `${why}${role} goes on with ${to}${on}, which gets the files as they are and a summary.`,
+    figure: relay(
+      { name: from, cli: before.cli ?? null },
+      { name: to, cli: next.cli ?? null },
+      labelOfSession(took_over),
+    ),
+    sentence: `${why} ${role} goes on with ${to}${on}, which gets the files as they are and a summary.`,
     offersChoice: false,
   };
 }

@@ -634,34 +634,125 @@
       ]
     },
     {
-      "case": "a session that goes on runs another model and does not say why",
+      "case": "a person changed the model, which is their pick from there on",
       "sessions": [
         { "id": 1, "model_name": "Opus 5.5", "is_over": true },
         { "id": 2, "goes_on_from": 1, "model_name": "Opus 5.6" }
       ],
-      "entries": [],
+      "entries": [{ "session": 1, "seq": 1 }, { "session": 2, "seq": 1 }],
       "reads": [
         {
           "name": "builder · build · visit 1",
           "sessions": [1, 2],
-          "plain": "Opus 5.5 → Opus 5.6 (no reason given)",
+          "plain": "Opus 5.5 → Opus 5.6 (changed by a person)",
           "spoken": "Opus 5.5 then Opus 5.6",
           "parts": ["[claude] Opus 5.5 (muted)", "then Opus 5.6"],
-          "head": ["[claude] Opus 5.5 (muted)", "then Opus 5.6"],
+          "head": ["[claude] Opus 5.6"],
+          "thread": [
+            "0 Opus 5.5 (pick)",
+            {
+              "session": 2,
+              "figure": "Opus 5.5 → Opus 5.6 (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
+              "offers_choice": false
+            },
+            "1 Opus 5.6 (pick)"
+          ],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "a person picks a model, and its CLI goes on with another one",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "effort": "high",
+          "stand_in": { "model_name": "GPT 6.2 Sol", "effort": "low", "from": "GPT 6.3 Astra" }
+        }
+      ],
+      "entries": [
+        { "session": 2, "seq": 1 },
+        { "session": 2, "seq": 2, "stand_in": { "model_name": "GPT 6.2 Sol", "effort": "low", "from": "GPT 6.3 Astra" } }
+      ],
+      "reads": [
+        {
+          "name": "builder · build · visit 1",
+          "sessions": [1, 2],
+          "plain": "Opus 5.6 → GPT 6.2 Sol (no reason given)",
+          "spoken": "Opus 5.6 then GPT 6.2 Sol",
+          "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.2 Sol"],
+          "head": ["[codex] GPT 6.3 Astra (muted)", "then GPT 6.2 Sol · Low"],
           "thread": [
             {
               "session": 2,
-              "figure": "Opus 5.5 → Opus 5.6 (no reason given)",
-              "sentence": "builder goes on with Opus 5.6, which gets the files as they are and a summary.",
+              "figure": "Opus 5.6 → GPT 6.3 Astra (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
               "offers_choice": false
-            }
+            },
+            "0 GPT 6.3 Astra (pick)",
+            {
+              "session": 2,
+              "figure": "GPT 6.3 Astra → GPT 6.2 Sol (no reason given)",
+              "sentence": "Codex answered with GPT 6.2 Sol in place of GPT 6.3 Astra and gave no reason.",
+              "offers_choice": false
+            },
+            "1 ┆ GPT 6.2 Sol"
           ],
           "goes_on": true
         }
       ]
     },
     {
-      "case": "a session that goes on runs another model, and neither name has a version",
+      "case": "the next of a role answers for two sessions, and a person gives the work back to the first model",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "effort": "high", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "took_over": { "from": "Opus 5.6", "because": "flagged" }
+        },
+        { "id": 3, "goes_on_from": 2, "provider": "codex", "model_name": "GPT 6.3 Astra", "is_over": true },
+        { "id": 4, "goes_on_from": 3, "model_name": "Opus 5.6", "effort": "high" }
+      ],
+      "entries": [{ "session": 3, "seq": 1 }, { "session": 4, "seq": 1 }],
+      "reads": [
+        {
+          "name": "builder · build · visit 1",
+          "sessions": [1, 2, 3, 4],
+          "plain": "Opus 5.6 + GPT 6.3 Astra (flagged request)",
+          "spoken": "Opus 5.6 and GPT 6.3 Astra",
+          "parts": ["[claude] Opus 5.6", "and [codex] GPT 6.3 Astra (muted)"],
+          "head": ["[claude] Opus 5.6 · High"],
+          "thread": [
+            {
+              "session": 2,
+              "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "offers_choice": false
+            },
+            "0 ┆ GPT 6.3 Astra",
+            {
+              "session": 4,
+              "figure": "GPT 6.3 Astra → Opus 5.6 (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
+              "offers_choice": false
+            },
+            "1 Opus 5.6 (pick)"
+          ],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "a person changed the model, and neither name has a version",
       "sessions": [
         { "id": 1, "model": "corp-large", "model_name": "Corp Large", "is_over": true },
         { "id": 2, "goes_on_from": 1, "model": "corp-small", "model_name": "Corp Small" }
@@ -671,20 +762,20 @@
         {
           "name": "builder · build · visit 1",
           "sessions": [1, 2],
-          "plain": "Corp Large → Corp Small (no reason given)",
+          "plain": "Corp Large → Corp Small (changed by a person)",
           "spoken": "Corp Large then Corp Small",
           "parts": ["[claude] Corp Large (muted)", "then Corp Small"],
-          "head": ["[claude] Corp Large (muted)", "then Corp Small"],
+          "head": ["[claude] Corp Small"],
           "thread": [
             {
               "session": 2,
-              "figure": "Corp Large → Corp Small (no reason given)",
-              "sentence": "builder goes on with Corp Small, which gets the files as they are and a summary.",
+              "figure": "Corp Large → Corp Small (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Corp Small, which gets the files as they are and a summary.",
               "offers_choice": false
             },
-            "0 ┆ Corp Small"
+            "0 Corp Small (pick)"
           ],
-          "goes_on": true
+          "goes_on": false
         }
       ]
     },
@@ -727,15 +818,15 @@
         {
           "name": "builder · build · visit 1",
           "sessions": [1, 2, 3, 4],
-          "plain": "Opus 5.6 → GPT 6.3 Astra (no reason given)",
+          "plain": "Opus 5.6 → GPT 6.3 Astra (changed by a person)",
           "spoken": "Opus 5.6 then GPT 6.3 Astra",
           "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
-          "head": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
+          "head": ["[codex] GPT 6.3 Astra"],
           "thread": [
             {
               "session": 2,
-              "figure": "Opus 5.6 → Sonnet 5.6 (no reason given)",
-              "sentence": "builder goes on with Sonnet 5.6, which gets the files as they are and a summary.",
+              "figure": "Opus 5.6 → Sonnet 5.6 (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Sonnet 5.6, which gets the files as they are and a summary.",
               "offers_choice": false
             },
             {
@@ -746,18 +837,18 @@
             },
             {
               "session": 3,
-              "figure": "Opus 5.6 → Opus 5.5 (no reason given)",
-              "sentence": "builder goes on with Opus 5.5, which gets the files as they are and a summary.",
+              "figure": "Opus 5.6 → Opus 5.5 (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Opus 5.5, which gets the files as they are and a summary.",
               "offers_choice": false
             },
             {
               "session": 4,
-              "figure": "Haiku 5.5 → GPT 6.3 Astra (no reason given)",
-              "sentence": "builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "figure": "Haiku 5.5 → GPT 6.3 Astra (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
               "offers_choice": false
             }
           ],
-          "goes_on": true
+          "goes_on": false
         }
       ]
     },
