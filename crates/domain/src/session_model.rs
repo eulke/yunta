@@ -216,6 +216,15 @@ impl SessionModel {
         // An ID that says no model is told by the next one the CLI gives.
         let is_told_by_this = |one: &ExactModel| !claims_a_swap && !names_a_model(cli, &one.id);
 
+        // The first swap says what `opus` or `auto` stood for.
+        let stood_for = said.instead_of.as_ref().filter(|id| {
+            self.stand_in.is_none() && !names_a_model(cli, &self.own.id) && names_a_model(cli, id)
+        });
+        if let Some(id) = stood_for {
+            self.own.id.clone_from(id);
+            self.own.name = name_of(cli, id);
+        }
+
         if self.stand_in.is_none() && is_told_by_this(&self.own) {
             self.named = names_a_model(cli, &said.model);
             take_name(&mut self.own, said);
@@ -521,6 +530,18 @@ mod tests {
                 OPUS,
                 vec![gone(), said(OPUS), gone(), said(OPUS), gone()],
                 "Haiku 5.5 for Opus 5.6, is not available on this account",
+            ),
+            (
+                "a swap that says what a family stood for, and back on it",
+                "opus",
+                vec![swapped(HAIKU, OPUS, Some(Flagged)), said(OPUS)],
+                "Opus 5.6 · High; Haiku 5.5 for Opus 5.6, does not take requests flagged as unsafe",
+            ),
+            (
+                "a swap that says what `auto` stood for",
+                "auto",
+                vec![swapped(HAIKU, OPUS, None), said(OPUS)],
+                "Opus 5.6 · High; Haiku 5.5 for Opus 5.6",
             ),
             (
                 "one stand-in after another",
