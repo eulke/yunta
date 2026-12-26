@@ -1595,14 +1595,14 @@ async fn a_work_item_is_accepted_without_waiting_for_its_run() {
             rpc(&fx.disp, "ingestion.submit", json!({"envelope": envelope})),
         )
     };
-    let accepted = submits().await.unwrap();
-    assert_eq!(accepted["accepted"], json!(true), "{accepted:#}");
+    let accepted = &submits().await.unwrap()["runs"][0];
+    assert_eq!(accepted["started"], json!(true), "{accepted:#}");
     let run: RunId = serde_json::from_value(accepted["run_id"].clone()).unwrap();
     let working = fx.engine.get_run(&run).unwrap();
     assert_eq!(working.status, RunStatus::Running, "{working:#?}");
 
-    let again = submits().await.unwrap();
-    assert_eq!(again["deduplicated"], json!(true), "{again:#}");
+    let again = &submits().await.unwrap()["runs"][0];
+    assert_eq!(again["started"], json!(false), "{again:#}");
     assert_eq!(again["run_id"], accepted["run_id"]);
     goes_on_to_its_end(&fx, &run).await;
 }

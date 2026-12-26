@@ -3884,6 +3884,7 @@
         },
         "repo_or_project": {
           "default": null,
+          "description": "The project the envelope is for, or how its external id starts, such as `acme/shop`.",
           "type": [
             "string",
             "null"
@@ -3906,6 +3907,11 @@
     "IngestionRouteRule": {
       "description": "Server-level routing rule resolving target `project_id`, `workflow`, `priority`, and `input_map`.",
       "properties": {
+        "continue": {
+          "default": false,
+          "description": "Whether the rules after this one are tried too when it matches.",
+          "type": "boolean"
+        },
         "input_map": {
           "additionalProperties": {
             "type": "string"

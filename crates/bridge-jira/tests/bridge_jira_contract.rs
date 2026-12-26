@@ -424,10 +424,10 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         .json()
         .await
         .unwrap();
-    assert_eq!(first["ingested"]["accepted"], true);
-    assert_eq!(first["ingested"]["deduplicated"], false);
-    assert_eq!(first["ingested"]["gated_untrusted"], true);
-    let run_id = RunId::parse(first["ingested"]["run_id"].as_str().expect("run id")).unwrap();
+    let first = &first["ingested"]["runs"][0];
+    assert_eq!(first["started"], true);
+    assert_eq!(first["gated_untrusted"], true);
+    let run_id = RunId::parse(first["run_id"].as_str().expect("run id")).unwrap();
 
     // Exact HMAC replay of `ev-1` is rejected 409 Conflict by durable replay cache!
     let replay_ingest = http
@@ -456,10 +456,10 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         .json()
         .await
         .unwrap();
-    assert_eq!(dup["ingested"]["accepted"], false);
-    assert_eq!(dup["ingested"]["deduplicated"], true);
-    assert_eq!(dup["ingested"]["occurrence_count"], 2);
-    assert_eq!(dup["ingested"]["run_id"].as_str(), Some(run_id.as_str()));
+    let dup = &dup["ingested"]["runs"][0];
+    assert_eq!(dup["started"], false);
+    assert_eq!(dup["occurrence_count"], 2);
+    assert_eq!(dup["run_id"].as_str(), Some(run_id.as_str()));
 
     // 4. Unmapped Jira user attempting `/yunta decide approve-run` is rejected (`403 Forbidden`).
     let unmapped_cmd = JiraWebhookEvent {
@@ -949,7 +949,7 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
     assert_eq!(mixed_resp.status().as_u16(), 200);
     let mixed_json: serde_json::Value = mixed_resp.json().await.unwrap();
     assert_eq!(
-        mixed_json["ingested"]["gated_untrusted"],
+        mixed_json["ingested"]["runs"][0]["gated_untrusted"],
         serde_json::json!(true),
         "internal actor labeling customer-reported issue must stay external_untrusted: {mixed_json}"
     );

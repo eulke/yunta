@@ -11,10 +11,10 @@ use tempfile::TempDir;
 use yunta_domain::event::{EventBody, Surface};
 use yunta_domain::id::{RunId, Timestamp};
 use yunta_domain::ingestion::{
-    ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource,
-    WorkItemTarget, WorkItemTriggerActor,
+    ContentTrust, Destination, IngestionInputBindings, WorkItemEnvelope, WorkItemPayload,
+    WorkItemPriority, WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
 };
-use yunta_engine::engine::Engine;
+use yunta_engine::engine::{Engine, WorkToAdmit};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{IngestionSubmitParams, IngestionSubmitResult, Role};
 use yunta_protocol::rpc::{RpcId, RpcRequest};
@@ -338,6 +338,7 @@ nodes:
             },
             trigger_actor: WorkItemTriggerActor {
                 external_account_id: "octocat".into(),
+                trusted: false,
             },
             content_trust: ContentTrust::Internal,
             payload: WorkItemPayload {
@@ -348,6 +349,8 @@ nodes:
                 acceptance_criteria: Vec::new(),
                 artifacts: Vec::new(),
             },
+            asked: None,
+            before: None,
             callback: None,
         },
         cooldown_ms: None,
@@ -362,7 +365,7 @@ nodes:
         .await,
     )
     .unwrap();
-    let run_id = res.run_id.expect("run_id");
+    let run_id = res.runs[0].run_id.clone();
     let events = d.engine().events_for_run(&run_id).unwrap();
     let inputs = events
         .iter()
@@ -438,8 +441,8 @@ nodes:
     ]
     .into();
 
-    let make_params = |suffix: &str| IngestionSubmitParams {
-        envelope: WorkItemEnvelope {
+    let work = |suffix: &str, inputs: IngestionInputBindings| {
+        let envelope = WorkItemEnvelope {
             source: WorkItemSource::Workspace,
             external_id: format!("ext-{suffix}"),
             fingerprint: format!("fp-{suffix}"),
@@ -461,31 +464,28 @@ nodes:
                 acceptance_criteria: Vec::new(),
                 artifacts: Vec::new(),
             },
+            asked: None,
+            before: None,
             callback: None,
-        },
-        cooldown_ms: None,
+        };
+        let destination = Destination {
+            inputs,
+            ..Destination::of_target(&envelope.target)
+        };
+        WorkToAdmit::new(envelope, destination)
     };
+    let actor = yunta_domain::event::Actor::engine();
 
+    let literal = work(
+        "lit",
+        IngestionInputBindings::Literals(raw_bindings.clone()),
+    );
     let literal = engine
-        .admit_work_item(
-            &make_params("lit"),
-            None,
-            &yunta_domain::event::Actor::engine(),
-            None,
-            Some(yunta_engine::engine::ResolvedIngestionRoute {
-                project_id: "default".into(),
-                workflow: "echo".into(),
-                inputs: yunta_domain::ingestion::IngestionInputBindings::Literals(
-                    raw_bindings.clone(),
-                ),
-            }),
-            None,
-            false,
-        )
+        .admit_work_item(&literal, None, &actor, None, None, false)
         .await
         .unwrap();
     let literal_inputs = engine
-        .events_for_run(&literal.answer.run_id.unwrap())
+        .events_for_run(&literal.run.run_id)
         .unwrap()
         .into_iter()
         .find_map(|ev| match ev.body {
@@ -518,24 +518,13 @@ nodes:
         Some("Check this order\n\nOrder body")
     );
 
+    let expressions = work("expr", IngestionInputBindings::Expressions(raw_bindings));
     let expressions = engine
-        .admit_work_item(
-            &make_params("expr"),
-            None,
-            &yunta_domain::event::Actor::engine(),
-            None,
-            Some(yunta_engine::engine::ResolvedIngestionRoute {
-                project_id: "default".into(),
-                workflow: "echo".into(),
-                inputs: yunta_domain::ingestion::IngestionInputBindings::Expressions(raw_bindings),
-            }),
-            None,
-            false,
-        )
+        .admit_work_item(&expressions, None, &actor, None, None, false)
         .await
         .unwrap();
     let expr_inputs = engine
-        .events_for_run(&expressions.answer.run_id.unwrap())
+        .events_for_run(&expressions.run.run_id)
         .unwrap()
         .into_iter()
         .find_map(|ev| match ev.body {

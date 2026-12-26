@@ -3248,7 +3248,14 @@ fn parse_server_routing_config(node: &YamlNode, layer: &mut ConfigLayer) -> Resu
         let rmap = item.as_mapping("server.ingestion.routing[]")?;
         reject_unknown_keys(
             rmap,
-            &["match", "project_id", "workflow", "priority", "input_map"],
+            &[
+                "match",
+                "project_id",
+                "workflow",
+                "priority",
+                "input_map",
+                "continue",
+            ],
             "server.ingestion.routing[]",
         )?;
         let mut rmatch = IngestionRouteMatch::default();
@@ -3339,12 +3346,17 @@ fn parse_server_routing_config(node: &YamlNode, layer: &mut ConfigLayer) -> Resu
                 input_map.insert(k.clone(), v.as_str("route.input_map value")?.to_string());
             }
         }
+        let r#continue = match rmap.get("continue") {
+            Some((_, node)) => node.as_bool("route.continue")?,
+            None => false,
+        };
         layer.config.run.ingestion_routes.push(IngestionRouteRule {
             r#match: rmatch,
             project_id,
             workflow,
             priority,
             input_map,
+            r#continue,
         });
     }
     Ok(())
@@ -5370,6 +5382,22 @@ mod tests {
                 "expected config rejection for `{raw}`"
             );
         }
+    }
+
+    #[test]
+    fn an_ingestion_rule_says_whether_the_ones_after_it_count_too() {
+        let with = |keys: &str| {
+            let raw = format!(
+                "version: 1\nserver:\n  ingestion:\n    routing:\n      - {{ project_id: shop, workflow: fix{keys} }}\n"
+            );
+            parse_config(&raw, ConfigScope::Project).map(|layer| {
+                let rules = resolve_layers(&[layer]).run.ingestion_routes;
+                rules.iter().map(|rule| rule.r#continue).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(with("").unwrap(), [false]);
+        assert_eq!(with(", continue: true").unwrap(), [true]);
+        assert_eq!(with(", continue: sometimes").unwrap_err().rule, "yaml-type");
     }
 
     #[test]

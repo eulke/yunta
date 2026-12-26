@@ -4,6 +4,8 @@
 use serde_json::json;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
+use yunta_domain::ingestion::{Destination, WorkItemEnvelope};
+use yunta_engine::engine::WorkToAdmit;
 use yunta_providers::port::SessionFailureCause;
 
 use crate::cast::{says, Act, Scene};
@@ -260,15 +262,17 @@ async fn the_step_an_answer_starts_is_the_one_foreseen() {
 #[tokio::test]
 async fn an_answer_that_runs_nothing_names_no_step() {
     let at = project();
-    let asked = serde_json::from_value(json!({ "envelope": {
+    let envelope: WorkItemEnvelope = serde_json::from_value(json!({
         "source": "github", "external_id": "acme/payments-api#7", "fingerprint": "github:acme/payments-api#7",
         "idempotency_key": "7", "target": { "project_id": "default", "workflow": "window" },
         "trigger_actor": { "external_account_id": "somebody" }, "content_trust": "external_untrusted",
         "payload": { "title": "Release it", "body_markdown": "Now." },
-    } }))
+    }))
     .unwrap();
+    let destination = Destination::of_target(&envelope.target);
+    let asked = WorkToAdmit::new(envelope, destination);
     let taken = at.engine.ingest_work_item(&asked, None, ana()).await;
-    let run = taken.unwrap().run_id.unwrap();
+    let run = taken.unwrap().run_id;
     assert_eq!(
         choices(&at, &run),
         [

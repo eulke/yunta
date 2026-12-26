@@ -221,9 +221,9 @@ async fn signed_jira_issue_routes_via_server_workspace_automation_and_blocks_una
     .await;
     assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
     let body: Value = ok_resp.json().await.unwrap();
-    assert_eq!(body["ingested"]["accepted"], true);
-    assert_eq!(body["ingested"]["gated_untrusted"], true);
-    let run_id = body["ingested"]["run_id"].as_str().unwrap();
+    assert_eq!(body["ingested"]["runs"][0]["started"], true);
+    assert_eq!(body["ingested"]["runs"][0]["gated_untrusted"], true);
+    let run_id = body["ingested"]["runs"][0]["run_id"].as_str().unwrap();
 
     let events = disp
         .handle_with_auth(

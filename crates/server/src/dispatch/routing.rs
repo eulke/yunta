@@ -13,7 +13,7 @@ use std::time::Duration;
 use http::header::{HeaderName, HeaderValue};
 use serde_json::{json, Value};
 use yunta_domain::config::KnownCli;
-use yunta_domain::ingestion::{WorkItemEnvelope, WorkItemPriority};
+use yunta_domain::ingestion::WorkItemEnvelope;
 use yunta_domain::policy::NetworkCeiling;
 use yunta_domain::routing::{
     diagnose_deterministic, extract_github_repository, extract_jira_site_id, glob_match_ci,
@@ -85,7 +85,6 @@ pub(super) struct WorkspaceIngestionResolution {
     pub workspace: Option<String>,
     pub project_id: String,
     pub workflow: String,
-    pub priority: WorkItemPriority,
     pub input_map: BTreeMap<String, String>,
 }
 
@@ -646,7 +645,6 @@ impl Dispatcher {
                     workspace: workspace_id,
                     project_id: proj.to_string(),
                     workflow: wf.to_string(),
-                    priority: envelope.target.priority,
                     input_map: base_input_map,
                 });
             }
@@ -676,7 +674,6 @@ impl Dispatcher {
                         workspace: Some(ws_id),
                         project_id: proj.to_string(),
                         workflow: wf.to_string(),
-                        priority: envelope.target.priority,
                         input_map: base_input_map,
                     })
                 }
@@ -738,7 +735,6 @@ impl Dispatcher {
             workspace: Some(ws_id.to_string()),
             project_id: proj.to_string(),
             workflow: wf.to_string(),
-            priority: envelope.target.priority,
             input_map: base_input_map,
         })
     }

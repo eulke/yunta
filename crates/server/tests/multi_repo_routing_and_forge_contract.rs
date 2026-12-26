@@ -1716,6 +1716,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 },
                 trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                     external_account_id: "alice".into(),
+                    trusted: false,
                 },
                 content_trust: yunta_domain::ingestion::ContentTrust::Internal,
                 payload: yunta_domain::ingestion::WorkItemPayload {
@@ -1726,6 +1727,8 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     acceptance_criteria: Vec::new(),
                     artifacts: Vec::new(),
                 },
+                asked: None,
+                before: None,
                 callback: None,
             },
             cooldown_ms: None,
@@ -1790,8 +1793,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             ingest_ok
                 .result
                 .as_ref()
-                .and_then(|v| v.get("run_id"))
-                .and_then(Value::as_str)
+                .and_then(|v| v["runs"][0]["run_id"].as_str())
                 .expect("ingestion.submit must return run_id"),
         )
         .unwrap();
@@ -2124,6 +2126,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 },
                 trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                     external_account_id: "alice".into(),
+                    trusted: false,
                 },
                 content_trust: yunta_domain::ingestion::ContentTrust::Internal,
                 payload: yunta_domain::ingestion::WorkItemPayload {
@@ -2134,6 +2137,8 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     acceptance_criteria: Vec::new(),
                     artifacts: Vec::new(),
                 },
+                asked: None,
+                before: None,
                 callback: None,
             },
             cooldown_ms: None,
@@ -2408,6 +2413,7 @@ server:
                 },
                 trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                     external_account_id: "alice".into(),
+                    trusted: false,
                 },
                 content_trust: yunta_domain::ingestion::ContentTrust::Internal,
                 payload: yunta_domain::ingestion::WorkItemPayload {
@@ -2418,6 +2424,8 @@ server:
                     acceptance_criteria: Vec::new(),
                     artifacts: Vec::new(),
                 },
+                asked: None,
+                before: None,
                 callback: None,
             },
             cooldown_ms: None,
@@ -2439,8 +2447,7 @@ server:
         route_res
             .result
             .as_ref()
-            .and_then(|v| v.get("run_id"))
-            .and_then(Value::as_str)
+            .and_then(|v| v["runs"][0]["run_id"].as_str())
             .expect("ingestion.submit must return run_id"),
     )
     .unwrap();
@@ -3311,6 +3318,7 @@ server:
             },
             trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                 external_account_id: "alice".into(),
+                trusted: false,
             },
             content_trust: yunta_domain::ingestion::ContentTrust::Internal,
             payload: yunta_domain::ingestion::WorkItemPayload {
@@ -3321,6 +3329,8 @@ server:
                 acceptance_criteria: Vec::new(),
                 artifacts: Vec::new(),
             },
+            asked: None,
+            before: None,
             callback: None,
         },
         cooldown_ms: None,
@@ -3342,8 +3352,7 @@ server:
         mapped_res
             .result
             .as_ref()
-            .and_then(|v| v.get("run_id"))
-            .and_then(Value::as_str)
+            .and_then(|v| v["runs"][0]["run_id"].as_str())
             .expect("ingestion.submit must return run_id"),
     )
     .unwrap();
@@ -3428,6 +3437,7 @@ server:
             },
             trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                 external_account_id: "alice".into(),
+                trusted: false,
             },
             content_trust: yunta_domain::ingestion::ContentTrust::Internal,
             payload: yunta_domain::ingestion::WorkItemPayload {
@@ -3438,6 +3448,8 @@ server:
                 acceptance_criteria: Vec::new(),
                 artifacts: Vec::new(),
             },
+            asked: None,
+            before: None,
             callback: None,
         },
         cooldown_ms: None,
@@ -3629,6 +3641,7 @@ forge:
             },
             trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                 external_account_id: "alice".into(),
+                trusted: false,
             },
             content_trust: yunta_domain::ingestion::ContentTrust::Internal,
             payload: yunta_domain::ingestion::WorkItemPayload {
@@ -3639,6 +3652,8 @@ forge:
                 acceptance_criteria: Vec::new(),
                 artifacts: Vec::new(),
             },
+            asked: None,
+            before: None,
             callback: None,
         },
         cooldown_ms: None,
@@ -3654,9 +3669,8 @@ forge:
         .result
         .expect("ingestion.submit must succeed");
     let ingest_run_id = RunId::parse(
-        ingest_val
-            .get("run_id")
-            .and_then(Value::as_str)
+        ingest_val["runs"][0]["run_id"]
+            .as_str()
             .expect("ingestion.submit must return run_id"),
     )
     .unwrap();

@@ -1170,6 +1170,7 @@ async fn dispatch_github_event_inner(
                 },
                 trigger_actor: WorkItemTriggerActor {
                     external_account_id: sender_id,
+                    trusted: false,
                 },
                 content_trust,
                 payload: WorkItemPayload {
@@ -1180,6 +1181,8 @@ async fn dispatch_github_event_inner(
                     acceptance_criteria: Vec::new(),
                     artifacts: Vec::new(),
                 },
+                asked: None,
+                before: None,
                 callback: Some(WorkItemCallback {
                     bridge: state.config.reader_name.clone(),
                     thread_ref: external_id,
@@ -1195,9 +1198,9 @@ async fn dispatch_github_event_inner(
                     },
                 )
                 .await?;
-            if let Some(ref run_id) = res.run_id {
+            if let Some(run) = res.runs.first() {
                 state
-                    .record_correlation(repo_key(owner, repo), issue.number, run_id.clone())
+                    .record_correlation(repo_key(owner, repo), issue.number, run.run_id.clone())
                     .await;
             }
             Ok(json!({ "ok": true, "ingested": res }))
@@ -1266,6 +1269,7 @@ async fn dispatch_github_event_inner(
                     },
                     trigger_actor: WorkItemTriggerActor {
                         external_account_id: actor,
+                        trusted: false,
                     },
                     content_trust,
                     payload: WorkItemPayload {
@@ -1283,6 +1287,8 @@ async fn dispatch_github_event_inner(
                         acceptance_criteria: Vec::new(),
                         artifacts: Vec::new(),
                     },
+                    asked: None,
+                    before: None,
                     callback: Some(WorkItemCallback {
                         bridge: state.config.reader_name.clone(),
                         thread_ref: external_id,
@@ -1298,9 +1304,9 @@ async fn dispatch_github_event_inner(
                         },
                     )
                     .await?;
-                if let Some(ref run_id) = res.run_id {
+                if let Some(run) = res.runs.first() {
                     state
-                        .record_correlation(repo_key(owner, repo), issue.number, run_id.clone())
+                        .record_correlation(repo_key(owner, repo), issue.number, run.run_id.clone())
                         .await;
                 }
                 return Ok(json!({ "ok": true, "ingested": res }));

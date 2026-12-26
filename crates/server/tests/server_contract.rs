@@ -1769,6 +1769,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                     },
                     trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                         external_account_id: "u1".into(),
+                        trusted: false,
                     },
                     content_trust: yunta_domain::ingestion::ContentTrust::Internal,
                     payload: yunta_domain::ingestion::WorkItemPayload {
@@ -1776,6 +1777,8 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                         body_markdown: "Probe".into(),
                         ..Default::default()
                     },
+                    asked: None,
+                    before: None,
                     callback: None,
                 },
                 cooldown_ms: None,

@@ -315,7 +315,7 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
     assert_eq!(ingest_resp.status().as_u16(), 200);
     let ingest_json: serde_json::Value = ingest_resp.json().await.unwrap();
     let run_b_id = yunta_domain::id::RunId::parse(
-        ingest_json["ingested"]["run_id"]
+        ingest_json["ingested"]["runs"][0]["run_id"]
             .as_str()
             .expect("ingested run_id"),
     )
@@ -834,8 +834,8 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         .unwrap();
     assert_eq!(ingest_resp.status().as_u16(), 200);
     let ingest_json: serde_json::Value = ingest_resp.json().await.unwrap();
-    assert_eq!(ingest_json["ingested"]["gated_untrusted"], true);
-    let run_id_str = ingest_json["ingested"]["run_id"]
+    assert_eq!(ingest_json["ingested"]["runs"][0]["gated_untrusted"], true);
+    let run_id_str = ingest_json["ingested"]["runs"][0]["run_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -1117,7 +1117,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         .await
         .unwrap();
     assert_eq!(
-        mixed_json["ingested"]["gated_untrusted"],
+        mixed_json["ingested"]["runs"][0]["gated_untrusted"],
         serde_json::json!(true),
         "MEMBER triggering /yunta run on external issue must remain external_untrusted: {mixed_json}"
     );

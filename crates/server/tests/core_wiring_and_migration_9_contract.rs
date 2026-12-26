@@ -7103,6 +7103,8 @@ nodes:
             body_markdown: "details".into(),
             ..Default::default()
         },
+        asked: None,
+        before: None,
         callback: None,
     };
     let mut env_b = env_default.clone();
@@ -7126,7 +7128,8 @@ nodes:
         .await
         .result
         .unwrap();
-    assert_eq!(ing_default_1["deduplicated"], json!(false));
+    let ing_default_1 = &ing_default_1["runs"][0];
+    assert_eq!(ing_default_1["started"], json!(true));
 
     let ing_b_1 = disp
         .handle_with_auth(
@@ -7144,9 +7147,10 @@ nodes:
         .await
         .result
         .unwrap();
+    let ing_b_1 = &ing_b_1["runs"][0];
     assert_eq!(
-        ing_b_1["deduplicated"],
-        json!(false),
+        ing_b_1["started"],
+        json!(true),
         "distinct project with identical incident fingerprint must NOT be suppressed by another project"
     );
     assert_ne!(ing_default_1["run_id"], ing_b_1["run_id"]);
@@ -7169,7 +7173,8 @@ nodes:
         .await
         .result
         .unwrap();
-    assert_eq!(ing_b_dup["deduplicated"], json!(true));
+    let ing_b_dup = &ing_b_dup["runs"][0];
+    assert_eq!(ing_b_dup["started"], json!(false));
     assert_eq!(ing_b_dup["run_id"], ing_b_1["run_id"]);
 
     // 6. Schedule project mismatch enforcement, reserved internal idempotency key rejection,

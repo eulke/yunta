@@ -40,7 +40,7 @@ use yunta_domain::workspaces::{
     WorkspaceRemoveParams, WorkspaceSaveParams,
 };
 
-use crate::error::ErrorCode;
+use crate::error::{ErrorCode, ProtocolError};
 use crate::side_chat::{RunReference, SideChat};
 use crate::thread::{RunChanges, RunPlan, RunThread};
 use crate::views::{
@@ -2718,16 +2718,40 @@ pub struct IngestionSubmitParams {
     pub cooldown_ms: Option<i64>,
 }
 
-/// Result of `ingestion.submit`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Result of `ingestion.submit`. Both lists are empty when the event brings nothing new to do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct IngestionSubmitResult {
-    pub accepted: bool,
-    pub deduplicated: bool,
-    pub occurrence_count: u64,
+    /// One per destination that has a run, started by this request or joined.
+    pub runs: Vec<IngestedRun>,
+    /// Destinations left without a run, each with its reason.
+    pub refused: Vec<RefusedDestination>,
+}
+
+/// The run that does the work of an event in one destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IngestedRun {
+    pub run_id: RunId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<RunId>,
+    pub workspace: Option<String>,
+    pub project: String,
+    pub workflow: String,
+    /// `false` when a run was already doing this work and the request joined it.
+    pub started: bool,
+    /// How many events have asked for the work of this run, `1` for the one that starts it.
+    pub occurrence_count: u64,
+    /// Whether the run waits for a person before any agent reads what came from outside.
     pub gated_untrusted: bool,
     pub effective_level: AdoptionLevel,
+}
+
+/// A destination an event asked for that has no run, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RefusedDestination {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub project: String,
+    pub workflow: String,
+    pub error: ProtocolError,
 }
 
 /// Parameters for `adoption.status`.

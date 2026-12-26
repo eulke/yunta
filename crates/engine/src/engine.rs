@@ -26,8 +26,8 @@ use yunta_domain::id::{
     RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{
-    effective_adoption_level, AdoptionLevel, ContentTrust, IncidentKey, UntrustedMode,
-    DEFAULT_INCIDENT_COOLDOWN_MS,
+    effective_adoption_level, AdoptionLevel, ContentTrust, Destination, IncidentKey, UntrustedMode,
+    WorkItemEnvelope, DEFAULT_INCIDENT_COOLDOWN_MS,
 };
 use yunta_domain::launch::{
     InvalidConfigLayer, LaunchIssue, ProviderIssue, SanitizedConfigLayerError, SecretIssue,
@@ -49,14 +49,14 @@ use yunta_forge::port::{ForgeFactory, ForgePort, StaticForgeFactory};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AdoptionPromoteParams, AdoptionStatusParams, AdoptionStatusView, BoxRunResult,
-    DecisionNoteParams, DecisionResolveParams, DecisionSubmission, IngestionSubmitParams,
-    IngestionSubmitResult, KnowledgeGetParams, KnowledgeGetResult, KnowledgeResolveParams,
-    KnowledgeResolveResult, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncParams,
-    KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, LearningSignalsParams,
-    LearningSignalsResult, LearningTriggerParams, LearningTriggerResult, MetricsExportResult,
-    MetricsFlakyResult, PartNote, PreflightMode, RunDeleteParams, RunDeleteResult, RunGrantParams,
-    RunGrantResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, RunStartParams,
-    RunVoiceParams, SessionMessageParams, WorkspacePreviewParams,
+    DecisionNoteParams, DecisionResolveParams, DecisionSubmission, IngestedRun, KnowledgeGetParams,
+    KnowledgeGetResult, KnowledgeResolveParams, KnowledgeResolveResult, KnowledgeSearchParams,
+    KnowledgeSearchResult, KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams,
+    LearningProposalsResult, LearningSignalsParams, LearningSignalsResult, LearningTriggerParams,
+    LearningTriggerResult, MetricsExportResult, MetricsFlakyResult, PartNote, PreflightMode,
+    RunDeleteParams, RunDeleteResult, RunGrantParams, RunGrantResult, RunPruneParams,
+    RunPruneResult, RunRequest, RunResumeParams, RunStartParams, RunVoiceParams,
+    SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
@@ -806,25 +806,35 @@ pub fn load_effective_config_with_machine_path(
     load_config_layers(&spec, Some(project_root), "during daemon startup")
 }
 
-/// Pre-resolved ingestion routing decision passed from a dispatcher into
-/// [`Engine::admit_work_item`] so routing rules evaluate once on the
-/// originating engine and target engines never re-route or drop resolved input bindings.
+/// One piece of work for [`Engine::admit_work_item`] to record a run for: what an event says and
+/// one of the places it goes to. An event that goes to several places is several of these.
 #[derive(Debug, Clone)]
-pub struct ResolvedIngestionRoute {
-    /// Resolved target project identifier recorded in `RunCreated.spend_project`.
-    pub project_id: String,
-    /// Resolved workflow name to validate and execute.
-    pub workflow: String,
-    /// Resolved workflow input bindings, kept distinct between routing-rule expressions
-    /// and already-rendered literal values.
-    pub inputs: yunta_domain::ingestion::IngestionInputBindings,
+pub struct WorkToAdmit {
+    pub envelope: WorkItemEnvelope,
+    /// Resolved by whoever received the envelope, so the rules are read once and none of the
+    /// inputs they bind are lost.
+    pub destination: Destination,
+    /// How long after it starts the run keeps later events of the same work from starting another.
+    pub cooldown_ms: Option<i64>,
+}
+
+impl WorkToAdmit {
+    /// Work of `envelope` for `destination`, held for the usual time after it starts.
+    #[must_use]
+    pub fn new(envelope: WorkItemEnvelope, destination: Destination) -> Self {
+        Self {
+            envelope,
+            destination,
+            cooldown_ms: None,
+        }
+    }
 }
 
 /// What [`Engine::admit_work_item`] recorded.
 #[derive(Debug)]
 pub struct AdmittedWorkItem {
-    /// What the one who sent the item is answered.
-    pub answer: IngestionSubmitResult,
+    /// The run that does the work, as the one who sent the item is told.
+    pub run: IngestedRun,
     /// The run the item started, for the caller to drive. `None` when the item joined a run
     /// already there, or its run waits for a person before it runs anything.
     pub to_drive: Option<RunId>,
@@ -4417,42 +4427,36 @@ impl Engine {
         )
     }
 
-    /// Records a run for the work item of `params`, as [`Self::admit_work_item`] does with the
-    /// configuration and routes of this engine, and drives it until it ends or waits for a
-    /// decision.
+    /// Records a run for `work`, as [`Self::admit_work_item`] does with the configuration of this
+    /// engine, and drives it until it ends or waits for a decision.
     pub async fn ingest_work_item(
         self: &Arc<Self>,
-        params: &IngestionSubmitParams,
+        work: &WorkToAdmit,
         policy: Option<&OrgPolicy>,
         actor: Actor,
-    ) -> Result<IngestionSubmitResult, ProtocolError> {
+    ) -> Result<IngestedRun, ProtocolError> {
         let admitted = self
-            .admit_work_item(params, policy, &actor, None, None, None, true)
+            .admit_work_item(work, policy, &actor, None, None, true)
             .await?;
         if let Some(run_id) = &admitted.to_drive {
             self.drive_run(run_id, actor).await?;
         }
-        Ok(admitted.answer)
+        Ok(admitted.run)
     }
 
-    /// Records a run for the work item of `params`, a normalized
-    /// [`yunta_domain::ingestion::WorkItemEnvelope`], and drives nothing. It enforces atomic
-    /// `incidents` deduplication, `packs.require_signature`, `content_trust`
+    /// Records a run for `work`, or finds the one that already does it, and drives nothing. It
+    /// enforces atomic `incidents` deduplication, `packs.require_signature`, `content_trust`
     /// (`gate_before_any_agent` or `untrusted-safe`) and the frozen `effective_level`, and writes
     /// `audit_row`, when there is one, in the transaction that writes the run.
     ///
-    /// `resolved_route` is what the engine that received the item resolved, so its routing rules
-    /// are evaluated once and none of the inputs they bind are lost; without it this engine
-    /// resolves the route. With `allow_person` false, as on a remote server, the host's
-    /// `WorkflowPlace::Person` workflows and the packs a person installed are left out.
-    #[allow(clippy::too_many_arguments)]
+    /// With `allow_person` false, as on a remote server, the host's `WorkflowPlace::Person`
+    /// workflows and the packs a person installed are left out.
     pub async fn admit_work_item(
         self: &Arc<Self>,
-        params: &IngestionSubmitParams,
+        work: &WorkToAdmit,
         policy: Option<&OrgPolicy>,
         actor: &Actor,
         preloaded_config: Option<PreloadedStartConfig>,
-        resolved_route: Option<ResolvedIngestionRoute>,
         audit_row: Option<(i64, String, String, String)>,
         allow_person: bool,
     ) -> Result<AdmittedWorkItem, ProtocolError> {
@@ -4467,18 +4471,16 @@ impl Engine {
             loop {
                 attempt += 1;
                 let engine = Arc::clone(self);
-                let params_owned = params.clone();
+                let work_owned = work.clone();
                 let policy_owned = policy.cloned();
                 let actor_for_prep = actor.clone();
                 let preloaded_arg = preloaded_config.clone();
-                let route_arg = resolved_route.clone();
                 let candidate = tokio::task::spawn_blocking(move || {
                     engine.prepare_work_item_blocking(
-                        &params_owned,
+                        &work_owned,
                         policy_owned.as_ref(),
                         &actor_for_prep,
                         preloaded_arg,
-                        route_arg,
                         allow_person,
                     )
                 })
@@ -4555,6 +4557,16 @@ impl Engine {
                 return Err(err);
             }
         };
+        let run = IngestedRun {
+            run_id: prep.candidate_run_id.clone(),
+            workspace: work.destination.workspace.clone(),
+            project: work.destination.project_id.clone(),
+            workflow: work.destination.workflow.clone(),
+            started: true,
+            occurrence_count: 1,
+            gated_untrusted: prep.gated_untrusted,
+            effective_level: prep.effective_level,
+        };
         if let IncidentCheck::Deduplicated {
             active_run_id,
             occurrence_count,
@@ -4570,13 +4582,11 @@ impl Engine {
                 map.remove(&prep.candidate_run_id);
             }
             return Ok(AdmittedWorkItem {
-                answer: IngestionSubmitResult {
-                    accepted: false,
-                    deduplicated: true,
+                run: IngestedRun {
+                    started: false,
                     occurrence_count,
-                    run_id: Some(active_run_id),
-                    gated_untrusted: prep.gated_untrusted,
-                    effective_level: prep.effective_level,
+                    run_id: active_run_id,
+                    ..run
                 },
                 to_drive: None,
             });
@@ -4584,17 +4594,7 @@ impl Engine {
 
         self.emit_run_event(&prep.candidate_run_id);
         let to_drive = prep.needs_drive.then(|| prep.candidate_run_id.clone());
-        Ok(AdmittedWorkItem {
-            answer: IngestionSubmitResult {
-                accepted: true,
-                deduplicated: false,
-                occurrence_count: 1,
-                run_id: Some(prep.candidate_run_id),
-                gated_untrusted: prep.gated_untrusted,
-                effective_level: prep.effective_level,
-            },
-            to_drive,
-        })
+        Ok(AdmittedWorkItem { run, to_drive })
     }
 
     async fn commit_prepared_ingest_group(
@@ -4703,48 +4703,6 @@ impl Engine {
                 "ingestion group-commit task terminated unexpectedly",
             )
         })?
-    }
-
-    /// Pure routing helper resolving `(project_id, workflow, priority, input_map)` from an
-    /// already-loaded [`Config`] without redundant filesystem reads.
-    #[must_use]
-    pub fn resolve_envelope_with_config(
-        cfg: &Config,
-        env: &yunta_domain::ingestion::WorkItemEnvelope,
-    ) -> (
-        String,
-        String,
-        yunta_domain::ingestion::WorkItemPriority,
-        BTreeMap<String, String>,
-    ) {
-        if let Some(rule) =
-            yunta_domain::ingestion::resolve_ingestion_route(&cfg.run.ingestion_routes, env)
-        {
-            let project_id = if !rule.project_id.trim().is_empty() {
-                rule.project_id.trim().to_string()
-            } else if !env.target.project_id.trim().is_empty() {
-                env.target.project_id.trim().to_string()
-            } else {
-                "default".to_string()
-            };
-            let workflow = if !rule.workflow.trim().is_empty() {
-                rule.workflow.trim().to_string()
-            } else {
-                env.target.workflow.trim().to_string()
-            };
-            return (project_id, workflow, rule.priority, rule.input_map.clone());
-        }
-        let project_id = if env.target.project_id.trim().is_empty() {
-            "default".to_string()
-        } else {
-            env.target.project_id.trim().to_string()
-        };
-        (
-            project_id,
-            env.target.workflow.trim().to_string(),
-            env.target.priority,
-            BTreeMap::new(),
-        )
     }
 
     fn enforce_packs_require_signature(
@@ -5131,14 +5089,13 @@ impl Engine {
 
     fn prepare_work_item_blocking(
         &self,
-        params: &IngestionSubmitParams,
+        work: &WorkToAdmit,
         policy: Option<&OrgPolicy>,
         actor: &Actor,
         preloaded_config: Option<PreloadedStartConfig>,
-        resolved_route: Option<ResolvedIngestionRoute>,
         allow_person: bool,
     ) -> Result<PreparedIngestion, ProtocolError> {
-        let env = &params.envelope;
+        let env = &work.envelope;
         // Snapshot the engine's authoritative `(active_policy, policy_generation)` atomically.
         // Only allow caching into `run_workflows` when using that authoritative live snapshot
         // (never when a caller supplied a different out-of-band policy object).
@@ -5155,25 +5112,13 @@ impl Engine {
                 (report.effective, report.revision, report.project_raw_bytes)
             }
         };
-        let (project_id, wf_name_resolved, input_bindings) = match resolved_route {
-            Some(r) => (r.project_id, r.workflow, r.inputs),
-            None => {
-                let (pid, wf, _prio, imap) = Self::resolve_envelope_with_config(&raw_cfg_arc, env);
-                let norm = pid.trim();
-                if !norm.is_empty()
-                    && norm != "default"
-                    && self.store.get_project(norm).map_err(store_err)?.is_none()
-                {
-                    return Err(ProtocolError::not_found("project", norm));
-                }
-                (
-                    pid,
-                    wf,
-                    yunta_domain::ingestion::IngestionInputBindings::Expressions(imap),
-                )
-            }
-        };
-        let wf_name_raw = wf_name_resolved.trim();
+        let Destination {
+            workspace,
+            project_id,
+            workflow,
+            inputs: input_bindings,
+        } = &work.destination;
+        let wf_name_raw = workflow.trim();
         if wf_name_raw.is_empty() {
             return Err(ProtocolError::invalid(
                 "missing_workflow",
@@ -5207,7 +5152,7 @@ impl Engine {
         let (src_view, mut wf, wf_path) =
             self.workflows
                 .get_with_path_scoped(wf_name_raw, None, allow_person)?;
-        let raw_inputs = env.to_workflow_inputs(&input_bindings);
+        let raw_inputs = env.to_workflow_inputs(input_bindings);
         let req_text_in = raw_inputs.get("request").cloned();
         let inputs =
             validate_and_resolve_workflow_inputs(&wf, &raw_inputs, req_text_in.as_deref())?;
@@ -5233,8 +5178,8 @@ impl Engine {
             .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
         let mut target = self.run_target(
             &cfg,
-            &project_id,
-            env.target.workspace.as_deref(),
+            project_id,
+            workspace.as_deref(),
             env.target.work_item.as_deref(),
             &reachable.workflows,
             Some(adoption.effective_level),
@@ -5464,7 +5409,7 @@ impl Engine {
         }
         let now = (self.clock)();
         let now_ms = now.as_millis();
-        let cooldown = params.cooldown_ms.unwrap_or(DEFAULT_INCIDENT_COOLDOWN_MS);
+        let cooldown = work.cooldown_ms.unwrap_or(DEFAULT_INCIDENT_COOLDOWN_MS);
         let (workflow_pack, workflow_pack_digest) = self.classify_workflow_pack_origin(&wf_path);
         let created = Event {
             run: candidate_run_id.clone(),
@@ -5569,8 +5514,8 @@ impl Engine {
 
         let key = IncidentKey {
             fingerprint: env.fingerprint.clone(),
-            project_id,
-            workspace: env.target.workspace.clone(),
+            project_id: project_id.clone(),
+            workspace: workspace.clone(),
             workflow: wf_name_raw.to_owned(),
             words: None,
         };
@@ -21204,7 +21149,7 @@ nodes:
     #[tokio::test]
     async fn run_target_matches_preflight_ingestion_and_replay_after_a_remote_change() {
         use yunta_domain::ingestion::{
-            WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource, WorkItemTarget,
+            WorkItemPayload, WorkItemPriority, WorkItemSource, WorkItemTarget,
         };
         let (_temp, engine, _) = open_test_engine();
         let engine = Arc::new(engine);
@@ -21268,31 +21213,32 @@ nodes:
             ],
         )
         .unwrap();
-        let params = IngestionSubmitParams {
-            envelope: WorkItemEnvelope {
-                source: WorkItemSource::Slack,
-                external_id: "thread-42".into(),
-                fingerprint: "slack:thread-42".into(),
-                idempotency_key: "slack-42".into(),
-                target: WorkItemTarget {
-                    project_id: "default".into(),
-                    workflow: request.workflow.clone(),
-                    workspace: request.workspace.clone(),
-                    work_item: request.work_item.clone(),
-                    priority: WorkItemPriority::Normal,
-                },
-                trigger_actor: Default::default(),
-                content_trust: ContentTrust::Internal,
-                payload: WorkItemPayload {
-                    title: "Review".into(),
-                    ..Default::default()
-                },
-                callback: None,
+        let envelope = WorkItemEnvelope {
+            source: WorkItemSource::Slack,
+            external_id: "thread-42".into(),
+            fingerprint: "slack:thread-42".into(),
+            idempotency_key: "slack-42".into(),
+            target: WorkItemTarget {
+                project_id: "default".into(),
+                workflow: request.workflow.clone(),
+                workspace: request.workspace.clone(),
+                work_item: request.work_item.clone(),
+                priority: WorkItemPriority::Normal,
             },
-            cooldown_ms: None,
+            trigger_actor: Default::default(),
+            content_trust: ContentTrust::Internal,
+            payload: WorkItemPayload {
+                title: "Review".into(),
+                ..Default::default()
+            },
+            asked: None,
+            before: None,
+            callback: None,
         };
-        let result = engine.ingest_work_item(&params, None, actor).await.unwrap();
-        let ingested = engine.get_run(&result.run_id.unwrap()).unwrap();
+        let destination = Destination::of_target(&envelope.target);
+        let work = WorkToAdmit::new(envelope, destination);
+        let result = engine.ingest_work_item(&work, None, actor).await.unwrap();
+        let ingested = engine.get_run(&result.run_id).unwrap();
         assert_eq!(ingested.target.as_ref(), Some(&target));
         git.run(root, &["remote", "set-url", "origin", "/Users/private"])
             .unwrap();
@@ -22889,8 +22835,7 @@ nodes:
     #[tokio::test]
     async fn checked_wf_cache_invalidates_on_workflow_config_policy_and_gc() {
         use yunta_domain::ingestion::{
-            ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource,
-            WorkItemTarget, WorkItemTriggerActor,
+            WorkItemPayload, WorkItemPriority, WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
         };
 
         let (_dir, engine, _forge) = open_test_engine();
@@ -22909,8 +22854,8 @@ nodes:
         )
         .unwrap();
 
-        let make_params = |key: &str| IngestionSubmitParams {
-            envelope: WorkItemEnvelope {
+        let work = |key: &str| {
+            let envelope = WorkItemEnvelope {
                 source: WorkItemSource::Github,
                 external_id: format!("acme/app#{key}"),
                 fingerprint: format!("fp-{key}"),
@@ -22924,6 +22869,7 @@ nodes:
                 },
                 trigger_actor: WorkItemTriggerActor {
                     external_account_id: "alice".into(),
+                    trusted: false,
                 },
                 content_trust: ContentTrust::Internal,
                 payload: WorkItemPayload {
@@ -22934,9 +22880,12 @@ nodes:
                     acceptance_criteria: Vec::new(),
                     artifacts: Vec::new(),
                 },
+                asked: None,
+                before: None,
                 callback: None,
-            },
-            cooldown_ms: None,
+            };
+            let destination = Destination::of_target(&envelope.target);
+            WorkToAdmit::new(envelope, destination)
         };
         let actor = Actor {
             kind: yunta_domain::event::ActorKind::Person,
@@ -22947,16 +22896,16 @@ nodes:
 
         // First ingest populates checked_wf_cache; second hits it.
         let r1 = engine
-            .ingest_work_item(&make_params("k1"), None, actor.clone())
+            .ingest_work_item(&work("k1"), None, actor.clone())
             .await
             .unwrap();
-        assert!(r1.accepted);
+        assert!(r1.started);
         assert_eq!(engine.checked_wf_cache.lock().unwrap().entries.len(), 1);
         let r2 = engine
-            .ingest_work_item(&make_params("k2"), None, actor.clone())
+            .ingest_work_item(&work("k2"), None, actor.clone())
             .await
             .unwrap();
-        assert!(r2.accepted);
+        assert!(r2.started);
 
         // Deleting the workflow blob on disk while cached must re-persist the blob on cache hit.
         let cached_digest = engine
@@ -22972,10 +22921,10 @@ nodes:
         engine.blobs.delete(&cached_digest).unwrap();
         assert!(!engine.blobs.exists(&cached_digest));
         let r2b = engine
-            .ingest_work_item(&make_params("k2b"), None, actor.clone())
+            .ingest_work_item(&work("k2b"), None, actor.clone())
             .await
             .unwrap();
-        assert!(r2b.accepted);
+        assert!(r2b.started);
         assert!(
             engine.blobs.exists(&cached_digest),
             "cache hit must re-persist missing workflow blob"
@@ -22988,7 +22937,7 @@ nodes:
         )
         .unwrap();
         let bad = engine
-            .ingest_work_item(&make_params("k3"), None, actor.clone())
+            .ingest_work_item(&work("k3"), None, actor.clone())
             .await;
         assert!(
             bad.is_err(),
@@ -23002,7 +22951,7 @@ nodes:
         )
         .unwrap();
         let ok_after_cfg = engine
-            .ingest_work_item(&make_params("k4"), None, actor.clone())
+            .ingest_work_item(&work("k4"), None, actor.clone())
             .await;
         assert!(ok_after_cfg.is_ok(), "got {ok_after_cfg:?}");
         assert_eq!(engine.checked_wf_cache.lock().unwrap().entries.len(), 1);
@@ -23018,7 +22967,7 @@ nodes:
         }
         engine.set_active_policy(None);
         engine
-            .ingest_work_item(&make_params("k5"), None, actor.clone())
+            .ingest_work_item(&work("k5"), None, actor.clone())
             .await
             .unwrap();
         assert!(!engine.checked_wf_cache.lock().unwrap().entries.is_empty());
@@ -23046,10 +22995,10 @@ nodes:
         let caller_wf = parse_workflow(&std::fs::read_to_string(&wf_path).unwrap()).unwrap();
         assert!(workflow_has_external_check_refs(&caller_wf));
         let call_res = engine
-            .ingest_work_item(&make_params("k6"), None, actor.clone())
+            .ingest_work_item(&work("k6"), None, actor.clone())
             .await
             .expect("valid call workflow must ingest cleanly");
-        assert!(call_res.run_id.is_some());
+        assert!(call_res.started);
         assert!(
             engine.checked_wf_cache.lock().unwrap().entries.is_empty(),
             "call workflows must bypass checked_wf_cache"
@@ -23072,10 +23021,10 @@ nodes:
         let pf_wf = parse_workflow(&std::fs::read_to_string(&wf_path).unwrap()).unwrap();
         assert!(workflow_has_external_check_refs(&pf_wf));
         let r7 = engine
-            .ingest_work_item(&make_params("k7"), None, actor)
+            .ingest_work_item(&work("k7"), None, actor)
             .await
             .unwrap();
-        assert!(r7.accepted);
+        assert!(r7.started);
         assert!(
             engine.checked_wf_cache.lock().unwrap().entries.is_empty(),
             "workflows with external prompt file references must never populate checked_wf_cache"

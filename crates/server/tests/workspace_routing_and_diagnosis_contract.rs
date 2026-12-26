@@ -439,14 +439,15 @@ async fn automation_rules_validate_centrally_and_route_github_jira_with_traceabi
     let gh_res = rpc(&d, &relay, "ingestion.submit", gh_payload.clone())
         .await
         .unwrap();
-    assert_eq!(gh_res["accepted"], true);
-    assert_eq!(gh_res["gated_untrusted"], true);
-    let gh_run_id = gh_res["run_id"].as_str().unwrap();
+    let gh_run = &gh_res["runs"][0];
+    assert_eq!(gh_run["started"], true);
+    assert_eq!(gh_run["gated_untrusted"], true);
+    let gh_run_id = gh_run["run_id"].as_str().unwrap();
 
     let gh_replay = rpc(&d, &relay, "ingestion.submit", gh_payload)
         .await
         .unwrap();
-    assert_eq!(gh_replay["run_id"], gh_run_id);
+    assert_eq!(gh_replay["runs"][0]["run_id"], gh_run_id);
 
     let events = admin(&d, "run.events", json!({ "run_id": gh_run_id })).await;
     let created = events["items"]
@@ -490,9 +491,10 @@ async fn automation_rules_validate_centrally_and_route_github_jira_with_traceabi
     )
     .await
     .unwrap();
-    assert_eq!(jira_res["accepted"], true);
-    assert_eq!(jira_res["gated_untrusted"], true);
-    let jira_run = admin(&d, "run.get", json!({ "run_id": jira_res["run_id"] })).await;
+    let jira_run = &jira_res["runs"][0];
+    assert_eq!(jira_run["started"], true);
+    assert_eq!(jira_run["gated_untrusted"], true);
+    let jira_run = admin(&d, "run.get", json!({ "run_id": jira_run["run_id"] })).await;
     assert_eq!(jira_run["target"]["project_id"], "mobile");
     assert_eq!(jira_run["workflow"], "review");
 
@@ -520,7 +522,12 @@ async fn automation_rules_validate_centrally_and_route_github_jira_with_traceabi
     )
     .await
     .unwrap();
-    let explicit_run = admin(&d, "run.get", json!({ "run_id": explicit_ok["run_id"] })).await;
+    let explicit_run = admin(
+        &d,
+        "run.get",
+        json!({ "run_id": explicit_ok["runs"][0]["run_id"] }),
+    )
+    .await;
     assert_eq!(explicit_run["target"]["project_id"], "shop");
     assert_eq!(explicit_run["workflow"], "review");
 

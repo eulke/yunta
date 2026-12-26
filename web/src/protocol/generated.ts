@@ -142,6 +142,13 @@ export type AppliedMigrationView = {
 
 export type AskPolicy = "when_needed" | "always";
 
+export type AskedWork = {
+  project?: string | null | undefined;
+  words?: string | null | undefined;
+  workflow?: string | null | undefined;
+  workspace?: string | null | undefined;
+};
+
 export type AuditExportPage = {
   jsonl: string;
   next_seq: number;
@@ -1572,6 +1579,17 @@ export type ImposedUrlDefect = {
   kind: "refused";
 };
 
+export type IngestedRun = {
+  effective_level: AdoptionLevel;
+  gated_untrusted: boolean;
+  occurrence_count: number;
+  project: string;
+  run_id: RunId;
+  started: boolean;
+  workflow: string;
+  workspace?: string | null | undefined;
+};
+
 export type IngestionRouteMatch = {
   issue_type?: string | null | undefined;
   labels?: Array<string> | undefined;
@@ -1580,6 +1598,7 @@ export type IngestionRouteMatch = {
 };
 
 export type IngestionRouteRule = {
+  continue?: boolean | undefined;
   input_map?: Record<string, string> | undefined;
   match: IngestionRouteMatch;
   priority?: WorkItemPriority | undefined;
@@ -1593,12 +1612,8 @@ export type IngestionSubmitParams = {
 };
 
 export type IngestionSubmitResult = {
-  accepted: boolean;
-  deduplicated: boolean;
-  effective_level: AdoptionLevel;
-  gated_untrusted: boolean;
-  occurrence_count: number;
-  run_id?: RunId | null | undefined;
+  refused: Array<RefusedDestination>;
+  runs: Array<IngestedRun>;
 };
 
 export type InitializeParams = {
@@ -2655,6 +2670,13 @@ export type ProposedFileChange = {
   path: string;
 };
 
+export type ProtocolError = {
+  code: ErrorCode;
+  data?: unknown | undefined;
+  fix: string;
+  rule?: string | null | undefined;
+};
+
 export type ProviderConfig = {
   acp?: Array<string> | undefined;
   cli?: KnownCli | null | undefined;
@@ -2961,6 +2983,13 @@ export type ReferenceTarget = {
   kind: "finding";
 } | {
   kind: "record";
+};
+
+export type RefusedDestination = {
+  error: ProtocolError;
+  project: string;
+  workflow: string;
+  workspace?: string | null | undefined;
 };
 
 export type RejudgmentReceipt = {
@@ -4088,6 +4117,8 @@ export type WorkItemCallback = {
 };
 
 export type WorkItemEnvelope = {
+  asked?: AskedWork | null | undefined;
+  before?: WorkItemPayload | null | undefined;
   callback?: WorkItemCallback | null | undefined;
   content_trust?: ContentTrust | undefined;
   external_id: string;
@@ -4122,6 +4153,7 @@ export type WorkItemTarget = {
 
 export type WorkItemTriggerActor = {
   external_account_id: string;
+  trusted?: boolean | undefined;
 };
 
 export type WorkListParams = {

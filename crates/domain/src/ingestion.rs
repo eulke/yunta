@@ -2,6 +2,11 @@
 //! routing rules, canonical deduplication fingerprints, untrusted-input policy
 //! modes, Ed25519 `packs.lock` signature verification, and gradual adoption
 //! levels (`0..=3`, `wasm32`-ready).
+//!
+//! One ticket can need work in several places. [`plain_destinations`] says which ones an envelope
+//! asks for on a server without workspaces: what a person asked for wins over a rule, and a rule
+//! wins over the connector's own target. Each [`Destination`] gets a run of its own, and
+//! [`IncidentKey`] says when a later event joins that run instead of starting another.
 
 use std::collections::BTreeMap;
 
@@ -184,10 +189,30 @@ pub struct WorkItemTarget {
     pub priority: WorkItemPriority,
 }
 
+/// What a person asked for in a command on the ticket, such as
+/// `/yunta run yunta/fix --project mobile Fix the cart`. What they left out is decided by the
+/// rules, then by the connector's target. Not [`WorkItemTarget`], the connector's own default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AskedWork {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    /// The person's own words. The run works from them in place of the ticket's body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
+
 /// Untrusted external actor identifier resolved server-side against `identity_mappings`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkItemTriggerActor {
     pub external_account_id: String,
+    /// Whether the connector knows this person as one of the organization's own.
+    /// Not [`ContentTrust`], which also covers whoever wrote the ticket.
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 /// Content-addressed attachment reference attached to an ingested work item.
@@ -233,8 +258,40 @@ pub struct WorkItemEnvelope {
     #[serde(default)]
     pub content_trust: ContentTrust,
     pub payload: WorkItemPayload,
+    /// Present when a person's command sent this, absent for a label or any other event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<AskedWork>,
+    /// The ticket as it was before the event that sent this, when the event only changed it. A
+    /// rule that already held then starts nothing, because an earlier event started its run.
+    /// Absent for a ticket that is new to Yunta and for a command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<WorkItemPayload>,
     #[serde(default)]
     pub callback: Option<WorkItemCallback>,
+}
+
+/// Where a piece of work of an envelope goes, and what its run is given. One envelope can have
+/// several. Not [`WorkItemTarget`], the connector's own default, which a rule or a person replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination {
+    /// The team the work is for, on a server that has teams.
+    pub workspace: Option<String>,
+    pub project_id: String,
+    pub workflow: String,
+    pub inputs: IngestionInputBindings,
+}
+
+impl Destination {
+    /// The connector's own target, for work no rule and no person sends elsewhere.
+    #[must_use]
+    pub fn of_target(target: &WorkItemTarget) -> Self {
+        Self {
+            workspace: target.workspace.clone(),
+            project_id: named(&target.project_id).unwrap_or(DEFAULT_PROJECT).into(),
+            workflow: target.workflow.trim().into(),
+            inputs: IngestionInputBindings::Expressions(BTreeMap::new()),
+        }
+    }
 }
 
 /// Which work an event asks for. Two events with one key ask for the same work, so the second joins
@@ -249,6 +306,16 @@ pub struct IncidentKey {
     pub workflow: String,
     /// Digest of the words of a person the connector or the server knows.
     pub words: Option<Digest>,
+}
+
+impl IncidentKey {
+    /// The digest of `words`, the same for one request typed with other spaces or line breaks.
+    /// `None` when they say nothing.
+    #[must_use]
+    pub fn digest_of(words: &str) -> Option<Digest> {
+        let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!words.is_empty()).then(|| Digest::of_bytes(words.as_bytes()))
+    }
 }
 
 /// Workflow input bindings overlaid onto a [`WorkItemEnvelope`]'s implicit metadata
@@ -311,18 +378,29 @@ impl WorkItemEnvelope {
         ContentTrust::Internal
     }
 
+    /// What the run works from beside the title: the words of the person who asked for it, or the
+    /// ticket's body when they wrote none.
+    #[must_use]
+    pub fn body(&self) -> &str {
+        self.asked
+            .as_ref()
+            .and_then(|asked| asked.words.as_deref())
+            .and_then(named)
+            .unwrap_or(&self.payload.body_markdown)
+    }
+
     /// Maps this envelope deterministically into workflow `inputs` (`request` defaults to
-    /// `title + "\n\n" + body_markdown`, plus artifact digests and the typed `bindings`).
+    /// `title + "\n\n" + body`, plus artifact digests and the typed `bindings`).
     #[must_use]
     pub fn to_workflow_inputs(
         &self,
         bindings: &IngestionInputBindings,
     ) -> BTreeMap<String, String> {
         let mut inputs = BTreeMap::new();
-        let request = if self.payload.body_markdown.trim().is_empty() {
+        let request = if self.body().trim().is_empty() {
             self.payload.title.clone()
         } else {
-            format!("{}\n\n{}", self.payload.title, self.payload.body_markdown)
+            format!("{}\n\n{}", self.payload.title, self.body())
         };
         inputs.insert("request".to_string(), request);
         inputs.insert("work_item_id".to_string(), self.external_id.clone());
@@ -352,7 +430,7 @@ impl WorkItemEnvelope {
                 for (dest_key, source_expr) in expr_map {
                     let val = match source_expr.as_str() {
                         "payload.title" => self.payload.title.clone(),
-                        "payload.body_markdown" => self.payload.body_markdown.clone(),
+                        "payload.body_markdown" => self.body().to_string(),
                         "payload.issue_type" => self.payload.issue_type.clone().unwrap_or_default(),
                         "external_id" => self.external_id.clone(),
                         "fingerprint" => self.fingerprint.clone(),
@@ -371,17 +449,42 @@ impl WorkItemEnvelope {
     }
 }
 
+/// The project of a server that has no other registered.
+const DEFAULT_PROJECT: &str = "default";
+
+/// `raw` without the spaces around it, or `None` when nothing is left.
+fn named(raw: &str) -> Option<&str> {
+    Some(raw.trim()).filter(|name| !name.is_empty())
+}
+
 /// Match predicate inside `server.ingestion.routing`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct IngestionRouteMatch {
     #[serde(default)]
     pub source: Option<WorkItemSource>,
+    /// The project the envelope is for, or how its external id starts, such as `acme/shop`.
     #[serde(default)]
     pub repo_or_project: Option<String>,
     #[serde(default)]
     pub labels: Vec<String>,
     #[serde(default)]
     pub issue_type: Option<String>,
+}
+
+impl IngestionRouteMatch {
+    /// Whether this holds for `envelope` with the ticket as `payload` has it. `project` is the one
+    /// the envelope is for before any rule: what the person asked for, or the connector's target.
+    fn holds(&self, envelope: &WorkItemEnvelope, project: &str, payload: &WorkItemPayload) -> bool {
+        self.source.is_none_or(|source| source == envelope.source)
+            && self.repo_or_project.as_ref().is_none_or(|wanted| {
+                project == wanted || envelope.external_id.starts_with(wanted.as_str())
+            })
+            && (self.issue_type.is_none() || self.issue_type == payload.issue_type)
+            && self
+                .labels
+                .iter()
+                .all(|label| payload.labels.contains(label))
+    }
 }
 
 /// Server-level routing rule resolving target `project_id`, `workflow`, `priority`, and `input_map`.
@@ -394,35 +497,79 @@ pub struct IngestionRouteRule {
     pub priority: WorkItemPriority,
     #[serde(default)]
     pub input_map: BTreeMap<String, String>,
+    /// Whether the rules after this one are tried too when it matches.
+    #[serde(default)]
+    pub r#continue: bool,
 }
 
-/// Resolves the first matching routing rule for `envelope`.
+/// Every place `envelope` asks for work in, on a server without workspaces.
+///
+/// `rules` are walked in order until one matches that does not say `continue`. A person who names a
+/// project leaves only the rules of that project, and a workflow they name takes the place of the
+/// rule's. When no rule matches, the work goes where the person said, or to the connector's target.
+///
+/// An envelope that says how the ticket was `before` asks only for what its event brought: a rule
+/// that already held gives no destination, though it still ends the walk, and neither does the
+/// connector's target. So the answer can be empty.
 #[must_use]
-pub fn resolve_ingestion_route<'a>(
-    rules: &'a [IngestionRouteRule],
+pub fn plain_destinations(
+    rules: &[IngestionRouteRule],
     envelope: &WorkItemEnvelope,
-) -> Option<&'a IngestionRouteRule> {
-    rules.iter().find(|rule| {
-        let m = &rule.r#match;
-        if let Some(src) = m.source {
-            if src != envelope.source {
-                return false;
+) -> Vec<Destination> {
+    let asked = envelope.asked.as_ref();
+    let asked_project = asked.and_then(|asked| named(asked.project.as_deref()?));
+    let asked_workflow = asked.and_then(|asked| named(asked.workflow.as_deref()?));
+    let target = Destination::of_target(&envelope.target);
+    let project = asked_project.unwrap_or(&target.project_id);
+
+    let mut found: Vec<Destination> = Vec::new();
+    let mut matched = false;
+    for rule in rules {
+        let rule_project = named(&rule.project_id).unwrap_or(project);
+        if asked_project.is_some_and(|asked| asked != rule_project)
+            || !rule.r#match.holds(envelope, project, &envelope.payload)
+        {
+            continue;
+        }
+        matched = true;
+        let held = envelope
+            .before
+            .as_ref()
+            .is_some_and(|before| rule.r#match.holds(envelope, project, before));
+        if !held {
+            let rule_workflow = named(&rule.workflow).unwrap_or(&target.workflow);
+            let workflow = asked_workflow.unwrap_or(rule_workflow);
+            // What a rule feeds its own workflow means nothing to another one.
+            let input_map = if workflow == rule_workflow {
+                rule.input_map.clone()
+            } else {
+                BTreeMap::new()
+            };
+            if !found
+                .iter()
+                .any(|known| known.project_id == rule_project && known.workflow == workflow)
+            {
+                found.push(Destination {
+                    workspace: None,
+                    project_id: rule_project.into(),
+                    workflow: workflow.into(),
+                    inputs: IngestionInputBindings::Expressions(input_map),
+                });
             }
         }
-        if let Some(ref target) = m.repo_or_project {
-            if envelope.target.project_id != *target && !envelope.external_id.starts_with(target) {
-                return false;
-            }
+        if !rule.r#continue {
+            break;
         }
-        if let Some(ref it) = m.issue_type {
-            if envelope.payload.issue_type.as_deref() != Some(it.as_str()) {
-                return false;
-            }
-        }
-        m.labels
-            .iter()
-            .all(|req| envelope.payload.labels.iter().any(|l| l == req))
-    })
+    }
+    let nothing_asked = asked_project.is_none() && asked_workflow.is_none();
+    if matched || (nothing_asked && envelope.before.is_some()) {
+        return found;
+    }
+    vec![Destination {
+        project_id: project.into(),
+        workflow: asked_workflow.unwrap_or(&target.workflow).into(),
+        ..target.clone()
+    }]
 }
 
 /// Failure verifying an Ed25519 signature on a locked pack entry.
@@ -579,6 +726,208 @@ mod tests {
         assert_eq!(effective_adoption_level(3, 3, 0), AdoptionLevel::ReproOnly);
     }
 
+    /// A ticket with `labels`, for the connector's own `yunta/fix` in `shop`.
+    fn ticket(labels: &[&str]) -> WorkItemEnvelope {
+        WorkItemEnvelope {
+            source: WorkItemSource::Github,
+            external_id: "acme/shop#7".into(),
+            fingerprint: "github:acme/shop#7".into(),
+            idempotency_key: "7".into(),
+            target: WorkItemTarget {
+                project_id: "shop".into(),
+                workflow: "yunta/fix".into(),
+                ..WorkItemTarget::default()
+            },
+            trigger_actor: WorkItemTriggerActor::default(),
+            content_trust: ContentTrust::Internal,
+            payload: labelled(labels),
+            asked: None,
+            before: None,
+            callback: None,
+        }
+    }
+
+    fn labelled(labels: &[&str]) -> WorkItemPayload {
+        WorkItemPayload {
+            title: "The cart is empty".into(),
+            body_markdown: "It was not.".into(),
+            labels: labels.iter().map(ToString::to_string).collect(),
+            ..WorkItemPayload::default()
+        }
+    }
+
+    /// A rule that sends the tickets with `label` to `workflow` in `project` with inputs of its own.
+    fn rule(label: &str, project: &str, workflow: &str) -> IngestionRouteRule {
+        IngestionRouteRule {
+            r#match: IngestionRouteMatch {
+                labels: vec![label.into()],
+                ..IngestionRouteMatch::default()
+            },
+            project_id: project.into(),
+            workflow: workflow.into(),
+            priority: WorkItemPriority::Normal,
+            input_map: [("of".into(), label.into())].into(),
+            r#continue: false,
+        }
+    }
+
+    fn and_the_next(rule: IngestionRouteRule) -> IngestionRouteRule {
+        IngestionRouteRule {
+            r#continue: true,
+            ..rule
+        }
+    }
+
+    /// Each destination as `project workflow`, with what its rule feeds it when it feeds anything.
+    fn places(rules: &[IngestionRouteRule], envelope: &WorkItemEnvelope) -> Vec<String> {
+        plain_destinations(rules, envelope)
+            .iter()
+            .map(|at| match &at.inputs {
+                IngestionInputBindings::Expressions(map) => match map.get("of") {
+                    Some(of) => format!("{} {} of {of}", at.project_id, at.workflow),
+                    None => format!("{} {}", at.project_id, at.workflow),
+                },
+                IngestionInputBindings::Literals(_) => "literals".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rule_that_says_continue_leaves_the_next_ones_their_turn() {
+        let both = ticket(&["web", "app"]);
+        let (web, app) = (rule("web", "shop", "fix"), rule("app", "mobile", "fix"));
+        let last = rule("web", "docs", "write");
+
+        assert_eq!(
+            places(&[web.clone(), app.clone()], &both),
+            ["shop fix of web"]
+        );
+        assert_eq!(
+            places(&[and_the_next(web.clone()), app.clone(), last], &both),
+            ["shop fix of web", "mobile fix of app"],
+            "the first match that does not say so ends the walk"
+        );
+        assert_eq!(
+            places(&[web, app], &ticket(&["other"])),
+            ["shop yunta/fix"],
+            "a ticket no rule knows goes where the connector sends it"
+        );
+    }
+
+    #[test]
+    fn two_rules_for_one_place_give_it_once_with_the_inputs_of_the_first() {
+        let rules = [
+            and_the_next(rule("web", "shop", "fix")),
+            and_the_next(rule("urgent", "shop", "fix")),
+            rule("urgent", "shop", "review"),
+        ];
+        assert_eq!(
+            places(&rules, &ticket(&["web", "urgent"])),
+            ["shop fix of web", "shop review of urgent"]
+        );
+    }
+
+    #[test]
+    fn what_a_person_asked_for_wins_over_the_rules() {
+        let rules = [
+            and_the_next(rule("web", "shop", "fix")),
+            rule("web", "mobile", "review"),
+        ];
+        let asks = |project: Option<&str>, workflow: Option<&str>| WorkItemEnvelope {
+            asked: Some(AskedWork {
+                project: project.map(Into::into),
+                workflow: workflow.map(Into::into),
+                ..AskedWork::default()
+            }),
+            ..ticket(&["web"])
+        };
+        assert_eq!(
+            places(&rules, &asks(None, Some("review"))),
+            ["shop review", "mobile review of web"],
+            "what a rule feeds its own workflow is not for another one"
+        );
+        assert_eq!(
+            places(&rules, &asks(Some("mobile"), None)),
+            ["mobile review of web"],
+            "the rules of other projects have no say"
+        );
+        assert_eq!(
+            places(&rules, &asks(Some("docs"), None)),
+            ["docs yunta/fix"]
+        );
+        assert_eq!(
+            places(&rules, &asks(Some("docs"), Some("write"))),
+            ["docs write"]
+        );
+
+        let by_project = IngestionRouteRule {
+            r#match: IngestionRouteMatch {
+                repo_or_project: Some("mobile".into()),
+                ..IngestionRouteMatch::default()
+            },
+            ..rule("web", "mobile", "release")
+        };
+        let rules = [by_project];
+        assert_eq!(places(&rules, &ticket(&["web"])), ["shop yunta/fix"]);
+        assert_eq!(
+            places(&rules, &asks(Some("mobile"), None)),
+            ["mobile release of web"],
+            "a rule about a project looks at the one the person named"
+        );
+    }
+
+    #[test]
+    fn an_event_that_changed_a_ticket_asks_only_for_what_it_brought() {
+        let rules = [
+            and_the_next(rule("web", "shop", "fix")),
+            rule("app", "mobile", "fix"),
+        ];
+        let changed = |before: &[&str], now: &[&str]| WorkItemEnvelope {
+            before: Some(labelled(before)),
+            ..ticket(now)
+        };
+        assert_eq!(
+            places(&rules, &changed(&["web"], &["web", "app"])),
+            ["mobile fix of app"]
+        );
+        assert!(places(&rules, &changed(&["web"], &["web", "later"])).is_empty());
+        assert!(
+            places(&rules, &changed(&[], &["later"])).is_empty(),
+            "the connector's own target is no news either"
+        );
+
+        let first_only = [rule("web", "shop", "fix"), rule("app", "mobile", "fix")];
+        assert!(
+            places(&first_only, &changed(&["web"], &["web", "app"])).is_empty(),
+            "a rule that already held still ends the walk"
+        );
+    }
+
+    #[test]
+    fn a_run_works_from_the_words_of_the_person_who_asked() {
+        let of_the_body = [("body".into(), "payload.body_markdown".into())];
+        let inputs = |words: Option<&str>| {
+            let envelope = WorkItemEnvelope {
+                asked: Some(AskedWork {
+                    words: words.map(Into::into),
+                    ..AskedWork::default()
+                }),
+                ..ticket(&[])
+            };
+            envelope.to_workflow_inputs(&IngestionInputBindings::Expressions(
+                of_the_body.clone().into(),
+            ))
+        };
+        let asked = inputs(Some("Only on the phone"));
+        assert_eq!(asked["request"], "The cart is empty\n\nOnly on the phone");
+        assert_eq!(asked["body"], "Only on the phone");
+        for nothing_said in [None, Some(" \n ")] {
+            let asked = inputs(nothing_said);
+            assert_eq!(asked["request"], "The cart is empty\n\nIt was not.");
+            assert_eq!(asked["body"], "It was not.");
+        }
+    }
+
     #[test]
     fn workflow_inputs_keep_literal_bindings_distinct_from_routing_expressions() {
         let env = WorkItemEnvelope {
@@ -603,6 +952,8 @@ mod tests {
                 acceptance_criteria: Vec::new(),
                 artifacts: Vec::new(),
             },
+            asked: None,
+            before: None,
             callback: None,
         };
 

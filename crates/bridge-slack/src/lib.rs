@@ -2624,6 +2624,7 @@ async fn handle_slack_commands(
                 },
                 trigger_actor: WorkItemTriggerActor {
                     external_account_id: form.user_id.clone(),
+                    trusted: false,
                 },
                 content_trust,
                 payload: WorkItemPayload {
@@ -2634,6 +2635,8 @@ async fn handle_slack_commands(
                     acceptance_criteria: Vec::new(),
                     artifacts: Vec::new(),
                 },
+                asked: None,
+                before: None,
                 callback: Some(WorkItemCallback {
                     bridge: state.config.reader_name.clone(),
                     thread_ref: target_channel.clone(),
@@ -2651,7 +2654,8 @@ async fn handle_slack_commands(
                 .await;
             match res {
                 Ok(ingested) => {
-                    if let Some(rid) = ingested.run_id.as_ref().filter(|_| ingested.accepted) {
+                    let run = ingested.runs.first();
+                    if let Some(rid) = run.filter(|run| run.started).map(|run| &run.run_id) {
                         let initial_ts = form
                             .thread_ts
                             .as_deref()
@@ -2701,12 +2705,9 @@ async fn handle_slack_commands(
                             "response_type": "ephemeral",
                             "text": format!(
                                 "Run submitted ({}).",
-                                ingested
-                                    .run_id
-                                    .as_ref()
-                                    .map_or("queued", RunId::as_str)
+                                run.map_or("queued", |run| run.run_id.as_str())
                             ),
-                            "run_id": ingested.run_id
+                            "run_id": run.map(|run| &run.run_id)
                         })),
                     )
                         .into_response()

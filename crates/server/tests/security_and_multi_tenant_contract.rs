@@ -25,7 +25,7 @@ use yunta_domain::config::{parse_config, resolve_layers, ConfigScope};
 use yunta_domain::event::{Actor, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, Digest, OptionId, SessionId, Timestamp};
 use yunta_domain::ingestion::{
-    ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource,
+    ContentTrust, Destination, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource,
     WorkItemTarget, WorkItemTriggerActor,
 };
 use yunta_domain::initiative::{
@@ -36,7 +36,7 @@ use yunta_domain::learning::{LearningSignal, LearningSignalKind};
 use yunta_domain::metrics::ActorAttributionCeiling;
 use yunta_domain::policy::{ExecutionMode, NetworkCeiling, OrgPolicy};
 use yunta_domain::workflow::NetworkSpec;
-use yunta_engine::engine::Engine;
+use yunta_engine::engine::{Engine, WorkToAdmit};
 use yunta_engine::exec_loop::confinement::{
     bind_session_proxy_with_policy_and_extra_private, ProxyBindError,
 };
@@ -44,9 +44,9 @@ use yunta_forge::port::{ForgeFactory, ForgePort, InMemoryForge};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     BlobPresignGetParams, BlobPresignPutParams, DecisionResolveParams, DecisionResolveResult,
-    DelegatedActor, IngestionSubmitParams, MergeQueueEnqueueParams, Method, Role, RunRequest,
-    TokenCreateParams, TokenPurpose, WorkerClaimParams, WorkerControlStreamParams,
-    WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams,
+    DelegatedActor, MergeQueueEnqueueParams, Method, Role, RunRequest, TokenCreateParams,
+    TokenPurpose, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
+    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{PreflightReport, RunView, VoiceMessage};
@@ -1702,37 +1702,39 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     .await
     .unwrap();
     engine.set_active_policy(Some(sig_pol));
+    let envelope = WorkItemEnvelope {
+        source: WorkItemSource::Github,
+        external_id: "issue-1".into(),
+        fingerprint: "fp-1".into(),
+        idempotency_key: "idem-1".into(),
+        trigger_actor: WorkItemTriggerActor {
+            external_account_id: "octocat".into(),
+            trusted: false,
+        },
+        content_trust: ContentTrust::ExternalUntrusted,
+        target: WorkItemTarget {
+            workspace: None,
+            work_item: None,
+            project_id: "default".into(),
+            workflow: "gate-wf".into(),
+            priority: WorkItemPriority::Normal,
+        },
+        payload: WorkItemPayload {
+            title: "Test".into(),
+            body_markdown: "Body".into(),
+            issue_type: None,
+            labels: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            artifacts: Vec::new(),
+        },
+        asked: None,
+        before: None,
+        callback: None,
+    };
+    let destination = Destination::of_target(&envelope.target);
     let ingest_err = engine
         .ingest_work_item(
-            &IngestionSubmitParams {
-                envelope: WorkItemEnvelope {
-                    source: WorkItemSource::Github,
-                    external_id: "issue-1".into(),
-                    fingerprint: "fp-1".into(),
-                    idempotency_key: "idem-1".into(),
-                    trigger_actor: WorkItemTriggerActor {
-                        external_account_id: "octocat".into(),
-                    },
-                    content_trust: ContentTrust::ExternalUntrusted,
-                    target: WorkItemTarget {
-                        workspace: None,
-                        work_item: None,
-                        project_id: "default".into(),
-                        workflow: "gate-wf".into(),
-                        priority: WorkItemPriority::Normal,
-                    },
-                    payload: WorkItemPayload {
-                        title: "Test".into(),
-                        body_markdown: "Body".into(),
-                        issue_type: None,
-                        labels: Vec::new(),
-                        acceptance_criteria: Vec::new(),
-                        artifacts: Vec::new(),
-                    },
-                    callback: None,
-                },
-                cooldown_ms: None,
-            },
+            &WorkToAdmit::new(envelope, destination),
             None,
             Actor::person("alice", Surface::Cli),
         )

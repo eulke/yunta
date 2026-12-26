@@ -919,14 +919,15 @@ async fn issue_ingestion_records_the_granted_destination_and_preserves_untrusted
             .is_err());
         p["envelope"]["target"]["project_id"] = json!("shop");
         p["cooldown_ms"] = json!(0);
-        let result = rpc(&d, &relay, "ingestion.submit", p.clone())
+        let answer = rpc(&d, &relay, "ingestion.submit", p.clone())
             .await
             .unwrap();
+        let result = &answer["runs"][0];
         assert_eq!(result["gated_untrusted"], true);
         let retry = rpc(&d, &relay, "ingestion.submit", p.clone())
             .await
             .unwrap();
-        assert_eq!(retry["run_id"], result["run_id"]);
+        assert_eq!(retry["runs"][0]["run_id"], result["run_id"]);
         let list = rpc(&d, &user("alice", Role::Runner), "work.list", json!({}))
             .await
             .unwrap();
@@ -940,8 +941,9 @@ async fn issue_ingestion_records_the_granted_destination_and_preserves_untrusted
         assert_eq!(row["run_id"], result["run_id"]);
         admin(&d, "run.close", json!({"run_id": result["run_id"]})).await;
         p["envelope"]["idempotency_key"] = json!("issue-42-reopened");
-        let reopened = rpc(&d, &relay, "ingestion.submit", p).await.unwrap();
-        assert_eq!(reopened["accepted"], true);
+        let answer = rpc(&d, &relay, "ingestion.submit", p).await.unwrap();
+        let reopened = &answer["runs"][0];
+        assert_eq!(reopened["started"], true);
         assert_ne!(reopened["run_id"], result["run_id"]);
         let history = rpc(&d, &user("alice", Role::Runner), "work.list", json!({}))
             .await

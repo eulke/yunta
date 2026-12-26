@@ -1043,22 +1043,20 @@ impl Dispatcher {
         &self,
         catalog: &Catalog,
         envelope: &WorkItemEnvelope,
+        workspace: &str,
         run_id: &RunId,
     ) -> Result<(), ProtocolError> {
-        let Some(workspace) = &envelope.target.workspace else {
-            return Ok(());
-        };
         let run = self.engine.get_run(run_id)?;
         let target = run.target.ok_or_else(denied)?;
         let id = target.work_item.as_ref().ok_or_else(denied)?;
-        if target.workspace.as_ref() != Some(workspace) {
+        if target.workspace.as_deref() != Some(workspace) {
             return Err(denied());
         }
         let actor = self.resolve_run_starter(run_id)?.ok_or_else(denied)?;
         let item = WorkItem {
             id: id.clone(),
             initiative_id: None,
-            workspace: workspace.clone(),
+            workspace: workspace.to_owned(),
             source: Some(envelope.source),
             project: Some(target.project_id.clone()),
             request: envelope.payload.title.clone(),
@@ -1998,22 +1996,20 @@ impl Dispatcher {
                 title: item.request.clone(),
                 ..Default::default()
             },
+            asked: None,
+            before: None,
             callback: None,
         };
         let policy = target
             .active_policy()
             .or_else(|| self.policy.active_policy());
-        let route = yunta_engine::engine::ResolvedIngestionRoute {
-            project_id: project.to_owned(),
-            workflow: item.workflow.clone(),
-            inputs: yunta_domain::ingestion::IngestionInputBindings::Literals(input_map.clone()),
+        let destination = Destination {
+            inputs: IngestionInputBindings::Literals(input_map.clone()),
+            ..Destination::of_target(&envelope.target)
         };
         let admitted = target
             .admit_work_item(
-                &IngestionSubmitParams {
-                    envelope,
-                    cooldown_ms: None,
-                },
+                &WorkToAdmit::new(envelope, destination),
                 policy.as_ref(),
                 &actor,
                 Some(yunta_engine::engine::PreloadedStartConfig {
@@ -2021,12 +2017,11 @@ impl Dispatcher {
                     revision: report.revision,
                     project_raw_bytes: report.project_raw_bytes,
                 }),
-                Some(route),
                 None,
                 false,
             )
             .await?;
-        let id = admitted.answer.run_id.ok_or_else(conflict)?;
+        let id = admitted.run.run_id;
         let run = match &admitted.to_drive {
             Some(run_id) => {
                 self.drive_on(&target, run_id, actor, auth.remote, true)

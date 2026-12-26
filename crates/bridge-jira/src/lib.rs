@@ -1085,7 +1085,7 @@ async fn dispatch_jira_event(
                 let wf = workflow.unwrap_or_else(|| config.default_workflow.clone());
                 let body_md = prompt.unwrap_or_else(|| ev.description_markdown.clone());
                 let res = submit_jira_envelope(client, config, &ev, wf, body_md).await?;
-                if let Some(ref rid) = res.run_id {
+                if let Some(rid) = res.runs.first().map(|run| &run.run_id) {
                     insert_bounded(
                         &mut *issue_to_run.lock().await,
                         ev.issue_key.clone(),
@@ -1230,7 +1230,7 @@ async fn dispatch_jira_event(
         ev.description_markdown.clone(),
     )
     .await?;
-    if let Some(ref rid) = res.run_id {
+    if let Some(rid) = res.runs.first().map(|run| &run.run_id) {
         insert_bounded(
             &mut *issue_to_run.lock().await,
             ev.issue_key.clone(),
@@ -1271,6 +1271,7 @@ async fn submit_jira_envelope(
         },
         trigger_actor: WorkItemTriggerActor {
             external_account_id: ev.actor_account_id.clone(),
+            trusted: false,
         },
         content_trust: classify_jira_trust(config, ev),
         payload: WorkItemPayload {
@@ -1281,6 +1282,8 @@ async fn submit_jira_envelope(
             acceptance_criteria: Vec::new(),
             artifacts: Vec::new(),
         },
+        asked: None,
+        before: None,
         callback: Some(WorkItemCallback {
             bridge: config.reader_name.clone(),
             thread_ref: ev.issue_key.clone(),

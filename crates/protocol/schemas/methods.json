@@ -20976,6 +20976,7 @@
               },
               "repo_or_project": {
                 "default": null,
+                "description": "The project the envelope is for, or how its external id starts, such as `acme/shop`.",
                 "type": [
                   "string",
                   "null"
@@ -20998,6 +20999,11 @@
           "IngestionRouteRule": {
             "description": "Server-level routing rule resolving target `project_id`, `workflow`, `priority`, and `input_map`.",
             "properties": {
+              "continue": {
+                "default": false,
+                "description": "Whether the rules after this one are tried too when it matches.",
+                "type": "boolean"
+              },
               "input_map": {
                 "additionalProperties": {
                   "type": "string"
@@ -38654,6 +38660,7 @@
               },
               "repo_or_project": {
                 "default": null,
+                "description": "The project the envelope is for, or how its external id starts, such as `acme/shop`.",
                 "type": [
                   "string",
                   "null"
@@ -38676,6 +38683,11 @@
           "IngestionRouteRule": {
             "description": "Server-level routing rule resolving target `project_id`, `workflow`, `priority`, and `input_map`.",
             "properties": {
+              "continue": {
+                "default": false,
+                "description": "Whether the rules after this one are tried too when it matches.",
+                "type": "boolean"
+              },
               "input_map": {
                 "additionalProperties": {
                   "type": "string"
@@ -47628,6 +47640,37 @@
       ],
       "params_schema": {
         "$defs": {
+          "AskedWork": {
+            "description": "What a person asked for in a command on the ticket, such as\n`/yunta run yunta/fix --project mobile Fix the cart`. What they left out is decided by the\nrules, then by the connector's target. Not [`WorkItemTarget`], the connector's own default.",
+            "properties": {
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "words": {
+                "description": "The person's own words. The run works from them in place of the ticket's body.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workflow": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
           "ContentTrust": {
             "description": "Trust classification of inbound work-item content.",
             "enum": [
@@ -47675,6 +47718,28 @@
           "WorkItemEnvelope": {
             "description": "Canonical inbound work-item envelope submitted via `ingestion.submit`.",
             "properties": {
+              "asked": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AskedWork"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present when a person's command sent this, absent for a label or any other event."
+              },
+              "before": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkItemPayload"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The ticket as it was before the event that sent this, when the event only changed it. A\nrule that already held then starts nothing, because an earlier event started its run.\nAbsent for a ticket that is new to Yunta and for a command."
+              },
               "callback": {
                 "anyOf": [
                   {
@@ -47711,7 +47776,8 @@
               "trigger_actor": {
                 "$ref": "#/$defs/WorkItemTriggerActor",
                 "default": {
-                  "external_account_id": ""
+                  "external_account_id": "",
+                  "trusted": false
                 }
               }
             },
@@ -47831,6 +47897,11 @@
             "properties": {
               "external_account_id": {
                 "type": "string"
+              },
+              "trusted": {
+                "default": false,
+                "description": "Whether the connector knows this person as one of the organization's own.\nNot [`ContentTrust`], which also covers whoever wrote the ticket.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -47887,48 +47958,145 @@
               }
             ]
           },
+          "ErrorCode": {
+            "description": "Closed set of daemon-to-client error codes.",
+            "enum": [
+              "invalid",
+              "not_found",
+              "conflict",
+              "refused",
+              "forbidden",
+              "unauthenticated",
+              "incompatible",
+              "unavailable",
+              "internal"
+            ],
+            "type": "string"
+          },
+          "IngestedRun": {
+            "description": "The run that does the work of an event in one destination.",
+            "properties": {
+              "effective_level": {
+                "$ref": "#/$defs/AdoptionLevel"
+              },
+              "gated_untrusted": {
+                "description": "Whether the run waits for a person before any agent reads what came from outside.",
+                "type": "boolean"
+              },
+              "occurrence_count": {
+                "description": "How many events have asked for the work of this run, `1` for the one that starts it.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "project": {
+                "type": "string"
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "started": {
+                "description": "`false` when a run was already doing this work and the request joined it.",
+                "type": "boolean"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "run_id",
+              "project",
+              "workflow",
+              "started",
+              "occurrence_count",
+              "gated_untrusted",
+              "effective_level"
+            ],
+            "type": "object"
+          },
+          "ProtocolError": {
+            "description": "Structured error returned by every daemon RPC method.",
+            "properties": {
+              "code": {
+                "$ref": "#/$defs/ErrorCode"
+              },
+              "data": {
+                "default": null
+              },
+              "fix": {
+                "type": "string"
+              },
+              "rule": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "code",
+              "fix"
+            ],
+            "type": "object"
+          },
+          "RefusedDestination": {
+            "description": "A destination an event asked for that has no run, and why.",
+            "properties": {
+              "error": {
+                "$ref": "#/$defs/ProtocolError"
+              },
+              "project": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "project",
+              "workflow",
+              "error"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Result of `ingestion.submit`.",
+        "description": "Result of `ingestion.submit`. Both lists are empty when the event brings nothing new to do.",
         "properties": {
-          "accepted": {
-            "type": "boolean"
+          "refused": {
+            "description": "Destinations left without a run, each with its reason.",
+            "items": {
+              "$ref": "#/$defs/RefusedDestination"
+            },
+            "type": "array"
           },
-          "deduplicated": {
-            "type": "boolean"
-          },
-          "effective_level": {
-            "$ref": "#/$defs/AdoptionLevel"
-          },
-          "gated_untrusted": {
-            "type": "boolean"
-          },
-          "occurrence_count": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "run_id": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunId"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "runs": {
+            "description": "One per destination that has a run, started by this request or joined.",
+            "items": {
+              "$ref": "#/$defs/IngestedRun"
+            },
+            "type": "array"
           }
         },
         "required": [
-          "accepted",
-          "deduplicated",
-          "occurrence_count",
-          "gated_untrusted",
-          "effective_level"
+          "runs",
+          "refused"
         ],
         "title": "IngestionSubmitResult",
         "type": "object"
@@ -56834,6 +57002,7 @@
               },
               "repo_or_project": {
                 "default": null,
+                "description": "The project the envelope is for, or how its external id starts, such as `acme/shop`.",
                 "type": [
                   "string",
                   "null"
@@ -56856,6 +57025,11 @@
           "IngestionRouteRule": {
             "description": "Server-level routing rule resolving target `project_id`, `workflow`, `priority`, and `input_map`.",
             "properties": {
+              "continue": {
+                "default": false,
+                "description": "Whether the rules after this one are tried too when it matches.",
+                "type": "boolean"
+              },
               "input_map": {
                 "additionalProperties": {
                   "type": "string"
