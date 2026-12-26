@@ -823,10 +823,11 @@ async fn a_run_goes_on_from_slack_with_the_model_a_command_names() {
 
 /// A person whose command is refused reads why where they gave it: a private message in the
 /// thread, or the reply of a command in the channel. It names the command and says what the shell
-/// prints, for a command nobody can read, a model and a step that are not there, a thread with no
-/// run, and an answer that needs its dialog. The event counts as handled, so Slack does not send
-/// it again. The run keeps its log, and the same event again says nothing and runs nothing, even
-/// when the command would be taken by then. A person the bridge does not know is told nothing.
+/// prints, for a command nobody can read, a model that is not there or that the organization
+/// forbids, a step that is not there, a thread with no run, and an answer that needs its dialog.
+/// The event counts as handled, so Slack does not send it again. The run keeps its log, and the
+/// same event again says nothing and runs nothing, even when the command would be taken by then. A
+/// person the bridge does not know is told nothing.
 ///
 /// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-slack/src/lib.rs`, `crates/render/src/plan.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
@@ -840,6 +841,14 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
     ))
     .await;
     let log = || slack.engine.events_for_run(&slack.run).unwrap().len();
+    // The organization allows one model from here on.
+    slack
+        .engine
+        .set_active_policy(Some(yunta_domain::policy::OrgPolicy {
+            trusted_identity_mapping: true,
+            models_allow: vec!["haiku".into()],
+            ..Default::default()
+        }));
     let before = log();
 
     let no_node = format!(
@@ -965,6 +974,15 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
              fix: There is no provider `acme`. Use one of: claude, codex, antigravity."
         )),
         "nothing was said of an event sent again, or to a person the bridge does not know"
+    );
+    let forbidden = "/yunta resume --model claude/claude-opus-5-6";
+    assert_eq!(slack.writes("Ev-policy", forbidden).await, 200);
+    assert_eq!(
+        within("Slack getting which models are allowed", told.recv()).await,
+        Some(told_in_thread(
+            "refused [policy_model_denied]: /yunta resume --model claude/claude-opus-5-6\n\
+             fix: model `claude-opus-5-6` is not allowed by organization policy (allowed: haiku)"
+        ))
     );
     assert_eq!(log(), stopped, "a refused command does not run later");
     let grant = "/yunta grant 5 --cap visits";
@@ -2826,10 +2844,15 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        reject_resp.status().as_u16(),
-        400,
-        "thread-scoped slash commands must reject --run overrides"
+    assert_eq!(reject_resp.status().as_u16(), 200);
+    let rejected: serde_json::Value = reject_resp.json().await.unwrap();
+    let refused = format!(
+        "invalid [unsupported_run_flag]: /yunta --run {} stop\nfix: ",
+        run_b.id
+    );
+    assert!(
+        rejected["text"].as_str().unwrap().starts_with(&refused),
+        "thread-scoped slash commands must reject --run overrides: {rejected}"
     );
 
     bridge_srv.stop().await;

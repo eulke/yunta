@@ -5894,6 +5894,16 @@ impl Dispatcher {
                     detail: Some(format!("appended {count} events")),
                 })
             }
+            "delegation.claim" => {
+                let person: DelegatedActor = parse_params(params)?;
+                let (_, _, replay) =
+                    self.prepare_delegated_bridge_actor(auth, actor, Some(&person))?;
+                self.commit_delegated_approval_replay(replay.as_ref())?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: None,
+                })
+            }
             "worker.voice_stream" => {
                 let p: WorkerVoiceStreamParams = parse_params(params)?;
                 enforce_worker_actor_binding(auth, &p.worker_id)?;

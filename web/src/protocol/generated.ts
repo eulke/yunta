@@ -4324,6 +4324,7 @@ export const PROTOCOL_METHODS = [
   "initiative.resume",
   "initiative.abort",
   "deployment.status",
+  "delegation.claim",
   "worker.register",
   "worker.claim",
   "worker.heartbeat",
@@ -5103,6 +5104,12 @@ export interface MethodMap {
   "deployment.status": {
     params: DeploymentStatusParams;
     result: DeploymentStatusResult;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "delegation.claim": {
+    params: DelegatedActor;
+    result: AckResult;
     minRole: "admin";
     errors: ProtocolErrorCode;
   };

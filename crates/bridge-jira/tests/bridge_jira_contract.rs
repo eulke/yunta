@@ -1839,7 +1839,6 @@ nodes:
                 "key": JIRA_BRIDGE_PROPERTY_KEY,
                 "value": {
                     "origin": "bridge-jira",
-                    "run_id": self.run,
                     "webhook_event_id": event,
                 },
             }],
@@ -1946,10 +1945,11 @@ async fn a_command_in_jira_leaves_one_comment_with_what_it_applied() {
 }
 
 /// A person whose command is refused reads why on the same issue, in one comment that names the
-/// command: one nobody can read, a model and a step that are not there. The words are the ones
-/// the shell prints, and the delivery counts as handled, so Jira does not send it again. The run
-/// keeps its log, and the same delivery again says nothing and runs nothing, even when the
-/// command would be taken by then. A person the bridge does not know is told nothing.
+/// command: one nobody can read, a model that is not there or that the organization forbids, a
+/// step that is not there. The words are the ones the shell prints, and the delivery counts as
+/// handled, so Jira does not send it again. The run keeps its log, and the same delivery again
+/// says nothing and runs nothing, even when the command would be taken by then. A person the
+/// bridge does not know is told nothing.
 ///
 /// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-jira/src/lib.rs`, `crates/bridge-jira/src/api.rs`, `crates/render/src/plan.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
@@ -1967,6 +1967,13 @@ async fn a_command_refused_in_jira_is_answered_there_once() {
     .await;
     let on_the_issue = |comment| Some(("PAY-7".to_owned(), comment));
     let log = || jira.engine.events_for_run(&jira.run).unwrap().len();
+    // The organization allows one model from here on.
+    jira.engine
+        .set_active_policy(Some(yunta_domain::policy::OrgPolicy {
+            trusted_identity_mapping: true,
+            models_allow: vec!["haiku".into()],
+            ..Default::default()
+        }));
     let before = log();
 
     let early = "/yunta resume --model claude/claude-haiku-5-5";
@@ -1991,6 +1998,15 @@ async fn a_command_refused_in_jira_is_answered_there_once() {
             vec![
                 "invalid [unknown_provider]: /yunta decide retry --model acme/haiku",
                 "fix: There is no provider 'acme'. Use one of: claude, codex, antigravity.",
+            ],
+        ),
+        (
+            "ev-policy",
+            "/yunta decide retry --model claude/claude-opus-5-6",
+            vec![
+                "refused [policy_model_denied]: /yunta decide retry --model claude/claude-opus-5-6",
+                "fix: model 'claude-opus-5-6' is not allowed by organization policy (allowed: \
+                 haiku)",
             ],
         ),
         (

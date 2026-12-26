@@ -1185,10 +1185,11 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         .send()
         .await
         .unwrap();
+    assert_eq!(spoof_resp.status().as_u16(), 200);
+    let spoof_json: serde_json::Value = spoof_resp.json().await.unwrap();
     assert_eq!(
-        spoof_resp.status().as_u16(),
-        404,
-        "spoofed HTML run marker on unrelated issue must not resolve victim run"
+        spoof_json["refused"]["rule"], "run_not_found",
+        "spoofed HTML run marker on unrelated issue must not resolve victim run: {spoof_json}"
     );
 
     // 7. Missing X-GitHub-Delivery on `pull_request` fails 400 (even for bot senders);
@@ -1976,10 +1977,11 @@ fn answer(lines: &[&str]) -> String {
 }
 
 /// A person whose command is refused reads why on the same issue, in one comment that names the
-/// command: one nobody can read, a model and a step that are not there, a decision somebody
-/// answered first. The words are the ones the shell prints, and the delivery counts as handled.
-/// The run keeps its log, and the same delivery again says nothing and runs nothing, even when
-/// the command would be taken by then. A person the bridge does not know is told nothing.
+/// command: one nobody can read, a model that is not there or that the organization forbids, a
+/// step that is not there, a decision somebody answered first. The words are the ones the shell
+/// prints, and the delivery counts as handled. The run keeps its log, and the same delivery again
+/// says nothing and runs nothing, even when the command would be taken by then. A person the
+/// bridge does not know is told nothing.
 ///
 /// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-github/src/server.rs`, `crates/render/src/plan.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
@@ -2000,6 +2002,14 @@ async fn a_command_refused_on_github_is_answered_there_once() {
     let decision = github.engine.get_run(&github.run).unwrap().decisions[0]
         .id
         .clone();
+    // The organization allows one model from here on.
+    github
+        .engine
+        .set_active_policy(Some(yunta_domain::policy::OrgPolicy {
+            trusted_identity_mapping: true,
+            models_allow: vec!["haiku".into()],
+            ..Default::default()
+        }));
     let before = log();
 
     let early = "/yunta resume --model claude/claude-haiku-5-5";
@@ -2023,6 +2033,14 @@ async fn a_command_refused_on_github_is_answered_there_once() {
                 "invalid [unknown_provider]: /yunta decide retry --model acme/haiku the quota is \
                  out",
                 "fix: There is no provider 'acme'. Use one of: claude, codex, antigravity.",
+            ],
+        ),
+        (
+            "/yunta decide retry --model claude/claude-opus-5-6",
+            vec![
+                "refused [policy_model_denied]: /yunta decide retry --model claude/claude-opus-5-6",
+                "fix: model 'claude-opus-5-6' is not allowed by organization policy (allowed: \
+                 haiku)",
             ],
         ),
         (
@@ -2072,7 +2090,7 @@ async fn a_command_refused_on_github_is_answered_there_once() {
 
     assert_eq!(github.comments(23, "/yunta stop").await, 200);
     let stopped = log();
-    assert_eq!(github.comments(4, early).await, 409);
+    assert_eq!(github.comments(5, early).await, 409);
     assert_eq!(log(), stopped, "a refused command does not run later");
     assert!(said.try_recv().is_err(), "nothing else is said");
     github.stop().await;
@@ -2122,6 +2140,8 @@ async fn a_comment_github_refuses_changes_nothing_of_its_command() {
     .await;
     let comment = "- `granted the run 7 more node visits`\n\n<!-- yunta:bridge-github -->";
     assert_eq!(said.as_deref(), Some(comment));
+    // The client of GitHub sends one request at a time, so the next comment waits for this one.
+    refuses.notify_one();
 
     let refused = "/yunta grant 5 --cap bananas";
     let log = github.engine.events_for_run(&github.run).unwrap().len();
@@ -2134,7 +2154,7 @@ async fn a_comment_github_refuses_changes_nothing_of_its_command() {
     ];
     assert_eq!(said, Some(answer(&lines)));
     assert_eq!(github.comments(3, refused).await, 409);
-    refuses.notify_waiters();
+    refuses.notify_one();
     assert_eq!(github.comments(3, refused).await, 409);
     let after = github.engine.events_for_run(&github.run).unwrap().len();
     assert_eq!(after, log, "a refused command changes nothing");
