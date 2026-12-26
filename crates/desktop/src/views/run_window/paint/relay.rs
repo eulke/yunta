@@ -49,7 +49,8 @@ const ROOM_TO_FADE: f32 = 28.;
 /// The widest that what a sign says goes, about forty letters: two names and their joint fit.
 const TIP_WIDTH: f32 = 280.;
 
-/// Between two words of the sentence of a relay: what its letters have.
+/// Between two words of the sentence of a relay: what its letters have, less what each word gains
+/// as it takes whole pixels.
 const WORD_GAP: f32 = 3.2;
 
 /// Before the name of who wrote an answer: enough to tell it from the last word.
@@ -205,9 +206,16 @@ impl RunWindowView {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         // The link follows the last word wherever the sentence wraps, so each word is a piece of
-        // the line. Whoever hears it gets the sentence whole.
-        let words = relay.sentence.split(' ');
-        let words = words.map(|word| div().min_w_0().child(SharedString::from(word.to_owned())));
+        // the line, and so is each part of a long name. Whoever hears it gets the sentence whole.
+        let words = relay.sentence.split(' ').map(|word| {
+            let parts = word.split_inclusive(['-', '/', ':']);
+            let parts =
+                parts.map(|part| div().min_w_0().child(SharedString::from(part.to_owned())));
+            let mut parts: Vec<_> = parts.collect();
+            let last = parts.pop().map(|last| last.mr(thin(WORD_GAP, t)));
+            parts.into_iter().chain(last)
+        });
+        let words: Vec<_> = words.flatten().collect();
         let link = relay.list_of.clone().map(|runner| {
             let id: SharedString = format!("{key}/choose").into();
             let from = id.clone();
@@ -231,7 +239,6 @@ impl RunWindowView {
             .max_w(t.scaled(LONGEST_LINE))
             .flex()
             .flex_wrap()
-            .gap_x(thin(WORD_GAP, t))
             .text_size(t.scaled(13.))
             .line_height(t.scaled(20.))
             .text_color(t.ink_muted())

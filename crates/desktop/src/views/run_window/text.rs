@@ -11,9 +11,8 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use gpui::{
-    combine_highlights, div, prelude::*, transparent_black, ClipboardItem, Context, Div,
-    HighlightStyle, MouseButton, MouseDownEvent, MouseMoveEvent, Role, SharedString, Stateful,
-    StyledText,
+    combine_highlights, div, prelude::*, ClipboardItem, Context, Div, HighlightStyle, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Role, SharedString, Stateful, StyledText,
 };
 
 use super::paint::relay::room_for;
@@ -50,6 +49,15 @@ pub(super) struct End<'a> {
     pub(super) goes_on: bool,
     /// Who wrote it, whose name is painted over the room it takes here.
     pub(super) by: Option<&'a SharedString>,
+}
+
+/// Letters that take their room and show nothing. A color with no ink does not say that: a style
+/// mixes its color with the one under it.
+fn unseen() -> HighlightStyle {
+    HighlightStyle {
+        fade_out: Some(1.),
+        ..HighlightStyle::default()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -206,16 +214,13 @@ impl RunWindowView {
         let end = words.plain.len();
         let caret = if after.goes_on { CARET } else { "" };
         let room = after.by.map(|by| room_for(by)).unwrap_or_default();
-        let ink = |color| HighlightStyle {
-            color: Some(color),
+        let writing = HighlightStyle {
+            color: Some(t.tone_accent_fg()),
             ..HighlightStyle::default()
         };
         let writes = end..end + caret.len();
         let signs = writes.end..writes.end + room.len();
-        let at_the_end = [
-            (writes, ink(t.tone_accent_fg())),
-            (signs, ink(transparent_black())),
-        ];
+        let at_the_end = [(writes, writing), (signs, unseen())];
         let at_the_end = at_the_end
             .into_iter()
             .filter(|(range, _)| !range.is_empty());
@@ -346,6 +351,8 @@ impl RunWindowView {
 
 #[cfg(test)]
 mod tests {
+    use gpui::TextStyle;
+
     use super::*;
 
     #[test]
@@ -381,5 +388,12 @@ mod tests {
         let text = "let max_delay = 30;\nnext";
         assert_eq!(text.get(word_at(text, 6)), Some("max_delay"));
         assert_eq!(text.get(line_at(text, 6)), Some("let max_delay = 30;"));
+    }
+
+    #[test]
+    fn the_room_for_a_name_shows_no_ink() {
+        let words = TextStyle::default();
+        assert!(!words.color.is_transparent());
+        assert!(words.highlight(unseen()).color.is_transparent());
     }
 }
