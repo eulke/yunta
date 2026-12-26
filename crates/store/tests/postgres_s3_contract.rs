@@ -738,6 +738,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
                     ),
                 ],
                 1,
+                None,
             )
         });
         barrier.wait();
@@ -746,6 +747,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
             at,
             vec![(Actor::engine(), run_created_event(&third).body)],
             1,
+            None,
         );
         (resume.join().unwrap(), start)
     });

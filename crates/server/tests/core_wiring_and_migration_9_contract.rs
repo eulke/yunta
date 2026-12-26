@@ -8658,15 +8658,19 @@ nodes:
         ..Default::default()
     }));
     engine
-        .validate_resume_run(&RunResumeParams {
-            run_id: rogue_waiting.id.clone(),
-            grant_tokens: None,
-            runner_override: None,
-            model: None,
-            return_after_commit: false,
-            delegated_actor: None,
-        })
-        .expect("untampered repo pack matching allowlisted publisher must validate cleanly");
+        .resume_run(
+            &RunResumeParams {
+                run_id: rogue_waiting.id.clone(),
+                grant_tokens: None,
+                runner_override: None,
+                model: None,
+                return_after_commit: false,
+                delegated_actor: None,
+            },
+            Actor::engine(),
+        )
+        .await
+        .expect("untampered repo pack matching allowlisted publisher must resume");
     let open_decisions: Page<DecisionSummaryView> = rpc_ok(
         &disp,
         &admin,
