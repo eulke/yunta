@@ -249,9 +249,9 @@ fn the_conversation_draws_a_change_of_model_where_it_happened() {
 
     let grid = paint(&mut app, USUAL, &theme);
     let quiet = Modifier::DIM;
-    assert_eq!(ink(&grid, "Opus 5.6 → "), quiet, "who stopped steps back");
+    assert_eq!(ink(&grid, "Opus 5.6 →"), quiet, "who stopped steps back");
     assert_eq!(ink(&grid, "Opus 4.8"), Modifier::BOLD, "who goes on");
-    assert_eq!(ink(&grid, " · flagged request"), quiet);
+    assert_eq!(ink(&grid, "· flagged request"), quiet);
 }
 
 /// A terminal without rich glyphs has a sign of its own for each of them.
@@ -367,13 +367,20 @@ fn a_change_without_an_answer_is_the_last_line() {
     };
     for (session, last) in [
         (opus.clone(), "⇄ Opus 5.6 → Opus 4.8 · overloaded"),
-        (ended(opus), "  I read the parser."),
+        (ended(opus.clone()), "  I read the parser."),
     ] {
         let mut app = talk(vec![session]);
         says(&mut app, 1, 1, "I read the parser.", None);
         let rows = voice(&mut app, USUAL, &theme);
         assert_eq!(rows.last().map(String::as_str), Some(last));
     }
+    let mut app = talk(vec![opus]);
+    let rows = voice(&mut app, USUAL, &theme);
+    assert_eq!(
+        rows,
+        ["⇄ Opus 5.6 → Opus 4.8 · overloaded"],
+        "nobody spoke yet"
+    );
 }
 
 /// Steps that run at the same time share the pane, so each entry says whose it is when the one
@@ -414,12 +421,13 @@ fn conversations_side_by_side_keep_their_names_and_their_lines() {
     );
 }
 
-/// The figure breaks between two models. A name with no room in a row of its own ends in the sign
-/// that says so, and no screen of a run cuts one in another way.
+/// The figure breaks between two models. A name with no room in a row of its own starts with the
+/// sign that says so and keeps its end, where two names of one gateway differ. No screen of a run
+/// cuts one in another way.
 ///
 /// Reached by: `crates/domain/src/relay.rs`, `crates/tui/src/views/runs.rs`
 #[test]
-fn a_long_name_breaks_after_it_or_says_that_it_goes_on() {
+fn a_long_name_breaks_after_it_or_keeps_the_end_that_tells_it() {
     let opus = stand_in(GATEWAY_BEFORE, GATEWAY, RelayCause::Flagged);
     let gateway = SessionView {
         stand_in: Some(opus.clone()),
@@ -450,15 +458,16 @@ fn a_long_name_breaks_after_it_or_says_that_it_goes_on() {
                 app.screen = screen;
                 app.run_detail_tab = tab;
                 let rows = buffer_to_plain_lines(&paint(&mut app, size, &theme));
+                let edge = theme.border_set().vertical_right;
                 let words = rows.iter().flat_map(|row| row.split_whitespace());
+                let words = words.map(|word| word.trim_start_matches(edge).trim_end_matches(edge));
                 for name in words.filter(|word| word.contains("corp/") || word.contains("eu-w")) {
-                    let name = &name[name.find("corp/").unwrap_or(0)..];
-                    let edge = theme.border_set().vertical_right;
-                    let name = name.trim_end_matches(edge);
+                    let end = name.strip_prefix(theme.ellipsis());
+                    let whole = end.unwrap_or(name);
+                    let says_which = whole.contains("5-6-") || whole.contains("4-8-");
                     assert!(
-                        name == GATEWAY
-                            || name == GATEWAY_BEFORE
-                            || name.ends_with(theme.ellipsis()),
+                        [GATEWAY, GATEWAY_BEFORE].contains(&name)
+                            || end.is_some() && name.ends_with("-eu-west") && says_which,
                         "{screen:?} at {size:?} cuts {name}\n{}",
                         rows.join("\n")
                     );
@@ -496,33 +505,34 @@ fn the_map_says_who_answers_beside_its_step() {
 
     let grid = paint(&mut app, USUAL, &theme);
     let (_, rows) = frame(&grid, "Nodes", &theme);
-    let beside = rows.iter().map(|row| row.split_whitespace().collect());
-    let beside: Vec<Vec<&str>> = beside.collect();
     assert_eq!(rows.len(), 2, "{rows:#?}");
-    assert_eq!(
-        beside[0][1..],
-        [
-            "implement",
-            "running",
-            "(v1)",
-            "Opus",
-            "5.6",
-            "→",
-            "Opus",
-            "4.8"
-        ]
-    );
-    assert_eq!(
-        beside[1][2..],
-        ["verify", "running", "(v1)", "Haiku", "5.5", "·", "High"]
-    );
+    // The visit of a step closes with a parenthesis, and who runs the step comes after it.
+    let parts = |row: &str| -> Vec<String> {
+        let parts = row.splitn(2, ')');
+        parts.map(|part| part.trim().to_owned()).collect()
+    };
+    let beside = [&rows[0], &rows[1]].map(|row| parts(row));
+    assert!(beside[0][0].contains("implement  running"), "{rows:#?}");
+    assert!(beside[1][0].contains("verify  running"), "{rows:#?}");
+    assert_eq!(beside[0][1], "Opus 5.6 → Opus 4.8");
+    assert_eq!(beside[1][1], "Haiku 5.5 · High");
     let column = |row: &str, name: &str| row.find(name).map(|at| row[..at].chars().count());
     assert_eq!(column(&rows[0], "Opus 5.6"), column(&rows[1], "Haiku"));
-    assert_eq!(ink(&grid, "Opus 5.6 → "), Modifier::DIM);
+    assert_eq!(ink(&grid, "Opus 5.6 →"), Modifier::DIM);
     assert_eq!(ink(&grid, "Opus 4.8"), Modifier::BOLD);
 
+    let mut run = app.active_run.clone().expect("a run is on display");
+    run.sessions[0].model_name = GATEWAY.into();
+    run.sessions[0].stand_in = Some(stand_in(GATEWAY_BEFORE, GATEWAY, RelayCause::Flagged));
+    show(&mut app, run);
     let (_, rows) = frame(&paint(&mut app, LARGE, &theme), "Nodes", &theme);
-    assert_eq!(rows[1].trim(), "Opus 5.6 → Opus 4.8", "{rows:#?}");
+    let under: Vec<&str> = rows.iter().map(|row| row.trim()).collect();
+    for step in [under[0], under[3]] {
+        assert_eq!(parts(step)[1], "", "{rows:#?}");
+    }
+    let first = format!("{GATEWAY} →");
+    assert_eq!(under[1..3], [first.as_str(), GATEWAY_BEFORE]);
+    assert_eq!(under[4..], ["Haiku 5.5 · High"]);
 }
 
 /// Who took over is chosen in Settings, on the list of the role, from the line that says a flagged

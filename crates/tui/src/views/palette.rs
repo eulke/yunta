@@ -358,6 +358,12 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
         .into_iter()
         .map(|(keys, desc)| (keys, Cow::Borrowed(desc)))
         .collect();
+    if screen == ScreenId::LiveSession {
+        rows.push((
+            "t / f",
+            Cow::Borrowed("Open tools and reasons / Choose who takes over"),
+        ));
+    }
     // `g` grants on the run map; on the live session it jumps to the top of the stream.
     if screen == ScreenId::RunMap {
         let after_resume = rows

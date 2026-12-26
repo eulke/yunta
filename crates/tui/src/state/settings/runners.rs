@@ -48,6 +48,18 @@ pub(crate) enum Part {
     Fallbacks,
 }
 
+/// A person chooses who takes over from a runner, from the conversation where another model came in
+/// for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChoosingTakeover {
+    /// The layer they choose in.
+    scope: SettingsScope,
+    /// The runner whose list opens once that layer has it on display. `None` when it has opened.
+    waits_for: Option<String>,
+    /// The screen they came from.
+    from: ScreenId,
+}
+
 /// The runners of one layer, with where the keys are.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Runners {
@@ -235,6 +247,69 @@ impl TuiApp {
             None,
         )?;
         self.keep_draft(draft, None)
+    }
+
+    /// Opens Settings on who takes over from `runner`, in the layer of the project of the run on
+    /// display. The one of a project that is not open here is out of reach, so its runners are
+    /// chosen for the person.
+    pub(crate) fn choose_who_takes_over(&mut self, runner: String) -> UpdateOutcome {
+        let project = self
+            .active_run
+            .as_ref()
+            .and_then(|run| run.project.as_deref());
+        let opened = self.new_runs.opened_name();
+        let is_another = project.zip(opened).is_some_and(|(of, opened)| of != opened);
+        let scope = if is_another {
+            SettingsScope::Person
+        } else {
+            SettingsScope::Project
+        };
+        self.choosing_takeover = Some(ChoosingTakeover {
+            scope,
+            waits_for: Some(runner),
+            from: self.screen,
+        });
+        self.open_settings_scope(scope)
+    }
+
+    /// Opens the list a person came to Settings for, once `scope` shows its runner. A runner of
+    /// another layer shows up when the daemon has `resolved` them all, so only then is it missing.
+    pub(crate) fn open_awaited_list(
+        &mut self,
+        scope: SettingsScope,
+        resolved: bool,
+    ) -> Vec<Effect> {
+        let on_display = self.runners_on_display().is_some() && self.settings_scope == scope;
+        let choosing = self.choosing_takeover.as_mut();
+        let Some(choosing) = choosing.filter(|it| on_display && it.scope == scope) else {
+            return Vec::new();
+        };
+        let Some(name) = choosing.waits_for.take() else {
+            return Vec::new();
+        };
+        let runner = RunnerRef::Named(name.clone());
+        let fields = &mut self.config_state_mut(scope).fields;
+        if fields.runners.row(&runner).is_some() {
+            fields.focus(&path_of(&runner));
+            fields.runners.part = Part::Fallbacks;
+            fields.runners.fallbacks = FallbackKeys::default();
+            return self.act_on_runners(RunnersAction::OpenFallbacks(name));
+        }
+        if resolved {
+            self.notice = Some(format!("These settings have no runner {name}."));
+        } else if let Some(choosing) = &mut self.choosing_takeover {
+            choosing.waits_for = Some(name);
+        }
+        Vec::new()
+    }
+
+    /// The conversation a person came to Settings from, to go back to it.
+    pub(crate) fn back_from_choosing(&mut self) -> Option<ScreenId> {
+        let choosing = self.choosing_takeover.take()?;
+        if self.config_state(choosing.scope).dirty {
+            self.notice = Some("Draft preserved. Save it in Settings to use it.".into());
+        }
+        Some(choosing.from)
     }
 
     /// Goes to the part of the selected runner at the left or at the right. Says whether a runner

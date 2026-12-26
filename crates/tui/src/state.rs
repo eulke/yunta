@@ -31,7 +31,6 @@ use yunta_render::model_picker::ModelLists;
 use yunta_render::plan::{
     applied_lines, format_plan_review_message, goes_on_lines, PlanReviewMessage,
 };
-use yunta_render::relay::{Beside, Entry, Relay};
 use yunta_render::views::ordered_runs;
 
 /// Maximum automatic follow-up `decision.get` retries when replies arrive with `revision: None`,
@@ -52,29 +51,8 @@ pub use crate::secondary_state::{
 /// Keep the latest 200 raw frames for replay detection and bounded display work.
 pub const MAX_VOICE_LINES: usize = 200;
 
-/// One line of the voice pane, already as wide as the pane at most.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum VoiceLine {
-    Said(String),
-    /// Who wrote the answer below, when that is not the model a person picked.
-    By(String),
-    /// Another model comes in here, and why.
-    Relay(String),
-}
-
-fn say(text: &str, width: usize, rows: &mut Vec<VoiceLine>) {
-    if !text.is_empty() {
-        let wrapped = crate::geometry::hard_wrap_tokens(text, width).into_iter();
-        rows.extend(wrapped.map(VoiceLine::Said));
-    }
-}
-
-fn say_relays(relays: &[Relay], width: usize, rows: &mut Vec<VoiceLine>) {
-    for relay in relays {
-        let wrapped = crate::geometry::hard_wrap_tokens(&relay.sentence, width).into_iter();
-        rows.extend(wrapped.map(VoiceLine::Relay));
-    }
-}
+/// The key that chooses who takes over, while the conversation shows the line that offers it.
+pub(crate) const CHOOSE_KEY: char = 'f';
 
 /// The weighted tokens `g` / `Space g` add to a run's budget: a fixed step that lets a stopped run
 /// go on without a decision, and that a person raises again with another press.
@@ -361,6 +339,8 @@ pub struct TuiApp {
     pub new_runs: new_run::NewRuns,
     /// Whether the screen on display settles what stopped a New run, so leaving it goes back there.
     settles_new_run: bool,
+    /// What a person came to Settings to choose from a conversation.
+    choosing_takeover: Option<settings::runners::ChoosingTakeover>,
     /// The run whose first decision opens as soon as it waits, while the person is on its map.
     awaited_decision: Option<RunId>,
 
@@ -378,13 +358,16 @@ pub struct TuiApp {
     pub voice: VecDeque<VoiceMessage>,
     pub voice_scroll: usize,
     pub voice_tailing: bool,
-    pub voice_tools_open: bool,
+    /// Whether the conversation shows what each tool did and why each model changed.
+    pub voice_details_open: bool,
     pub voice_unread_below: usize,
     pub(crate) message_box: message_box::MessageBox,
     /// The stopped session a person can go on from, with the model it goes on with.
     going_on: Option<next_model::GoingOn>,
-    /// The width and the rows the conversation had when it was last painted.
-    pub(crate) voice_pane: Option<(usize, usize)>,
+    /// The first row on display when the conversation was last painted at its end.
+    pub(crate) voice_tail: usize,
+    /// The runner whose list `Choose who takes over` opens, while the conversation shows that line.
+    pub(crate) voice_offer: Option<String>,
 
     pub plan_review: Option<PlanReviewState>,
     draft_reviews: BTreeMap<DecisionId, PlanReviewState>,
@@ -515,6 +498,7 @@ impl TuiApp {
             in_flight_run_graphs: BTreeSet::new(),
             new_runs: new_run::NewRuns::default(),
             settles_new_run: false,
+            choosing_takeover: None,
             awaited_decision: None,
             active_run: None,
             active_receipt: None,
@@ -529,11 +513,12 @@ impl TuiApp {
             voice: VecDeque::new(),
             voice_scroll: 0,
             voice_tailing: true,
-            voice_tools_open: false,
+            voice_details_open: false,
             voice_unread_below: 0,
             message_box: message_box::MessageBox::default(),
             going_on: None,
-            voice_pane: None,
+            voice_tail: 0,
+            voice_offer: None,
             plan_review: None,
             draft_reviews: BTreeMap::new(),
             next_note_submission_id: 0,
@@ -939,7 +924,10 @@ impl TuiApp {
                 self.settles_new_run |= from == ScreenId::NewRun;
             }
             ScreenId::EditorDiagnostics => {}
-            _ => self.settles_new_run = false,
+            _ => {
+                self.settles_new_run = false;
+                self.choosing_takeover = None;
+            }
         }
         if self.screen != ScreenId::RunMap {
             self.awaited_decision = None;
@@ -1772,7 +1760,7 @@ impl TuiApp {
         if self.run_detail_tab == RunDetailTab::Voice
             && (matches!(
                 key.code,
-                KeyCode::Char('j' | 'k' | 'G' | 'g' | 't')
+                KeyCode::Char('j' | 'k' | 'G' | 'g' | 't' | CHOOSE_KEY)
                     | KeyCode::Up
                     | KeyCode::Down
                     | KeyCode::PageUp
@@ -2067,7 +2055,8 @@ impl TuiApp {
         if self.active_run.as_ref().map(|r| &r.id) != run.as_ref().map(|r| &r.id) {
             self.message_box.open = false;
             self.voice.clear();
-            self.voice_tools_open = false;
+            self.voice_details_open = false;
+            self.voice_offer = None;
             self.voice_scroll = 0;
             self.voice_tailing = true;
             self.voice_unread_below = 0;
@@ -2079,124 +2068,24 @@ impl TuiApp {
         self.follow_the_agent();
     }
 
-    /// Join text before wrapping so a provider fragment never forces a line break.
-    pub(crate) fn voice_lines(&self, width: usize) -> Vec<VoiceLine> {
-        let mut rows = Vec::new();
-        let entries = self.voice.iter().enumerate();
-        let entries: Vec<_> = entries
-            .map(|(at, msg)| Entry::of_message(at, msg))
-            .collect();
-        let run = self.active_run.as_ref();
-        let beside = run.map(|run| Beside::of(&run.sessions, &entries));
-        let beside = beside.unwrap_or_default();
-        let mut previous = None;
-        let mut row = String::new();
-        let mut messages = self.voice.iter().enumerate().peekable();
-        while let Some((at, msg)) = messages.next() {
-            let cursor = msg.cursor();
-            let relays = beside.relays_before(at);
-            if msg.tool_call.is_some() {
-                say(&row, width, &mut rows);
-                row.clear();
-                say_relays(relays, width, &mut rows);
-                let mut calls = vec![msg];
-                while let Some((_, next)) =
-                    messages.next_if(|(_, m)| cursor.groups_with(&m.cursor()))
-                {
-                    calls.push(next);
-                }
-                self.tool_lines(&calls, width, &mut rows);
-                previous = None;
-                continue;
-            }
-            if !previous
-                .as_ref()
-                .is_some_and(|prev| cursor.continues_prose(prev))
-            {
-                say(&row, width, &mut rows);
-                say_relays(relays, width, &mut rows);
-                if let Some(author) = beside.other_author(at) {
-                    let name = crate::geometry::hard_wrap_tokens(&author.name, width);
-                    rows.extend(name.into_iter().map(VoiceLine::By));
-                }
-                row = format!("[#{} {}] ", msg.seq, msg.kind);
-                if let Some(run) = self.active_run.as_ref().filter(|r| r.sessions.len() > 1) {
-                    if let Some(agent) = run.sessions.iter().find(|a| a.id == msg.session_id) {
-                        row.push_str(&format!("{} / visit {}  ", agent.node, agent.visit));
-                    }
-                }
-            }
-            row.push_str(&msg.text);
-            previous = Some(cursor);
+    /// Moves the conversation `rows` up, which lets go of its end.
+    fn scroll_voice_up(&mut self, rows: usize) -> UpdateOutcome {
+        if self.voice_tailing {
+            self.voice_scroll = self.voice_tail;
         }
-        say(&row, width, &mut rows);
-        say_relays(&beside.at_the_end, width, &mut rows);
-        rows
+        self.voice_tailing = false;
+        self.voice_scroll = self.voice_scroll.saturating_sub(rows);
+        UpdateOutcome::handled(Vec::new())
     }
 
-    fn tool_lines(&self, calls: &[&VoiceMessage], width: usize, rows: &mut Vec<VoiceLine>) {
-        use yunta_render::voice::{details, duration, preview, status, Group};
-        let Some(first) = calls.first() else { return };
-        let mut group = Group::default();
-        for msg in calls {
-            group.add(status(&msg.kind));
+    /// Moves the conversation `rows` down. At its end it follows what comes next.
+    fn scroll_voice_down(&mut self, rows: usize) -> UpdateOutcome {
+        self.voice_scroll = self.voice_scroll.saturating_add(rows).min(self.voice_tail);
+        if self.voice_scroll == self.voice_tail {
+            self.voice_tailing = true;
+            self.voice_unread_below = 0;
         }
-        let agent = self
-            .active_run
-            .as_ref()
-            .filter(|r| r.sessions.len() > 1)
-            .and_then(|r| r.sessions.iter().find(|a| a.id == first.session_id))
-            .map(|a| format!("{} / visit {}  ", a.node, a.visit))
-            .unwrap_or_default();
-        if group.count > 1 {
-            say(&format!("{agent}{}", group.summary()), width, rows);
-        }
-        for msg in calls {
-            let Some(tool) = msg.tool_call.as_ref() else {
-                continue;
-            };
-            let state = status(&msg.kind);
-            if group.count > 1 && !self.voice_tools_open && state == "finished" {
-                continue;
-            }
-            let time = tool
-                .duration_ms
-                .map(|n| format!(" · {}", duration(n)))
-                .unwrap_or_default();
-            let prefix = if group.count > 1 { "  " } else { &agent };
-            let mut line = format!("{prefix}[{state}{time}] ");
-            if self.voice_tools_open {
-                line.push_str(&details(tool, state));
-            } else {
-                line.push_str(&tool.name);
-                let summary = preview(tool);
-                if !summary.is_empty() {
-                    line.push(' ');
-                    line.push_str(&crate::geometry::truncate_to_width(
-                        &summary,
-                        width / 2,
-                        "…",
-                    ));
-                }
-                if let Some(issue) = tool
-                    .result
-                    .as_deref()
-                    .filter(|_| state == "failed")
-                    .and_then(|s| s.lines().next())
-                {
-                    line.push_str(" · ");
-                    line.push_str(&crate::geometry::truncate_to_width(issue, width, "…"));
-                }
-            }
-            say(&line, width, rows);
-        }
-    }
-
-    fn voice_tail_start(&self) -> usize {
-        let Some((width, rows)) = self.voice_pane else {
-            return 0;
-        };
-        self.voice_lines(width).len().saturating_sub(rows)
+        UpdateOutcome::handled(Vec::new())
     }
 
     pub(crate) fn session_control(&self, method: Method) -> bool {
@@ -2207,10 +2096,15 @@ impl TuiApp {
         if self.message_box.open {
             return self.handle_message_key(key);
         }
+        let half = usize::from((self.viewport.1 / 2).max(4));
         match key.code {
             KeyCode::Char('t') if key.modifiers.is_empty() => {
-                self.voice_tools_open = !self.voice_tools_open;
+                self.voice_details_open = !self.voice_details_open;
                 UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char(CHOOSE_KEY) if key.modifiers.is_empty() => {
+                let runner = self.voice_offer.take();
+                runner.map_or_else(UpdateOutcome::ignored, |it| self.choose_who_takes_over(it))
             }
             KeyCode::Esc | KeyCode::Char('q' | 'h') => {
                 self.screen = self.session_origin;
@@ -2229,72 +2123,15 @@ impl TuiApp {
             KeyCode::Char('!') if self.session_control(Method::SessionInterrupt) => {
                 self.session_action(true)
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                if self.voice_tailing {
-                    self.voice_scroll = self.voice_tail_start();
-                }
-                self.voice_tailing = false;
-                self.voice_scroll = self.voice_scroll.saturating_sub(1);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                let tail = self.voice_tail_start();
-                if self.voice_tailing {
-                    self.voice_scroll = tail;
-                } else {
-                    self.voice_scroll = self.voice_scroll.saturating_add(1).min(tail);
-                    if self.voice_scroll == tail {
-                        self.voice_tailing = true;
-                        self.voice_unread_below = 0;
-                    }
-                }
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::PageUp => {
-                let half = usize::from((self.viewport.1 / 2).max(4));
-                if self.voice_tailing {
-                    self.voice_scroll = self.voice_tail_start();
-                }
-                self.voice_tailing = false;
-                self.voice_scroll = self.voice_scroll.saturating_sub(half);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::PageDown => {
-                let half = usize::from((self.viewport.1 / 2).max(4));
-                let tail = self.voice_tail_start();
-                if self.voice_tailing {
-                    self.voice_scroll = tail;
-                } else {
-                    self.voice_scroll = self.voice_scroll.saturating_add(half).min(tail);
-                    if self.voice_scroll == tail {
-                        self.voice_tailing = true;
-                        self.voice_unread_below = 0;
-                    }
-                }
-                UpdateOutcome::handled(Vec::new())
-            }
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_voice_up(1),
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_voice_down(1),
+            KeyCode::PageUp => self.scroll_voice_up(half),
+            KeyCode::PageDown => self.scroll_voice_down(half),
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let half = usize::from((self.viewport.1 / 2).max(4));
-                if self.voice_tailing {
-                    self.voice_scroll = self.voice_tail_start();
-                }
-                self.voice_tailing = false;
-                self.voice_scroll = self.voice_scroll.saturating_sub(half);
-                UpdateOutcome::handled(Vec::new())
+                self.scroll_voice_up(half)
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let half = usize::from((self.viewport.1 / 2).max(4));
-                let tail = self.voice_tail_start();
-                if self.voice_tailing {
-                    self.voice_scroll = tail;
-                } else {
-                    self.voice_scroll = self.voice_scroll.saturating_add(half).min(tail);
-                    if self.voice_scroll == tail {
-                        self.voice_tailing = true;
-                        self.voice_unread_below = 0;
-                    }
-                }
-                UpdateOutcome::handled(Vec::new())
+                self.scroll_voice_down(half)
             }
             KeyCode::Home | KeyCode::Char('g') => {
                 self.voice_tailing = false;
@@ -2825,7 +2662,7 @@ impl TuiApp {
                     }
                     return self.return_to_new_run();
                 }
-                self.screen = ScreenId::Runs;
+                self.screen = self.back_from_choosing().unwrap_or(ScreenId::Runs);
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char(c @ ('1'..='8')) => self.jump_cockpit_screen(c),
@@ -4074,6 +3911,7 @@ impl TuiApp {
                         Err(err) => cfg.fields.preview_error = Some(err.fix),
                         _ => {}
                     }
+                    effects.extend(self.open_awaited_list(scope, true));
                 }
             }
             News::ConfigLoaded {
@@ -4113,6 +3951,7 @@ impl TuiApp {
                     }
                     effects.extend(cfg.rebuild_fields(target_scope));
                 }
+                effects.extend(self.open_awaited_list(target_scope, false));
                 if let Some(recovery) = &mut self.editor_recovery {
                     if matches!(recovery.target, EditorTarget::Config { scope: s } if s == target_scope)
                         && recovery.conflict_notice.is_some()
@@ -6881,186 +6720,19 @@ mod voice_tests {
         assert_eq!(app.voice_unread_below, 0);
     }
 
-    /// The voice pane of `app` at the width it has in a terminal of 80 columns.
-    fn voice(app: &TuiApp) -> Vec<String> {
-        let lines = app.voice_lines(78).into_iter();
-        let lines = lines.map(|line| match line {
-            VoiceLine::Said(text) | VoiceLine::By(text) | VoiceLine::Relay(text) => text,
-        });
-        lines.collect()
-    }
-
-    /// Where the CLI moves to another model, the conversation says what happened, whole at any
-    /// width. Each answer of that model has its name above, and keeps it when the session is back
-    /// on its own.
-    ///
-    /// Reached by: `crates/render/src/relay.rs`, `crates/protocol/src/views.rs`
-    #[test]
-    fn each_answer_of_another_model_names_it_above() {
-        let mut app = seeded_app();
-        let mut run = app.runs[0].clone();
-        run.sessions = vec![session(0, "Fable 5.2")];
-        app.active_run = Some(run.clone());
-        let opus = yunta_domain::session_model::StandInView {
-            model_name: "Opus 4.8".into(),
-            effort: None,
-            from: "Fable 5.2".into(),
-            because: Some(yunta_domain::session_model::RelayCause::Flagged),
-        };
-        for (seq, kind, text, author) in [
-            (1, "voice", "Fable wrote ", None),
-            (2, "voice", "this", None),
-            (3, "voice", "Opus wrote this", Some(&opus)),
-            (4, "tool", "Bash", None),
-            (5, "voice", "And this", Some(&opus)),
-            (6, "voice", "Fable is back", None),
-        ] {
-            app.apply_news(News::VoiceReceived(VoiceMessage {
-                run_id: run.id.clone(),
-                session_id: run.sessions[0].id.clone(),
-                seq,
-                tool_call: None,
-                turn: Some(1),
-                kind: kind.into(),
-                text: text.into(),
-                stand_in: author.cloned().map(Box::new),
-            }));
-        }
-        assert_eq!(
-            voice(&app),
-            [
-                "[#1 voice] Fable wrote this",
-                "Fable 5.2 does not take requests flagged as unsafe. Claude Code chose Opus 4.8",
-                " for this one.",
-                "Opus 4.8",
-                "[#3 voice] Opus wrote this",
-                "[#4 tool] Bash",
-                "Opus 4.8",
-                "[#5 voice] And this",
-                "[#6 voice] Fable is back",
-            ]
-        );
-    }
-
-    /// Two sessions of one conversation repeat a `seq`, and each answer keeps its own author.
-    ///
-    /// Reached by: `crates/render/src/relay.rs`, `crates/protocol/src/views.rs`
-    #[test]
-    fn a_conversation_of_two_sessions_says_where_the_next_model_goes_on() {
-        let mut app = seeded_app();
-        let mut run = app.runs[0].clone();
-        run.sessions = vec![
-            session(0, "Fable 5.2"),
-            goes_on(session(1, "GPT 6.2 Sol"), "Fable 5.2"),
-        ];
-        app.active_run = Some(run.clone());
-        for (id, text) in [(0, "Fable wrote this"), (1, "Sol wrote this")] {
-            app.apply_news(News::VoiceReceived(VoiceMessage {
-                run_id: run.id.clone(),
-                session_id: yunta_domain::id::SessionId::from_parts(17, id),
-                seq: 1,
-                tool_call: None,
-                turn: Some(1),
-                kind: "voice".into(),
-                text: text.into(),
-                stand_in: None,
-            }));
-        }
-        let step = &run.sessions[0].node;
-        assert_eq!(
-            voice(&app),
-            [
-                format!("[#1 voice] {step} / visit 1  Fable wrote this"),
-                "Fable 5.2 ran out of quota. builder goes on with GPT 6.2 Sol, which gets the "
-                    .to_owned(),
-                "files as they are and a summary.".to_owned(),
-                "GPT 6.2 Sol".to_owned(),
-                format!("[#1 voice] {step} / visit 1  Sol wrote this"),
-            ]
-        );
-    }
-
-    /// The session `id` of `builder`, which was asked to run `model_name`.
-    fn session(id: u128, model_name: &str) -> yunta_protocol::views::SessionView {
-        yunta_protocol::views::SessionView {
-            distinct: None,
-            goes_on_from: None,
-            id: yunta_domain::id::SessionId::from_parts(17, id),
-            node: seeded_app().runs[1].route.nodes[0].path.clone(),
-            visit: 1,
-            active: true,
-            parked: false,
-            accounting: None,
-            runner: "builder".into(),
-            provider: "claude".into(),
-            cli: Some(yunta_domain::config::KnownCli::Claude),
-            model: "the-id-1".into(),
-            model_name: model_name.into(),
-            effort: Some("high".into()),
-            took_over: None,
-            stand_in: None,
-            earlier_stand_ins: Vec::new(),
-            backend: yunta_domain::launch::SandboxBackend::External,
-        }
-    }
-
-    /// `next` as the session that goes on with the work of the first one, which ran `from`.
-    fn goes_on(
-        next: yunta_protocol::views::SessionView,
-        from: &str,
-    ) -> yunta_protocol::views::SessionView {
-        yunta_protocol::views::SessionView {
-            distinct: None,
-            goes_on_from: Some(yunta_domain::id::SessionId::from_parts(17, 0)),
-            took_over: Some(yunta_domain::session_model::TookOverView {
-                from: from.into(),
-                because: yunta_domain::session_model::RelayCause::OutOfQuota,
-            }),
-            ..next
-        }
-    }
-
-    /// A terminal of 80 columns has the model a person picked and the one that answers, whole, in
-    /// the Inbox and on the map, and says nothing else of them there.
-    ///
-    /// Reached by: `crates/tui/src/views/runs.rs`, `crates/tui/src/views/run_map.rs`
-    #[test]
-    fn eighty_columns_hold_the_pick_and_who_answers() {
-        let mut app = seeded_app();
-        let mut run = app.runs[1].clone();
-        let first = yunta_protocol::views::SessionView {
-            active: false,
-            ..session(0, "Fable 5.2")
-        };
-        run.sessions = vec![first, goes_on(session(1, "GPT 6.2 Sol"), "Fable 5.2")];
-        run.route.nodes[0].visits = 1;
-        run.route.nodes[0].seats = vec![yunta_protocol::views::SeatView {
-            role: "builder".parse().unwrap(),
-            runner: "builder".parse().unwrap(),
-            cli: None,
-            model: "Fable 5.2 · High".into(),
-            picked: true,
-        }];
-        app.runs = vec![run.clone()];
-        app.set_active_run(Some(run));
-        app.selected_node = 0;
+    /// The conversation as a terminal of 80 columns paints it.
+    fn voice(app: &mut TuiApp) -> Vec<String> {
+        app.screen = ScreenId::LiveSession;
         let theme = crate::theme::TuiTheme::plain_unicode();
-        for screen in [ScreenId::Inbox, ScreenId::RunMap] {
-            app.screen = screen;
-            let drawn = crate::views::render_app_to_text(&mut app, 80, 30, &theme);
-            // The panel of the run is the last of a row, and its words go on in the row below.
-            let last = drawn.lines().map(|line| {
-                let line = line.trim_end().trim_end_matches('│');
-                line.rsplit('│').next().unwrap_or(line)
-            });
-            let words: Vec<_> = last.flat_map(str::split_whitespace).collect();
-            let words = words.join(" ");
-            assert!(
-                words.contains("Fable 5.2 → GPT 6.2 Sol"),
-                "{screen:?}\n{drawn}"
-            );
-            assert!(!words.contains("ran out of quota"), "{screen:?}\n{drawn}");
+        let drawn = crate::views::render_app_to_text(app, 80, 40, &theme);
+        let rows = drawn.lines().skip_while(|row| !row.starts_with("┌ Voice"));
+        let rows = rows.skip(1).take_while(|row| !row.starts_with('└'));
+        let rows = rows.map(|row| row.trim_matches('│').trim().to_owned());
+        let mut rows: Vec<String> = rows.collect();
+        while rows.last().is_some_and(String::is_empty) {
+            rows.pop();
         }
+        rows
     }
 
     /// Reached by: `crates/render/src/voice.rs`, `crates/protocol/src/views.rs`
@@ -7095,7 +6767,7 @@ mod voice_tests {
             }));
         }
         assert_eq!(app.voice.len(), 2);
-        let summary = voice(&app).join("\n");
+        let summary = voice(&mut app).join("\n");
         assert!(
             summary.contains("2 tools · 1 failed")
                 && summary.contains("output 2")
@@ -7105,7 +6777,7 @@ mod voice_tests {
         app.run_detail_tab = RunDetailTab::Voice;
         let toggle = KeyEvent::plain(KeyCode::Char('t'));
         app.handle_run_map_key(toggle);
-        let expanded = voice(&app).join("\n");
+        let expanded = voice(&mut app).join("\n");
         assert!(
             expanded.contains("output 1")
                 && expanded.contains("test 2")
@@ -7113,7 +6785,7 @@ mod voice_tests {
             "{expanded}"
         );
         app.handle_live_session_key(toggle);
-        assert!(!app.voice_tools_open);
+        assert!(!app.voice_details_open);
     }
 
     #[test]
@@ -7144,7 +6816,7 @@ mod voice_tests {
             }));
         }
         assert_eq!(
-            voice(&app),
+            voice(&mut app),
             [
                 "[#9 voice] I asked you three questions.",
                 "",
@@ -7159,7 +6831,7 @@ mod voice_tests {
         app.screen = ScreenId::LiveSession;
         let theme = crate::theme::TuiTheme::plain_unicode();
         let _ = crate::views::render_app_to_text(&mut app, 80, 24, &theme);
-        let tail = app.voice_tail_start();
+        let tail = app.voice_tail;
         assert!(tail > 1);
         app.handle_live_session_key(KeyEvent::plain(KeyCode::Up));
         assert_eq!(app.voice_scroll, tail - 1);
