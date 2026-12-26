@@ -8,6 +8,7 @@ use yunta_testkit::run_thread::RecordedRun;
 
 use super::recorded::{one_answer, Watched};
 use super::*;
+use crate::state::run::evidence::About;
 use crate::state::run::keys::Key;
 
 /// Everything a terminal can report that the window could take, but for text.
@@ -167,6 +168,7 @@ fn takes_text(screen: &RunScreen) -> bool {
 /// - A key neither lists does nothing.
 /// - `?` lists the keys of the place, all of them, and gives the window back as it was.
 /// - The row always says how to go back, and where the rest of the keys are.
+/// - What the header names with a letter is a key of the place, unless it is what is open.
 ///
 /// The second and the third are about the table of keys alone, so two places with the same table
 /// are looked at once.
@@ -183,6 +185,7 @@ fn the_keys_do_what_the_window_says_wherever_a_person_is() {
             let mut rules = vec![
                 listed_keys_do_something(&watched, &before, &keys),
                 the_row_keeps_the_way_back(&mut watched),
+                the_header_names_keys_of_the_place(&mut watched, &keys),
             ];
             let screen = watched.screen();
             let named = keys.iter().map(|key| format!("{} {}", key.keys, key.word));
@@ -275,6 +278,30 @@ fn the_row_keeps_the_way_back(watched: &mut Watched) -> Outcome {
         return Ok(());
     }
     seen.says(seen.keys(), "? Keys")
+}
+
+fn the_header_names_keys_of_the_place(watched: &mut Watched, keys: &[Key]) -> Outcome {
+    let screen = watched.screen();
+    if takes_text(screen) || screen.picking.is_some() {
+        return Ok(());
+    }
+    let reads_the_record = screen.keyboard == Keyboard::Evidence
+        && (screen.evidence.as_ref()).is_some_and(|open| matches!(open.about, About::Record(_)));
+    let header = watched.at.look().header();
+    let offers = [("r", "Record"), ("a", "Side chat")].into_iter();
+    let idle: Vec<&str> = offers
+        .filter(|(letter, words)| header.contains(&format!("{letter} {words}")))
+        .filter(|(letter, _)| !(reads_the_record && *letter == "r"))
+        .filter(|(letter, _)| !keys.iter().any(|key| key.keys == *letter))
+        .map(|(_, words)| words)
+        .collect();
+    if idle.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the header offers {}, which has no key",
+        idle.join(" and ")
+    ))
 }
 
 /// Enter on anything Tab goes to does what the row of keys says it does, and Tab goes to

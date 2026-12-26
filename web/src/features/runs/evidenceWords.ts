@@ -20,7 +20,7 @@ import type {
   ThreadEntryBody,
   ThreadTask,
 } from "../../protocol/generated";
-import { counted, grouped } from "../models/words";
+import { counted } from "../models/words";
 import { placeLabel, printedSays, type TonedLine } from "./runWindow";
 
 export type Plan = Extract<ThreadEntryBody, { kind: "plan" }>;
@@ -140,7 +140,7 @@ const BEFORE_THE_WORK: Readonly<Record<BaseStatus, string>> = {
 /** What a criterion gave before the work. */
 export function baseSays({ base_status: status, is_guard }: BaseCriterionView): string {
   const says = BEFORE_THE_WORK[status];
-  return is_guard ? `${says}, and has to keep passing` : says;
+  return is_guard ? `${says}, and it has to keep passing` : says;
 }
 
 /** The files that show the proof of `task`, once each, of the ones the run has. */
@@ -304,8 +304,8 @@ export function emptySays({ does, state }: Step): string {
 
 /** How much of a change is not in sight. */
 export function cutSays(cut: number): string {
-  const more = cut === 1 ? "line is" : "lines are";
-  return `${grouped(cut)} more ${more} left out. Read the whole file in the run’s branch.`;
+  const more = counted(cut, "more line is", "more lines are");
+  return `${more} left out. Read the whole file in the run’s branch.`;
 }
 
 /** How to go on after a failure that waits to be answered, and where to try it for free. */

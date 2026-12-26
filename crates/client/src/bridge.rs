@@ -22,10 +22,11 @@ use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, RunnerName, Sessio
 use yunta_domain::model::{ModelPick, NotAPick};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, DelegatedActor,
-    EventsAckParams, EventsSincePage, EventsSinceParams, PublicEventRecord, Role, RunActionParams,
-    RunGrantParams, RunGrantResult, RunIdParams, RunResumeParams, SessionMessageParams,
-    TokenCreateParams, TokenCreatedView, TokenPurpose,
+    AckResult, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult,
+    DecisionSubmission, DelegatedActor, EventsAckParams, EventsSincePage, EventsSinceParams,
+    PublicEventRecord, ResumeSubmission, Role, RunActionParams, RunGrantParams, RunGrantResult,
+    RunIdParams, RunResumeParams, SessionMessageParams, TokenCreateParams, TokenCreatedView,
+    TokenPurpose,
 };
 use yunta_protocol::views::{DecisionView, RunView};
 
@@ -660,17 +661,20 @@ pub async fn execute_bridge_command(
             let _: DecisionResolveResult = client
                 .call(
                     "decision.resolve",
-                    &yunta_protocol::methods::DecisionSubmission::scoped(DecisionResolveParams {
-                        run_id: run_id.clone(),
-                        decision_id,
-                        option,
-                        text,
-                        answers: BTreeMap::new(),
-                        notes: Vec::new(),
-                        model,
-                        delegated_actor,
-                        expected_revision: None,
-                    }),
+                    &DecisionSubmission {
+                        return_after_commit: true,
+                        ..DecisionSubmission::scoped(DecisionResolveParams {
+                            run_id: run_id.clone(),
+                            decision_id,
+                            option,
+                            text,
+                            answers: BTreeMap::new(),
+                            notes: Vec::new(),
+                            model,
+                            delegated_actor,
+                            expected_revision: None,
+                        })
+                    },
                 )
                 .await?;
             Ok(BridgeCommandOutcome::DecisionResolved)
@@ -738,12 +742,15 @@ pub async fn execute_bridge_command(
             let _: RunView = client
                 .call(
                     "run.resume",
-                    &RunResumeParams {
-                        run_id: run_id.clone(),
-                        grant_tokens: None,
-                        runner_override: runner,
-                        model,
-                        delegated_actor,
+                    &ResumeSubmission {
+                        resume: RunResumeParams {
+                            run_id: run_id.clone(),
+                            grant_tokens: None,
+                            runner_override: runner,
+                            model,
+                            delegated_actor,
+                        },
+                        return_after_commit: true,
                     },
                 )
                 .await?;

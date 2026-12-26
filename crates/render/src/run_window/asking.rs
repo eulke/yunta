@@ -2,7 +2,8 @@
 //!
 //! The daemon pushes nothing of a chat, so the window waits for it: `side_chat.get` with the
 //! mark of the chat it has answers as soon as the chat differs. It waits only while a question
-//! is being answered and the pane is open, and never asks when nothing is.
+//! is being answered and the pane is open. Otherwise it reads the chat once at each moment of the
+//! run, since what is worth asking changes with it.
 //!
 //! A draft is words for the box. Taking it puts them there, after what the person wrote, and
 //! sends nothing.
@@ -48,6 +49,8 @@ pub enum ChatAct {
 pub(super) struct SideChatPane {
     open: bool,
     chat: Option<SideChat>,
+    /// The run is at another moment since the chat was last asked for.
+    of_an_earlier_moment: bool,
     /// A `side_chat.get` is on its way.
     waits: bool,
     asked: Option<Asked>,
@@ -180,7 +183,12 @@ impl RunWindow {
             ChatAct::Close => {
                 self.chat.open = false;
                 self.chat.waits = false;
-                Reaction::focus(Focus::Text)
+                // Back to the box, whatever it holds.
+                Reaction::focus(if self.confirming.is_some() {
+                    Focus::Confirmation
+                } else {
+                    Focus::Text
+                })
             }
             ChatAct::Write(text) => {
                 self.chat.text = text;
@@ -330,18 +338,29 @@ impl RunWindow {
         Reaction::default()
     }
 
-    /// Reads the chat when nobody did or a question was lost, and waits for the answer being
-    /// written.
+    /// The daemon suggests questions by the moment of the run, and the thread says when it
+    /// changes.
+    pub(super) fn the_chat_follows_the_moment(&mut self, before: Option<&RunThread>) -> Reaction {
+        let now = self.thread.as_ref().map(|thread| &thread.moment);
+        if before.is_some_and(|before| now != Some(&before.moment)) {
+            self.chat.of_an_earlier_moment = true;
+        }
+        self.chat_wakes()
+    }
+
+    /// Reads the chat when what it holds is not of now or a question was lost, and waits for the
+    /// answer being written.
     pub(super) fn chat_wakes(&mut self) -> Reaction {
         let pane = &self.chat;
         let idle = !self.open || !pane.open || pane.waits || self.link != Link::Online;
         let lost = pane.lost_a_question();
-        let held = pane.chat.as_ref().filter(|_| !lost);
+        let held = (pane.chat.as_ref()).filter(|_| !lost && !pane.of_an_earlier_moment);
         let after = held.map(|chat| chat.mark.clone());
         if idle || (pane.asked.is_some() && !lost) || (after.is_some() && !pane.answering()) {
             return Reaction::default();
         }
         self.chat.waits = true;
+        self.chat.of_an_earlier_moment = false;
         Reaction::send(Call::ReadChat(SideChatGetParams {
             run_id: self.id.clone(),
             after,
@@ -376,7 +395,7 @@ impl RunWindow {
         let (Some(words), Some((_, used))) = (words, self.draft_goes()) else {
             return Reaction::default();
         };
-        if self.is_sending() || self.chat.used.contains_key(&id) {
+        if self.is_signing() || self.chat.used.contains_key(&id) {
             return Reaction::default();
         }
         self.confirming = None;

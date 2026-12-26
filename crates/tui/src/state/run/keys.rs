@@ -398,8 +398,7 @@ impl RunScreen {
                 Does::Previous,
             );
         }
-        table.row("a", &[letter('a')], "Side chat", Does::SideChat);
-        table.row("r", &[letter('r')], "Record", Does::Record);
+        Self::what_opens_beside(table);
         // One thing at a time, the last one opened first.
         let closes = if self.evidence.is_some() {
             Some(Does::CloseEvidence)
@@ -430,6 +429,12 @@ impl RunScreen {
         self.act_keys(table);
         table.everywhere();
         table.terminal(closes);
+    }
+
+    /// What the header offers at every moment, also to somebody who is about to sign.
+    fn what_opens_beside(table: &mut Table) {
+        table.row("a", &[letter('a')], "Side chat", Does::SideChat);
+        table.row("r", &[letter('r')], "Record", Does::Record);
     }
 
     /// The options of the decision in the box, by their order. `in_row` is whether the row at the
@@ -637,6 +642,7 @@ impl RunScreen {
             Does::Previous,
         );
         table.row("Esc", &[key(KeyCode::Esc)], "Back", Does::Press(Stop::Back));
+        Self::what_opens_beside(table);
         table.moves(Way::of(&self.laid.above_text), self.page(), Does::Scroll);
         table.terminal(Some(Does::Press(Stop::Back)));
         table.row("?", &[letter('?')], "Keys", Does::Keys);

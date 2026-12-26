@@ -37,6 +37,7 @@ A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-deci
 
 - Evidence and the side chat open beside the thread from 120 columns, and over it in a narrower terminal. The smallest size is 60 columns by 24 rows.
 - When you come back to the terminal window, Yunta reads the open decision again. A change to your configuration shows without a restart.
+- When the daemon stops, nothing can be signed. Yunta looks for it every second, and the run catches up when it is back.
 - What you write stays while `yunta tui` runs.
 
 ### Keys while you read a run
@@ -58,7 +59,7 @@ A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-deci
 | `e`, `l`, `I` | Open the workflow, copy the link or copy the run ID |
 | `H` | Compare in Health |
 
-An act that changes the run asks first. A key shows only when the run allows its act.
+An act that changes the run asks first. `a` and `r` work while it asks, and the question stays open. A key shows only when the run allows its act.
 
 ### Keys while you write, ask or read evidence
 

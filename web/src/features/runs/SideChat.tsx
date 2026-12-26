@@ -89,12 +89,14 @@ function Log({ asked, children }: { asked: number; children: ReactNode }) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: a question asked is what moves it
   useLayoutEffect(place, [asked]);
   useEffect(() => {
-    const text = log.current?.firstElementChild;
-    if (!text) return;
+    const pane = log.current;
+    if (!pane?.firstElementChild) return;
     const sizes = new ResizeObserver(() => {
       if (placed.current !== null) place();
     });
-    sizes.observe(text);
+    // The pane also changes alone, when the suggestions come back under an answer.
+    sizes.observe(pane);
+    sizes.observe(pane.firstElementChild);
     return () => sizes.disconnect();
   }, [place]);
   return (

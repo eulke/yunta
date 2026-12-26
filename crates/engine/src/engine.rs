@@ -63,7 +63,7 @@ use yunta_protocol::views::{
     DecisionView, GrantProposalView, LaunchIssueView, Page, PreflightIssue, PreflightIssueKind,
     PreflightReport, ProjectInitView, ProjectView, ProviderGatewayStatusView, ProviderStatusView,
     RemediationAction, RunOutline, RunView, RunnerChangeView, RunnerModelView, StatsView,
-    VerifyReport, VoiceMessage, WorkflowInputView,
+    VerifyReport, VoiceMessage, WorkflowInputView, WrittenAmount,
 };
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_sandbox::compose::{
@@ -9488,28 +9488,13 @@ impl Engine {
             && params.option.as_str() == "grant"
         {
             let offered = self.offered_grant(&params.run_id, &state, &events, &open_dec.node)?;
-            let notation = offered.cap.notation();
-            let amount = match params.text.as_deref().map(str::trim) {
-                None | Some("") => offered.amount,
-                Some(raw) => notation.parse(raw).map_err(|refusal| {
-                    ProtocolError::invalid(
-                        "grant_amount",
-                        format!(
-                            "{refusal}, or none to grant the proposed {}",
-                            notation.reading(offered.amount)
-                        ),
-                    )
-                })?,
+            let grant = match written(params.text.as_deref()) {
+                Some(text) => {
+                    self.grant_as_written(&params.run_id, &state, &events, &offered, text)?
+                }
+                None => offered,
             };
-            self.check_grant_in(
-                &params.run_id,
-                &state,
-                &events,
-                offered.cap,
-                amount,
-                offered.node.as_ref(),
-            )?;
-            Some((offered.cap, amount, offered.node))
+            Some((grant.cap, grant.amount, grant.node))
         } else {
             None
         };
@@ -11442,13 +11427,24 @@ impl Engine {
         Ok(processed)
     }
 
-    /// Resumes a stopped run, optionally granting tokens, overriding the runner or picking the
-    /// model its next sessions run on.
+    /// Resumes a stopped run and drives it until it settles.
     pub async fn resume_run(
         &self,
         params: &RunResumeParams,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
+        self.commit_resume(params, actor.clone())?;
+        self.drive_run(&params.run_id, actor).await?;
+        self.get_run(&params.run_id)
+    }
+
+    /// Records that a stopped run goes on, optionally granting tokens, overriding the runner or
+    /// picking the model its next sessions run on. The caller drives it.
+    pub fn commit_resume(
+        &self,
+        params: &RunResumeParams,
+        actor: Actor,
+    ) -> Result<(), ProtocolError> {
         let cfg = self.load_config();
         let picks = self.checked_resume(params)?;
         let mut batch = Vec::new();
@@ -11470,7 +11466,7 @@ impl Engine {
             batch.extend(picks.into_iter().map(|pick| (actor.clone(), picked(pick))));
         }
         batch.push((
-            actor.clone(),
+            actor,
             EventBody::RunResumed {
                 runner_override: params.runner_override.clone(),
             },
@@ -11487,8 +11483,7 @@ impl Engine {
         self.emit_run_event(&params.run_id);
         // best-effort: rehydrate recorded RAG snippets for deterministic resume replay.
         let _ = self.rehydrate_rag_replay(&params.run_id);
-        self.drive_run(&params.run_id, actor).await?;
-        self.get_run(&params.run_id)
+        Ok(())
     }
 
     /// Grants more of a cap to a live or stopped run, for one node or for the whole run.
@@ -11586,6 +11581,34 @@ impl Engine {
             proposal.node.as_ref(),
         )?;
         Ok(proposal)
+    }
+
+    /// `offered` with the amount a person wrote in `text`. Refused where the answer that carries
+    /// it would be.
+    fn grant_as_written(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+        events: &[Event],
+        offered: &GrantProposal,
+        text: &str,
+    ) -> Result<GrantProposal, ProtocolError> {
+        let notation = offered.cap.notation();
+        let amount = notation.parse(text).map_err(|refusal| {
+            ProtocolError::invalid(
+                "grant_amount",
+                format!(
+                    "{refusal}, or none to grant the proposed {}",
+                    notation.reading(offered.amount)
+                ),
+            )
+        })?;
+        let node = offered.node.as_ref();
+        self.check_grant_in(run_id, state, events, offered.cap, amount, node)?;
+        Ok(GrantProposal {
+            amount,
+            ..offered.clone()
+        })
     }
 
     /// Closes a run permanently without finishing, terminating live sessions, releasing
@@ -12379,11 +12402,12 @@ impl Engine {
     }
 
     /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`. While the decision is
-    /// open, its menu says where what `draft` holds would go. A `remote` reader's view
-    /// is projected from events redacted for a remote reader, so it holds no daemon-side detail
-    /// of a launch, and why `rebind` is withheld reads as a remote reader may read it. What an
-    /// open decision offers that the configuration or the organization decides is read now: the
-    /// runner `rebind` applies, and the grant a cap decision proposes.
+    /// open, its menu says where what `draft` holds would go, and what its text would do as the
+    /// amount of a grant. A `remote` reader's view is projected from events redacted for a remote
+    /// reader, so it holds no daemon-side detail of a launch, and why `rebind` is withheld reads
+    /// as a remote reader may read it. What an open decision offers that the configuration or the
+    /// organization decides is read now: the runner `rebind` applies, and the grant a cap decision
+    /// proposes.
     pub fn get_decision_for_reader(
         &self,
         run_id: &RunId,
@@ -12432,7 +12456,11 @@ impl Engine {
             }
             if grant {
                 let offered = self.offered_grant(run_id, &state, &events, &view.node);
-                show_offered_grant(&mut view, offered);
+                let text = written(draft.text.as_deref());
+                let written = offered.as_ref().ok().zip(text).map(|(offered, text)| {
+                    self.grant_as_written(run_id, &state, &events, offered, text)
+                });
+                show_offered_grant(&mut view, offered, written);
             }
         }
         Ok(view)
@@ -20039,23 +20067,43 @@ fn show_live_drift(view: &mut DecisionView, host: &HostConfig, state: &RunState,
     });
 }
 
+/// The text a person wrote, when they wrote some.
+fn written(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
+}
+
 /// Puts the grant a cap decision offers now into its view: the amount and the words of `grant`,
-/// or, when the grant would be refused, why it is withheld.
-fn show_offered_grant(view: &mut DecisionView, offered: Result<GrantProposal, ProtocolError>) {
-    for entry in view
-        .menu
-        .iter_mut()
-        .filter(|e| e.option.as_str() == "grant")
-    {
-        match &offered {
-            Ok(proposal) => {
-                entry.label = option_name(view.kind, &proposal.label());
-                entry.grant = Some(GrantProposalView::from(proposal));
-            }
-            Err(refusal) => {
-                entry.offered = false;
-                entry.not_offered_reason = Some(refusal.fix.clone());
-            }
+/// with what the amount a person wrote would do, or, when the grant would be refused, why it is
+/// withheld.
+fn show_offered_grant(
+    view: &mut DecisionView,
+    offered: Result<GrantProposal, ProtocolError>,
+    written: Option<Result<GrantProposal, ProtocolError>>,
+) {
+    let kind = view.kind;
+    let label = |grant: &GrantProposal| option_name(kind, &grant.label());
+    let mut menu = view.menu.iter_mut();
+    let Some(entry) = menu.find(|entry| entry.option.as_str() == "grant") else {
+        return;
+    };
+    match &offered {
+        Ok(proposal) => {
+            entry.label = label(proposal);
+            entry.grant = Some(GrantProposalView {
+                written: written.map(|grant| match grant {
+                    Ok(grant) => WrittenAmount::Grants {
+                        label: label(&grant),
+                    },
+                    Err(refusal) => WrittenAmount::Refused {
+                        reason: refusal.fix,
+                    },
+                }),
+                ..GrantProposalView::from(proposal)
+            });
+        }
+        Err(refusal) => {
+            entry.offered = false;
+            entry.not_offered_reason = Some(refusal.fix.clone());
         }
     }
 }

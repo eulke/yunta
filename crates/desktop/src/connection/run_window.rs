@@ -23,9 +23,9 @@ use serde_json::{json, Value};
 use yunta_domain::id::{RunId, Timestamp};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, DecisionGetParams, DecisionMarkOpenedParams, DecisionResolveResult,
-    DecisionSubmission, Method, ProviderModelsParams, RunChangesParams, RunDeleteResult,
-    RunEventsParams, RunGrantResult, RunIdParams, RunPlanParams, SideChatGetParams,
+    AckResult, DecisionGetParams, DecisionMarkOpenedParams, DecisionResolveResult, Method,
+    ProviderModelsParams, RunChangesParams, RunDeleteResult, RunEventsParams, RunGrantResult,
+    RunIdParams, RunPlanParams, SideChatGetParams,
 };
 use yunta_protocol::views::{ProviderModelsView, ProviderStatusView, RunView, VoiceMessage};
 use yunta_render::new_run;
@@ -329,9 +329,20 @@ impl DaemonConnection {
         goes: fn(Focus) -> Goal,
         cx: &mut Context<Self>,
     ) {
-        let Reaction { send, focus, open } = reaction;
+        let Reaction {
+            send,
+            focus,
+            to_the_end,
+            open,
+        } = reaction;
         for call in send {
             self.send_for_run(place, call, cx);
+        }
+        if to_the_end {
+            self.store.update(cx, |s, cx| {
+                s.send_to_the_end(place);
+                cx.notify();
+            });
         }
         if let Some(focus) = focus {
             self.store.update(cx, |s, cx| {
@@ -513,26 +524,19 @@ impl DaemonConnection {
                     });
                 },
             ),
-            Call::Resolve(answer) => {
-                let params = DecisionSubmission {
-                    answer,
-                    return_after_commit: true,
-                    supports_criterion_scopes: true,
-                };
-                self.ask_for_run(
-                    place,
-                    Method::DecisionResolve,
-                    params,
-                    cx,
-                    |conn, place, answer: Result<DecisionResolveResult, _>, cx| match answer {
-                        Ok(result) => {
-                            conn.run_moved(place, &result.run, cx);
-                            conn.tell_run(place, cx, |window, now| window.answered(result, now));
-                        }
-                        Err(error) => conn.tell_run(place, cx, |window, _| window.refused(error)),
-                    },
-                );
-            }
+            Call::Resolve(params) => self.ask_for_run(
+                place,
+                Method::DecisionResolve,
+                params,
+                cx,
+                |conn, place, answer: Result<DecisionResolveResult, _>, cx| match answer {
+                    Ok(result) => {
+                        conn.run_moved(place, &result.run, cx);
+                        conn.tell_run(place, cx, |window, now| window.answered(result, now));
+                    }
+                    Err(error) => conn.tell_run(place, cx, |window, _| window.refused(error)),
+                },
+            ),
             Call::Grant(params) => self.ask_for_run(
                 place,
                 Method::RunGrant,

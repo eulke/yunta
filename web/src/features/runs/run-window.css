@@ -92,7 +92,8 @@
     animation: run-rises 240ms var(--s-ease-standard);
   }
   .run-window:is([data-evidence="true"], [data-chat="true"])
-    > :is(.run-head, .run-thread-pane, .run-foot) {
+    > :is(.run-head, .run-thread-pane, .run-foot),
+  .run-window[data-chat="true"] > .run-side {
     visibility: hidden;
   }
 }

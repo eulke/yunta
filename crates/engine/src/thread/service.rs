@@ -14,17 +14,15 @@ use yunta_domain::event::{EventBody, RunStatus};
 use yunta_domain::fold::OpenDecision;
 use yunta_domain::id::{RunId, SessionId, Timestamp};
 use yunta_domain::outline::Stage;
-use yunta_forge::port::PullRequestState;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunVoiceParams;
 use yunta_protocol::thread::{ChangedFile, RunThread};
-use yunta_protocol::views::PullRequestView;
 use yunta_store::backend::ControlStore;
 use yunta_store::traits::{EventStore, StoreError};
 
-use super::{Around, NextStart, ReaderNow, Sources, Told};
+use super::{Around, ReaderNow, Sources, Told};
 use crate::engine::{store_error_to_protocol, Engine};
-use crate::follow::whose_change_is_left;
+use crate::follow::NextStart;
 
 /// Threads kept at once: the runs a team has on its screens, each a few hundred kilobytes at
 /// most.
@@ -247,7 +245,6 @@ impl Engine {
                 });
                 Some(counted.collect())
             },
-            project_base: &|| self.base_branch(&self.load_config_arc()),
             redact: &redact,
             remote,
         });
@@ -290,7 +287,12 @@ impl Engine {
         }
         let pull_request = read.and_then(|read| read.pull_request);
         Ok(Around {
-            next: self.next_start(run, told, pull_request.as_ref()),
+            next: match state.status {
+                RunStatus::Stopped | RunStatus::Finished => {
+                    self.next_start(run, state, pull_request.as_ref())
+                }
+                RunStatus::Running | RunStatus::Waiting | RunStatus::Closed => NextStart::default(),
+            },
             pull_request,
             // Nobody follows a run that goes on.
             followed_by: match state.status {
@@ -301,28 +303,6 @@ impl Engine {
             },
             followed_is_gone,
         })
-    }
-
-    /// Where a run that follows this one starts, by what is known without asking anybody: the
-    /// start itself asks the forge and git, and may find that the base has the change by then.
-    fn next_start(&self, run: &RunId, told: &Told, own: Option<&PullRequestView>) -> NextStart {
-        let (Some(base), Some(by)) = (told.project_base(), whose_change_is_left(run, told.state()))
-        else {
-            return NextStart::Fresh;
-        };
-        let passed_on = by != *run;
-        let theirs = match passed_on {
-            true => self.get_run(&by).ok().and_then(|by| by.pull_request),
-            false => own.cloned(),
-        };
-        let merged = theirs.is_some_and(|known| {
-            known.state == PullRequestState::Merged.name() && known.base_branch == base
-        });
-        match (merged, passed_on) {
-            (true, _) => NextStart::Merged(base.to_owned()),
-            (false, true) => NextStart::PassedOn(by),
-            (false, false) => NextStart::ThisChange(by),
-        }
     }
 
     /// The runs that follow `run`, the first one first. A run follows only an earlier one of the

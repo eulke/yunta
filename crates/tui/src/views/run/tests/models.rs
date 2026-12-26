@@ -214,7 +214,7 @@ impl<'a> Stopped<'a> {
         closed.press(KeyCode::Enter);
         let mut sent = closed.at.asked.iter().filter_map(|call| match call {
             RunCall::Window(call) => match &**call {
-                Call::Resume(params) => Some(params.model.clone()),
+                Call::Resume(asked) => Some(asked.resume.model.clone()),
                 _ => None,
             },
             _ => None,

@@ -107,7 +107,7 @@ yunta decide <run-id> adjust --text "Keep the first five delays" --note task:cap
 The command says which step reads the text and each note. To comment on lines of a changed file, write them before the part, as in `--note 4-9@changes:src/retry.rs "Say why the wait has a limit"`.
 
 - `yunta say <run-id> "<message>"` writes to the agent at work, and `--interrupt` ends its turn. When several work at once, name one with `--session` and an ID from `yunta status <run-id> --json`.
-- `yunta read <run-id> --step <node>` shows what the agents of one step said and did.
+- `yunta read <run-id> --step <node>` shows what the agents of one step said and did in its last visit. Add `--visit 1` for the first one. With `--plan` it shows the plan written in that visit.
 
 ## Ask about a run
 

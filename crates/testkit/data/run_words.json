@@ -802,7 +802,7 @@
               {
                 "proves": "Attempts 0 to 4 keep the waits they have today",
                 "how": "grep -q 'attempt.factor()' src/retry.rs",
-                "before": "Nobody has judged it yet, and has to keep passing"
+                "before": "Nobody has judged it yet, and it has to keep passing"
               }
             ],
             "proof_files": [
@@ -1424,7 +1424,7 @@
               {
                 "proves": "Attempts 0 to 4 keep the waits they have today",
                 "how": "grep -q 'attempt.factor()' src/retry.rs",
-                "before": "Nobody has judged it yet, and has to keep passing"
+                "before": "Nobody has judged it yet, and it has to keep passing"
               }
             ],
             "proof_files": [
@@ -2207,7 +2207,7 @@
               {
                 "proves": "Attempts 0 to 4 keep the waits they have today",
                 "how": "grep -q 'attempt.factor()' src/retry.rs",
-                "before": "Nobody has judged it yet, and has to keep passing"
+                "before": "Nobody has judged it yet, and it has to keep passing"
               }
             ],
             "proof_files": [
@@ -3129,7 +3129,7 @@
               {
                 "proves": "Attempts 0 to 4 keep the waits they have today",
                 "how": "grep -q 'attempt.factor()' src/retry.rs",
-                "before": "Nobody has judged it yet, and has to keep passing"
+                "before": "Nobody has judged it yet, and it has to keep passing"
               }
             ],
             "proof_files": [
@@ -4050,7 +4050,7 @@
               {
                 "proves": "Attempts 0 to 4 keep the waits they have today",
                 "how": "grep -q 'attempt.factor()' src/retry.rs",
-                "before": "Nobody has judged it yet, and has to keep passing"
+                "before": "Nobody has judged it yet, and it has to keep passing"
               }
             ],
             "proof_files": [
@@ -7123,7 +7123,7 @@
         "base_status": "pending",
         "proof_files": []
       },
-      "says": "Nobody has judged it yet, and has to keep passing"
+      "says": "Nobody has judged it yet, and it has to keep passing"
     },
     {
       "criterion": {
@@ -7147,7 +7147,7 @@
         "base_status": "red",
         "proof_files": []
       },
-      "says": "Fails before the work, and has to keep passing"
+      "says": "Fails before the work, and it has to keep passing"
     },
     {
       "criterion": {
@@ -7171,7 +7171,7 @@
         "base_status": "green",
         "proof_files": []
       },
-      "says": "Passes before the work, and has to keep passing"
+      "says": "Passes before the work, and it has to keep passing"
     },
     {
       "criterion": {
@@ -7195,7 +7195,7 @@
         "base_status": "skipped",
         "proof_files": []
       },
-      "says": "Skipped before the work, and has to keep passing"
+      "says": "Skipped before the work, and it has to keep passing"
     },
     {
       "criterion": {
@@ -7219,7 +7219,7 @@
         "base_status": "no_result",
         "proof_files": []
       },
-      "says": "Gave no result before the work, and has to keep passing"
+      "says": "Gave no result before the work, and it has to keep passing"
     }
   ],
   "locations": {

@@ -989,11 +989,20 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
     let page: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(page["items"].as_array().unwrap().len(), 4);
 
-    let tx = RecordingTransport::with_responses(vec![Ok(run.clone())]);
-    let args = argv(&["read", id, "--step", "nowhere"]);
+    let first = json!({ "items": [said(0, 1, "I write the first plan.")] });
+    let tx = RecordingTransport::with_responses(vec![Ok(run.clone()), Ok(first)]);
+    let args = argv(&["read", id, "--step", "plan", "--visit", "1"]);
     let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
-    assert_eq!(out.exit_code, 1);
-    assert!(out.stderr.contains("nowhere"), "{}", out.stderr);
+    assert!(out.stdout.contains("I write the first plan."), "{out:?}");
+    assert_eq!(tx.recorded().remove(1).1["session_id"], id_of(0));
+
+    for (step, visit, missing) in [("nowhere", "1", "nowhere"), ("plan", "3", "3 of plan")] {
+        let tx = RecordingTransport::with_responses(vec![Ok(run.clone())]);
+        let args = argv(&["read", id, "--step", step, "--visit", visit]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 1);
+        assert!(out.stderr.contains(missing), "{}", out.stderr);
+    }
 
     let digest = |name: &str| yunta_domain::id::Digest::of_bytes(name.as_bytes());
     let accepted = |seq: u64, kind: &str, document: &str| {
@@ -1001,7 +1010,7 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
             "run": run["id"], "seq": seq, "at": seq,
             "actor": yunta_domain::event::Actor::engine(),
             "body": {
-                "kind": "document_accepted", "node": "plan", "visit": 1, "output": "tasks",
+                "kind": "document_accepted", "node": "plan", "visit": seq, "output": "tasks",
                 "doc_kind": kind, "digest": digest(document),
             },
         })
@@ -1011,22 +1020,36 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
         accepted(2, "tasks", "current"),
         accepted(3, "findings", "review"),
     ]});
-    let tx = RecordingTransport::with_responses(vec![Ok(events), Ok(json!({}))]);
-    run_cli_with_context(
-        &argv(&["read", id, "--plan"]),
-        &tx,
-        StreamContext::non_tty(),
-    )
-    .await;
-    let (method, params) = tx.recorded().remove(1);
-    assert_eq!(method, Method::RunPlan);
-    assert_eq!(params["document"], json!(digest("current")));
+    for (visit, document) in [(None, "current"), (Some("1"), "replaced")] {
+        let mut args = argv(&["read", id, "--plan"]);
+        args.extend(
+            visit
+                .into_iter()
+                .flat_map(|visit| ["--visit".into(), visit.into()]),
+        );
+        let tx = RecordingTransport::with_responses(vec![Ok(events.clone()), Ok(json!({}))]);
+        run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        let (method, params) = tx.recorded().remove(1);
+        assert_eq!(method, Method::RunPlan);
+        assert_eq!(params["document"], json!(digest(document)));
+    }
 
-    let tx = RecordingTransport::with_responses(vec![Ok(json!({ "items": [] }))]);
-    let args = argv(&["read", id, "--plan"]);
-    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
-    assert_eq!(out.exit_code, 1);
-    assert!(out.stderr.contains("no plan yet"), "{}", out.stderr);
+    let none = json!({ "items": [] });
+    for (events, visit, why) in [
+        (none, None, "no plan yet"),
+        (events, Some("3"), "No step wrote a plan in its visit 3."),
+    ] {
+        let mut args = argv(&["read", id, "--plan"]);
+        args.extend(
+            visit
+                .into_iter()
+                .flat_map(|visit| ["--visit".into(), visit.into()]),
+        );
+        let tx = RecordingTransport::with_responses(vec![Ok(events)]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 1);
+        assert!(out.stderr.contains(why), "{}", out.stderr);
+    }
 }
 
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/thread.rs`

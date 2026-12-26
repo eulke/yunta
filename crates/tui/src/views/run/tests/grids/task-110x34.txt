@@ -13,7 +13,7 @@
         Skipped before the work
       · Attempts 0 to 4 keep the waits they have today
         grep -q 'attempt.factor()' src/retry.rs
-        Nobody has judged it yet, and has to keep passing
+        Nobody has judged it yet, and it has to keep passing
 
       tests/caps_at_thirty_seconds.sh
       1   #!/bin/sh

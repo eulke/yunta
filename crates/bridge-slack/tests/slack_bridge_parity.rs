@@ -461,6 +461,7 @@ async fn a_retry_from_slack_goes_on_with_the_model_it_names() {
     use yunta_domain::id::ProviderId;
     use yunta_domain::model::{models, ListedModel, ProviderModels};
     use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+    use yunta_testkit::parity::until;
 
     let (_tmp, disp) = setup_repo();
     let engine = disp.engine();
@@ -584,11 +585,12 @@ async fn a_retry_from_slack_goes_on_with_the_model_it_names() {
     let confirmed = post("/slack/interactions", &[("payload", &confirms.to_string())]);
     let confirmed: serde_json::Value = confirmed.await.unwrap().json().await.unwrap();
     assert_eq!(confirmed["response_action"], "clear", "{confirmed}");
-    let run = engine.get_run(&run.id).unwrap();
-    let ran: Vec<_> = (run.sessions.iter())
-        .map(|session| session.model_name.as_str())
-        .collect();
-    assert_eq!(ran.last(), Some(&"Haiku 5.5"), "{run:#?}");
+    until("the step going on with the model it names", || {
+        let run = engine.get_run(&run.id).unwrap();
+        let last = run.sessions.last();
+        last.is_some_and(|session| session.model_name == "Haiku 5.5")
+    })
+    .await;
 
     bridge.stop().await;
     server.stop().await;

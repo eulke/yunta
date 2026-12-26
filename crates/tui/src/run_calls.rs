@@ -10,8 +10,8 @@
 
 use serde_json::{json, Value};
 use yunta_protocol::methods::{
-    DecisionGetParams, DecisionSubmission, Method, ProviderModelsParams, RunChangesParams,
-    RunEventsParams, RunIdParams, RunPlanParams,
+    DecisionGetParams, Method, ProviderModelsParams, RunChangesParams, RunEventsParams,
+    RunIdParams, RunPlanParams,
 };
 use yunta_render::run_window::Call;
 
@@ -101,11 +101,7 @@ impl RunCall {
                 Call::KeepNote(_, params) => value(params),
                 Call::MarkOpened(params) => value(params),
                 Call::Steer(_, params) | Call::Interrupt(params) => value(params),
-                Call::Resolve(params) => value(DecisionSubmission {
-                    return_after_commit: true,
-                    supports_criterion_scopes: true,
-                    answer: params.clone(),
-                }),
+                Call::Resolve(params) => value(params),
                 Call::Stop(params) | Call::Close(params) => value(params),
                 Call::Resume(params) => value(params),
                 Call::Grant(params) => value(params),

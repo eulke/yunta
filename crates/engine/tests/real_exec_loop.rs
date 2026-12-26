@@ -34,6 +34,7 @@ use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourc
 use yunta_domain::outline::{RouteStopMark, RunOutline};
 use yunta_domain::workflow::OutputType;
 use yunta_engine::engine::{Clock, Engine};
+use yunta_engine::notes::AnswerDraft;
 use yunta_engine::tools::session_handler::{
     CarriedNoteInfo, CommandEvalOutcome, SessionRunToolHandler, SessionToolRuntime,
     SessionToolState,
@@ -43,7 +44,7 @@ use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{
     DecisionNoteParams, DecisionResolveParams, RunRequest, RunResumeParams, SessionMessageParams,
 };
-use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+use yunta_protocol::views::{ExpectedRevision, WorkflowPlace, WrittenAmount};
 use yunta_providers::port::{DefaultPolicyBroker, PermissionDecision, PolicyBroker};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::traits::BlobStore;
@@ -7600,6 +7601,14 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
     let entry = &view.menu[0];
     assert_eq!(entry.label, "Grant 512MiB more");
     assert_eq!(entry.grant.as_ref().unwrap().amount, "512MiB");
+    let would = |text| what_an_amount_would_do(&engine, &run.id, &first, text);
+    assert_eq!(would("  "), None);
+    assert_eq!(
+        would(" 1GiB "),
+        Some(WrittenAmount::Grants {
+            label: "Grant 1GiB more".to_string()
+        })
+    );
 
     let grant = |decision: DecisionId, text: Option<&str>| DecisionResolveParams {
         run_id: run.id.clone(),
@@ -7620,6 +7629,12 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
     assert_eq!(
         refused.fix,
         "`lots` is not a size; give a size such as 512MiB, or none to grant the proposed 512MiB"
+    );
+    assert_eq!(
+        would("lots"),
+        Some(WrittenAmount::Refused {
+            reason: refused.fix
+        })
     );
     assert_eq!(
         engine.get_run(&run.id).unwrap().revision,
@@ -7713,6 +7728,27 @@ fn answer(
         delegated_actor: None,
         expected_revision: None,
     }
+}
+
+/// What a cap decision says that `text` would do as the amount of its grant, before anybody
+/// answers. The option keeps the name of the grant it proposes.
+fn what_an_amount_would_do(
+    engine: &Engine,
+    run: &yunta_domain::id::RunId,
+    decision: &DecisionId,
+    text: &str,
+) -> Option<WrittenAmount> {
+    let draft = AnswerDraft {
+        text: Some(text.to_string()),
+        ..AnswerDraft::default()
+    };
+    let read = |draft: &AnswerDraft| {
+        let view = engine.get_decision_for_reader(run, decision, draft, false);
+        grant_entry(view.unwrap())
+    };
+    let entry = read(&draft);
+    assert_eq!(entry.label, read(&AnswerDraft::default()).label);
+    entry.grant.unwrap().written
 }
 
 /// The `grant` entry of a decision's menu.
@@ -7946,6 +7982,21 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
             Some((CapKind::Tokens, "10000".to_string()))
         )
     );
+    let would = |text| what_an_amount_would_do(&engine, &bounded, &decision, text);
+    assert_eq!(
+        would("2,500"),
+        Some(WrittenAmount::Grants {
+            label: "Grant the run 2,500 more tokens".to_string()
+        })
+    );
+    let over = answer(&bounded, &decision, "grant", Some("10,001"));
+    let refused = engine.resolve_decision(&over, actor.clone()).await;
+    assert_eq!(
+        would("10,001"),
+        Some(WrittenAmount::Refused {
+            reason: refused.unwrap_err().fix
+        })
+    );
     let after = engine
         .resolve_decision(&answer(&bounded, &decision, "grant", None), actor.clone())
         .await
@@ -8012,12 +8063,7 @@ fn rebind_entry(
     remote: bool,
 ) -> (bool, Option<String>) {
     let view = engine
-        .get_decision_for_reader(
-            run,
-            decision,
-            &yunta_engine::notes::AnswerDraft::default(),
-            remote,
-        )
+        .get_decision_for_reader(run, decision, &AnswerDraft::default(), remote)
         .unwrap();
     let entry = view
         .menu

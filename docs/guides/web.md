@@ -97,7 +97,7 @@ A run reads as one thread. Your request comes first, and each step is a row unde
 ![A run waiting at its plan: the steps under the title, the plan card with its tasks, and the box with the two answers and where each one leads.](../assets/decision.png)
 
 - The line under the title says what the run is doing and whether it needs you. Press a step in the line below it to go to its row.
-- The thread opens at the question, the failure or the outcome when there is one, and at the last line when there is none. While you read above, nothing moves and nothing closes. A button such as **2 new** counts what arrived below and takes you to the last line.
+- The thread opens at the question, the failure or the outcome when there is one, and at the last line when there is none. While you read above, nothing moves and nothing closes. A button such as **2 new** counts what arrived below and takes you to the last line. So does a message or an answer you send.
 - Press a task, a file or a finding to open it beside the thread, or over it in a narrow window.
 - Open a tool to read its command, output and exit code. Long output is cut, and secrets that Yunta knows are hidden. **Incomplete** means that nobody recorded how the tool ended.
 - When a tool fails, the agent can still recover. The row of the step says how the step ended.
@@ -110,7 +110,7 @@ The box at the bottom names the agent it writes to, such as **To cap · builder*
 
 - When the next agent has not started, your words wait in the box until it does.
 - **Interrupt turn…** ends the agent's turn and keeps the run open. What you wrote goes with it.
-- Each agent, each decision and the side chat keep their own text. It is there when you leave the run, come back or reload the page.
+- Each agent, each decision and the side chat keep their own text. It is there when you leave the run, come back or reload the page. A message that was not sent also stays, at the end of the thread. Choose **Edit** to put it back in the box.
 
 ## Answer a decision
 
@@ -122,7 +122,7 @@ When a run needs an answer, the box holds the question, what to know before you 
 4. Choose an option. The box shows what follows from it: the step the run goes to, where your notes go, and what you have not opened.
 5. Read to the end and confirm. If you left something unopened, open it or check that you go on without it.
 
-If the run changes while you read, nothing is signed. Choose **Read again** to see what the answer does now. If another person answers first, the thread shows their answer.
+If the run changes while you read, nothing is signed. Choose **Read again** to see what the answer does now. If another person answers first, the thread shows their answer, and what you had written stays at its end as not sent.
 
 - **An agent's questions** come in the same box, one below the other. Choose or write each answer, then choose **Send answers**. An answer marked **Assumed** is the agent's own guess, and it stands unless you change it.
 - **Several decisions** can be open in one run. The box shows one, and the others wait in the thread with an **Answer** button.
@@ -144,7 +144,7 @@ A step that failed stays open in the thread with its output, its attempts and it
 
 - An option that is not available says why beside its name. Edit the configuration in another window and come back: the box reads it again.
 - When your configuration changed since the run started, the box lists what changed, such as `runners.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex`.
-- A grant has a field for the amount, with the proposal in it. Write another amount as `yunta grant` takes it, such as `10m` or `20,000`. A grant carries only the amount, so a note stays in the box.
+- A grant has a field for the amount, with the proposal in it. Write another amount as `yunta grant` takes it, such as `10m` or `20,000`: the button then reads **Grant this amount**, and the confirmation says what it adds or why it is refused. A grant carries only the amount, so a note stays in the box.
 - What you write with a retry goes to the agent that runs the step again.
 - When the engine refuses an answer, its reason shows in the box and your text stays.
 

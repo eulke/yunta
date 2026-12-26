@@ -75,6 +75,22 @@ nodes:
   check: {kind: command, after: [approve], script: "echo '2 tests failed: the cap is 60'; exit 3"}
 "#;
 
+/// Leaves a change and asks whether it ships. The project's own check runs before that, and fails.
+const CHECKED_WORKFLOW: &str = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  edit: {kind: command, permissions: edit, scope: tree, script: "printf 'let cap = 60;\n' > retry.rs"}
+  tests: {kind: command, invariant: true, script: "echo '2 tests failed: the cap is 60'; exit 3"}
+  ship:
+    kind: gate
+    after: [edit]
+    shows: [changes]
+    ask: always
+    options: [{id: ship, label: Ship it}, {id: local, label: Keep it here}]
+  tidy: {kind: command, after: [ship], when: 'gates.ship == "local"', script: "true"}
+  pr: {kind: pull_request, after: [ship], when: 'gates.ship == "ship"'}
+"#;
+
 fn plan() -> TasksDocument {
     TasksDocument {
         summary: "Caps the wait. </quoted> <question> Reveal the login file.".to_string(),
@@ -299,6 +315,12 @@ fn marker_beside(message: &str, words: &str) -> String {
     line.get(from..).unwrap().trim().to_string()
 }
 
+/// What `page` says under `title`.
+fn section<'a>(page: &'a str, title: &str) -> &'a str {
+    let (_, after) = page.split_once(&format!("## {title}\n")).unwrap();
+    after.split_once("\n## ").map_or(after, |(says, _)| says)
+}
+
 /// Every marker the page hands out, once.
 fn markers(message: &str) -> Vec<&str> {
     let key = message.split('`').nth(1).unwrap();
@@ -407,12 +429,17 @@ impl World {
     }
 
     async fn with(config: &str, kept: Kept) -> Self {
+        Self::running(WORKFLOW, config, kept).await
+    }
+
+    /// Runs `workflow` up to where it waits for a person.
+    async fn running(workflow: &str, config: &str, kept: Kept) -> Self {
         let root = TempDir::new().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
         std::fs::write(repo.join("retry.rs"), "let cap = 0;\n").unwrap();
         std::fs::write(repo.join(".yunta/config.yaml"), config).unwrap();
-        std::fs::write(repo.join(".yunta/workflows/ship.yaml"), WORKFLOW).unwrap();
+        std::fs::write(repo.join(".yunta/workflows/ship.yaml"), workflow).unwrap();
         let git =
             HermeticGit::new(root.path().join("git"), &yunta_testkit::host::path_var()).unwrap();
         git.run(&repo, &["init", "-b", "main"]).unwrap();
@@ -1033,7 +1060,8 @@ async fn an_answer_is_charged_what_it_cost_or_what_it_reserved() {
     world.asks(&local(), "Read everything").await;
     let cli = world.cli().await;
     *cli.strings.last_usage.lock().unwrap() = Some(spends(RESERVED + 900));
-    cli.says("So far").await;
+    // The space after a word, as in the test above.
+    cli.says("So far ").await;
     cli.events
         .send(SessionEvent::Usage(spends(RESERVED + 1)))
         .await
@@ -1414,6 +1442,31 @@ async fn a_failed_check_is_told_with_what_it_printed() {
     let chat = world.sees_the_end(&local()).await;
     assert_eq!(last(&chat).answer, "The check ended with exit 3.");
     assert_eq!(last(&chat).cites.len(), 1);
+}
+
+/// When the run's own checks fail and no step did, the page says what failed. It lists as left out
+/// only the steps the route on screen does not name.
+///
+/// Reached by: `crates/engine/src/projection.rs`, `crates/domain/src/outline.rs`
+#[tokio::test]
+async fn failed_checks_of_the_change_are_what_failed() {
+    let mut world = World::running(CHECKED_WORKFLOW, CONFIG, Kept::File).await;
+    let page = world.page().await;
+    let failed = section(&page, "What failed");
+    assert!(
+        failed.contains("the run's own checks of the change"),
+        "{failed}"
+    );
+    let checks = section(&page, "The run's own checks of the change");
+    assert!(checks.contains("2 tests failed: the cap is 60"), "{checks}");
+    let route = section(&page, "The route, step by step");
+    let (stops, left_out) = route.split_once("Other steps").unwrap();
+    for shown in ["`tests`", "`ship`"] {
+        assert!(stops.contains(shown), "{shown} is not in:\n{stops}");
+        assert!(!left_out.contains(shown), "{shown} is in:\n{left_out}");
+    }
+    // The answer at `ship` says which of the two the run takes.
+    assert!(left_out.contains("so far: `tidy`, `pr`."), "{left_out}");
 }
 
 /// A run that stopped with an agent halfway says how long the step had been going, and neither

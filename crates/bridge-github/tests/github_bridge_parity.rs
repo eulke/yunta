@@ -1407,7 +1407,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
 #[tokio::test]
 async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_byte() {
     use yunta_protocol::methods::{DecisionResolveParams, DecisionResolveResult, RunActionParams};
-    use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
+    use yunta_testkit::parity::{assert_canonical_event_logs_match, until, CanonicalizeOptions};
 
     let (_tmp_a, forge_a, disp_a) = setup_repo();
     let (_tmp_b, forge_b, disp_b) = setup_repo();
@@ -1639,6 +1639,11 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         .await
         .unwrap();
     assert_eq!(decide_resp.status().as_u16(), 200);
+    until("the approved run waiting for its pull request", || {
+        let run = disp_b.engine().get_run(&run_b.id).unwrap();
+        run.pull_request.is_some() && run.status == yunta_domain::event::RunStatus::Waiting
+    })
+    .await;
 
     forge_b.set_state(1, PullRequestState::Approved).unwrap();
     let pr_url = disp_b

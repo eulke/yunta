@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { isTypingOrDialogOpen } from "../../lib/ui-helpers";
+import { isShown, isTypingOrDialogOpen } from "../../lib/ui-helpers";
 import { writeInTheBox } from "./Box";
 import { CONFIRMATION } from "./Confirming";
 import type { Evidence } from "./evidence/evidence";
@@ -55,7 +55,10 @@ function isInTheWindow(at: Element | null): boolean {
 }
 
 function pressMain(live: LiveRun): void {
-  const main = document.querySelector<HTMLElement>(".run-foot [data-main='true']");
+  const foot = document.querySelector(".run-foot");
+  // Nobody signs what is under the evidence of a narrow screen.
+  if (!isShown(foot)) return;
+  const main = foot?.querySelector<HTMLElement>("[data-main='true']");
   // The button has what a press of it does, and why it may not be pressed.
   if (main) main.click();
   else if (live.model.writingBox(Date.now()).kind === "writing") writeInTheBox();
@@ -92,14 +95,11 @@ function letter(key: string, { live, screen, evidence, closeEvidence }: Keyed): 
     case "n":
       open(nextUnopened(placesOf(model), evidence));
       return true;
-    case "c": {
-      const confirmation = document.getElementById(CONFIRMATION);
-      if (confirmation) confirmation.focus({ preventScroll: true });
-      else writeInTheBox();
+    case "c":
+      screen.goToTheBox();
       return true;
-    }
     case "a": {
-      if (!model.sideChatIsOpen) live.act({ kind: "chat", act: { kind: "open" } });
+      if (!model.sideChatIsOpen) screen.openChat();
       else document.getElementById(QUESTION_FIELD)?.focus({ preventScroll: true });
       return true;
     }

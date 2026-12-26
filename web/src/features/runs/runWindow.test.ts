@@ -46,6 +46,7 @@ import {
   type Moment,
   momentCalled,
   named,
+  readWithWords,
   SCRIPT,
   type ScriptCase,
   type ScriptPlace,
@@ -315,12 +316,7 @@ class Screen {
       }
       case "words_would_go": {
         const { ticket, params } = this.next("read_decision");
-        const held = this.at.decisions.find(({ id }) => id === params.decision_id);
-        const view = structuredClone(found(held, params.decision_id));
-        for (const [option, routes] of Object.entries(step.by_option)) {
-          const entry = view.menu.find((offered) => offered.option === option);
-          found(entry, option).note_routing = routes;
-        }
+        const view = readWithWords(this.at, params.decision_id, step);
         return this.react(model.decisionRead(ticket, view, this.now));
       }
       case "accept_message":
@@ -419,7 +415,7 @@ class Screen {
         return this.model.modelsUnread(read.refresh);
       // What stops a provider stays unknown, and nothing waits for it.
       case "read_providers":
-        return { send: [], focus: null, open: null };
+        return { send: [], focus: null, toTheEnd: false, open: null };
       default:
         throw new Error(`${read.kind} is no read`);
     }
@@ -462,6 +458,10 @@ class Screen {
           model: params.model,
           revision: params.expected_revision,
         }).toEqual({ text: undefined, notes: [], answers: {}, model: undefined, ...answer });
+        expect(params).toMatchObject({
+          return_after_commit: true,
+          supports_criterion_scopes: true,
+        });
         return;
       }
       case "interrupt_sent": {
@@ -477,6 +477,7 @@ class Screen {
           model: call?.kind === "resume" ? call.params.model : undefined,
           force: call?.kind === "delete" && call.params.force === true,
         }).toEqual({ method, model, force });
+        if (call?.kind === "resume") expect(call.params.return_after_commit).toBe(true);
         return;
       }
       case "grant_sent": {
@@ -885,9 +886,10 @@ describe("the window of a run, by its script", () => {
 });
 
 describe("what a page keeps of the window over a reload", () => {
-  const openedAt = (moment: string) => {
+  const openedAt = (moment: string, written: Written | null = null) => {
     const at = momentCalled(moment);
     const model = new RunWindow(at.run.id, "approver", "window");
+    if (written) model.restore(written);
     model.act({ kind: "open" }, SCRIPT.now);
     const asked = [model.runRead(at.run, SCRIPT.now), model.threadRead(at.thread)];
     for (const call of asked.flatMap(({ send }) => send)) {
@@ -936,6 +938,46 @@ describe("what a page keeps of the window over a reload", () => {
     expect(said(after)).not.toBe("true");
     after.restore(kept(before));
     expect(said(after)).toBe("true");
+  });
+
+  const notSent = (model: RunWindow) =>
+    model.outgoing().map(({ text, says, sendsAgain }) => ({ text, says, sendsAgain }));
+
+  it("is a message that did not arrive, until the person takes it back", () => {
+    const before = openedAt("planning");
+    const [steer] = [
+      { kind: "write", text: "Name the constant." } as const,
+      { kind: "press", press: { kind: "send" } } as const,
+    ].flatMap((action) => before.act(action, SCRIPT.now).send);
+    if (steer?.kind !== "steer") throw new Error("the message was not sent");
+    before.messageRefused(steer.ticket, refusal("invalid", "Try again."));
+    const after = openedAt("planning", kept(before));
+    expect(notSent(after)).toEqual([
+      { text: "Name the constant.", says: "To builder · Not sent. Try again.", sendsAgain: true },
+    ]);
+    const [message] = after.outgoing();
+    after.act({ kind: "take_back", ticket: message?.ticket ?? -1 }, SCRIPT.now);
+    expect(boxOf(after).text).toBe("Name the constant.");
+    expect(kept(after).notSent).toEqual([]);
+  });
+
+  it("is the answers to a decision somebody else answered while the page was gone", () => {
+    const [decision] = momentCalled("questions").decisions;
+    const question = decision?.questions?.questions.find(({ id }) => id === "log");
+    if (!decision || !question) throw new Error("the script asks nothing");
+    const before = openedAt("questions");
+    before.act(
+      { kind: "answer_question", decision: decision.id, question: question.id, answer: "info" },
+      SCRIPT.now,
+    );
+    const after = openedAt("planning", kept(before));
+    expect(notSent(after)).toEqual([
+      {
+        text: `> ${question.text}\ninfo`,
+        says: "Answer plan · Not sent. It was answered before you sent this.",
+        sendsAgain: false,
+      },
+    ]);
   });
 
   it("is the amount typed for a limit", () => {

@@ -30,6 +30,16 @@ Paths: `crates/providers/src/codex.rs`, `crates/domain/src/event.rs`
 
 Codex says with a `model/rerouted` notice that a turn runs on another model than the one asked for, and its driver drops the notice, so the run, its receipt and its cost name the model the thread opened with. The driver reads the notice, and the session records the model that ran.
 
+### A stop leaves the command of a step running
+Paths: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/judge.rs`
+
+`stop_run` closes the run's live sessions, and nothing tells `execute_run_command`, so the command of a `command` step goes on to its end while the run reads `stopped`, and a resume waits for it. The command ends with its run once a stop reaches whatever a drive is running.
+
+### A run resumed right after its stop can fail a step
+Paths: `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/fold.rs`
+
+A drive learns of a stop by reading `stopped` in the folded state. When the run is resumed before the stopped drive reads it, that drive takes the session the stop closed for a broken one, and its step waits for an answer with an `infra` failure; `Retry` goes on. The drive tells the two apart once the state counts the stops and the drive compares that count with the one it began with.
+
 ### A run stopped by a provider's rate limit waits for a person
 Paths: `crates/domain/src/fold.rs`, `crates/engine/src/engine.rs`
 

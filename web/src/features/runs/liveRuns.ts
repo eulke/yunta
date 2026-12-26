@@ -27,12 +27,22 @@ export class LiveRuns {
     const held = this.runs.get(key);
     if (held) return held;
     const storedAt = `${WRITTEN}${this.actor}:${run}`;
-    const model = new RunWindow(run, role, crypto.randomUUID());
-    const written = stored(storedAt);
-    if (written) model.restore(written);
+    const model = reopened(() => new RunWindow(run, role, crypto.randomUUID()), stored(storedAt));
     const live = new LiveRun(model, this.queries, (kept) => store(storedAt, kept));
     this.runs.set(key, live);
     return live;
+  }
+}
+
+/** A window with what the page kept of it. A tab that lives through an update can hold a shape this app does not read. */
+function reopened(opens: () => RunWindow, written: Written | null): RunWindow {
+  const model = opens();
+  if (!written) return model;
+  try {
+    model.restore(written);
+    return model;
+  } catch {
+    return opens();
   }
 }
 

@@ -12,6 +12,7 @@ import { flushSync } from "react-dom";
 import { fetchCodeReader } from "../../lib/codeReader";
 import { useKeyboardInset } from "../../lib/keyboardInset";
 import { settleAfterPress } from "../../lib/settleAfterPress";
+import { isShown } from "../../lib/ui-helpers";
 import { Box, writeInTheBox } from "./Box";
 import { CONFIRMATION } from "./Confirming";
 import { CLOSE_EVIDENCE, EvidencePane } from "./evidence/EvidencePane";
@@ -20,13 +21,13 @@ import { Header, SIDE_CHAT_BUTTON } from "./Header";
 import type { GivenFocus, LiveRun } from "./liveRun";
 import type { LiveRuns } from "./liveRuns";
 import { type RunScreen, RunScreenContext } from "./runScreen";
-import type { MenuAct, Quoted } from "./runWindow";
+import type { ChatAct, MenuAct, Quoted } from "./runWindow";
 import { QUESTION_FIELD, SideChat } from "./SideChat";
 import { entryId, Thread } from "./thread/Thread";
 import { useEvidence, useMarkOpened } from "./useEvidence";
 import { useOfWindow, useOnScreen, useWindow } from "./useLiveRun";
 import { useRunKeys } from "./useRunKeys";
-import { useSteadyScroll } from "./useSteadyScroll";
+import { type SteadyScroll, useSteadyScroll } from "./useSteadyScroll";
 import { useWaysOut } from "./useWaysOut";
 
 /** Under this width the evidence and the side chat take the whole window, one at a time. */
@@ -63,7 +64,7 @@ export function RunWindowScreen({
   const scroll = useSteadyScroll(pane);
   const [rows, setRows] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [marked, setMarked] = useState<{ readonly entry: string } | null>(null);
-  const { pickHere } = useWaysOut(live);
+  const { leads, pickHere } = useWaysOut(live);
 
   // What the evidence was opened from takes the focus back.
   const opener = useRef<Element | null>(null);
@@ -82,6 +83,10 @@ export function RunWindowScreen({
       flushSync(hide);
       closeChat();
     };
+    const inTheChat = (act: ChatAct) => {
+      if (matches(ONE_AT_A_TIME)) flushSync(hide);
+      live.act({ kind: "chat", act });
+    };
     return {
       live,
       open: (next, chosen = null) => {
@@ -92,21 +97,25 @@ export function RunWindowScreen({
         focusOn(document.getElementById(CLOSE_EVIDENCE));
       },
       choose,
+      goToTheBox: () => {
+        uncover();
+        const confirmation = document.getElementById(CONFIRMATION);
+        if (confirmation) focusOn(confirmation);
+        else writeInTheBox();
+      },
       quote: (place: Quoted) => {
         uncover();
         live.act({ kind: "quote", place });
       },
-      askAbout: (place: Quoted) => {
-        if (matches(ONE_AT_A_TIME)) flushSync(hide);
-        live.act({ kind: "chat", act: { kind: "about", place } });
-      },
+      openChat: () => inTheChat({ kind: "open" }),
+      askAbout: (place: Quoted) => inTheChat({ kind: "about", place }),
       goTo: (entry) => {
         uncover();
         const isStep = model.thread?.entries.some(
           ({ id, body }) => id === entry && body.kind === "step",
         );
         flushSync(() => {
-          if (!isVisible(pane)) hide();
+          if (!isShown(pane.current)) hide();
           if (isStep) setRows((held) => new Map(held).set(entry, true));
           setMarked({ entry });
         });
@@ -139,7 +148,7 @@ export function RunWindowScreen({
         data-chat={chatIsOpen}
         onPointerDownCapture={press}
       >
-        <Header onPick={pick} />
+        <Header leads={leads} onPick={pick} />
         <Thread pane={pane} scroll={scroll} rows={rows} marked={marked} decision={decision} />
         <footer ref={foot} className="run-foot" tabIndex={-1}>
           <div className="run-col">
@@ -150,14 +159,10 @@ export function RunWindowScreen({
           <EvidencePane evidence={evidence.open} chosen={evidence.chosen} onClose={closeEvidence} />
         ) : null}
         {chatIsOpen ? <SideChat /> : null}
-        <GivesFocus live={live} foot={foot} />
+        <GoesWhereItAsks live={live} scroll={scroll} foot={foot} />
       </main>
     </RunScreenContext>
   );
-}
-
-function isVisible(pane: RefObject<HTMLElement | null>): boolean {
-  return pane.current?.checkVisibility?.({ visibilityProperty: true }) ?? true;
 }
 
 function focusOn(element: Element | null): void {
@@ -197,12 +202,21 @@ function useSideChatAsLeft(live: LiveRun, runs: LiveRuns): boolean {
   return isOpen;
 }
 
-/** Puts the keyboard where the window asks, once what it asks for is on screen. */
-function GivesFocus({ live, foot }: { live: LiveRun; foot: RefObject<HTMLElement | null> }) {
+/** Puts the keyboard and the thread where the window asks, once what it asks for is on screen. */
+function GoesWhereItAsks({
+  live,
+  scroll,
+  foot,
+}: {
+  live: LiveRun;
+  scroll: SteadyScroll;
+  foot: RefObject<HTMLElement | null>;
+}) {
   useWindow(live);
   useLayoutEffect(() => {
     const given = live.takeFocus();
     if (given) giveFocus(given, foot.current);
+    if (live.takeToTheEnd()) scroll.toTheEnd();
   });
   return null;
 }

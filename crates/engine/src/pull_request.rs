@@ -39,6 +39,8 @@ struct Asked {
 #[derive(Debug)]
 struct Said {
     state: PullRequestState,
+    /// The branch it asks to join, which can change after the run ended.
+    base_branch: String,
     /// Only a merged pull request has one: before that, a forge may name the commit of a trial
     /// merge.
     merge_commit: Option<String>,
@@ -62,6 +64,7 @@ impl EndedPullRequests {
             .filter(|_| answer.state == PullRequestState::Merged);
         let said = Some(Said {
             state: answer.state,
+            base_branch: answer.base_branch.clone(),
             merge_commit,
         });
         let answered = Asked {
@@ -123,6 +126,7 @@ impl EndedPullRequests {
         shown.stale = asked.unanswered;
         if let Some(said) = &asked.said {
             shown.state = said.state.name().to_string();
+            shown.base_branch.clone_from(&said.base_branch);
             shown.merge_commit.clone_from(&said.merge_commit);
         }
     }

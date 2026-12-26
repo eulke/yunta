@@ -3,7 +3,8 @@
 //! call answers once the run settles. Everything else a start answers is the same either way: a
 //! refusal carries its launch report, a reserved name is refused, and one idempotency key gives
 //! one run however close its starts come. A drive that fails after a detached answer stops the
-//! run with its fault, as an inline drive does.
+//! run with its fault, as an inline drive does. `run.resume` takes the same field, and a call
+//! that waits for its run does not hold it: the run goes on when the caller hangs up.
 //!
 //! A test holds the run's first node with a provider whose session opens only once the test
 //! releases it, so whether the call answered before the node ended needs no clock. Each wait is
@@ -24,6 +25,8 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{broadcast, Notify};
 use yunta_domain::event::{RunStatus, StopReason, Surface};
 use yunta_domain::id::{RunId, Timestamp};
@@ -35,8 +38,9 @@ use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
 use yunta_protocol::views::{PreflightIssueKind, PreflightReport, RunView, SubscriptionEvent};
 use yunta_providers::declaration::ProviderKind;
 use yunta_providers::port::{ProviderError, ProviderRuntime, Session, SessionSpec};
-use yunta_server::auth::AuthContext;
+use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use yunta_server::dispatch::Dispatcher;
+use yunta_server::http::RemoteServer;
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 
 /// How long a test waits for a call to answer, a session to open or a run to settle before it
@@ -486,4 +490,101 @@ async fn a_drive_that_fails_after_a_detached_answer_stops_the_run_with_its_fault
         ),
         "{stopped:#?}"
     );
+}
+
+/// With `return_after_commit`, resuming a stopped run answers with the run `running` while the
+/// agent it goes on with is held, and the daemon drives the run to its end.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/protocol/src/methods.rs`
+#[tokio::test]
+async fn a_detached_resume_answers_while_its_agent_works() {
+    let fx = fixture();
+    let disp = Arc::clone(&fx.disp);
+    let first = tokio::spawn(async move {
+        let params = json!({"workflow": "held", "request": "the release notes"});
+        start(&disp, params).await
+    });
+    opened(&fx.hold).await;
+    let run = fx.engine.list_runs().unwrap().remove(0).id;
+    rpc(&fx.disp, "run.stop", json!({"run_id": run}))
+        .await
+        .unwrap();
+    fx.hold.release.notify_one();
+    let stopped = within("the stopped run letting its caller go", first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, RunStatus::Stopped, "{stopped:#?}");
+
+    let resumed = within(
+        "the resume answering while its agent works",
+        rpc(
+            &fx.disp,
+            "run.resume",
+            json!({"run_id": run, "return_after_commit": true}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed["status"], json!(RunStatus::Running), "{resumed:#}");
+    opened(&fx.hold).await;
+    let mut told = fx.disp.subscribe_notifications();
+    fx.hold.release.notify_one();
+    let finished = settled(&mut told, &run).await;
+    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+}
+
+/// A run goes on to its end when the page whose call waits for it hangs up while an agent works,
+/// as it does when a person reloads the page.
+///
+/// Reached by: `crates/server/src/http.rs`
+#[tokio::test]
+async fn a_run_goes_on_when_the_page_that_waits_for_it_hangs_up() {
+    let fx = fixture();
+    let mut told = fx.disp.subscribe_notifications();
+    let web = RemoteServer::bind_local_web("127.0.0.1:0".parse().unwrap(), Arc::clone(&fx.disp))
+        .await
+        .unwrap();
+    let addr = web.local_addr();
+    let session = fx
+        .disp
+        .web_sessions()
+        .create_session(
+            AuthContext::local_admin("local-admin".to_string()),
+            jiff::Timestamp::now().as_millisecond(),
+        )
+        .unwrap();
+    let asks = |method: &str, params: Value| {
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        format!(
+            "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n\
+             Cookie: {WEB_SESSION_COOKIE_NAME}={session}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+
+    let mut page = TcpStream::connect(addr).await.unwrap();
+    let waits = asks(
+        "run.start",
+        json!({"workflow": "held", "request": "the release notes"}),
+    );
+    page.write_all(waits.as_bytes()).await.unwrap();
+    opened(&fx.hold).await;
+    drop(page);
+    // Another call answers, so the daemon had its turn to see that the first caller is gone.
+    let mut other = TcpStream::connect(addr).await.unwrap();
+    let asked = asks("run.list", json!({}));
+    other.write_all(asked.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    within("another call answering", other.read_to_string(&mut answer))
+        .await
+        .unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+    fx.hold.release.notify_one();
+    let run = fx.engine.list_runs().unwrap().remove(0);
+    let finished = settled(&mut told, &run.id).await;
+    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
 }

@@ -47,6 +47,7 @@ import {
 import {
   momentCalled,
   named,
+  readWithWords,
   SCRIPT,
   type ScriptCase,
   type ScriptPlace,
@@ -626,16 +627,7 @@ class Driver {
         return this.link(step);
       case "words_would_go": {
         const asked = next("decision.get");
-        const view = structuredClone(
-          found(
-            daemon.at.decisions.find(({ id }) => id === asked.params.decision_id),
-            asked.params.decision_id,
-          ),
-        );
-        for (const [option, routes] of Object.entries(step.by_option)) {
-          const entry = view.menu.find((offered) => offered.option === option);
-          found(entry, option).note_routing = routes;
-        }
+        const view = readWithWords(daemon.at, asked.params.decision_id, step);
         return says(() => asked.answer(view));
       }
       case "accept_message":

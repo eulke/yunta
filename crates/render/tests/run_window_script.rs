@@ -13,7 +13,8 @@ use std::fmt::Debug;
 use yunta_domain::id::{SessionId, Timestamp};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    DecisionGetParams, DecisionResolveResult, RunGrantResult, SideChatGetParams,
+    DecisionGetParams, DecisionResolveResult, DecisionSubmission, ResumeSubmission, RunGrantResult,
+    SideChatGetParams,
 };
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::ThreadEntryBody;
@@ -402,20 +403,13 @@ impl<'a> Screen<'a> {
                     },
                 })
             }
-            Step::WordsWouldGo { by_option } => {
+            Step::WordsWouldGo(words) => {
                 let Call::ReadDecision(ticket, params) =
                     self.next(|call| matches!(call, Call::ReadDecision(..)))?
                 else {
                     return Err("no read of the words waits".to_string());
                 };
-                let mut held = self.at.decisions.iter();
-                let view = held.find(|view| view.id == params.decision_id);
-                let mut view = view.ok_or("the decision is closed")?.clone();
-                for (option, routes) in by_option {
-                    let mut menu = view.menu.iter_mut();
-                    let entry = menu.find(|entry| entry.option.as_str() == option);
-                    entry.ok_or("the menu does not have it")?.note_routing = routes.clone();
-                }
+                let view = self.at.read_with_words(&params.decision_id, words)?;
                 self.model.decision_read(ticket, view, self.now)
             }
             Step::AcceptMessage {} => match self.next(|call| matches!(call, Call::Steer(..)))? {
@@ -566,7 +560,11 @@ impl<'a> Screen<'a> {
                 _ => took(),
             },
             Step::AnswerSent(answer) => match self.taken()? {
-                Call::Resolve(params) => same(
+                Call::Resolve(DecisionSubmission {
+                    answer: params,
+                    return_after_commit: true,
+                    supports_criterion_scopes: true,
+                }) => same(
                     &SentAnswer {
                         decision: params.decision_id,
                         option: params.option.to_string(),
@@ -596,7 +594,10 @@ impl<'a> Screen<'a> {
                     Call::Stop(_) => ("run.stop", None, false),
                     Call::Close(_) => ("run.close", None, false),
                     Call::Sync(_) => ("run.sync", None, false),
-                    Call::Resume(params) => ("run.resume", params.model, false),
+                    Call::Resume(ResumeSubmission {
+                        resume,
+                        return_after_commit: true,
+                    }) => ("run.resume", resume.model, false),
                     Call::Delete(params) => ("run.delete", None, params.force),
                     _ => return took(),
                 };

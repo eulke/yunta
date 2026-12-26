@@ -137,6 +137,31 @@ describe("the thread under the person who reads", () => {
     expect(underTheFold()).toBe(0);
   });
 
+  it("goes to its end with what they send, and follows what comes of it", async () => {
+    const app = await open("building", { pane: ROW * 1.5 });
+    await scrollTo(ROW * 1.5);
+    await arrive(app);
+    expect(underTheFold()).toBeGreaterThan(ROW);
+    await app.user.type(message(), "Keep the constant private.");
+    expect(underTheFold()).toBeGreaterThan(ROW);
+    await app.user.click(button("Send"));
+    await layout.changed();
+    expect(underTheFold()).toBe(0);
+    expect(thread().textContent).toContain("Keep the constant private.");
+    await arrive(app);
+    expect(underTheFold()).toBe(0);
+  });
+
+  it("stays where they read when they ask the side chat", async () => {
+    const app = await open("building", { pane: ROW * 1.5 });
+    await scrollTo(ROW * 1.5);
+    const before = Layout.under("step:plan:1");
+    await app.user.type(message(), "Is it on track?");
+    await app.user.click(button("Ask in side chat"));
+    await layout.changed();
+    expect(Layout.under("step:plan:1")).toBe(before);
+  });
+
   it("stays where they read when something over it grows or the box takes more room", async () => {
     await open("building");
     await scrollTo(ROW * 1.5);
@@ -407,6 +432,21 @@ describe("one thing at a time where the page is narrow", () => {
     expect(evidence()).toBeNull();
     expect(document.activeElement).toBe(message());
   });
+
+  it("brings the box into sight for the key that goes to it", async () => {
+    const app = await open("plan_gate", { byHand: true });
+    const { keyboard } = app.user;
+    document.body.focus();
+    await keyboard("[[");
+    expect(evidence()).toBeTruthy();
+    await keyboard("c");
+    expect(evidence()).toBeNull();
+    expect(document.activeElement).toBe(message());
+    await app.user.click(button(/^Approve plan/));
+    await keyboard("[[c");
+    expect(evidence()).toBeNull();
+    expect(document.activeElement).toBe(confirmation());
+  });
 });
 
 describe("the keys", () => {
@@ -555,6 +595,18 @@ describe("what a person wrote", () => {
     expect(message().value).toBe("Name the constant.");
   });
 
+  it("is lost by itself when another version of Yunta kept it as this one does not read it", async () => {
+    const app = await open("plan_gate");
+    await app.user.type(message(), "Name the constant.");
+    cleanup();
+    for (const key of Object.keys(window.sessionStorage)) {
+      window.sessionStorage.setItem(key, JSON.stringify({ drafts: {} }));
+    }
+    renderRunApp(app.daemon, RUN_ADDRESS);
+    await settle();
+    expect(message().value).toBe("");
+  });
+
   it("is not in the window of another run", async () => {
     const app = await open("plan_gate");
     await app.user.type(message(), "Name the constant.");
@@ -678,6 +730,22 @@ describe("what goes on by itself", () => {
     vi.spyOn(navigator, "clipboard", "get").mockReturnValue(undefined as never);
     await user.click(await menu());
     expect(await screen.findByRole("menuitem", { name: elsewhere })).toBeTruthy();
+  });
+
+  it.each([
+    ["the project has it", "fragua", true],
+    ["it comes from a pack, and the project is not the default one", "fragua/quick", false],
+    ["the project lost it", "gone", false],
+  ])("offers the editor when it can open the workflow: %s", async (_, workflow, opens) => {
+    const daemon = new RunDaemon("building");
+    daemon.at.run.workflow = workflow;
+    const { user, router } = await open("building", { daemon });
+    await user.click(button("More actions"));
+    const item = screen.queryByRole("menuitem", { name: "Open workflow" });
+    expect(item !== null).toBe(opens);
+    if (!item) return;
+    await user.click(item);
+    expect(router.state.location.pathname).toBe("/editor/fragua");
   });
 
   it("neither opens the side chat nor counts in it", async () => {

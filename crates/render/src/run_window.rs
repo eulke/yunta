@@ -3,9 +3,9 @@
 //!
 //! One [`RunWindow`] is one run for one reader. What a person does goes in through
 //! [`RunWindow::act`], what the daemon answers through one method per answer, and a [`Reaction`]
-//! comes out: the calls to send, where the focus goes and what the screen opens. Everything a
-//! screen paints is read from the other methods, already in words. A call that can be answered
-//! out of order carries a [`Ticket`], and its answer brings it back.
+//! comes out: the calls to send, where the focus and the thread go, and what the screen opens.
+//! Everything a screen paints is read from the other methods, already in words. A call that can
+//! be answered out of order carries a [`Ticket`], and its answer brings it back.
 //!
 //! Its parts, one per thing a person deals with:
 //! - `writing`: the one box, whom it writes to, and the text each addressee keeps.
@@ -55,15 +55,16 @@ use yunta_domain::event::{CapKind, DecisionKind, RunOutcome, RunStatus, StopReas
 use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId, Timestamp};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    DecisionGetParams, DecisionMarkOpenedParams, DecisionNoteParams, DecisionResolveParams, Method,
-    ModelRefresh, Role, RunActionParams, RunDeleteParams, RunGrantParams, RunIdParams,
-    RunResumeParams, RunStartParams, RunVoiceParams, SessionMessageParams, SideChatAskParams,
+    DecisionGetParams, DecisionMarkOpenedParams, DecisionNoteParams, DecisionSubmission, Method,
+    ModelRefresh, ResumeSubmission, Role, RunActionParams, RunDeleteParams, RunGrantParams,
+    RunIdParams, RunStartParams, RunVoiceParams, SessionMessageParams, SideChatAskParams,
     SideChatGetParams,
 };
 use yunta_protocol::thread::{Addressee, AddresseeKind, RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{DecisionView, RunView};
 
 use crate::next_model::NextModel;
+use crate::words::counted;
 
 use confirming::{Confirming, RETRY_WAITS};
 use deciding::Desk;
@@ -222,13 +223,13 @@ pub enum Call {
     /// `session.steer`, answered by [`RunWindow::message_accepted`].
     Steer(Ticket, SessionMessageParams),
     /// `decision.resolve`, answered by [`RunWindow::answered`].
-    Resolve(DecisionResolveParams),
+    Resolve(DecisionSubmission),
     /// `session.interrupt`, answered by [`RunWindow::interrupted`].
     Interrupt(SessionMessageParams),
     /// `run.stop`, answered by [`RunWindow::run_acted`], like the four below.
     Stop(RunActionParams),
     Close(RunActionParams),
-    Resume(RunResumeParams),
+    Resume(ResumeSubmission),
     /// `run.grant`.
     Grant(RunGrantParams),
     /// `run.delete`.
@@ -251,6 +252,22 @@ pub enum Call {
     ReadProviders,
 }
 
+impl Call {
+    /// Whether the thread tells it, and what comes of it, at its end.
+    const fn goes_to_the_run(&self) -> bool {
+        matches!(
+            self,
+            Self::Steer(..)
+                | Self::Resolve(..)
+                | Self::Interrupt(..)
+                | Self::Stop(..)
+                | Self::Close(..)
+                | Self::Resume(..)
+                | Self::Grant(..)
+        )
+    }
+}
+
 /// What an act or an answer asks of the screen.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reaction {
@@ -258,6 +275,8 @@ pub struct Reaction {
     pub send: Vec<Call>,
     /// Where the keyboard goes. `None` leaves it.
     pub focus: Option<Focus>,
+    /// The thread goes to its end: the person did something to the run, and it shows there.
+    pub to_the_end: bool,
     pub open: Option<Opens>,
 }
 
@@ -276,9 +295,12 @@ impl Reaction {
         }
     }
 
-    fn and(mut self, other: Self) -> Self {
+    /// The two as one, in order.
+    #[must_use]
+    pub fn and(mut self, other: Self) -> Self {
         self.send.extend(other.send);
         self.focus = other.focus.or(self.focus);
+        self.to_the_end |= other.to_the_end;
         self.open = other.open.or(self.open);
         self
     }
@@ -507,6 +529,12 @@ impl RunWindow {
 
     /// Takes what a person does at `now`. An act the window does not offer changes nothing.
     pub fn act(&mut self, action: Action, now: Timestamp) -> Reaction {
+        let mut reaction = self.take(action, now);
+        reaction.to_the_end = reaction.send.iter().any(Call::goes_to_the_run);
+        reaction
+    }
+
+    fn take(&mut self, action: Action, now: Timestamp) -> Reaction {
         match action {
             Action::Open => self.show(),
             Action::Leave => {
@@ -644,17 +672,20 @@ impl RunWindow {
         }
         self.unread = None;
         let before = self.thread.replace(thread);
+        let reaction = reaction.and(self.go_on_once_told());
         self.drafts_follow_their_addressee();
         self.a_decision_takes_an_empty_box(before.as_ref());
         self.messages_arrive();
         reaction
             .and(self.read_unread_decisions())
             .and(self.the_box_shows())
+            .and(self.the_chat_follows_the_moment(before.as_ref()))
     }
 
     pub fn thread_unread(&mut self, error: ProtocolError) -> Reaction {
         self.unread = Some(error);
-        self.next_thread_read()
+        let reaction = self.next_thread_read();
+        reaction.and(self.go_on_once_told())
     }
 
     /// The screen reaches the daemon in another way than before.
@@ -1011,15 +1042,6 @@ fn stop_words(reason: &StopReason, now: Timestamp) -> Option<String> {
             format!("Something failed inside Yunta ({fault_id}).")
         }
     })
-}
-
-/// `one` for a single thing, `many` for any other count.
-const fn counted(count: usize, one: &'static str, many: &'static str) -> &'static str {
-    if count == 1 {
-        one
-    } else {
-        many
-    }
 }
 
 /// The places a person opened, by the names `decision.mark_opened` takes.

@@ -48,6 +48,7 @@ export function useWaysOut(live: LiveRun) {
   now.current = go;
   useEffect(() => live.onOpens((opens) => now.current(opens)), [live]);
 
+  const leads = (item: MenuAct): boolean => item !== "open_workflow" || editor !== null;
   /** Does an item of the menu that is the screen's own. `false` for one of the run. */
   const pickHere = (item: MenuAct): boolean => {
     switch (item) {
@@ -61,7 +62,7 @@ export function useWaysOut(live: LiveRun) {
         return false;
     }
   };
-  return { pickHere };
+  return { leads, pickHere };
 }
 
 /**

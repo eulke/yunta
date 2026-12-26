@@ -11,7 +11,6 @@
 use yunta_domain::code_folds::{self, Fold, LineKind};
 use yunta_domain::document::{Part, Passage, PlanChoice, TaskCriterion, TaskItem, TasksDocument};
 use yunta_domain::event::FailureKind;
-use yunta_domain::grant::grouped;
 use yunta_domain::id::{Digest, NodePath};
 use yunta_domain::outline::{BaseStatus, TaskProof};
 use yunta_protocol::thread::{
@@ -216,7 +215,7 @@ pub fn base_says(judged: &BaseCriterionView) -> String {
         BaseStatus::NoResult => "Gave no result before the work",
     };
     if judged.is_guard {
-        format!("{says}, and has to keep passing")
+        format!("{says}, and it has to keep passing")
     } else {
         says.to_string()
     }
@@ -514,8 +513,8 @@ pub fn folds_of_a_change(lines: &[ChangedLine], in_sight: &[usize]) -> Vec<Fold>
 /// How much of a change is not in sight.
 #[must_use]
 pub fn cut_says(cut: usize) -> String {
-    let cut = grouped(cut as u64);
-    format!("{cut} more lines are left out. Read the whole file in the run’s branch.")
+    let cut = counted(cut, "more line is", "more lines are");
+    format!("{cut} left out. Read the whole file in the run’s branch.")
 }
 
 /// How to go on after a failure that waits to be answered, and where to try it for free. Nothing

@@ -1319,7 +1319,7 @@ async fn jira_bridge_delegated_note_and_decide_match_cli_canonical_event_log_and
         DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, RunRequest,
     };
     use yunta_protocol::views::{DecisionView, ExpectedRevision, RunView, WorkflowPlace};
-    use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
+    use yunta_testkit::parity::{assert_canonical_event_logs_match, until, CanonicalizeOptions};
 
     const GATED_PARITY_WF: &str = r#"version: 1
 description: Jira bridge canonical parity workflow
@@ -1580,6 +1580,11 @@ nodes:
         .unwrap();
     assert_eq!(decide_resp["relayed"], serde_json::json!("decide"));
     bridge.stop().await;
+    let of_the_bridge = || disp_b.engine().get_run(&run_b.id).unwrap();
+    until("the approved run finishing", || {
+        of_the_bridge().status.is_final()
+    })
+    .await;
 
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
     let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();

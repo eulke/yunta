@@ -28,11 +28,11 @@ use yunta_protocol::methods::{
     KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult,
     MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
     MetricsFlakyResult, ModelRefresh, PackParams, PolicyStatusView, ProjectInitParams,
-    ProjectParams, ProviderModelsParams, ProviderProbeParams, ProviderProbeResult, Role,
-    RunDeleteParams, RunGrantParams, RunGrantResult, RunListParams, RunPreflightParams,
-    RunPruneParams, RunPruneResult, RunResumeParams, RunStartParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
-    WorkflowSaveResult,
+    ProjectParams, ProviderModelsParams, ProviderProbeParams, ProviderProbeResult,
+    ResumeSubmission, Role, RunDeleteParams, RunGrantParams, RunGrantResult, RunListParams,
+    RunPreflightParams, RunPruneParams, RunPruneResult, RunResumeParams, RunStartParams,
+    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowListParams,
+    WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -381,12 +381,15 @@ impl Effect {
                 turn: *turn,
             }),
             Self::StartRun { params, .. } => to_json(params),
-            Self::ResumeRun { run_id } => to_json(RunResumeParams {
-                run_id: run_id.clone(),
-                grant_tokens: None,
-                runner_override: None,
-                model: None,
-                delegated_actor: None,
+            Self::ResumeRun { run_id } => to_json(ResumeSubmission {
+                resume: RunResumeParams {
+                    run_id: run_id.clone(),
+                    grant_tokens: None,
+                    runner_override: None,
+                    model: None,
+                    delegated_actor: None,
+                },
+                return_after_commit: true,
             }),
             Self::GrantRun {
                 run_id,

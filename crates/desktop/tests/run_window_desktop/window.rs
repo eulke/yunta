@@ -156,6 +156,24 @@ fn what_comes_shows_at_the_end_and_waits_for_who_reads() -> Outcome {
     Ok(())
 }
 
+/// What a person sends shows at the end of the thread, with what comes of it, so they go there also
+/// from what they were reading above it.
+#[test]
+fn what_a_person_sends_takes_them_to_the_end() -> Outcome {
+    let mut seen = Seen::after("building", SHORT, many_lines)?;
+    seen.desk.turns_the_wheel("run-thread", 600.)?;
+    seen.something_happens("before")?;
+    assert!(!seen.sees("before"), "the person reads above the end");
+    seen.desk.write("run-text", "Keep the constant private.")?;
+    assert!(!seen.sees("before"), "to write moves nothing");
+    seen.desk.click("run-send")?;
+    assert!(seen.sees("before"));
+    assert!(!seen.desk.shows("run-fresh"));
+    seen.something_happens("after")?;
+    assert!(seen.sees("after"));
+    Ok(())
+}
+
 /// What the agent assumed is the answer until the person gives theirs. Emptying it to write another
 /// does not bring it back under their hand, and leaving it empty does.
 #[test]
@@ -474,6 +492,31 @@ fn the_key_that_sends_asks_in_the_side_chat() -> Outcome {
     let sent = seen.sent();
     let methods: Vec<Method> = sent.iter().map(|sent| sent.method).collect();
     assert_eq!(methods, [Method::SideChatAsk]);
+    Ok(())
+}
+
+/// In a narrow window the side chat covers the box, and the key that signs does nothing to what
+/// nobody can read. It signs again once the chat is closed.
+#[test]
+fn the_key_that_signs_leaves_what_the_side_chat_covers() -> Outcome {
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+    let enter = primary("enter");
+    seen.desk.press(&enter)?;
+    seen.desk.click("run-accept")?;
+    seen.desk.passes(ARMED)?;
+    seen.desk.press("a")?;
+    assert!(!seen.desk.shows("run-confirmation"), "the chat covers it");
+    seen.desk.click("run-chat-cost")?;
+    seen.sent();
+    seen.desk.press(&enter)?;
+    let sent = seen.sent();
+    assert!(sent.is_empty(), "nobody saw what this signs: {sent:?}");
+    seen.desk.click("run-close-chat")?;
+    assert!(seen.desk.shows("run-confirmation"));
+    seen.desk.press(&enter)?;
+    let methods: Vec<Method> = seen.sent().iter().map(|sent| sent.method).collect();
+    assert_eq!(methods, [Method::DecisionResolve]);
     Ok(())
 }
 

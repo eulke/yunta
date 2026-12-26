@@ -393,6 +393,19 @@ pub struct GrantProposalView {
     /// The node whose cap rises. Absent for a grant to the whole run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<NodePath>,
+    /// What the `text` of a `decision.get` would do as the amount. Absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<WrittenAmount>,
+}
+
+/// What a text a person wrote would do as the amount of a grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WrittenAmount {
+    /// The name of the option with that amount: `Grant 7 more visits`.
+    Grants { label: String },
+    /// Why nothing can be granted with it: it is no amount, or more than the run may have.
+    Refused { reason: String },
 }
 
 impl From<&yunta_domain::grant::GrantProposal> for GrantProposalView {
@@ -401,6 +414,7 @@ impl From<&yunta_domain::grant::GrantProposal> for GrantProposalView {
             cap: proposal.cap,
             amount: proposal.cap.notation().write(proposal.amount),
             node: proposal.node.clone(),
+            written: None,
         }
     }
 }

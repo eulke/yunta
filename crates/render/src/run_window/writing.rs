@@ -226,13 +226,20 @@ fn name_in(label: &str) -> &str {
 }
 
 /// Whom a message is for, on the line under it: `To builder`, `Answer approve-plan`.
-fn addressed(to: &Addressee) -> String {
+pub(super) fn addressed(to: &Addressee) -> String {
     match &to.to {
         AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. } => {
             format!("To {}", name_in(&to.label))
         }
         AddresseeKind::Decision { .. } | AddresseeKind::NextRun { .. } => to.label.clone(),
     }
+}
+
+/// Words of a person that nobody sent, and whom they are for: `Answer approve-plan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Unsent {
+    pub(super) addressed: String,
+    pub(super) text: String,
 }
 
 /// A message on its way, or one that did not arrive.
@@ -1092,30 +1099,45 @@ impl RunWindow {
                 self.drafts.entry(agent_key).or_insert(moved);
                 continue;
             }
-            let reason = match &draft.to {
-                AddresseeKind::Decision { .. } => "It was answered before you sent this.",
-                AddresseeKind::NextRun { .. } => "The run went on before you sent this.",
-                _ => "It finished before you sent this.",
-            };
+            let reason = self.why_nobody_got_it(&draft.to);
             let addressed = draft.addressed.clone();
             let text = draft.into_text();
             if text.is_empty() {
                 continue;
             }
-            let ticket = self.ticket();
-            self.outgoing.push(Outgoing {
-                ticket,
-                to: at,
-                session: None,
-                addressed,
-                text,
-                state: MessageState::NotSent {
-                    reason: reason.to_string(),
-                },
-                lost: false,
-                seen: BTreeSet::new(),
-            });
+            self.did_not_go(at, Unsent { addressed, text }, reason);
         }
+    }
+
+    /// Why words to somebody the daemon no longer lists were not sent.
+    pub(super) fn why_nobody_got_it(&self, to: &AddresseeKind) -> &'static str {
+        match to {
+            AddresseeKind::Decision { decision } if self.closed_with_its_run(decision) => {
+                "The run ended before you sent this."
+            }
+            AddresseeKind::Decision { .. } => "It was answered before you sent this.",
+            AddresseeKind::NextRun { .. } => "The run went on before you sent this.",
+            AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. } => {
+                "It finished before you sent this."
+            }
+        }
+    }
+
+    /// Words nobody sent become a message that did not arrive, so that the person has them.
+    pub(super) fn did_not_go(&mut self, to: String, unsent: Unsent, reason: &str) {
+        let ticket = self.ticket();
+        self.outgoing.push(Outgoing {
+            ticket,
+            to,
+            session: None,
+            addressed: unsent.addressed,
+            text: unsent.text,
+            state: MessageState::NotSent {
+                reason: reason.to_string(),
+            },
+            lost: false,
+            seen: BTreeSet::new(),
+        });
     }
 
     /// The notes of a decision that closed before the daemon answered for them, or after it

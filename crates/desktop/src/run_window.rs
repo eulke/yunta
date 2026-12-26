@@ -79,6 +79,8 @@ pub struct RunScreen {
     /// The place of a decision to open once the thread says which plan it is of.
     opens_place: Option<(DecisionId, String)>,
     goal: Option<(u64, Goal)>,
+    /// The last time the thread was sent to its end, by the same count as the goals.
+    to_the_end: Option<u64>,
     /// The person is away from the thread's tail, or has the keyboard in it.
     reads_the_thread: bool,
     /// How many times the link dropped: a refusal from before the last one says nothing.
@@ -102,8 +104,8 @@ pub(crate) struct RunWindows {
     screens: BTreeMap<RunPlace, RunScreen>,
     /// Whether the person keeps the side chat open while they go from run to run.
     side_chat: bool,
-    /// Grows with every goal, over all the windows and through a daemon switch, so a view that
-    /// applies each once never takes one for another.
+    /// Grows every time a window sends the person somewhere, over all the windows and through a
+    /// daemon switch, so a view that applies each once never takes one for another.
     goals: u64,
 }
 
@@ -124,6 +126,7 @@ impl RunScreen {
             shelf: Shelf::default(),
             opens_place: None,
             goal: None,
+            to_the_end: None,
             reads_the_thread: false,
             drops: 0,
             asks: None,
@@ -174,6 +177,11 @@ impl RunScreen {
     #[must_use]
     pub const fn goal(&self) -> Option<&(u64, Goal)> {
         self.goal.as_ref()
+    }
+
+    #[must_use]
+    pub const fn to_the_end(&self) -> Option<u64> {
+        self.to_the_end
     }
 
     /// Whether a row of the thread is open. `rests` is how it is when nobody touched it.
@@ -342,16 +350,8 @@ impl RunScreen {
             let opened = Action::Opened(part);
             self.window.act(opened, now)
         });
-        marks.reduce(joined)
+        marks.reduce(Reaction::and)
     }
-}
-
-/// Two reactions as one, in order.
-pub(crate) fn joined(mut first: Reaction, then: Reaction) -> Reaction {
-    first.send.extend(then.send);
-    first.focus = then.focus.or(first.focus);
-    first.open = then.open.or(first.open);
-    first
 }
 
 /// Whether `entry` is a step that shows what it holds when nobody touched it: somebody works in it
@@ -490,6 +490,7 @@ impl DesktopStore {
                 screen.reads_the_thread = false;
                 // Whoever comes back starts where the run needs them, not where they went before.
                 screen.goal = None;
+                screen.to_the_end = None;
             }
         }
         let mut attended = Vec::new();
@@ -630,6 +631,16 @@ impl DesktopStore {
         let count = self.run_windows.goals.wrapping_add(1);
         if let Some(screen) = self.run_screen_at(place).filter(|screen| screen.open) {
             screen.goal = Some((count, goal));
+            screen.changed();
+            self.run_windows.goals = count;
+        }
+    }
+
+    /// Sends the thread of `place` to its end, when its window is on show.
+    pub(crate) fn send_to_the_end(&mut self, place: &RunPlace) {
+        let count = self.run_windows.goals.wrapping_add(1);
+        if let Some(screen) = self.run_screen_at(place).filter(|screen| screen.open) {
+            screen.to_the_end = Some(count);
             screen.changed();
             self.run_windows.goals = count;
         }

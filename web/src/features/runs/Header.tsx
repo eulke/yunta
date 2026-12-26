@@ -19,8 +19,15 @@ const TONES: Record<Standing, string> = {
 };
 
 /** What the run is doing, whether it needs the reader, and everything that opens from it. */
-export function Header({ onPick }: { onPick: (item: MenuAct) => void }) {
-  const { live, open, goTo } = useRunScreen();
+export function Header({
+  leads,
+  onPick,
+}: {
+  /** Whether an item of the menu leads somewhere from here. */
+  leads: (item: MenuAct) => boolean;
+  onPick: (item: MenuAct) => void;
+}) {
+  const { live, open, openChat, goTo } = useRunScreen();
   const now = useClock(live);
   const model = useWindow(live);
   const header = model.header(now);
@@ -60,13 +67,13 @@ export function Header({ onPick }: { onPick: (item: MenuAct) => void }) {
                   type="button"
                   id={SIDE_CHAT_BUTTON}
                   className="run-opens-chat"
-                  onClick={() => live.act({ kind: "chat", act: { kind: "open" } })}
+                  onClick={openChat}
                 >
                   <MessageCircleQuestion aria-hidden />
                   Side chat
                 </button>
               )}
-              <Menu items={header.menu} onPick={onPick} />
+              <Menu items={header.menu.filter(({ does }) => leads(does))} onPick={onPick} />
             </div>
             <RouteRail
               stops={model.run?.route.stops ?? []}

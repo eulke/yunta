@@ -67,3 +67,59 @@ test("asks about the run without touching it, and takes the words to the box", a
   await expect(box.getByRole("button", { name: /with this note/ })).toBeVisible();
   expect(yunta.events(id)).toBe(before);
 });
+
+test("covers a phone whole: no key signs what is under it, and one thing opens at a time", async ({
+  page,
+  yunta,
+}, info) => {
+  test.skip(info.project.name !== "chromium-mobile", "A wider screen shows them side by side");
+  await yunta.start({ codexAlone: true });
+  await newRunOf(page, "look");
+  await page.getByRole("button", { name: "Start run", exact: true }).click();
+  const { box, confirmation, evidence, chat, asks, uncover } = runWindow(page);
+  await expect(box.getByRole("heading", { name: "Approve what it found?" })).toBeVisible({
+    timeout: 30_000,
+  });
+  const id = new URL(page.url()).pathname.split("/")[2] ?? "";
+  await asks("Approve");
+  const before = yunta.events(id);
+
+  await page.getByRole("button", { name: "Record", exact: true }).click();
+  await expect(evidence).toBeVisible();
+  await page.keyboard.press("Control+Enter");
+  await page.keyboard.press("a");
+  await expect(chat).toBeVisible();
+  await expect(evidence).toBeHidden();
+  await uncover();
+  await expect(confirmation).toBeVisible();
+  expect(yunta.events(id)).toBe(before);
+
+  await page.keyboard.press("Control+Enter");
+  await expect(confirmation).toBeHidden();
+  expect(yunta.events(id)).not.toBe(before);
+});
+
+test("keeps the last answer in sight when there is less room for it", async ({
+  page,
+  yunta,
+}, info) => {
+  await yunta.start({ codexAlone: true, answers: "It waits for you at `review`." });
+  await newRunOf(page, "look");
+  await page.getByRole("button", { name: "Start run", exact: true }).click();
+  const { chat } = runWindow(page);
+  await page.getByRole("button", { name: "Side chat" }).click();
+  const question = chat.getByRole("textbox", { name: "Question about this run" });
+  if (info.project.use.hasTouch) await question.tap();
+  const answers = chat.locator(".run-prose");
+  // More of them than fit, so the last one stands at the foot of the pane.
+  for (let asked = 1; asked <= 5; asked += 1) {
+    await question.fill(`Where is it, time ${asked}?`);
+    await page.keyboard.press("Enter");
+    await expect(answers).toHaveCount(asked);
+    await expect(chat.getByRole("button", { name: "Stop" })).toBeHidden();
+  }
+  await expect(answers.last()).toBeInViewport({ ratio: 1 });
+  const { width, height } = page.viewportSize() ?? { width: 0, height: 0 };
+  await page.setViewportSize({ width, height: height - 160 });
+  await expect(answers.last()).toBeInViewport({ ratio: 1 });
+});

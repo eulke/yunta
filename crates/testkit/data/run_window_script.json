@@ -2627,6 +2627,28 @@
       "spent": { "weighted_tokens": 12400, "cost_usd": 0.004 },
       "mark": "m4"
     },
+    "answered_before_a_failure": {
+      "run": "01J00000000000000000RETRY1",
+      "answered_by": "Haiku 5.5",
+      "exchanges": [
+        {
+          "id": 1,
+          "asked_at": 1766570400000,
+          "moment": "Building the plan",
+          "question": "Is it on track?",
+          "state": { "kind": "answered" },
+          "answer": "Yes. Both agents work.",
+          "cites": []
+        }
+      ],
+      "suggestions": [
+        "Is it my code or the environment?",
+        "What happens if I retry?",
+        "Did I lose anything?"
+      ],
+      "spent": { "weighted_tokens": 12400, "cost_usd": 0.004 },
+      "mark": "m10"
+    },
     "answered_with_a_draft": {
       "run": "01J00000000000000000RETRY1",
       "answered_by": "Haiku 5.5",
@@ -3610,6 +3632,123 @@
       ]
     },
     {
+      "name": "a_decision_just_answered_does_not_come_back",
+      "rule": "The daemon answers before the thread tells what came of it. Until then the person sees what they signed.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "press", "button": "Approve plan" },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "approve",
+          "revision": 10
+        },
+        { "step": "hold_reads" },
+        { "step": "answered", "to": "building" },
+        {
+          "step": "confirmation_shows",
+          "title": "Confirm: Approve plan",
+          "blocked": "Sending…"
+        },
+        { "step": "answer_reads" },
+        { "step": "box_shows", "to": "To cap · builder", "text": "" },
+        { "step": "focus_on", "at": "text" }
+      ]
+    },
+    {
+      "name": "what_was_signed_reads_as_it_was_signed",
+      "rule": "The run goes on under it, and its confirmation says what the person read.",
+      "at": "stopped_after_retry",
+      "steps": [
+        { "step": "open" },
+        { "step": "press", "button": "Resume" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "title": "Resume on this commit?",
+          "lines": [
+            "This continues the same run and can spend more tokens. Start over to test a new commit.",
+            "It stopped at its limit of weighted tokens. Raise it first, or it stops there again."
+          ],
+          "blocked": ""
+        },
+        { "step": "confirm" },
+        { "step": "act_sent", "method": "run.resume" },
+        { "step": "hold_reads" },
+        { "step": "acted", "to": "building_on" },
+        {
+          "step": "confirmation_shows",
+          "title": "Resume on this commit?",
+          "lines": [
+            "This continues the same run and can spend more tokens. Start over to test a new commit.",
+            "It stopped at its limit of weighted tokens. Raise it first, or it stops there again."
+          ],
+          "blocked": "Sending…"
+        },
+        { "step": "answer_reads" },
+        { "step": "box_shows", "to": "To cap · builder" }
+      ]
+    },
+    {
+      "name": "a_thread_that_cannot_be_read_keeps_nobody_waiting",
+      "rule": "What was signed is done, and the header says what to do about the rest.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "press", "button": "Approve plan" },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "approve",
+          "revision": 10
+        },
+        { "step": "hold_reads" },
+        { "step": "answered", "to": "building" },
+        { "step": "fail_reads", "fix": "Start the daemon." },
+        { "step": "box_shows", "heading": "Approve the plan?", "buttons": [] },
+        { "step": "header_shows", "lines": ["Could not read the run. Start the daemon."] }
+      ]
+    },
+    {
+      "name": "what_is_done_is_not_lost_with_the_connection",
+      "rule": "The daemon said that it did it, so nobody is told that its answer never came.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "press", "button": "Approve plan" },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "approve",
+          "revision": 10
+        },
+        { "step": "hold_reads" },
+        { "step": "answered", "to": "building" },
+        { "step": "link", "state": "offline" },
+        { "step": "box_shows", "heading": "Approve the plan?", "buttons": [] },
+        { "step": "link", "state": "online" },
+        { "step": "run_moves", "to": "building" },
+        { "step": "answer_reads" },
+        { "step": "box_shows", "to": "To cap · builder", "text": "" }
+      ]
+    },
+    {
       "name": "an_answer_the_run_outran_is_read_again",
       "rule": "A conflict says that the run moved, so it is read before anything else is signed.",
       "at": "plan_gate",
@@ -3710,7 +3849,7 @@
         {
           "step": "box_shows",
           "to": "To cap · builder",
-          "done": ["This decision is already answered."]
+          "done": ["What you were about to sign is already answered."]
         },
         {
           "step": "outgoing_shows",
@@ -3741,7 +3880,9 @@
             },
             { "label": "Retry step", "main": true }
           ],
-          "why_off": ["Apply the new runner from here: the configuration no longer defines runner `builder`; define it again, then apply it"]
+          "why_off": [
+            "Apply the new runner from here: the configuration no longer defines runner `builder`; define it again, then apply it"
+          ]
         },
         { "step": "press", "button": "Apply the new runner from here" },
         {
@@ -4160,6 +4301,15 @@
           "notes": [{ "part": { "kind": "choice", "id": "where" }, "text": "Make it a setting." }]
         },
         {
+          "step": "confirmation_shows",
+          "lines": [
+            "Goes back to plan (round 2 of 3).",
+            "One private note stays here. Go back to send it with your answer."
+          ],
+          "notes": [],
+          "blocked": "Reading what follows from it…"
+        },
+        {
           "step": "words_would_go",
           "by_option": {
             "adjust": [
@@ -4285,7 +4435,73 @@
           "answers": { "limit": "two minutes", "jitter": true },
           "revision": 5
         },
-        { "step": "answered", "to": "planning" }
+        { "step": "answered", "to": "planning" },
+        { "step": "outgoing_shows", "messages": [] }
+      ]
+    },
+    {
+      "name": "answers_to_questions_outlive_their_decision",
+      "rule": "What a person answered and somebody else answered first stays as words not sent, each under its question. What the agent assumed was not theirs.",
+      "at": "questions",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "answer_question",
+          "decision": "01J0000000000000000000ASKS",
+          "question": "jitter",
+          "answer": "true"
+        },
+        {
+          "step": "answer_question",
+          "decision": "01J0000000000000000000ASKS",
+          "question": "log",
+          "answer": "info"
+        },
+        { "step": "run_moves", "to": "building" },
+        {
+          "step": "outgoing_shows",
+          "messages": [
+            {
+              "text": "> Keep the jitter?\nYes\n> Which level does it log at?\ninfo",
+              "says": "Answer plan · Not sent. It was answered before you sent this."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_confirmation_closes_when_the_run_ends",
+      "rule": "Nobody answered its decision, so it says that the run ended.",
+      "at": "refund_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "press", "button": "Refund it" },
+        { "step": "run_moves", "to": "told_in_full" },
+        { "step": "box_shows", "done": ["The run ended before you signed."] }
+      ]
+    },
+    {
+      "name": "what_nobody_sent_says_that_the_run_ended",
+      "rule": "A decision closes without an answer when its run ends, and the words written for it say so.",
+      "at": "questions",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "answer_question",
+          "decision": "01J0000000000000000000ASKS",
+          "question": "log",
+          "answer": "info"
+        },
+        { "step": "run_moves", "to": "closed" },
+        {
+          "step": "outgoing_shows",
+          "messages": [
+            {
+              "text": "> Which level does it log at?\ninfo",
+              "says": "Answer plan · Not sent. The run ended before you sent this."
+            }
+          ]
+        }
       ]
     },
     {
@@ -4320,21 +4536,29 @@
           "step": "box_shows",
           "amount": "7m 30s",
           "details": ["Answers itself with Stop run in 3 h"],
-          "buttons": [
-            { "label": "Stop run" },
-            { "label": "Grant 7m 30s more", "main": true }
-          ]
+          "buttons": [{ "label": "Stop run" }, { "label": "Grant 7m 30s more", "main": true }]
         },
         { "step": "set_amount", "amount": "15m" },
+        {
+          "step": "box_shows",
+          "buttons": [{ "label": "Stop run" }, { "label": "Grant this amount", "main": true }]
+        },
         { "step": "write", "text": "It was close." },
-        { "step": "press", "button": "Grant 7m 30s more" },
+        { "step": "press", "button": "Grant this amount" },
+        { "step": "words_read", "text": "15m" },
+        {
+          "step": "words_would_go",
+          "amount": { "kind": "grants", "label": "Grant 15m more" }
+        },
         { "step": "wait", "ms": 400 },
         {
           "step": "confirmation_shows",
+          "title": "Confirm: Grant 15m more",
           "lines": [
             "Adds 15m to the limit of wall time of build.",
             "What you wrote is not sent. A grant carries only its amount."
           ],
+          "confirm": "Grant 15m more",
           "blocked": ""
         },
         { "step": "confirm" },
@@ -4353,6 +4577,80 @@
         { "step": "box_shows", "done": ["Granted build 15m more of wall time"] },
         { "step": "run_moves", "to": "delivered" },
         { "step": "box_shows", "done": [] }
+      ]
+    },
+    {
+      "name": "a_grant_of_no_amount_is_the_one_the_daemon_proposes",
+      "rule": "An empty field grants what the button names, and nothing more is read for it.",
+      "at": "capped",
+      "steps": [
+        { "step": "open" },
+        { "step": "set_amount", "amount": "" },
+        {
+          "step": "box_shows",
+          "buttons": [{ "label": "Stop run" }, { "label": "Grant 7m 30s more", "main": true }]
+        },
+        { "step": "press", "button": "Grant 7m 30s more" },
+        { "step": "nothing_sent" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "title": "Confirm: Grant 7m 30s more",
+          "lines": ["Adds 7m 30s to the limit of wall time of build."],
+          "confirm": "Grant 7m 30s more",
+          "blocked": ""
+        },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000CAP1",
+          "option": "grant",
+          "revision": 25
+        }
+      ]
+    },
+    {
+      "name": "an_amount_that_grants_nothing_is_not_signed",
+      "rule": "The daemon says what is wrong with it, and what it said is gone with the next amount.",
+      "at": "capped",
+      "steps": [
+        { "step": "open" },
+        { "step": "set_amount", "amount": "soon" },
+        { "step": "press", "button": "Grant this amount" },
+        { "step": "words_read", "text": "soon" },
+        {
+          "step": "words_would_go",
+          "amount": {
+            "kind": "refused",
+            "reason": "`soon` is not a duration; give a duration such as 10m, or none to grant the proposed 7m 30s"
+          }
+        },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "title": "Confirm: Grant this amount",
+          "lines": [],
+          "confirm": "Grant this amount",
+          "blocked": "`soon` is not a duration; give a duration such as 10m, or none to grant the proposed 7m 30s"
+        },
+        { "step": "confirm" },
+        { "step": "nothing_sent" },
+        { "step": "back" },
+        { "step": "set_amount", "amount": "15m" },
+        { "step": "press", "button": "Grant this amount" },
+        { "step": "words_read", "text": "15m" },
+        {
+          "step": "confirmation_shows",
+          "title": "Confirm: Grant this amount",
+          "lines": ["Adds 15m to the limit of wall time of build."],
+          "blocked": "Reading what follows from it…"
+        },
+        {
+          "step": "words_would_go",
+          "amount": { "kind": "grants", "label": "Grant 15m more" }
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirmation_shows", "confirm": "Grant 15m more", "blocked": "" }
       ]
     },
     {
@@ -6101,6 +6399,56 @@
           ]
         },
         { "step": "chat_box_shows", "cost": "Haiku 5.5 · 1.2M tokens, outside the run's budget" }
+      ]
+    },
+    {
+      "name": "the_side_chat_gives_the_keyboard_back_to_the_box",
+      "rule": "Whoever closes it goes back to what the box holds, which can be a confirmation to read.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_chat" },
+        { "step": "focus_on", "at": "chat_text" },
+        { "step": "close_chat" },
+        { "step": "focus_on", "at": "text" },
+        { "step": "press", "button": "Approve plan" },
+        { "step": "focus_on", "at": "confirmation" },
+        { "step": "open_chat" },
+        { "step": "focus_on", "at": "chat_text" },
+        { "step": "close_chat" },
+        { "step": "focus_on", "at": "confirmation" }
+      ]
+    },
+    {
+      "name": "the_side_chat_suggests_by_the_moment",
+      "rule": "What is worth asking changes with the run's moment, so the open chat is read once at each one.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_chat" },
+        { "step": "chat_is", "chat": "answered" },
+        { "step": "chat_box_shows", "suggestions": ["Why two agents at once?"] },
+        { "step": "hold_reads" },
+        { "step": "run_moves", "to": "building_messaged" },
+        { "step": "reads_sent", "methods": ["run.thread"] },
+        { "step": "answer_reads" },
+        { "step": "reads_sent", "methods": [] },
+        { "step": "run_moves", "to": "failed" },
+        { "step": "reads_sent", "methods": ["run.thread"] },
+        { "step": "answer_reads" },
+        { "step": "reads_sent", "methods": ["decision.get", "side_chat.get"] },
+        { "step": "chat_is", "chat": "answered_before_a_failure" },
+        {
+          "step": "chat_box_shows",
+          "suggestions": [
+            "Is it my code or the environment?",
+            "What happens if I retry?",
+            "Did I lose anything?"
+          ]
+        },
+        { "step": "answer_reads" },
+        { "step": "reads_sent", "methods": [] },
+        { "step": "chat_waits", "waits": false }
       ]
     },
     {

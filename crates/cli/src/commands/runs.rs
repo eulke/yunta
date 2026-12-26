@@ -840,37 +840,41 @@ pub(super) async fn handle_read(
     run: String,
     step: Option<String>,
     plan: bool,
+    visit: Option<u32>,
 ) -> CliOutput {
     let read = if let Some(step) = step {
-        read_step(ctx, &run, &step).await
+        read_step(ctx, &run, &step, visit).await
     } else if plan {
-        read_plan(ctx, &run).await
+        read_plan(ctx, &run, visit).await
     } else {
         return ctx.exec(Method::RunThread, json!({ "run_id": run })).await;
     };
     read.unwrap_or_else(|err| ctx.render_error(&err))
 }
 
-/// The last visit of `step`, which has more than one session when a fallback took over or its tasks
-/// ran at the same time.
+/// A `visit` of `step`, the last one by itself. It has more than one session when a fallback took
+/// over or its tasks ran at the same time.
 async fn read_step(
     ctx: &CommandCtx<'_>,
     run: &str,
     step: &str,
+    visit: Option<u32>,
 ) -> Result<CliOutput, ProtocolError> {
     let view: RunView = decoded(ctx.invoke(Method::RunGet, json!({ "run_id": run })).await?)?;
-    if view
-        .route
-        .nodes
-        .iter()
-        .all(|node| node.path.as_str() != step)
-    {
+    let mut nodes = view.route.nodes.iter();
+    let Some(node) = nodes.find(|node| node.path.as_str() == step) else {
         return Err(ProtocolError::not_found("step", step));
+    };
+    if let Some(visit) = visit.filter(|visit| !(1..=node.visits).contains(visit)) {
+        return Err(ProtocolError::not_found(
+            "visit",
+            &format!("{visit} of {step}"),
+        ));
     }
     let of_step = || view.sessions.iter().filter(|s| s.node.as_str() == step);
-    let last_visit = of_step().map(|session| session.visit).max();
+    let visit = visit.or_else(|| of_step().map(|session| session.visit).max());
     let mut said: Vec<VoiceMessage> = Vec::new();
-    for session in of_step().filter(|session| Some(session.visit) == last_visit) {
+    for session in of_step().filter(|session| Some(session.visit) == visit) {
         let mut before: Option<String> = None;
         let mut heard: Vec<VoiceMessage> = Vec::new();
         loop {
@@ -892,8 +896,12 @@ async fn read_step(
     Ok(CliOutput::ok(ctx.draw(&doc, false)))
 }
 
-/// The plan the run follows: the last one a step wrote.
-async fn read_plan(ctx: &CommandCtx<'_>, run: &str) -> Result<CliOutput, ProtocolError> {
+/// The last plan a step wrote, which is the one the run follows, or the last of a `visit`.
+async fn read_plan(
+    ctx: &CommandCtx<'_>,
+    run: &str,
+    visit: Option<u32>,
+) -> Result<CliOutput, ProtocolError> {
     let events: Page<Event> = decoded(
         ctx.invoke(Method::RunEvents, json!({ "run_id": run }))
             .await?,
@@ -906,15 +914,17 @@ async fn read_plan(ctx: &CommandCtx<'_>, run: &str) -> Result<CliOutput, Protoco
             EventBody::DocumentAccepted {
                 doc_kind: DocumentKind::Tasks,
                 digest,
+                visit: written_in,
                 ..
-            } => Some(digest),
+            } if visit.is_none_or(|visit| visit == *written_in) => Some(digest),
             _ => None,
         });
     let Some(document) = current else {
-        return Err(ProtocolError::refused(
-            "run_without_plan",
-            "This run has no plan yet.",
-        ));
+        let why = visit.map_or_else(
+            || "This run has no plan yet.".to_string(),
+            |visit| format!("No step wrote a plan in its visit {visit}."),
+        );
+        return Err(ProtocolError::refused("run_without_plan", why));
     };
     Ok(ctx
         .exec(

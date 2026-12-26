@@ -45,7 +45,7 @@ use yunta_protocol::methods::{PartNote, Role};
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{Addressee, Outlook, RunThread, ThreadEntry};
 use yunta_protocol::views::{
-    DecisionView, NoteDestination, Page, ProviderModelsView, RunView, VoiceMessage,
+    DecisionView, NoteDestination, Page, ProviderModelsView, RunView, VoiceMessage, WrittenAmount,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -250,10 +250,8 @@ pub enum Step {
         #[serde(default)]
         reason: String,
     },
-    /// Answers the `decision.get` that carries words: where each option would take them.
-    WordsWouldGo {
-        by_option: BTreeMap<String, Vec<NoteDestination>>,
-    },
+    /// Answers the `decision.get` that carries words with [`Moment::read_with_words`].
+    WordsWouldGo(WordsGo),
     AcceptMessage {},
     /// `decision.note` is kept: the decision is `decision`.
     NoteKept {
@@ -474,6 +472,46 @@ impl ScriptOffer {
             removed: self.removed,
             words: self.words.clone(),
         }
+    }
+}
+
+/// What the words that go with an answer would do.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordsGo {
+    /// Where each option would take them.
+    #[serde(default)]
+    by_option: BTreeMap<String, Vec<NoteDestination>>,
+    /// What they would do as the amount of a grant.
+    #[serde(default)]
+    amount: Option<WrittenAmount>,
+}
+
+impl Moment {
+    /// What the daemon answers when it is asked about `decision` with words that would do `words`.
+    ///
+    /// # Errors
+    ///
+    /// Returns what `words` names and the decision does not have.
+    pub fn read_with_words(
+        &self,
+        decision: &DecisionId,
+        words: &WordsGo,
+    ) -> Result<DecisionView, String> {
+        let mut held = self.decisions.iter();
+        let view = held.find(|view| view.id == *decision);
+        let mut view = view.ok_or("the decision is not open")?.clone();
+        for (option, routes) in &words.by_option {
+            let mut menu = view.menu.iter_mut();
+            let entry = menu.find(|entry| entry.option.as_str() == option);
+            let entry = entry.ok_or_else(|| format!("the menu has no `{option}`"))?;
+            entry.note_routing.clone_from(routes);
+        }
+        if let Some(amount) = &words.amount {
+            let grant = view.menu.iter_mut().find_map(|entry| entry.grant.as_mut());
+            grant.ok_or("no option grants anything")?.written = Some(amount.clone());
+        }
+        Ok(view)
     }
 }
 

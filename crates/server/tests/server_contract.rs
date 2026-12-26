@@ -515,6 +515,14 @@ async fn a_grant_answers_what_the_engine_raised() {
     )
     .await;
     let grant = |decision: &yunta_domain::id::DecisionId, text: Option<&str>| json!({ "run_id": run.id, "decision_id": decision, "option": "grant", "text": text });
+    let read = json!({ "run_id": run.id, "decision_id": first, "text": "10m" });
+    let read = rpc_ok(&dispatcher, "decision.get", read).await;
+    let menu = read["menu"].as_array().unwrap();
+    let offered = menu.iter().find(|entry| entry["option"] == "grant");
+    assert_eq!(
+        offered.unwrap()["grant"]["written"],
+        json!({ "kind": "grants", "label": "Grant 10m more" })
+    );
 
     let mut next = None;
     for _ in 0..2 {

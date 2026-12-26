@@ -45,6 +45,7 @@ use yunta_protocol::thread::{
 };
 use yunta_protocol::views::{DeliveryView, FindingView, PullRequestView};
 
+use crate::follow::NextStart;
 use crate::model_views::{models_in_words, out_of_quota, rule_in_words, OutOfQuota};
 use crate::notes::DecisionNotes;
 use crate::projection::{
@@ -90,8 +91,6 @@ pub(crate) struct Sources<'a> {
     pub(crate) last_words: &'a dyn Fn(&SessionId) -> Option<String>,
     /// `None` when nobody can say it.
     pub(crate) changes: &'a dyn Fn(&RunState) -> Option<Vec<ChangedFile>>,
-    /// The branch a change of the project ends in.
-    pub(crate) project_base: &'a dyn Fn() -> String,
     pub(crate) redact: &'a dyn Fn(&str) -> String,
     /// Whether the readers are on another machine.
     pub(crate) remote: bool,
@@ -161,8 +160,6 @@ pub(crate) struct Told {
     noted_by: BTreeSet<String>,
     started: Option<Timestamp>,
     opened_pull_request: bool,
-    /// Only for a run another one can follow.
-    project_base: Option<String>,
     rows: Vec<Row>,
     /// How many decisions each person answered.
     answered: BTreeMap<String, u32>,
@@ -205,20 +202,6 @@ pub(crate) struct Around {
     pub(crate) next: NextStart,
 }
 
-/// Where a run that follows this one starts.
-#[derive(Default)]
-pub(crate) enum NextStart {
-    /// The project's base, with nothing of this run in it.
-    #[default]
-    Fresh,
-    /// The project's base, which this branch names and which has the change this run leaves.
-    Merged(String),
-    /// The change of this run.
-    ThisChange(RunId),
-    /// The change this run started from, and leaves as it found it.
-    PassedOn(RunId),
-}
-
 impl Told {
     pub(crate) fn from(from: &Sources<'_>) -> Self {
         let mut teller = Teller::new(from);
@@ -242,10 +225,6 @@ impl Told {
 
     pub(crate) fn opened_pull_request(&self) -> bool {
         self.opened_pull_request
-    }
-
-    pub(crate) fn project_base(&self) -> Option<&str> {
-        self.project_base.as_deref()
     }
 
     /// The thread as one person reads it, and the stage its moment is of.
@@ -2057,8 +2036,6 @@ impl<'a> Teller<'a> {
             red_checks,
             noted_by: self.noted_by,
             started: self.started.map(|(at, _)| at),
-            project_base: matches!(self.state.status, RunStatus::Finished | RunStatus::Stopped)
-                .then(|| (self.from.project_base)()),
             opened_pull_request: self.opened_pull_request,
             rows,
             answered: self.answered,

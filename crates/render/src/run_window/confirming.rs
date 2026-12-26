@@ -10,11 +10,16 @@
 //! The first act opens it and the second signs, [`ARMED_AFTER_MS`] after the last thing it says
 //! appeared.
 
-use yunta_protocol::methods::{DecisionGetParams, DecisionResolveParams, RunGrantResult};
-use yunta_protocol::methods::{DecisionResolveResult, PartNote};
-use yunta_protocol::views::{ConfigDriftView, DecisionMenuEntry, DecisionView, NoteDestination};
+use yunta_protocol::methods::{
+    DecisionGetParams, DecisionResolveParams, DecisionResolveResult, PartNote, RunGrantResult,
+    RunResumeParams,
+};
+use yunta_protocol::views::{
+    ConfigDriftView, DecisionMenuEntry, DecisionSummaryView, DecisionView, GrantProposalView,
+    NoteDestination, WrittenAmount,
+};
 
-use super::deciding::{drift_lines, open_major_findings, repeats_its_step, Place};
+use super::deciding::{drift_lines, open_major_findings, proposes, repeats_its_step, Place};
 use super::going_on::NextPick;
 use super::writing::{key, place_label};
 use super::*;
@@ -62,7 +67,8 @@ enum Asking {
     Act(RunAct),
 }
 
-/// What the person chose, apart from where notes go: a new note moves those and nothing else.
+/// What the person chose, apart from what their words do: another note or another amount moves
+/// that and nothing else.
 #[derive(Debug, Clone, PartialEq)]
 struct Offer {
     entry: DecisionMenuEntry,
@@ -75,6 +81,10 @@ impl Offer {
         Some(Self {
             entry: DecisionMenuEntry {
                 note_routing: Vec::new(),
+                grant: entry.grant.clone().map(|grant| GrantProposalView {
+                    written: None,
+                    ..grant
+                }),
                 ..entry.clone()
             },
             drift: view.config_drift.clone(),
@@ -87,6 +97,15 @@ struct Limit {
     cap: CapKind,
     node: Option<NodePath>,
     amount: String,
+}
+
+/// What was signed. The person sees it as it was until the box goes on.
+#[derive(Debug, Clone)]
+struct Signed {
+    it: Confirmation,
+    /// The revision the daemon left the run at, once it did it. The box waits for a thread as new,
+    /// because an older one would give back the box of before.
+    left: Option<u64>,
 }
 
 /// An open confirmation.
@@ -105,7 +124,7 @@ pub(super) struct Confirming {
     unread: Option<ProtocolError>,
     moved: bool,
     pub(super) accepted: bool,
-    sending: bool,
+    signed: Option<Signed>,
     refused: Option<ProtocolError>,
     limit: Limit,
     /// The model a resume or a retry goes on with. `None` keeps the one the session had.
@@ -124,7 +143,7 @@ impl Confirming {
             unread: None,
             moved: false,
             accepted: false,
-            sending: false,
+            signed: None,
             refused: None,
             limit: Limit {
                 cap: CapKind::Tokens,
@@ -140,6 +159,12 @@ impl Confirming {
             Asking::Act(act) => Some(act),
             Asking::Answer { .. } => None,
         }
+    }
+
+    /// The daemon has not answered to what was signed.
+    fn is_on_its_way(&self) -> bool {
+        let signed = self.signed.as_ref();
+        signed.is_some_and(|signed| signed.left.is_none())
     }
 }
 
@@ -264,7 +289,7 @@ impl RunWindow {
     }
 
     pub(super) fn ask_to(&mut self, act: RunAct, now: Timestamp) -> Reaction {
-        if !self.allows(&act) || self.link != Link::Online || self.is_sending() {
+        if !self.allows(&act) || self.link != Link::Online || self.is_signing() {
             return Reaction::default();
         }
         self.done.clear();
@@ -338,7 +363,8 @@ impl RunWindow {
         Reaction::default()
     }
 
-    /// Asks where the words that go with the answer would go.
+    /// Asks what the words that go with the answer would do: where each one goes, and what an
+    /// amount adds.
     fn read_with_the_words(&mut self) -> Reaction {
         let Some((decision, entry)) = self.chosen_entry().map(|(at, e)| (at.clone(), e.clone()))
         else {
@@ -354,7 +380,8 @@ impl RunWindow {
             DecisionGetParams {
                 run_id: self.id.clone(),
                 decision_id: decision,
-                text: text.filter(|_| entry.grant.is_none()),
+                // The daemon said already what the amount it proposes adds.
+                text: text.filter(|text| !proposes(&entry, text)),
                 notes,
             },
         ))
@@ -384,6 +411,13 @@ impl RunWindow {
         let view = confirming.shown.as_ref().or_else(held)?;
         let entry = view.menu.iter().find(|entry| entry.option == *option)?;
         Some((decision, entry))
+    }
+
+    /// What the daemon says that the amount a person wrote would do. Only the confirmation's own
+    /// read says it, because the one the desk holds can be about another amount.
+    fn written_amount(&self) -> Option<&WrittenAmount> {
+        self.confirming.as_ref()?.shown.as_ref()?;
+        self.chosen_entry()?.1.grant.as_ref()?.written.as_ref()
     }
 
     // What reaches it.
@@ -439,7 +473,7 @@ impl RunWindow {
         let Some(confirming) = &self.confirming else {
             return;
         };
-        if confirming.sending || confirming.chose.is_none() {
+        if confirming.signed.is_some() || confirming.chose.is_none() {
             return;
         }
         let same = offer.is_some() && offer == confirming.chose;
@@ -457,44 +491,55 @@ impl RunWindow {
         let Some(confirming) = &mut self.confirming else {
             return;
         };
-        if confirming.sending {
+        if confirming.signed.is_some() {
             return;
         }
         confirming.moved = true;
-        let gone = match &confirming.asks {
-            Asking::Act(act) => {
-                let act = act.clone();
-                !self.allows(&act)
-            }
-            Asking::Answer { decision, .. } => {
-                let decision = decision.clone();
-                !self.is_open(&decision)
-            }
+        let asks = confirming.asks.clone();
+        let with = confirming.with.clone();
+        let gone = match &asks {
+            Asking::Act(act) => !self.allows(act),
+            Asking::Answer { decision, .. } => !self.is_open(decision),
         };
-        let with = self.confirming.as_ref().and_then(|open| open.with.as_ref());
-        if gone || with.is_some_and(|with| !self.waits_for(with)) {
-            let answered = (self.confirming.take()).is_some_and(|was| was.act().is_none());
-            self.done = vec![TonedLine::caution(if answered {
-                "This decision is already answered."
-            } else {
-                "The run moved on, and this no longer applies."
+        if gone || with.is_some_and(|with| !self.waits_for(&with)) {
+            self.confirming = None;
+            self.done = vec![TonedLine::caution(match &asks {
+                Asking::Act(_) => "The run moved on, and this no longer applies.",
+                Asking::Answer { decision, .. } if self.closed_with_its_run(decision) => {
+                    "The run ended before you signed."
+                }
+                Asking::Answer { .. } => "What you were about to sign is already answered.",
             })];
         }
     }
 
     fn is_open(&self, decision: &DecisionId) -> bool {
-        let decisions = self.run.iter().flat_map(|run| &run.decisions);
-        let mut open = decisions.filter(|held| held.open);
-        open.any(|held| held.id == *decision)
+        self.decision(decision).is_some_and(|held| held.open)
     }
 
-    /// Nobody knows what happened to what was on its way.
+    /// The run ended, and nobody had answered `decision`.
+    pub(super) fn closed_with_its_run(&self, decision: &DecisionId) -> bool {
+        let answered = |held: &DecisionSummaryView| held.resolved_option.is_some();
+        (self.run.as_ref()).is_some_and(|run| run.status.is_final())
+            && !self.decision(decision).is_some_and(answered)
+    }
+
+    fn decision(&self, decision: &DecisionId) -> Option<&DecisionSummaryView> {
+        let mut decisions = self.run.iter().flat_map(|run| &run.decisions);
+        decisions.find(|held| held.id == *decision)
+    }
+
+    /// Nobody knows what happened to what was on its way. What the daemon did is known, and the
+    /// thread that was to tell it does not come.
     pub(super) fn the_link_dropped(&mut self) {
         const DROPPED: &str = "The connection dropped before Yunta answered.";
+        if self.left_at().is_some() {
+            self.leave_what_is_done();
+        }
         if let Some(confirming) = &mut self.confirming {
             confirming.moved = true;
             confirming.waits_for = None;
-            if std::mem::take(&mut confirming.sending) {
+            if confirming.signed.take().is_some() {
                 confirming.refused = Some(ProtocolError::new(
                     yunta_protocol::error::ErrorCode::Unavailable,
                     None,
@@ -516,13 +561,13 @@ impl RunWindow {
         }
     }
 
-    pub(super) fn is_sending(&self) -> bool {
-        self.confirming.as_ref().is_some_and(|open| open.sending)
+    pub(super) fn is_signing(&self) -> bool {
+        (self.confirming.as_ref()).is_some_and(|open| open.signed.is_some())
     }
 
     /// The decision whose answer is on its way.
     pub(super) fn being_signed(&self) -> Option<&DecisionId> {
-        let confirming = self.confirming.as_ref().filter(|open| open.sending)?;
+        let confirming = (self.confirming.as_ref()).filter(|open| open.signed.is_some())?;
         match &confirming.asks {
             Asking::Answer { decision, .. } => Some(decision),
             Asking::Act(_) => None,
@@ -532,7 +577,7 @@ impl RunWindow {
     /// Leaves the confirmation. One whose answer is on its way stays until it comes. Whether the
     /// box is there.
     pub(super) fn back_to_the_box(&mut self) -> bool {
-        if self.is_sending() {
+        if self.is_signing() {
             return false;
         }
         self.confirming = None;
@@ -551,7 +596,7 @@ impl RunWindow {
 
     pub(super) fn read_again(&mut self, now: Timestamp) -> Reaction {
         let revision = self.revision();
-        if self.link != Link::Online || self.is_sending() || !self.asks_to_be_read_again() {
+        if self.link != Link::Online || self.is_signing() || !self.asks_to_be_read_again() {
             return Reaction::default();
         }
         let Some(confirming) = &mut self.confirming else {
@@ -605,16 +650,26 @@ impl RunWindow {
 
     /// Sends what the confirmation says, unless something blocks it.
     pub(super) fn confirm(&mut self, now: Timestamp) -> Reaction {
-        let blocked = self.confirmation(now).is_none_or(|it| it.blocked.is_some());
-        let call = if blocked { None } else { self.what_it_sends() };
-        let (Some(call), Some(confirming)) = (call, &mut self.confirming) else {
+        let signs = self.confirmation(now).filter(|it| it.blocked.is_none());
+        let signs = signs.and_then(|it| Some((it, self.what_it_sends()?)));
+        let (Some((it, call)), Some(confirming)) = (signs, &mut self.confirming) else {
             return Reaction::default();
         };
-        confirming.sending = true;
         confirming.refused = None;
+        confirming.signed = Some(Signed {
+            it: Confirmation {
+                blocked: Some("Sending…".to_string()),
+                refused: None,
+                sending: true,
+                ..it
+            },
+            left: None,
+        });
         Reaction::send(call)
     }
 
+    /// An answer and a resume ask for their early answer: the daemon drives the run on, and the
+    /// window goes on with the person.
     fn what_it_sends(&self) -> Option<Call> {
         let confirming = self.confirming.as_ref()?;
         let run_id = self.id.clone();
@@ -623,28 +678,35 @@ impl RunWindow {
             delegated_actor: None,
         };
         let model = confirming.with.as_ref().map(|with| with.pick.clone());
-        let resume = |model| RunResumeParams {
-            run_id: run_id.clone(),
-            grant_tokens: None,
-            runner_override: None,
-            model,
-            delegated_actor: None,
+        let resume = |model| ResumeSubmission {
+            resume: RunResumeParams {
+                run_id: run_id.clone(),
+                grant_tokens: None,
+                runner_override: None,
+                model,
+                delegated_actor: None,
+            },
+            return_after_commit: true,
         };
         let act = match &confirming.asks {
             Asking::Act(act) => act,
             Asking::Answer { option, .. } => {
                 let (decision, entry) = self.chosen_entry()?;
                 let (text, notes) = self.what_goes(decision, entry);
-                return Some(Call::Resolve(DecisionResolveParams {
-                    run_id,
-                    decision_id: decision.clone(),
-                    option: option.clone(),
-                    text,
-                    answers: self.desks.get(decision)?.answers_to_send(),
-                    notes,
-                    model,
-                    delegated_actor: None,
-                    expected_revision: confirming.revision,
+                return Some(Call::Resolve(DecisionSubmission {
+                    answer: DecisionResolveParams {
+                        run_id,
+                        decision_id: decision.clone(),
+                        option: option.clone(),
+                        text,
+                        answers: self.desks.get(decision)?.answers_to_send(),
+                        notes,
+                        model,
+                        delegated_actor: None,
+                        expected_revision: confirming.revision,
+                    },
+                    return_after_commit: true,
+                    supports_criterion_scopes: true,
                 }));
             }
         };
@@ -682,34 +744,63 @@ impl RunWindow {
 
     /// The answer is recorded. The box goes on to whoever comes next.
     pub fn answered(&mut self, result: DecisionResolveResult, now: Timestamp) -> Reaction {
-        let asks = self.confirming.take().map(|confirming| confirming.asks);
         self.done = applied_lines(&result)
             .into_iter()
             .map(|line| TonedLine::toned(LineTone::Good, line))
             .collect();
-        if let Some(Asking::Answer { decision, option }) = asks {
-            if option.as_str() == RETRY && result.run.status == RunStatus::Stopped {
-                self.done.push(TonedLine::plain(RETRY_WAITS));
-            }
-            self.desks.remove(&decision);
-            let at = key(&AddresseeKind::Decision { decision });
-            self.drafts.remove(&at);
-            self.chosen.take_if(|chosen| *chosen == at);
+        let asks = self.confirming.as_ref().map(|confirming| &confirming.asks);
+        let retries =
+            matches!(asks, Some(Asking::Answer { option, .. }) if option.as_str() == RETRY);
+        if retries && result.run.status == RunStatus::Stopped {
+            self.done.push(TonedLine::plain(RETRY_WAITS));
         }
-        Reaction::focus(Focus::Text).and(self.run_read(result.run, now))
-    }
-
-    /// `run.stop`, `run.close` or `run.resume` did it.
-    pub fn run_acted(&mut self, run: RunView, now: Timestamp) -> Reaction {
-        self.confirming = None;
-        self.run_read(run, now)
+        self.run_acted(result.run, now)
     }
 
     /// `run.grant` raised the limit.
     pub fn granted(&mut self, result: RunGrantResult, now: Timestamp) -> Reaction {
-        self.confirming = None;
         self.done = vec![TonedLine::toned(LineTone::Good, result.granted)];
-        self.run_read(result.run, now)
+        self.run_acted(result.run, now)
+    }
+
+    /// What was signed is done, and left the run at `run`.
+    pub fn run_acted(&mut self, run: RunView, now: Timestamp) -> Reaction {
+        let confirming = self.confirming.as_mut();
+        if let Some(signed) = confirming.and_then(|open| open.signed.as_mut()) {
+            signed.left = Some(run.revision);
+        }
+        let reads = self.run_read(run, now);
+        reads.and(self.go_on_once_told())
+    }
+
+    fn left_at(&self) -> Option<u64> {
+        self.confirming.as_ref()?.signed.as_ref()?.left
+    }
+
+    /// Goes on from what the daemon did once the thread tells the run as it was left. With no
+    /// thread on its way there is nothing to wait for.
+    pub(super) fn go_on_once_told(&mut self) -> Reaction {
+        let Some(left) = self.left_at() else {
+            return Reaction::default();
+        };
+        let told = (self.thread.as_ref()).is_some_and(|thread| thread.revision >= left);
+        if told || self.thread_reading == Reading::Idle {
+            self.leave_what_is_done()
+        } else {
+            Reaction::default()
+        }
+    }
+
+    fn leave_what_is_done(&mut self) -> Reaction {
+        let asks = self.confirming.take().map(|confirming| confirming.asks);
+        let Some(Asking::Answer { decision, .. }) = asks else {
+            return Reaction::default();
+        };
+        self.desks.remove(&decision);
+        let at = key(&AddresseeKind::Decision { decision });
+        self.drafts.remove(&at);
+        self.chosen.take_if(|chosen| *chosen == at);
+        Reaction::focus(Focus::Text)
     }
 
     /// The agent ended its turn, with the words that went.
@@ -738,8 +829,8 @@ impl RunWindow {
         let behind = error.code == yunta_protocol::error::ErrorCode::Conflict;
         let revision = self.revision();
         match &mut self.confirming {
-            Some(confirming) if confirming.sending => {
-                confirming.sending = false;
+            Some(confirming) if confirming.is_on_its_way() => {
+                confirming.signed = None;
                 confirming.moved |= behind || confirming.revision != revision;
                 confirming.refused = Some(error);
                 self.follow_up_refused |= confirming.act() == Some(&RunAct::StartOver);
@@ -760,6 +851,9 @@ impl RunWindow {
     /// The confirmation in place of the box at `now`, while one is open.
     pub(super) fn confirmation(&self, now: Timestamp) -> Option<Confirmation> {
         let confirming = self.confirming.as_ref()?;
+        if let Some(signed) = &confirming.signed {
+            return Some(signed.it.clone());
+        }
         let run = self.run.as_ref()?;
         let armed_at = confirming.since.saturating_add_millis(ARMED_AFTER_MS);
         let mut it = Confirmation {
@@ -777,7 +871,7 @@ impl RunWindow {
             armed_at,
             reads_again: self.asks_to_be_read_again(),
             refused: confirming.refused.as_ref().map(|error| error.fix.clone()),
-            sending: confirming.sending,
+            sending: false,
         };
         match &confirming.asks {
             Asking::Act(act) => self.act_says(&mut it, act, run, confirming),
@@ -793,8 +887,6 @@ impl RunWindow {
         let fixed = |words: &str| Some(words.to_string());
         if link.is_some() {
             link
-        } else if open.sending {
-            fixed("Sending…")
         } else if open.moved {
             fixed("The run moved while this was open. Read it again before you sign.")
         } else if let Some(error) = &open.unread {
@@ -803,6 +895,8 @@ impl RunWindow {
             fixed("Reading what follows from it…")
         } else if let Some(missing) = self.missing_questions(open) {
             Some(missing)
+        } else if let Some(WrittenAmount::Refused { reason }) = self.written_amount() {
+            Some(reason.clone())
         } else if !open.accepted && !self.unopened(open).is_empty() {
             fixed("Open the places left, or say that you go on without them.")
         } else if open.act() == Some(&RunAct::RaiseLimit) && open.limit.amount.trim().is_empty() {
@@ -819,10 +913,9 @@ impl RunWindow {
             return None;
         };
         let missing = self.desks.get(decision)?.missing();
-        let count = missing.len();
         let texts: Vec<&str> = missing.iter().map(|asked| asked.text.as_str()).collect();
-        let noun = counted(count, "required question", "required questions");
-        (count > 0).then(|| format!("Answer {count} {noun} first: {}", texts.join(" ")))
+        let questions = counted(missing.len(), "required question", "required questions");
+        (!missing.is_empty()).then(|| format!("Answer {questions} first: {}", texts.join(" ")))
     }
 
     fn unopened(&self, open: &Confirming) -> Vec<Place> {
@@ -838,23 +931,31 @@ impl RunWindow {
         let desk = self.desks.get(decision)?;
         let view = open.shown.as_ref().or(desk.view.as_ref())?;
         let (text, notes) = self.what_goes(decision, entry);
-        it.lines = what_follows(view, entry, run, text.as_deref());
+        let written = self.written_amount();
+        let refused = matches!(written, Some(WrittenAmount::Refused { .. }));
+        let grant = entry.grant.as_ref().filter(|_| !refused);
+        let adds = grant.map(|grant| text.as_deref().unwrap_or(&grant.amount));
+        it.lines = what_follows(view, entry, run, adds);
         if let Some(with) = &open.with {
             it.title = format!("Confirm: Continue with {}", with.name);
             it.confirm = "Continue".to_string();
             it.lines.push(TonedLine::plain(with.reaches()));
         } else {
-            it.title = format!("Confirm: {}", entry.label);
-            it.confirm = entry.label.clone();
+            let name = match written {
+                Some(WrittenAmount::Grants { label }) => label.clone(),
+                _ => self.name_of(decision, entry),
+            };
+            it.title = format!("Confirm: {name}");
+            it.confirm = name;
         }
         let others = self.open_decisions().len().saturating_sub(1);
         if others > 0 {
-            let noun = counted(others, "decision", "decisions");
-            let more = format!("The run still needs {others} more {noun}.");
-            it.lines.push(TonedLine::plain(more));
+            let more = counted(others, "more decision", "more decisions");
+            let needs = format!("The run still needs {more}.");
+            it.lines.push(TonedLine::plain(needs));
         }
         it.lines
-            .extend(self.where_the_text_goes(decision, view, entry, text.as_deref()));
+            .extend(self.where_it_goes(decision, view, entry, (text.as_deref(), &notes)));
         if entry.to_node.is_none() {
             it.lines.extend(open_major_findings(view).map(|finding| {
                 TonedLine::bad(format!(
@@ -883,9 +984,9 @@ impl RunWindow {
             .collect();
         let unopened = desk.unopened();
         if !unopened.is_empty() {
-            let noun = counted(unopened.len(), "place", "places");
+            let places = counted(unopened.len(), "place", "places");
             it.acknowledge = Some(Acknowledge {
-                heading: format!("You have not opened {} {noun}", unopened.len()),
+                heading: format!("You have not opened {places}"),
                 places: unopened,
                 words: "I understand unopened places remain and want to sign anyway.",
                 accepted: open.accepted,
@@ -894,13 +995,13 @@ impl RunWindow {
         Some(())
     }
 
-    /// What becomes of a text that is no note.
-    fn where_the_text_goes(
+    /// What becomes of a text that is no note, or that nothing goes with the answer.
+    fn where_it_goes(
         &self,
         decision: &DecisionId,
         view: &DecisionView,
         entry: &DecisionMenuEntry,
-        text: Option<&str>,
+        (text, notes): (Option<&str>, &[PartNote]),
     ) -> Option<TonedLine> {
         if entry.grant.is_some() {
             let wrote = self.words_for(decision, entry).0.is_some();
@@ -912,7 +1013,8 @@ impl RunWindow {
             .note_routing
             .iter()
             .any(|to| to.part == Part::Decision);
-        let carries = text.is_some() || !entry.note_routing.is_empty();
+        // A note on its way has no route until the daemon says where it goes.
+        let carries = !entry.note_routing.is_empty() || !notes.is_empty();
         match text {
             Some(_) if routed => None,
             Some(_) if view.kind == DecisionKind::Gate => Some(TonedLine::caution(
@@ -1100,12 +1202,12 @@ fn signs(run: &RunView, revision: Option<u64>) -> String {
     format!("{workflow} · {short} · revision {revision}")
 }
 
-/// What an option does to the run.
+/// What an option does to the run. `adds` is the amount that a grant adds.
 fn what_follows(
     view: &DecisionView,
     entry: &DecisionMenuEntry,
     run: &RunView,
-    amount: Option<&str>,
+    adds: Option<&str>,
 ) -> Vec<TonedLine> {
     let mut lines = Vec::new();
     let option = entry.option.as_str();
@@ -1139,8 +1241,7 @@ fn what_follows(
         }
         _ => {}
     }
-    if let Some(grant) = &entry.grant {
-        let amount = amount.unwrap_or(&grant.amount);
+    if let Some((grant, amount)) = entry.grant.as_ref().zip(adds) {
         let whose = (grant.node.as_ref()).map_or("the run".to_string(), |node| format!("{node}"));
         lines.push(TonedLine::plain(format!(
             "Adds {amount} to the limit of {} of {whose}.",
@@ -1159,10 +1260,8 @@ fn what_follows(
         lines.push(TonedLine::plain(format!("Goes back to {back}{round}.")));
     } else if !entry.next_nodes.is_empty() && !is_said {
         let next: Vec<&str> = entry.next_nodes.iter().map(NodePath::as_str).collect();
-        let tasks = entry.next_task_count.map(|count| {
-            let noun = counted(count, "task", "tasks");
-            format!(" ({count} {noun})")
-        });
+        let tasks = entry.next_task_count;
+        let tasks = tasks.map(|count| format!(" ({})", counted(count, "task", "tasks")));
         lines.push(TonedLine::plain(format!(
             "Goes on to {}{}.",
             next.join(", "),
@@ -1177,7 +1276,8 @@ fn what_follows(
             settled.join(", ")
         )));
     }
-    if lines.is_empty() {
+    // An amount that is refused grants nothing, and the button says why.
+    if lines.is_empty() && entry.grant.is_none() {
         lines.push(TonedLine::plain("Records your answer on this run."));
     }
     lines

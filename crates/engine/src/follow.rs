@@ -19,9 +19,10 @@ use yunta_domain::config::Config;
 use yunta_domain::event::{Actor, RunFollows, RunOutcome, RunStatus};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{ProjectId, RunId};
+use yunta_forge::port::PullRequestState;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunRequest;
-use yunta_protocol::views::RunView;
+use yunta_protocol::views::PullRequestView;
 use yunta_workspace::git::{tracking_branch, WorkspaceError};
 
 use crate::engine::Engine;
@@ -69,6 +70,20 @@ impl FollowedRun {
             _ => Ok(()),
         }
     }
+}
+
+/// Where a run that follows another one starts, for the window that offers it.
+#[derive(Default)]
+pub(crate) enum NextStart {
+    /// The project's base, with nothing of the earlier run in it.
+    #[default]
+    Fresh,
+    /// The project's base, which this branch names and which has the change that run leaves.
+    Merged(String),
+    /// The change of that run.
+    ThisChange(RunId),
+    /// The change that run started from, and leaves as it found it.
+    PassedOn(RunId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,26 +160,65 @@ impl Engine {
         Ok(FollowedRun {
             id: earlier.id.clone(),
             repository: target.map(|target| target.repository_id.clone()),
-            change: self.change_left_by(&earlier)?,
+            change: self.change_left_by(&earlier.id, &self.fold_run_state(&earlier.id)?),
         })
     }
 
-    fn change_left_by(&self, run: &RunView) -> Result<Option<Change>, ProtocolError> {
-        let state = self.fold_run_state(&run.id)?;
-        Ok(whose_change_is_left(&run.id, &state).map(|by| {
-            let commit = if by == run.id {
-                run.head_commit.clone()
-            } else {
-                // Once the run that made it is deleted, its change is what this one started from.
-                self.get_run(&by)
-                    .map_or_else(|_| run.base_sha.clone(), |by| by.head_commit)
-            };
-            Change {
-                by,
-                commit,
-                merge: None,
-            }
-        }))
+    fn change_left_by(&self, run: &RunId, state: &RunState) -> Option<Change> {
+        let by = whose_change_is_left(run, state)?;
+        let commit = if by == *run {
+            state.head_commit.clone()
+        } else {
+            // Once the run that made it is deleted, its change is what this one started from.
+            self.get_run(&by)
+                .map_or_else(|_| state.base_sha.clone(), |by| by.head_commit)
+        };
+        Some(Change {
+            by,
+            commit,
+            merge: None,
+        })
+    }
+
+    /// Where a run that follows `run` starts, by what is known here: the start itself asks the
+    /// forge and the remote, and may learn more. `pull_request` is the one `run` opened.
+    pub(crate) fn next_start(
+        &self,
+        run: &RunId,
+        state: &RunState,
+        pull_request: Option<&PullRequestView>,
+    ) -> NextStart {
+        let Some(mut change) = self.change_left_by(run, state) else {
+            return NextStart::Fresh;
+        };
+        let passed_on = change.by != *run;
+        let theirs = if passed_on {
+            self.get_run(&change.by).ok().and_then(|by| by.pull_request)
+        } else {
+            pull_request.cloned()
+        };
+        let merged = theirs.filter(|known| known.state == PullRequestState::Merged.name());
+        change.merge = merged.as_ref().and_then(|known| known.merge_commit.clone());
+        let cfg = self.load_config_arc();
+        let base = self.base_branch(&cfg);
+        let has_it = matches!(
+            self.base_with(&change, &self.project_bases(&cfg)),
+            Ok(Some(_))
+        );
+        let is_here = |commit: &str| {
+            let git = self.workspace().git();
+            matches!(git.commit_exists(self.project_root(), commit), Ok(true))
+        };
+        // The start reads from the remote a merge that is not here yet.
+        let is_on_its_way = merged.is_some_and(|known| known.base_branch == base)
+            && !change.merge.as_deref().is_some_and(is_here);
+        if has_it || is_on_its_way {
+            NextStart::Merged(base)
+        } else if passed_on {
+            NextStart::PassedOn(change.by)
+        } else {
+            NextStart::ThisChange(change.by)
+        }
     }
 
     /// The commit the pull request with `change` left on the branch that took it, by what the
@@ -295,7 +349,7 @@ impl Engine {
 
 /// The run whose change `run` leaves to the one that follows it: its own, once it delivered one,
 /// or else the one it started from.
-pub(crate) fn whose_change_is_left(run: &RunId, state: &RunState) -> Option<RunId> {
+fn whose_change_is_left(run: &RunId, state: &RunState) -> Option<RunId> {
     if state.status == RunStatus::Finished && state.outcome == Some(RunOutcome::Delivered) {
         return Some(run.clone());
     }

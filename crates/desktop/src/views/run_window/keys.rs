@@ -18,7 +18,7 @@ use yunta_render::run_window::{Action, ChatAct, Press, WritingBox};
 use super::confirming::CONFIRMATION;
 use super::evidence::code::reaching;
 use super::fields::Field;
-use super::{record, RunWindowView, Side};
+use super::{record, Lies, RunWindowView, Side};
 use crate::actions::{DismissOverlay, EditCopy, SendMessage};
 use crate::run_window::{Evidence, Pointed, RecordSection, RunScreen};
 
@@ -212,7 +212,10 @@ impl RunWindowView {
                 }
             }
             Key::Main => self.sends(window, cx),
-            Key::Interrupt => self.act(Action::Press(Press::Interrupt), cx),
+            Key::Interrupt => {
+                self.uncover_the_box(cx);
+                self.act(Action::Press(Press::Interrupt), cx);
+            }
             Key::VerifyReceipt => self.verify_receipt(cx),
             Key::OpenInEditor => {
                 // Without a file on show, the whole tree.
@@ -352,8 +355,12 @@ impl RunWindowView {
         true
     }
 
-    /// Whether the person is in the side chat, in its rows or around them.
+    /// Whether the person is in the side chat, in its rows or around them. Where it covers the run
+    /// they are nowhere else, whatever has the focus: nobody signs what they cannot read.
     fn is_in_the_chat(&self, window: &Window, cx: &Context<Self>) -> bool {
+        if self.shares.chat == Lies::Over {
+            return true;
+        }
         let around = |id: &SharedString| {
             id.starts_with("run-chat")
                 || id.starts_with("run-suggestion")

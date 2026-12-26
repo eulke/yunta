@@ -218,11 +218,14 @@ pub enum Command {
         /// Run id or unique suffix.
         run: String,
         /// Read what the agents of this step said and did in its last visit.
-        #[arg(long, value_name = "NODE", conflicts_with = "plan")]
+        #[arg(long, value_name = "NODE", group = "part")]
         step: Option<String>,
         /// Read the plan the run follows, with its proofs.
-        #[arg(long)]
+        #[arg(long, group = "part")]
         plan: bool,
+        /// Read this visit of the step, or the plan written in it. The first one is 1.
+        #[arg(long, value_name = "N", requires = "part")]
+        visit: Option<u32>,
     },
 
     /// Show the files a run changed.

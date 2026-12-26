@@ -763,7 +763,12 @@ pub async fn execute_parsed(
         }
         Command::Run(args) => runs::handle_run(&ctx, args).await,
         Command::Status { run, follow, node } => runs::handle_status(&ctx, run, follow, node).await,
-        Command::Read { run, step, plan } => runs::handle_read(&ctx, run, step, plan).await,
+        Command::Read {
+            run,
+            step,
+            plan,
+            visit,
+        } => runs::handle_read(&ctx, run, step, plan, visit).await,
         Command::Changes { run, path } => {
             ctx.exec(Method::RunChanges, json!({ "run_id": run, "path": path }))
                 .await

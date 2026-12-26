@@ -10421,7 +10421,7 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `run.resume`.",
+        "description": "Parameters for `run.resume`, with whether the call waits for the run.",
         "properties": {
           "delegated_actor": {
             "anyOf": [
@@ -10452,6 +10452,10 @@
               }
             ],
             "description": "The model the run goes on with, in the sessions it has yet to open. Refused beside\n`runner_override`: both say what the next session runs with."
+          },
+          "return_after_commit": {
+            "description": "`true` answers as soon as the run goes on, while the daemon drives it, with the run as the\ndaemon reads it then. `false` (default) answers once the run finishes, stops or waits for a\ndecision.",
+            "type": "boolean"
           },
           "run_id": {
             "$ref": "#/$defs/RunId"
@@ -27975,7 +27979,7 @@
             "$ref": "#/$defs/RunId"
           },
           "text": {
-            "description": "The text the reader is about to answer with. Each option of the menu then says where it\nwould go, under the part `decision`. Nothing is recorded.",
+            "description": "The text the reader is about to answer with. Each option of the menu then says where it\nwould go, under the part `decision`, and a `grant` what it would add with it as the amount.\nNothing is recorded.",
             "type": [
               "string",
               "null"
@@ -28425,6 +28429,17 @@
                   }
                 ],
                 "description": "The node whose cap rises. Absent for a grant to the whole run."
+              },
+              "written": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WrittenAmount"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the `text` of a `decision.get` would do as the amount. Absent without one."
               }
             },
             "required": [
@@ -29465,6 +29480,45 @@
               "tasks"
             ],
             "type": "object"
+          },
+          "WrittenAmount": {
+            "description": "What a text a person wrote would do as the amount of a grant.",
+            "oneOf": [
+              {
+                "description": "The name of the option with that amount: `Grant 7 more visits`.",
+                "properties": {
+                  "kind": {
+                    "const": "grants",
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "label"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Why nothing can be granted with it: it is no amount, or more than the run may have.",
+                "properties": {
+                  "kind": {
+                    "const": "refused",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ],
+                "type": "object"
+              }
+            ]
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -30494,6 +30548,17 @@
                   }
                 ],
                 "description": "The node whose cap rises. Absent for a grant to the whole run."
+              },
+              "written": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WrittenAmount"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the `text` of a `decision.get` would do as the amount. Absent without one."
               }
             },
             "required": [
@@ -31534,6 +31599,45 @@
               "tasks"
             ],
             "type": "object"
+          },
+          "WrittenAmount": {
+            "description": "What a text a person wrote would do as the amount of a grant.",
+            "oneOf": [
+              {
+                "description": "The name of the option with that amount: `Grant 7 more visits`.",
+                "properties": {
+                  "kind": {
+                    "const": "grants",
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "label"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Why nothing can be granted with it: it is no amount, or more than the run may have.",
+                "properties": {
+                  "kind": {
+                    "const": "refused",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ],
+                "type": "object"
+              }
+            ]
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",

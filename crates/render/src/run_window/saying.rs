@@ -11,6 +11,7 @@ use yunta_protocol::thread::{
 use yunta_protocol::views::PullRequestView;
 
 use crate::views::whose_change;
+use crate::words::counted;
 
 /// A minute, an hour and a day in seconds.
 const MINUTE: u64 = 60;
@@ -118,8 +119,7 @@ pub fn changes_say(files: &[ChangedFile]) -> String {
 /// How many files were changed: `4 files`.
 #[must_use]
 pub fn files_say(files: &[ChangedFile]) -> String {
-    let noun = super::counted(files.len(), "file", "files");
-    format!("{} {noun}", files.len())
+    counted(files.len(), "file", "files")
 }
 
 /// The lines that came and the lines that went, in all the files.
@@ -151,8 +151,7 @@ pub fn checks_say(label: &str, state: ChecksState, passed: usize) -> String {
         ChecksState::Working => format!("{label} · running"),
         ChecksState::Failed => format!("{label} failed"),
         ChecksState::Passed => {
-            let noun = super::counted(passed, "check", "checks");
-            format!("{label} · {passed} {noun} passed")
+            format!("{label} · {} passed", counted(passed, "check", "checks"))
         }
     }
 }

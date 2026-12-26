@@ -21,7 +21,7 @@ use yunta_domain::document::Part;
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, RunId, SessionId};
 use yunta_domain::model::ModelPick;
-use yunta_protocol::methods::{Method, PartNote};
+use yunta_protocol::methods::{DecisionGetParams, Method, PartNote};
 use yunta_protocol::thread::ThreadEntryBody;
 use yunta_render::run_window::{ANSWER, RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK};
 use yunta_testkit::run_window::{
@@ -626,18 +626,12 @@ impl<'a> Driver<'a> {
             Step::AnswerReads {} => daemon.answer_reads(),
             Step::FailReads { fix } => daemon.fail_reads(fix),
             Step::Link { state, reason } => return self.links(*state, reason),
-            Step::WordsWouldGo { by_option } => {
+            Step::WordsWouldGo(words) => {
                 daemon.answer(&[Method::DecisionGet], |params| {
-                    let asked = params["decision_id"].as_str().unwrap_or_default();
+                    let asked: DecisionGetParams = serde_json::from_value(params.clone())
+                        .map_err(|error| error.to_string())?;
                     let served = daemon.served();
-                    let mut held = served.at.decisions.iter();
-                    let view = held.find(|view| view.id.as_str() == asked);
-                    let mut view = view.cloned().ok_or("the decision is not open")?;
-                    for (option, routes) in by_option {
-                        let mut menu = view.menu.iter_mut();
-                        let entry = menu.find(|entry| entry.option.as_str() == option);
-                        entry.ok_or("no such option")?.note_routing = routes.clone();
-                    }
+                    let view = served.at.read_with_words(&asked.decision_id, words)?;
                     Ok(json!(view))
                 })?;
             }

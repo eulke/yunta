@@ -24,6 +24,7 @@ import {
   type Role,
   type RunThread,
   type SubscriptionEvent,
+  type WorkflowSummaryView,
 } from "../../protocol/generated";
 import { queryKeys, RealtimeProvider } from "../../protocol/queries";
 import { draftsOf } from "../new-run/drafts";
@@ -109,6 +110,13 @@ export class RunDaemon {
   /** The same requests, until one is answered. */
   unanswered: Asked[] = [];
   readonly opened: string[] = [];
+  /** The workflow of the run, as the list of its project has it. */
+  readonly workflow: WorkflowSummaryView = {
+    name: SCRIPT.run.workflow,
+    description: "",
+    node_count: 5,
+    place: { kind: "project" },
+  };
   private chatWait: Asked | null = null;
   /** The first read of the side chat, until the test says what is in it or goes on. */
   private chatOpens: Asked | null = null;
@@ -129,7 +137,7 @@ export class RunDaemon {
     "run.plan": () => plan(),
     "run.changes": () => ({ base: "abc1234", head: "def5678", files: [changedFile()] }),
     "run.events": () => ({ items: [] }),
-    "workflow.list": () => ({ items: [] }),
+    "workflow.list": () => ({ items: [this.workflow] }),
     "workspace.list": () => ({ items: [] }),
     "decision.mark_opened": ({ place }: { place: string }) => {
       this.opened.push(place);

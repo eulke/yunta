@@ -975,7 +975,7 @@ pub struct RunListParams {
     pub project: Option<String>,
 }
 
-/// Parameters for `run.resume`.
+/// What a stopped run goes on with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunResumeParams {
     pub run_id: RunId,
@@ -989,6 +989,19 @@ pub struct RunResumeParams {
     pub model: Option<ModelPick>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
+}
+
+/// Parameters for `run.resume`, with whether the call waits for the run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "RunResumeParams")]
+pub struct ResumeSubmission {
+    #[serde(flatten)]
+    pub resume: RunResumeParams,
+    /// `true` answers as soon as the run goes on, while the daemon drives it, with the run as the
+    /// daemon reads it then. `false` (default) answers once the run finishes, stops or waits for a
+    /// decision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub return_after_commit: bool,
 }
 
 /// Parameters for `run.grant`.
@@ -1041,7 +1054,8 @@ pub struct DecisionGetParams {
     pub run_id: RunId,
     pub decision_id: DecisionId,
     /// The text the reader is about to answer with. Each option of the menu then says where it
-    /// would go, under the part `decision`. Nothing is recorded.
+    /// would go, under the part `decision`, and a `grant` what it would add with it as the amount.
+    /// Nothing is recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// The notes the reader is about to answer with, checked as `decision.resolve` checks them.
@@ -1176,7 +1190,7 @@ pub struct DecisionResolveParams {
 }
 
 /// Optional early acknowledgement for interactive connections.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "DecisionResolveParams")]
 pub struct DecisionSubmission {
     #[serde(flatten)]
@@ -1911,7 +1925,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<RunPruneResult>(),
         ),
         Method::RunList => (schema_val::<RunListParams>(), schema_val::<Page<RunView>>()),
-        Method::RunResume => (schema_val::<RunResumeParams>(), schema_val::<RunView>()),
+        Method::RunResume => (schema_val::<ResumeSubmission>(), schema_val::<RunView>()),
         Method::RunGrant => (
             schema_val::<RunGrantParams>(),
             schema_val::<RunGrantResult>(),

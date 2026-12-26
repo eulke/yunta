@@ -1505,6 +1505,7 @@ export type GrantProposalView = {
   amount: string;
   cap: CapKind;
   node?: NodePath | null | undefined;
+  written?: WrittenAmount | null | undefined;
 };
 
 export type GraphEdgeView = {
@@ -3196,6 +3197,7 @@ export type RunResumeParams = {
   delegated_actor?: DelegatedActor | null | undefined;
   grant_tokens?: number | null | undefined;
   model?: ModelPick | null | undefined;
+  return_after_commit?: boolean | undefined;
   run_id: RunId;
   runner_override?: RunnerName | null | undefined;
 };
@@ -4465,6 +4467,14 @@ export type WorktreeNamingConfig = {
   fallback_rel_path?: string | null | undefined;
   rel_path: string;
   strategy?: CollisionStrategy | undefined;
+};
+
+export type WrittenAmount = {
+  kind: "grants";
+  label: string;
+} | {
+  kind: "refused";
+  reason: string;
 };
 
 export const PROTOCOL_METHODS = [

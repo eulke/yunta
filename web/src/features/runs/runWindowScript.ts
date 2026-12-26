@@ -28,6 +28,7 @@ import type {
   SideChat,
   ThreadEntry,
   VoiceMessage,
+  WrittenAmount,
 } from "../../protocol/generated";
 import type { Asks, Focus, Link } from "./runWindow";
 
@@ -67,6 +68,14 @@ export interface ShownButton {
   off?: string;
   /** What the control before it reads, which picks the model it goes on with. */
   model?: string;
+}
+
+/** What the words that go with an answer would do. */
+interface WordsGo {
+  /** Where each option would take them. */
+  by_option?: Record<string, NoteDestination[]>;
+  /** What they would do as the amount of a grant. */
+  amount?: WrittenAmount;
 }
 
 export interface ShownNote {
@@ -225,7 +234,7 @@ export type Step =
   | { step: "answer_reads" }
   | { step: "fail_reads"; fix: string }
   | { step: "link"; state: Link["kind"]; reason?: string }
-  | { step: "words_would_go"; by_option: Record<string, NoteDestination[]> }
+  | ({ step: "words_would_go" } & WordsGo)
   | { step: "accept_message" }
   | { step: "note_kept"; decision: string }
   | { step: "refuse"; code: ErrorCode; fix: string }
@@ -336,6 +345,30 @@ export interface Moment {
   decisions: DecisionView[];
   /** What `provider.models` answers. */
   models: ProviderModelsView[];
+}
+
+/**
+ * What the daemon answers when it is asked about `decision` with words that would do `words`.
+ */
+export function readWithWords(
+  { decisions }: Moment,
+  decision: string,
+  { by_option = {}, amount }: WordsGo,
+): DecisionView {
+  const held = decisions.find(({ id }) => id === decision);
+  if (!held) throw new Error(`\`${decision}\` is not open`);
+  const view = structuredClone(held);
+  for (const [option, routes] of Object.entries(by_option)) {
+    const entry = view.menu.find((offered) => offered.option === option);
+    if (!entry) throw new Error(`the menu has no \`${option}\``);
+    entry.note_routing = routes;
+  }
+  if (amount) {
+    const grant = view.menu.find((entry) => entry.grant)?.grant;
+    if (!grant) throw new Error("no option grants anything");
+    grant.written = amount;
+  }
+  return view;
 }
 
 /** What the script calls `name`, a copy of its own: no case changes what another one reads. */

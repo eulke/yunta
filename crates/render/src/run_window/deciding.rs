@@ -12,7 +12,9 @@ use yunta_protocol::views::{
     ConfigDriftView, DecisionMenuEntry, DecisionView, FindingView, NoteState,
 };
 
-use super::writing::{inner, place_label, AmountField, Button, Press, Quoted, READING_OPTIONS};
+use super::writing::{
+    addressed, inner, key, place_label, AmountField, Button, Press, Quoted, Unsent, READING_OPTIONS,
+};
 use super::*;
 use crate::plan::runner_change_line;
 
@@ -20,6 +22,8 @@ use crate::plan::runner_change_line;
 const REQUIRED: &str = "Required";
 /// What it says while its answer is the agent's.
 const ASSUMED: &str = "Assumed";
+/// What a grant is called while its amount is the one a person wrote and the daemon has not read.
+const GRANT_AS_WRITTEN: &str = "Grant this amount";
 
 /// The heading over what a published operation was given. Somebody outside wrote those values, so
 /// each screen paints them with its own way to show a hidden character.
@@ -36,6 +40,9 @@ pub(super) struct Desk {
     unread: Option<ProtocolError>,
     /// By question, only where the person said something.
     answers: BTreeMap<String, String>,
+    /// The same answers in one text, each under its question. It is written as they answer,
+    /// because the daemon stops listing a decision that closed.
+    unsent: Option<Unsent>,
     /// The amount as the person left it. `None` holds what the engine proposes.
     pub(super) amount: Option<String>,
     opened: OpenedPlaces,
@@ -129,6 +136,15 @@ impl Desk {
             )))
         });
         said.collect()
+    }
+
+    /// What the person answered themselves, each under its question.
+    fn answers_of_the_person(&self) -> String {
+        let answered = self.questions().iter().filter_map(|asked| {
+            let words = self.answers.get(asked.id.as_str())?;
+            Some(format!("> {}\n{}", asked.text, shown_answer(asked, words)))
+        });
+        answered.collect::<Vec<_>>().join("\n")
     }
 
     /// Every place of what the decision shows, in the order a person reads them.
@@ -355,7 +371,13 @@ impl RunWindow {
         let closed = held.filter(|id| !open.contains(id) && signing.as_ref() != Some(*id));
         for decision in closed.cloned().collect::<Vec<_>>() {
             if let Some(desk) = self.desks.remove(&decision) {
+                let to = AddresseeKind::Decision {
+                    decision: decision.clone(),
+                };
                 self.notes_outlive(decision, desk.keeping);
+                if let Some(unsent) = desk.unsent {
+                    self.did_not_go(key(&to), unsent, self.why_nobody_got_it(&to));
+                }
             }
         }
         if !self.open {
@@ -541,7 +563,7 @@ impl RunWindow {
         };
         let main = main_option(&view.menu, written).filter(|_| !asks);
         let options = view.menu.iter().rev().flat_map(|entry| {
-            let words = entry.label.clone();
+            let words = self.name_of(decision, entry);
             let carries = written && entry.to_node.is_some();
             let option = Button {
                 press: Press::Option(entry.option.clone()),
@@ -566,6 +588,19 @@ impl RunWindow {
             }
         });
         options.collect()
+    }
+
+    /// What `entry` is called. A grant names the amount that the daemon proposes, so it names none
+    /// while the field holds another one.
+    pub(super) fn name_of(&self, decision: &DecisionId, entry: &DecisionMenuEntry) -> String {
+        let field = self
+            .amount_field(decision)
+            .filter(|_| entry.grant.is_some());
+        let written = field.map(|field| field.text.trim().to_string());
+        match written.filter(|text| !text.is_empty() && !proposes(entry, text)) {
+            Some(_) => GRANT_AS_WRITTEN.to_string(),
+            None => entry.label.clone(),
+        }
     }
 
     pub(super) fn amount_field(&self, decision: &DecisionId) -> Option<AmountField> {
@@ -624,11 +659,19 @@ impl RunWindow {
         answer: Option<String>,
     ) -> Reaction {
         self.leave_the_confirmation_of(decision);
+        let whom = self.addressees().iter().find(
+            |to| matches!(&to.to, AddresseeKind::Decision { decision: of } if of == decision),
+        );
+        let whom = whom.map(addressed);
         if let Some(desk) = self.desks.get_mut(decision) {
             match answer.filter(|words| !words.trim().is_empty()) {
                 Some(words) => desk.answers.insert(question, words),
                 None => desk.answers.remove(&question),
             };
+            let text = desk.answers_of_the_person();
+            desk.unsent = whom
+                .filter(|_| !text.is_empty())
+                .map(|addressed| Unsent { addressed, text });
         }
         Reaction::default()
     }
@@ -904,6 +947,11 @@ impl RunWindow {
             _ => Reaction::default(),
         }
     }
+}
+
+/// Whether `amount` is the one `entry` proposes to grant.
+pub(super) fn proposes(entry: &DecisionMenuEntry, amount: &str) -> bool {
+    (entry.grant.as_ref()).is_some_and(|grant| grant.amount == amount)
 }
 
 /// Whether `entry` starts the step the decision is about and no other, which the box says already.

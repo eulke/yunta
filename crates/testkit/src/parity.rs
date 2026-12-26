@@ -7,11 +7,41 @@
 //! every semantic field (event sequence, node visits, document digests, note
 //! parts/passages/text digests, decision menus/resolutions, findings, and
 //! outcomes) intact for byte-for-byte comparison.
+//!
+//! A surface that answers before the run goes on is compared once the run settled: [`until`] waits
+//! for it.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde_json::Value;
 use yunta_domain::event::{Event, Surface};
+
+/// How often [`until`] asks again: often enough that a test waits for nothing but the run.
+const ASKS_EVERY: Duration = Duration::from_millis(25);
+
+/// How long [`until`] waits: a run of these tests settles in well under a second, and a loaded
+/// machine takes longer.
+const GIVES_UP_AFTER: Duration = Duration::from_secs(20);
+
+/// Waits for `holds` to be true of a run that goes on by itself after its daemon answered.
+///
+/// # Panics
+///
+/// When `what` did not happen in time.
+pub async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+    let waits = async {
+        let mut asks = tokio::time::interval(ASKS_EVERY);
+        while !holds() {
+            asks.tick().await;
+        }
+    };
+    let waited = tokio::time::timeout(GIVES_UP_AFTER, waits).await;
+    assert!(
+        waited.is_ok(),
+        "{what} did not happen within {GIVES_UP_AFTER:?}"
+    );
+}
 
 /// Controls how [`canonicalize_event_log`] handles timestamps and bridge relay metadata.
 #[derive(Debug, Clone, Copy, Default)]

@@ -254,20 +254,6 @@ pub(crate) struct RunScreen {
     on_display: bool,
 }
 
-/// Whether what comes of `call` is told at the end of the thread.
-const fn is_told_at_the_end(call: &Call) -> bool {
-    matches!(
-        call,
-        Call::Steer(..)
-            | Call::Resolve(..)
-            | Call::Interrupt(..)
-            | Call::Stop(..)
-            | Call::Close(..)
-            | Call::Resume(..)
-            | Call::Grant(..)
-    )
-}
-
 impl RunScreen {
     /// The window of `run`, read by somebody with `role`. `starts_as` names every start it sends.
     pub(crate) fn new(run: RunId, role: Role, starts_as: String) -> Self {
@@ -567,11 +553,9 @@ impl RunScreen {
             _ => Cause::Person,
         };
         let reaction = self.window.act(action, self.now);
-        let goes_on = reaction.send.iter().any(is_told_at_the_end);
+        let to_the_end = reaction.to_the_end;
         let turn = self.take(reaction, cause);
-        // What the person does to the run shows at the end of the thread, and so does what comes
-        // of it, so that is where they go.
-        if !goes_on {
+        if !to_the_end {
             return turn;
         }
         self.follow();

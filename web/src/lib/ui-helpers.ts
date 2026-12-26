@@ -16,6 +16,11 @@ export function isTypingOrDialogOpen(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
+/** Whether a person can see `element`. What covers it on a narrow screen takes it out of sight. */
+export function isShown(element: Element | null): boolean {
+  return element?.checkVisibility?.({ visibilityProperty: true }) ?? true;
+}
+
 /** Whether a person asked for less motion, here or in their system. */
 export function isMotionReduced(): boolean {
   return (

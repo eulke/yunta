@@ -15,11 +15,13 @@ use yunta_domain::event::{Actor, RunFollows, RunOutcome, RunStatus, Surface};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{OptionId, RunId, Timestamp};
 use yunta_engine::engine::{Admission, Clock, Engine};
+use yunta_engine::thread::RunReader;
 use yunta_forge::port::{ForgePort, InMemoryForge, PullRequestState};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     DecisionResolveParams, PreflightMode, RunDeleteParams, RunRequest, RunStartParams,
 };
+use yunta_protocol::thread::AddresseeKind;
 use yunta_protocol::views::{DecisionView, PreflightIssueKind, PreflightReport, RunView};
 use yunta_testkit::agent_double::ProtocolTestProvider;
 use yunta_workspace::git::HermeticGit;
@@ -136,9 +138,34 @@ impl Shop {
         self.start(None, Self::request(workflow)).await.unwrap()
     }
 
+    /// The window of `earlier` has to say where the new run started.
     async fn after(&self, earlier: &RunView) -> Result<RunView, ProtocolError> {
-        self.start(Some(&earlier.id), Self::request(&earlier.workflow))
-            .await
+        let later = self
+            .start(Some(&earlier.id), Self::request(&earlier.workflow))
+            .await?;
+        let includes = later.follows.as_ref().unwrap().includes.as_ref();
+        let (from, included) = self.next_start_of(&earlier.id);
+        assert_eq!(included.as_ref(), includes, "{from}");
+        let from_the_base = from == "From a fresh base" || from.starts_with("From main, which");
+        assert_eq!(from_the_base, includes.is_none(), "{from}");
+        Ok(later)
+    }
+
+    /// Where the window of `run` says that the next one starts, and whose change that brings.
+    fn next_start_of(&self, run: &RunId) -> (String, Option<RunId>) {
+        let alice = RunReader {
+            may_start: true,
+            ..RunReader::default()
+        };
+        let thread = self.engine.run_thread(run, &alice).unwrap();
+        let next = thread
+            .addressees
+            .into_iter()
+            .find_map(|takes| match takes.to {
+                AddresseeKind::NextRun { includes } => Some((takes.note.unwrap(), includes)),
+                _ => None,
+            });
+        next.expect("the box starts the next run")
     }
 
     async fn start(
@@ -468,13 +495,19 @@ async fn a_merge_no_run_can_start_from_leaves_the_change_itself() {
         let report = shop.report_after(&earlier).await;
         let follows = RunFollows {
             run: earlier.id.clone(),
-            includes: Some(earlier.id),
+            includes: Some(earlier.id.clone()),
         };
         assert_eq!(
             (report.base_sha, report.follows),
             (Some(earlier.head_commit), Some(follows)),
             "{obstacle}"
         );
+        // Only the start learns these two: it reads the remote, and asks the forge for the commit.
+        let known_later = ["the remote cannot be read", "the forge names no commit"];
+        if !known_later.contains(&obstacle) {
+            let (from, _) = shop.next_start_of(&earlier.id);
+            assert_eq!(from, "From this run's branch", "{obstacle}");
+        }
     }
 }
 

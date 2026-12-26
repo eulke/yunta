@@ -238,6 +238,8 @@ pub struct RunWindowView {
     comes: bool,
     /// The count of the last goal followed.
     followed: Option<u64>,
+    /// The same for the last time the thread went to its end.
+    ended: Option<u64>,
     /// The thread was not on show since the person came: it starts where the run needs them.
     starts: bool,
     /// An entry to go to once its rows are written.
@@ -336,6 +338,7 @@ impl RunWindowView {
             handles: BTreeMap::new(),
             comes: true,
             followed: None,
+            ended: None,
             starts: true,
             goes_to: None,
             opener: None,
@@ -777,6 +780,11 @@ impl RunWindowView {
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(entry) = self.goes_to.take() {
             self.arrive_at(&entry, window, cx);
+        }
+        let end = self.screen(cx).and_then(RunScreen::to_the_end);
+        if end.is_some() && end != self.ended {
+            self.ended = end;
+            self.thread.go_to_the_end();
         }
         let goal = self.screen(cx).and_then(|screen| screen.goal().cloned());
         let Some((count, goal)) = goal else {

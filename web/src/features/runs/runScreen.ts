@@ -10,8 +10,11 @@ export interface RunScreen {
   open(evidence: Evidence, chosen?: Chosen | null): void;
   /** Points at lines, or at an item, of the evidence that is open. */
   choose(chosen: Chosen | null): void;
+  /** Puts the person in what the box holds, which comes into sight. */
+  goToTheBox(): void;
   /** Takes `place` to the box, which comes into sight. */
   quote(place: Quoted): void;
+  openChat(): void;
   /** Takes `place` to the side chat, which opens. */
   askAbout(place: Quoted): void;
   /** Brings an entry of the thread to the reader, and marks it for a moment. */

@@ -57,8 +57,8 @@ use yunta_domain::ingestion::{
 use yunta_domain::model::ModelPick;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    DecisionGetParams, DecisionResolveParams, DecisionResolveResult, DelegatedActor,
-    IngestionSubmitParams, IngestionSubmitResult, PublicEventRecord, RunIdParams,
+    DecisionGetParams, DecisionResolveParams, DecisionResolveResult, DecisionSubmission,
+    DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, Page, RunView};
 
@@ -3464,7 +3464,10 @@ async fn handle_slack_view_submission(
         .client
         .call(
             "decision.resolve",
-            &yunta_protocol::methods::DecisionSubmission::scoped(resolve_params),
+            &DecisionSubmission {
+                return_after_commit: true,
+                ..DecisionSubmission::scoped(resolve_params)
+            },
         )
         .await;
     match res {

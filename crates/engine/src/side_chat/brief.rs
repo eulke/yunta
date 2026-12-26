@@ -505,17 +505,24 @@ impl Writer<'_> {
             let line = self.stop(stop);
             self.line(&line);
         }
+        // A step that waits for an answer, and a check of the run, stand on the route with no visit.
+        let stops = &record.view.route.stops;
         let left_out: Vec<String> = record
             .view
             .route
             .nodes
             .iter()
             .filter(|node| !node.in_walk && node.visits == 0)
+            .filter(|node| {
+                !stops
+                    .iter()
+                    .any(|stop| stop.node.as_ref() == Some(&node.path))
+            })
             .map(|node| format!("`{}`", step_name(&node.path)))
             .collect();
         if !left_out.is_empty() {
             self.line(&format!(
-                "Steps of the workflow this run does not take: {}.",
+                "Other steps of the workflow are outside this route so far: {}.",
                 left_out.join(", ")
             ));
         }
@@ -982,9 +989,16 @@ impl Writer<'_> {
                 _ => None,
             })
             .collect();
+        let checks_failed = record.events.iter().any(|event| {
+            matches!(&event.body, EventBody::DeliveryJudged { results, .. } if results.iter().any(is_red))
+        });
         self.heading("What failed");
         if failed.is_empty() {
-            self.line("No step has failed.");
+            self.line(if checks_failed {
+                "No step has failed. What failed are the run's own checks of the change, right below."
+            } else {
+                "No step has failed."
+            });
             return;
         }
         let skipped = failed.len().saturating_sub(LISTED_FAILURES);

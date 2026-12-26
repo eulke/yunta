@@ -46,6 +46,10 @@ const ENTER_REPEAT_GUARD_MS: u64 = 600;
 /// so recovery triggered from another client clears the TUI automatically.
 const MAINTENANCE_POLL_INTERVAL_MS: u64 = 5_000;
 
+/// How long the terminal waits between two looks for a daemon that went away: soon enough to be
+/// back when a person returns to it after starting one. A look costs one failed connect.
+const LOOKS_EVERY: Duration = Duration::from_secs(1);
+
 /// Why the terminal still says it is behind, after a read of the resync failed.
 const RESYNC_INCOMPLETE: &str =
     "Some of what changed could not be read. Press r in a list to read it again.";
@@ -139,6 +143,12 @@ pub trait TuiTransport: Send + Sync {
     /// Returns a structured lifecycle + notification stream when supported by the transport.
     fn transport_events(&self) -> Option<broadcast::Receiver<TransportEvent>> {
         None
+    }
+
+    /// Reaches the daemon again if it is there, which [`TransportEvent::Reconnected`] then tells.
+    /// Starts none: a person who stopped theirs has it stopped.
+    fn reconnect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
 
     /// Returns the authenticated RBAC role negotiated during `initialize`, when known.
@@ -264,8 +274,16 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                 ClientCore::new("yunta-tui", env!("CARGO_PKG_VERSION"), RunViewSurface::Tui);
 
             if let Some(mut rx) = events_rx {
+                let mut away = false;
                 loop {
-                    match rx.recv().await {
+                    let heard = tokio::select! {
+                        heard = rx.recv() => heard,
+                        () = tokio::time::sleep(LOOKS_EVERY), if away => {
+                            tx.reconnect().await;
+                            continue;
+                        }
+                    };
+                    match heard {
                         Ok(TransportEvent::Notification(notif)) => {
                             if forward_notification(tx.as_ref(), &mut core, &mail, notif).await {
                                 resync_after_lag_inner(
@@ -297,6 +315,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                             .await;
                         }
                         Ok(TransportEvent::Disconnected(reason)) => {
+                            away = true;
                             disconnect_epoch.fetch_add(1, Ordering::AcqRel);
                             resync_needed.store(true, Ordering::Release);
                             // best-effort: surface offline state cleanly if receiver is still live.
@@ -307,6 +326,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                             });
                         }
                         Ok(TransportEvent::Reconnected) => {
+                            away = false;
                             subscribe_global_topics(tx.as_ref()).await;
                             emit_connected_role_if_changed(tx.as_ref(), &last_role, &mail);
                             resubscribe_watched_run(tx.as_ref(), &watched).await;
@@ -1567,6 +1587,75 @@ mod tests {
             }
         }
         assert_eq!(last_conn, Some((true, false)));
+    }
+
+    /// A daemon that went away and is there again at the third look for it.
+    struct AwayTransport {
+        daemon: ScriptedTransport,
+        events: broadcast::Sender<TransportEvent>,
+        looks: AtomicUsize,
+    }
+
+    impl TuiTransport for AwayTransport {
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+            self.daemon.invoke(method, params)
+        }
+
+        fn transport_events(&self) -> Option<broadcast::Receiver<TransportEvent>> {
+            Some(self.events.subscribe())
+        }
+
+        fn reconnect(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {
+                if self.looks.fetch_add(1, Ordering::SeqCst) == 2 {
+                    self.events.send(TransportEvent::Reconnected).unwrap();
+                }
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_terminal_looks_for_a_daemon_that_went_away_until_it_is_back() {
+        let transport = Arc::new(AwayTransport {
+            daemon: ScriptedTransport {
+                mq_calls: AtomicUsize::new(0),
+                fail_first_mq: false,
+                run_rev_calls: AtomicUsize::new(0),
+                mutate_rev_on_second_read: false,
+                run_id: RunId::example(),
+            },
+            events: broadcast::channel(4).0,
+            looks: AtomicUsize::new(0),
+        });
+        let performer =
+            DaemonPerformer::new(Arc::clone(&transport), tokio::runtime::Handle::current());
+        let (mail, mut news) = mpsc::unbounded_channel();
+        performer.ensure_subscription_pump(&mail);
+        let gone = TransportEvent::Disconnected("Local daemon socket closed.".to_string());
+        transport.events.send(gone).unwrap();
+
+        let mut stands = Vec::new();
+        while stands.last() != Some(&(true, false)) {
+            let told = tokio::time::timeout(LOOKS_EVERY * 10, news.recv()).await;
+            if let News::ConnectionChanged {
+                connected,
+                resyncing,
+                ..
+            } = told.expect("the terminal is back").unwrap()
+            {
+                stands.push((connected, resyncing));
+            }
+        }
+        assert_eq!(stands, [(false, false), (true, true), (true, false)]);
+
+        tokio::time::advance(LOOKS_EVERY * 10).await;
+        tokio::task::yield_now().await;
+        let looks = transport.looks.load(Ordering::SeqCst);
+        assert_eq!(looks, 3, "nobody looks for a daemon that is there");
     }
 
     #[tokio::test]

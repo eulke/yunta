@@ -75,11 +75,12 @@ import {
   type ThreadEntryBody,
   type ToolCallView,
   type VoiceMessage,
+  type WrittenAmount,
 } from "../../protocol/generated";
 import { modelWords } from "../models/model";
 import type { ModelsView, PickerAction } from "../models/modelPicker";
 import { type ModelPill, NextModel, sameModelButton } from "../models/nextModel";
-import { grouped } from "../models/words";
+import { counted, grouped } from "../models/words";
 
 /** The button of the row of an open decision that is not in the box. */
 export const ANSWER = "Answer";
@@ -111,6 +112,8 @@ export const SILENT_AFTER_MS = 5_000;
 const RETRY_WAITS = "Retry recorded. No new attempt starts until you resume.";
 /** The option of a failure that runs its step again, the one that takes a model. */
 const RETRY = "retry";
+/** What a grant is called while its amount is the one a person wrote and the daemon has not read. */
+const GRANT_AS_WRITTEN = "Grant this amount";
 const DROPPED = "The connection dropped before Yunta answered.";
 /** What a quoted line stands for when the person sends work back with no word of their own. */
 const SEE_THE_PLACE = "See the quoted line.";
@@ -336,6 +339,8 @@ export interface Reaction {
   readonly send: readonly Call[];
   /** `null` leaves it. */
   readonly focus: Focus | null;
+  /** The thread goes to its end: the person did something to the run, and it shows there. */
+  readonly toTheEnd: boolean;
   readonly open: Opens | null;
 }
 
@@ -706,20 +711,34 @@ export interface Draft {
 interface WrittenAnswer {
   /** By question, only where the person said something. */
   readonly answers: Readonly<Record<string, string>>;
+  readonly unsent: Unsent | null;
   /** `null` when they left the amount the engine proposes. */
   readonly amount: string | null;
 }
+
+/** Words of a person that nobody sent, and whom they are for: `Answer approve-plan`. */
+interface Unsent {
+  readonly addressed: string;
+  readonly text: string;
+}
+
+/** A message that did not arrive, as a page keeps it. */
+type WrittenMessage = Pick<Outgoing, "to" | "session" | "addressed" | "text" | "lost"> & {
+  readonly reason: string;
+  readonly seen: readonly string[];
+};
 
 /** What a page keeps of a window over a reload. */
 export interface Written {
   readonly drafts: Readonly<Record<string, Draft>>;
   /** By decision. */
   readonly answers: Readonly<Record<string, WrittenAnswer>>;
+  readonly notSent: readonly WrittenMessage[];
 }
 
 // ---- What the parts share.
 
-const NOTHING: Reaction = { send: [], focus: null, open: null };
+const NOTHING: Reaction = { send: [], focus: null, toTheEnd: false, open: null };
 
 function send(call: Call): Reaction {
   return { ...NOTHING, send: [call] };
@@ -733,9 +752,21 @@ function all(...reactions: readonly Reaction[]): Reaction {
   return {
     send: reactions.flatMap((reaction) => reaction.send),
     focus: reactions.findLast((reaction) => reaction.focus)?.focus ?? null,
+    toTheEnd: reactions.some((reaction) => reaction.toTheEnd),
     open: reactions.findLast((reaction) => reaction.open)?.open ?? null,
   };
 }
+
+/** What the thread tells at its end, with what comes of it. */
+const GO_TO_THE_RUN: ReadonlySet<Call["kind"]> = new Set<Call["kind"]>([
+  "steer",
+  "resolve",
+  "interrupt",
+  "stop",
+  "close",
+  "resume",
+  "grant",
+]);
 
 function plain(text: string): TonedLine {
   return { tone: "plain", text };
@@ -747,11 +778,6 @@ function caution(text: string): TonedLine {
 
 function bad(text: string): TonedLine {
   return { tone: "bad", text };
-}
-
-/** `one` for a single thing, `many` for any other count. */
-function counted(count: number, one: string, many: string): string {
-  return count === 1 ? one : many;
 }
 
 function samePassage(a: Passage | null | undefined, b: Passage | null | undefined): boolean {
@@ -864,7 +890,7 @@ export function followsSay({ run, includes }: RunFollows): readonly string[] {
 export function changesSay(files: readonly ChangedFile[]): string {
   const added = files.reduce((sum, file) => sum + file.added, 0);
   const removed = files.reduce((sum, file) => sum + file.removed, 0);
-  return `${files.length} ${counted(files.length, "file", "files")} · +${added} −${removed}`;
+  return `${counted(files.length, "file", "files")} · +${added} −${removed}`;
 }
 
 /** The title of a plan's card and, for a plan another round took the place of, its one line. */
@@ -889,7 +915,7 @@ export function checksSay(label: string, state: ChecksState, passed: number): st
     case "failed":
       return `${label} failed`;
     case "passed":
-      return `${label} · ${passed} ${counted(passed, "check", "checks")} passed`;
+      return `${label} · ${counted(passed, "check", "checks")} passed`;
   }
 }
 
@@ -948,7 +974,7 @@ export function outcomeRows(entry: ThreadEntryBody): readonly (readonly [string,
   }
   if (entry.branch && !entry.pull_request) rows.push(["Branch", entry.branch]);
   const decided = entry.decisions_by_reader;
-  const by = decided ? `, ${decided} ${counted(decided, "decision", "decisions")} by you` : "";
+  const by = decided ? `, ${counted(decided, "decision", "decisions")} by you` : "";
   rows.push(["Took", `${span(entry.took_ms)}${by}`]);
   return rows;
 }
@@ -1418,6 +1444,11 @@ class Desk {
   unread: ProtocolError | null = null;
   /** By question, only where the person said something. */
   readonly answers = new Map<string, string>();
+  /**
+   * The same answers in one text, each under its question. It is written as they answer, because
+   * nobody can read the questions of a decision that closed.
+   */
+  unsent: Unsent | null = null;
   /** The amount as the person left it. `null` holds what the engine proposes. */
   amount: string | null = null;
   readonly opened = new Set<string>();
@@ -1481,6 +1512,15 @@ class Desk {
       const mark = answer.assumed ? " (assumed)" : "";
       return [plain(`${asked.text} ${shownAnswer(asked, answer.words)}${mark}`)];
     });
+  }
+
+  /** What the person answered themselves, each under its question. */
+  answersOfThePerson(): string {
+    const answered = this.questions.flatMap((asked) => {
+      const words = this.answers.get(asked.id);
+      return words === undefined ? [] : [`> ${asked.text}\n${shownAnswer(asked, words)}`];
+    });
+    return answered.join("\n");
   }
 
   /** Every place of what the decision shows, in the order a person reads them. */
@@ -1665,6 +1705,16 @@ function askForModels(next: NextModel): Reaction {
   return all(readModels(next.shown()), send({ kind: "read_providers" }));
 }
 
+/** What was signed. The person sees it as it was until the box goes on. */
+interface Signed {
+  readonly it: Confirmation;
+  /**
+   * The revision the daemon left the run at, once it did it. The box waits for a thread as new, because an
+   * older one would give back the box of before.
+   */
+  left: number | null;
+}
+
 /** An open confirmation. */
 interface Confirming {
   readonly asks: Asking;
@@ -1681,7 +1731,7 @@ interface Confirming {
   unread: ProtocolError | null;
   moved: boolean;
   accepted: boolean;
-  sending: boolean;
+  signed: Signed | null;
   refused: string | null;
   limit: { cap: CapKind; node: string | null; amount: string };
   /** The model a resume or a retry goes on with. `null` keeps the one the session had. */
@@ -1704,18 +1754,22 @@ function confirmingOf(
     unread: null,
     moved: false,
     accepted: false,
-    sending: false,
+    signed: null,
     refused: null,
     limit: { cap: "tokens", node: null, amount: "" },
     with: goesOnWith,
   };
 }
 
-/** What an option offers, apart from where notes go: a new note moves those and nothing else. */
+/**
+ * What an option offers, apart from what the words of a person do: another note or another amount
+ * moves that and nothing else.
+ */
 function offerOf(view: DecisionView | null | undefined, option: string): string | null {
   const entry = view?.menu.find((held) => held.option === option);
   if (!view || !entry) return null;
-  return JSON.stringify([{ ...entry, note_routing: null }, view.config_drift ?? null]);
+  const grant = entry.grant && { ...entry.grant, written: null };
+  return JSON.stringify([{ ...entry, note_routing: null, grant }, view.config_drift ?? null]);
 }
 
 /** What `retry` does: the step again, or the checks that failed before it started. */
@@ -1740,12 +1794,12 @@ function leadsTo(view: DecisionView, entry: DecisionMenuEntry): string | null {
   return repeatsItsStep(view, entry) ? null : (entry.next_nodes?.[0] ?? null);
 }
 
-/** What an option does to the run. */
+/** What an option does to the run. `adds` is the amount that a grant adds. */
 function whatFollows(
   view: DecisionView,
   entry: DecisionMenuEntry,
   run: RunView,
-  amount: string | null,
+  adds: string | null,
 ): TonedLine[] {
   const lines: TonedLine[] = [];
   const failure = view.kind === "failure";
@@ -1766,13 +1820,9 @@ function whatFollows(
     lines.push(plain(view.question));
     lines.push(plain("The agent receives your answer when the task resumes."));
   }
-  if (entry.grant) {
+  if (entry.grant && adds !== null) {
     const { cap, node } = entry.grant;
-    lines.push(
-      plain(
-        `Adds ${amount ?? entry.grant.amount} to the limit ${LIMIT_OF[cap]} of ${node ?? "the run"}.`,
-      ),
-    );
+    lines.push(plain(`Adds ${adds} to the limit ${LIMIT_OF[cap]} of ${node ?? "the run"}.`));
   }
   if (entry.to_node != null) {
     const { next_round: next, max_rounds: last } = entry;
@@ -1782,7 +1832,7 @@ function whatFollows(
     lines.push(plain(`Goes back to ${entry.to_node}${round}.`));
   } else if (entry.next_nodes?.length && !(failure && repeatsItsStep(view, entry))) {
     const count = entry.next_task_count;
-    const tasks = count == null ? "" : ` (${count} ${counted(count, "task", "tasks")})`;
+    const tasks = count == null ? "" : ` (${counted(count, "task", "tasks")})`;
     lines.push(plain(`Goes on to ${entry.next_nodes.join(", ")}${tasks}.`));
   }
   const settled = Object.entries(entry.settles_findings ?? {}).sort(([a], [b]) => (a < b ? -1 : 1));
@@ -1791,7 +1841,8 @@ function whatFollows(
       plain(`Settles findings: ${settled.map(([kind, count]) => `${count} ${kind}`).join(", ")}.`),
     );
   }
-  return lines.length > 0 ? lines : [plain("Records your answer on this run.")];
+  // An amount that is refused grants nothing, and the button says why.
+  return lines.length > 0 || entry.grant ? lines : [plain("Records your answer on this run.")];
 }
 
 /** Where one note goes. Its words are the ones about to be sent, else the kept ones. */
@@ -1919,6 +1970,8 @@ export class RunWindow {
   private chat: SideChat | null = null;
   /** A `side_chat.get` is on its way. */
   private chatWaits = false;
+  /** The run is at another moment since the chat was last asked for. */
+  private chatOfAnEarlierMoment = false;
   private asked: Asked | null = null;
   private chatText = "";
   private chatAbout: Quoted | null = null;
@@ -1940,6 +1993,11 @@ export class RunWindow {
 
   /** Takes what a person does at `now`. An act the window does not offer changes nothing. */
   act(action: Action, now: number): Reaction {
+    const reaction = this.take(action, now);
+    return { ...reaction, toTheEnd: reaction.send.some(({ kind }) => GO_TO_THE_RUN.has(kind)) };
+  }
+
+  private take(action: Action, now: number): Reaction {
     switch (action.kind) {
       case "open":
         return this.show();
@@ -2103,15 +2161,23 @@ export class RunWindow {
     if (before && thread.revision < before.revision) return again;
     this.unread = null;
     this.thread_ = thread;
+    const goesOn = this.goOnOnceTold();
     this.draftsFollowTheirAddressee();
     this.aDecisionTakesAnEmptyBox(before);
     this.messagesArrive();
-    return all(again, this.readUnreadDecisions(), this.theBoxShows());
+    return all(
+      again,
+      goesOn,
+      this.readUnreadDecisions(),
+      this.theBoxShows(),
+      this.theChatFollowsTheMoment(before),
+    );
   }
 
   threadUnread(error: ProtocolError): Reaction {
     this.unread = error;
-    return this.threadReading.done() ? this.readThread() : NOTHING;
+    const again = this.threadReading.done() ? this.readThread() : NOTHING;
+    return all(again, this.goOnOnceTold());
   }
 
   /** The screen reaches the daemon in another way than before. */
@@ -2795,22 +2861,40 @@ export class RunWindow {
       }
       const text = allOf(draft);
       if (!text) continue;
-      const reasons = {
-        decision: "It was answered before you sent this.",
-        next_run: "The run went on before you sent this.",
-        session: "It finished before you sent this.",
-        next_agent: "It finished before you sent this.",
-      };
-      this.outgoing_.push({
-        ticket: this.ticket(),
-        to: at,
-        session: null,
-        addressed: draft.addressed,
-        text,
-        state: { kind: "not_sent", reason: reasons[draft.to.kind] },
-        lost: false,
-        seen: new Set(),
-      });
+      this.didNotGo(draft.to, { addressed: draft.addressed, text });
+    }
+  }
+
+  /**
+   * Words nobody sent, to somebody the daemon no longer lists, become a message that did not arrive,
+   * so that the person has them.
+   */
+  private didNotGo(to: AddresseeKind, { addressed, text }: Unsent) {
+    const reason = this.whyNobodyGotIt(to);
+    this.outgoing_.push({
+      ticket: this.ticket(),
+      to: keyOf(to),
+      session: null,
+      addressed,
+      text,
+      state: { kind: "not_sent", reason },
+      lost: false,
+      seen: new Set(),
+    });
+  }
+
+  /** Why words to somebody the daemon no longer lists were not sent. */
+  private whyNobodyGotIt(to: AddresseeKind): string {
+    switch (to.kind) {
+      case "decision":
+        return this.closedWithItsRun(to.decision)
+          ? "The run ended before you sent this."
+          : "It was answered before you sent this.";
+      case "next_run":
+        return "The run went on before you sent this.";
+      case "session":
+      case "next_agent":
+        return "It finished before you sent this.";
     }
   }
 
@@ -2887,6 +2971,7 @@ export class RunWindow {
       if (open.includes(id) || id === signing) continue;
       this.desks.delete(id);
       this.notesOutlive(id, desk.keeping);
+      if (desk.unsent) this.didNotGo({ kind: "decision", decision: id }, desk.unsent);
     }
     if (!this.open) return NOTHING;
     const mine = open.filter((decision) => this.mayAnswer(decision));
@@ -3007,7 +3092,7 @@ export class RunWindow {
     if (!view) return [];
     const main = asks ? null : mainOption(view.menu, written);
     return view.menu.toReversed().flatMap((entry) => {
-      const words = entry.label;
+      const words = this.nameOf(decision, entry);
       const carries = written && entry.to_node != null;
       const option = buttonOf(
         { kind: "option", option: entry.option },
@@ -3021,6 +3106,15 @@ export class RunWindow {
       );
       return entry.option === RETRY ? this.waysOn(option) : [option];
     });
+  }
+
+  /**
+   * What `entry` is called. A grant names the amount that the daemon proposes, so it names none
+   * while the field holds another one.
+   */
+  private nameOf(decision: string, entry: DecisionMenuEntry): string {
+    const amount = entry.grant && this.amountField(decision)?.text.trim();
+    return amount && amount !== entry.grant?.amount ? GRANT_AS_WRITTEN : entry.label;
   }
 
   private amountField(decision: string): AmountField | null {
@@ -3067,8 +3161,13 @@ export class RunWindow {
     const { asks } = this.confirming ?? {};
     if (asks?.kind === "answer" && asks.decision === decision) this.backToTheBox();
     const desk = this.desks.get(decision);
-    if (answer?.trim()) desk?.answers.set(question, answer);
-    else desk?.answers.delete(question);
+    if (!desk) return NOTHING;
+    if (answer?.trim()) desk.answers.set(question, answer);
+    else desk.answers.delete(question);
+    const at = keyOf({ kind: "decision", decision });
+    const to = this.addressees.find((one) => keyOf(one.to) === at);
+    const text = desk.answersOfThePerson();
+    desk.unsent = to && text ? { addressed: addressed(to), text } : null;
     return NOTHING;
   }
 
@@ -3433,7 +3532,7 @@ export class RunWindow {
   }
 
   private askTo(act: RunAct, now: number, goesOnWith: NextPick | null = null): Reaction {
-    if (!this.allows(act) || this.link.kind !== "online" || this.confirming?.sending) {
+    if (!this.allows(act) || this.link.kind !== "online" || this.isSigning()) {
       return NOTHING;
     }
     this.done = [];
@@ -3477,7 +3576,10 @@ export class RunWindow {
     return NOTHING;
   }
 
-  /** Asks where the words that go with the answer would go. */
+  /**
+   * Asks what the words that go with the answer would do: where each one goes, and what an amount
+   * adds.
+   */
   private readWithTheWords(): Reaction {
     const chosen = this.chosenEntry();
     if (!chosen || !this.confirming) return NOTHING;
@@ -3488,7 +3590,8 @@ export class RunWindow {
     const params = {
       run_id: this.id,
       decision_id: decision,
-      ...(text !== null && !entry.grant ? { text } : {}),
+      // The daemon said already what the amount it proposes adds.
+      ...(text !== null && text !== entry.grant?.amount ? { text } : {}),
       ...(notes.length > 0 ? { notes } : {}),
     };
     return send({ kind: "read_decision", ticket, params });
@@ -3513,6 +3616,15 @@ export class RunWindow {
     return view && entry ? { decision, entry, view } : null;
   }
 
+  /**
+   * What the daemon says that the amount a person wrote would do. Only the confirmation's own read
+   * says it, because the one the desk holds can be about another amount.
+   */
+  private writtenAmount(): WrittenAmount | null {
+    if (!this.confirming?.shown) return null;
+    return this.chosenEntry()?.entry.grant?.written ?? null;
+  }
+
   private confirmationRead(confirming: Confirming, view: DecisionView, now: number) {
     const { asks } = confirming;
     if (asks.kind !== "answer") return;
@@ -3535,7 +3647,7 @@ export class RunWindow {
   }
 
   private closeUnlessOffered(offer: string | null, view: DecisionView | null, option: string) {
-    if (!this.confirming || this.confirming.sending || this.confirming.chose === null) return;
+    if (!this.confirming || this.isSigning() || this.confirming.chose === null) return;
     const offered = view?.menu.find((entry) => entry.option === option)?.offered;
     if (offer === null || offer !== this.confirming.chose || !offered) {
       this.confirming = null;
@@ -3549,30 +3661,42 @@ export class RunWindow {
    */
   private theRunMoved() {
     const { confirming } = this;
-    if (!confirming || confirming.sending) return;
+    if (!confirming || this.isSigning()) return;
     confirming.moved = true;
     const { asks } = confirming;
-    const answers = asks.kind === "answer";
-    const applies = answers ? this.openDecisions().includes(asks.decision) : this.allows(asks.act);
+    const applies =
+      asks.kind === "answer" ? this.openDecisions().includes(asks.decision) : this.allows(asks.act);
     if (applies && (!confirming.with || this.waitsFor(confirming.with))) return;
     this.confirming = null;
-    this.done = [
-      caution(
-        answers
-          ? "This decision is already answered."
-          : "The run moved on, and this no longer applies.",
-      ),
-    ];
+    this.done = [caution(this.whyItCannotBeSigned(asks))];
   }
 
-  /** Nobody knows what happened to what was on its way. */
+  private whyItCannotBeSigned(asks: Asking): string {
+    if (asks.kind !== "answer") return "The run moved on, and this no longer applies.";
+    return this.closedWithItsRun(asks.decision)
+      ? "The run ended before you signed."
+      : "What you were about to sign is already answered.";
+  }
+
+  /** The run ended, and nobody had answered `decision`. */
+  private closedWithItsRun(decision: string): boolean {
+    const run = this.held;
+    if (run === null || !isFinal(run)) return false;
+    return !run.decisions.find(({ id }) => id === decision)?.resolved_option;
+  }
+
+  /**
+   * Nobody knows what happened to what was on its way. What the daemon did is known, and the thread that was
+   * to tell it does not come.
+   */
   private theLinkDropped() {
+    if (this.leftAt() !== null) this.leaveWhatIsDone();
     const { confirming } = this;
     if (confirming) {
       confirming.moved = true;
       confirming.waitsFor = null;
-      if (confirming.sending) confirming.refused = DROPPED;
-      confirming.sending = false;
+      if (confirming.signed) confirming.refused = DROPPED;
+      confirming.signed = null;
     }
     if (this.startsAFollowUp) this.done = [bad(DROPPED)];
     this.startsAFollowUp = false;
@@ -3592,10 +3716,14 @@ export class RunWindow {
     }
   }
 
+  private isSigning(): boolean {
+    return Boolean(this.confirming?.signed);
+  }
+
   /** The decision whose answer is on its way. */
   private beingSigned(): string | null {
-    const { asks, sending } = this.confirming ?? {};
-    return sending && asks?.kind === "answer" ? asks.decision : null;
+    const asks = this.isSigning() ? this.confirming?.asks : null;
+    return asks?.kind === "answer" ? asks.decision : null;
   }
 
   /**
@@ -3603,7 +3731,7 @@ export class RunWindow {
    * there.
    */
   private backToTheBox(): boolean {
-    if (this.confirming?.sending) return false;
+    if (this.isSigning()) return false;
     this.confirming = null;
     this.closeThePicker();
     return true;
@@ -3611,7 +3739,7 @@ export class RunWindow {
 
   private readAgain(now: number): Reaction {
     const { confirming } = this;
-    if (!confirming || this.link.kind !== "online" || confirming.sending) return NOTHING;
+    if (!confirming || this.link.kind !== "online" || this.isSigning()) return NOTHING;
     if (!confirming.moved && !confirming.unread) return NOTHING;
     this.confirming = {
       ...confirmingOf(confirming.asks, this.held?.revision ?? null, now, confirming.with),
@@ -3638,13 +3766,21 @@ export class RunWindow {
     if (!confirming || !confirmation || confirmation.blocked !== null) return NOTHING;
     const call = this.whatItSends(confirming);
     if (!call) return NOTHING;
-    confirming.sending = true;
     confirming.refused = null;
+    confirming.signed = {
+      it: { ...confirmation, blocked: "Sending…", refused: null, sending: true },
+      left: null,
+    };
     return send(call);
   }
 
+  /**
+   * An answer and a resume ask for their early answer: the daemon drives the run on, and the
+   * window goes on with the person.
+   */
   private whatItSends({ asks, revision, limit, with: goesOnWith }: Confirming): Call | null {
     const run_id = this.id;
+    const early = { return_after_commit: true };
     const model = goesOnWith ? { model: goesOnWith.pick } : {};
     if (asks.kind === "answer") {
       const chosen = this.chosenEntry();
@@ -3661,6 +3797,8 @@ export class RunWindow {
         ...(notes.length > 0 ? { notes } : {}),
         ...model,
         expected_revision: revision,
+        supports_criterion_scopes: true,
+        ...early,
       };
       return { kind: "resolve", params };
     }
@@ -3676,9 +3814,9 @@ export class RunWindow {
       case "close":
         return { kind: act.kind, params: { run_id } };
       case "resume":
-        return { kind: "resume", params: { run_id, ...model } };
+        return { kind: "resume", params: { run_id, ...model, ...early } };
       case "resume_from_checkpoint":
-        return { kind: "resume", params: { run_id } };
+        return { kind: "resume", params: { run_id, ...early } };
       case "delete":
         return { kind: "delete", params: { run_id, force: this.held?.status === "stopped" } };
       case "raise_limit": {
@@ -3696,36 +3834,54 @@ export class RunWindow {
   /** The answer is recorded. The box goes on to whoever comes next. */
   answered(result: DecisionResolveResult, now: number): Reaction {
     const { asks } = this.confirming ?? {};
-    this.confirming = null;
     const done: TonedLine[] = [
       ...(result.rebound ?? []).map((change) => `Applied ${formatRunnerChange(change)}`),
       ...(result.granted ? [result.granted] : []),
       ...(result.picked ? [`Goes on with ${modelWords(result.picked)}`] : []),
     ].map((text) => ({ tone: "good", text }));
-    if (asks?.kind === "answer") {
-      if (asks.option === RETRY && result.run.status === "stopped") {
-        done.push(plain(RETRY_WAITS));
-      }
-      const at = keyOf({ kind: "decision", decision: asks.decision });
-      this.desks.delete(asks.decision);
-      this.drafts.delete(at);
-      if (this.chosen === at) this.chosen = null;
-    }
+    const retries = asks?.kind === "answer" && asks.option === RETRY;
+    if (retries && result.run.status === "stopped") done.push(plain(RETRY_WAITS));
     this.done = done;
-    return all(focus("text"), this.runRead(result.run, now));
-  }
-
-  /** `run.stop`, `run.close` or `run.resume` did it. */
-  runActed(run: RunView, now: number): Reaction {
-    this.confirming = null;
-    return this.runRead(run, now);
+    return this.runActed(result.run, now);
   }
 
   /** `run.grant` raised the limit. */
   granted(result: RunGrantResult, now: number): Reaction {
-    this.confirming = null;
     this.done = [{ tone: "good", text: result.granted }];
-    return this.runRead(result.run, now);
+    return this.runActed(result.run, now);
+  }
+
+  /** What was signed is done, and left the run at `run`. */
+  runActed(run: RunView, now: number): Reaction {
+    if (this.confirming?.signed) this.confirming.signed.left = run.revision;
+    const reads = this.runRead(run, now);
+    return all(reads, this.goOnOnceTold());
+  }
+
+  private leftAt(): number | null {
+    return this.confirming?.signed?.left ?? null;
+  }
+
+  /**
+   * Goes on from what the daemon did once the thread tells the run as it was left. With no thread on its way
+   * there is nothing to wait for.
+   */
+  private goOnOnceTold(): Reaction {
+    const left = this.leftAt();
+    if (left === null) return NOTHING;
+    const told = this.thread_ !== null && this.thread_.revision >= left;
+    return told || this.threadReading.idle ? this.leaveWhatIsDone() : NOTHING;
+  }
+
+  private leaveWhatIsDone(): Reaction {
+    const { asks } = this.confirming ?? {};
+    this.confirming = null;
+    if (asks?.kind !== "answer") return NOTHING;
+    const at = keyOf({ kind: "decision", decision: asks.decision });
+    this.desks.delete(asks.decision);
+    this.drafts.delete(at);
+    if (this.chosen === at) this.chosen = null;
+    return focus("text");
   }
 
   /** The agent ended its turn, with the words that went. */
@@ -3751,9 +3907,9 @@ export class RunWindow {
    */
   refused(error: ProtocolError): Reaction {
     const { confirming } = this;
-    if (confirming?.sending) {
+    if (confirming?.signed?.left === null) {
       const behind = error.code === "conflict";
-      confirming.sending = false;
+      confirming.signed = null;
       confirming.moved ||= behind || confirming.revision !== (this.held?.revision ?? null);
       confirming.refused = error.fix;
       const { asks } = confirming;
@@ -3769,6 +3925,7 @@ export class RunWindow {
   /** The confirmation in place of the box at `now`, while one is open. */
   private confirmation(now: number): Confirmation | null {
     const { confirming, held: run } = this;
+    if (confirming?.signed) return confirming.signed.it;
     if (!confirming || !run) return null;
     const { asks } = confirming;
     const says =
@@ -3794,7 +3951,7 @@ export class RunWindow {
       armedAt,
       readsAgain: confirming.moved || confirming.unread !== null,
       refused: confirming.refused,
-      sending: confirming.sending,
+      sending: false,
     };
   }
 
@@ -3802,7 +3959,6 @@ export class RunWindow {
   private blocked(open: Confirming, now: number, armedAt: number): string | null {
     const link = this.linkLine();
     if (link) return link.text;
-    if (open.sending) return "Sending…";
     if (open.moved) return "The run moved while this was open. Read it again before you sign.";
     if (open.unread) return `Could not read the decision. ${open.unread.fix}`;
     if (open.waitsFor !== null) return "Reading what follows from it…";
@@ -3810,10 +3966,12 @@ export class RunWindow {
       const desk = this.desks.get(open.asks.decision);
       const missing = desk?.missing() ?? [];
       if (missing.length > 0) {
-        const noun = counted(missing.length, "required question", "required questions");
+        const questions = counted(missing.length, "required question", "required questions");
         const texts = missing.map((asked) => asked.text).join(" ");
-        return `Answer ${missing.length} ${noun} first: ${texts}`;
+        return `Answer ${questions} first: ${texts}`;
       }
+      const amount = this.writtenAmount();
+      if (amount?.kind === "refused") return amount.reason;
       if (!open.accepted && desk && desk.unopened().length > 0) {
         return "Open the places left, or say that you go on without them.";
       }
@@ -3828,16 +3986,18 @@ export class RunWindow {
     const desk = chosen && this.desks.get(chosen.decision);
     if (!chosen || !desk) return null;
     const { decision, entry, view } = chosen;
-    const label = entry.label;
     const { text, notes } = this.whatGoes(decision, entry);
-    const lines = whatFollows(view, entry, run, text);
+    const amount = this.writtenAmount();
+    const label = amount?.kind === "grants" ? amount.label : this.nameOf(decision, entry);
+    const adds = amount?.kind === "refused" ? null : (text ?? entry.grant?.amount ?? null);
+    const lines = whatFollows(view, entry, run, adds);
     if (open.with) lines.push(reaches(open.with));
     const others = this.openDecisions().length - 1;
     if (others > 0) {
-      const noun = counted(others, "decision", "decisions");
-      lines.push(plain(`The run still needs ${others} more ${noun}.`));
+      const more = counted(others, "more decision", "more decisions");
+      lines.push(plain(`The run still needs ${more}.`));
     }
-    lines.push(...this.whereTheTextGoes(decision, view, entry, text));
+    lines.push(...this.whereItGoes(decision, view, entry, { text, notes }));
     if (entry.to_node == null) {
       for (const { severity, summary, id } of openMajorFindings(view)) {
         lines.push(bad(`Accepts ${severity} as it is: ${summary} (${id}).`));
@@ -3852,7 +4012,7 @@ export class RunWindow {
       );
     }
     const unopened = desk.unopened();
-    const noun = counted(unopened.length, "place", "places");
+    const places = counted(unopened.length, "place", "places");
     return {
       title: `Confirm: ${open.with ? `Continue with ${open.with.name}` : label}`,
       confirm: open.with ? "Continue" : label,
@@ -3865,7 +4025,7 @@ export class RunWindow {
       acknowledge:
         unopened.length > 0
           ? {
-              heading: `You have not opened ${unopened.length} ${noun}`,
+              heading: `You have not opened ${places}`,
               places: unopened,
               words: "I understand unopened places remain and want to sign anyway.",
               accepted: open.accepted,
@@ -3874,12 +4034,12 @@ export class RunWindow {
     };
   }
 
-  /** What becomes of a text that is no note. */
-  private whereTheTextGoes(
+  /** What becomes of a text that is no note, or that nothing goes with the answer. */
+  private whereItGoes(
     decision: string,
     view: DecisionView,
     entry: DecisionMenuEntry,
-    text: string | null,
+    { text, notes }: { text: string | null; notes: readonly PartNote[] },
   ): TonedLine[] {
     const routes = entry.note_routing ?? [];
     if (entry.grant) {
@@ -3888,7 +4048,8 @@ export class RunWindow {
         : [caution("What you wrote is not sent. A grant carries only its amount.")];
     }
     if (text === null) {
-      return entry.to_node != null && routes.length === 0
+      // A note on its way has no route until the daemon says where it goes.
+      return entry.to_node != null && routes.length === 0 && notes.length === 0
         ? [caution("Nothing goes with it. The agent only learns that you sent it back.")]
         : [];
     }
@@ -4145,7 +4306,8 @@ export class RunWindow {
       case "close":
         this.chatOpen = false;
         this.chatWaits = false;
-        return focus("text");
+        // Back to the box, whatever it holds.
+        return focus(this.confirming ? "confirmation" : "text");
       case "write":
         this.chatText = act.text;
         return NOTHING;
@@ -4267,14 +4429,22 @@ export class RunWindow {
     this.asked = null;
   }
 
+  /** The daemon suggests questions by the moment of the run, and the thread says when it changes. */
+  private theChatFollowsTheMoment(before: RunThread | null): Reaction {
+    if (before && before.moment !== this.thread_?.moment) this.chatOfAnEarlierMoment = true;
+    return this.chatWakes();
+  }
+
   /**
-   * Reads the chat when nobody did or a question was lost, and waits for the answer being written.
+   * Reads the chat when what it holds is not of now or a question was lost, and waits for the answer
+   * being written.
    */
   private chatWakes(): Reaction {
     const rests = !this.open || !this.chatOpen || this.chatWaits || this.link.kind !== "online";
-    const held = this.asked?.lost ? null : this.chat;
+    const held = this.asked?.lost || this.chatOfAnEarlierMoment ? null : this.chat;
     if (rests || this.asked?.lost === false || (held && !this.answering)) return NOTHING;
     this.chatWaits = true;
+    this.chatOfAnEarlierMoment = false;
     const params = { run_id: this.id, ...(held ? { after: held.mark } : {}) };
     return send({ kind: "read_chat", params });
   }
@@ -4406,17 +4576,30 @@ export class RunWindow {
     const drafts = [...this.drafts].filter(
       ([, draft]) => !isEmpty(draft) || draft.aside.length > 0,
     );
-    const answers = [...this.desks].flatMap(([decision, { answers, amount }]) =>
+    const answers = [...this.desks].flatMap(([decision, { answers, unsent, amount }]) =>
       answers.size > 0 || amount !== null
-        ? [[decision, { answers: Object.fromEntries(answers), amount }] as const]
+        ? [[decision, { answers: Object.fromEntries(answers), unsent, amount }] as const]
         : [],
     );
-    if (drafts.length === 0 && answers.length === 0) return null;
-    return { drafts: Object.fromEntries(drafts), answers: Object.fromEntries(answers) };
+    const notSent = this.outgoing_.flatMap(({ state, seen, to, session, addressed, text, lost }) =>
+      state.kind === "not_sent"
+        ? [{ to, session, addressed, text, lost, reason: state.reason, seen: [...seen] }]
+        : [],
+    );
+    if (drafts.length === 0 && answers.length === 0 && notSent.length === 0) return null;
+    return { drafts: Object.fromEntries(drafts), answers: Object.fromEntries(answers), notSent };
   }
 
   /** What `written` gave before the page reloaded. What is written since stays. */
-  restore({ drafts, answers }: Written) {
+  restore({ drafts, answers, notSent }: Written) {
+    for (const { reason, seen, ...message } of notSent) {
+      this.outgoing_.push({
+        ...message,
+        ticket: this.ticket(),
+        state: { kind: "not_sent", reason },
+        seen: new Set(seen),
+      });
+    }
     for (const [at, draft] of Object.entries(drafts)) {
       if (!this.drafts.has(at)) this.drafts.set(at, structuredClone(draft));
     }
@@ -4425,6 +4608,7 @@ export class RunWindow {
       for (const [question, words] of Object.entries(written.answers)) {
         if (!desk.answers.has(question)) desk.answers.set(question, words);
       }
+      desk.unsent ??= written.unsent;
       desk.amount ??= written.amount;
     }
   }

@@ -65,6 +65,7 @@ export class LiveRun {
   private readonly listeners = new Map<string, number>();
   private readonly openers = new Set<(opens: Opens) => void>();
   private focus: GivenFocus | null = null;
+  private goesToTheEnd = false;
   /** The answers kept back, or `null` while each lands as it comes. */
   private keptBack: (() => void)[] | null = null;
   /** The request that waits for the side chat to say more. */
@@ -129,6 +130,13 @@ export class LiveRun {
     const { focus } = this;
     this.focus = null;
     return focus;
+  }
+
+  /** Whether the last step takes the thread to its end, once. */
+  takeToTheEnd(): boolean {
+    const { goesToTheEnd } = this;
+    this.goesToTheEnd = false;
+    return goesToTheEnd;
   }
 
   // What the person does.
@@ -214,8 +222,9 @@ export class LiveRun {
     else answer();
   }
 
-  private react({ send, focus, open }: Reaction, by: Action | null = null): void {
+  private react({ send, focus, toTheEnd, open }: Reaction, by: Action | null = null): void {
     if (focus) this.focus = { to: focus, by };
+    this.goesToTheEnd ||= toTheEnd;
     for (const call of send) this.send(call);
     if (!this.model.sideChatIsOpen) this.stopWaitingForTheChat();
     this.changed();
@@ -324,15 +333,10 @@ export class LiveRun {
       case "interrupt":
         this.ask("session.interrupt", call.params, () => model.interrupted(), refused);
         break;
-      case "resolve": {
-        const params = {
-          ...call.params,
-          return_after_commit: true,
-          supports_criterion_scopes: true,
-        };
+      case "resolve":
         this.ask(
           "decision.resolve",
-          params,
+          call.params,
           (result) => {
             this.runMoved(result.run);
             return model.answered(result, Date.now());
@@ -340,7 +344,6 @@ export class LiveRun {
           refused,
         );
         break;
-      }
       case "stop":
         this.ask("run.stop", call.params, acted, refused);
         break;
