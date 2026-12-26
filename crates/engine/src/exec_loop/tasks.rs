@@ -31,8 +31,8 @@ use crate::exec_loop::closing::{
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased, evaluate_gone_criterion};
 use crate::exec_loop::prompt::{
     collect_carried_notes, collect_resolved_parked_context, find_parked_resume_candidate,
-    frame_documents, load_and_render_prompt, load_node_skills, resolve_context_reads,
-    resolve_runner_chain, BoundDocument, PlanSource, ResolvedRunner,
+    frame_documents, line_of_the_step, load_and_render_prompt, load_node_skills,
+    resolve_context_reads, BoundDocument, PlanSource, ResolvedRunner,
 };
 use crate::exec_loop::session::{
     run_confined_session, OpenTaskSession, ProcessEnd, SessionInvocation, VisitOutcome,
@@ -107,14 +107,7 @@ pub async fn execute_run_tasks(
     ensure_run_tree_leased(engine, run_id, state, &node, true)?;
     let run_tree = engine.resolve_tree_for_run(run_id);
     let loads = crate::reach::loads(wf_node, &checked.workflow.defaults, &state.config);
-    let runners = resolve_runner_chain(
-        &launch_config,
-        &state.models,
-        events,
-        &node,
-        loads,
-        wf_node.seats(&checked.workflow.defaults).first(),
-    )?;
+    let runners = line_of_the_step(&launch_config, state, &node, wf_node, &checked.workflow)?;
 
     let mcp_hosts: Vec<String> = tasks_node
         .mcp

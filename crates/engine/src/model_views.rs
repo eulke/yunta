@@ -220,7 +220,13 @@ pub(crate) fn seat_views(
     defaults: &WorkflowDefaults,
     state: &RunState,
 ) -> Vec<SeatView> {
-    let seats = seats(node, defaults, &state.config);
+    let seats = seats(
+        step,
+        node,
+        defaults,
+        &state.config,
+        state.taken_seat.as_ref(),
+    );
     let loads = loads(node, defaults, &state.config);
     let view = |seat: Seat| {
         let (model, picked) = start_of(step, loads, &seat, state)?;
@@ -415,6 +421,14 @@ pub(crate) fn stopped_step(events: &[Event], state: &RunState) -> Option<NodePat
     }
 }
 
+/// The step a resume of the run of `state` goes back to: the one it stopped on, or the one whose
+/// question a person has yet to answer. `None` for a run that stopped between two sessions.
+pub(crate) fn step_to_go_back_to(events: &[Event], state: &RunState) -> Option<NodePath> {
+    stopped_step(events, state)
+        .or_else(|| failed_step(events, state))
+        .or_else(|| Some(open_session(events, state)?.turn.step.clone()))
+}
+
 /// The failed steps of the run of `state` whose question a person has not answered.
 pub(crate) fn failures_that_wait(state: &RunState) -> impl Iterator<Item = &NodePath> {
     let open = state.open_decisions.values();
@@ -441,11 +455,16 @@ fn limited_step(events: &[Event]) -> Option<NodePath> {
 
 /// The step of the last session, while its visit is not over and no question holds it.
 fn cut_step(events: &[Event], state: &RunState) -> Option<NodePath> {
-    let ran = sessions(events);
-    let Ran { session, turn, .. } = ran.last()?;
-    let visit = state.nodes.get(turn.step)?.last_finished_visit;
-    let goes_on = visit != Some(turn.visit) && !state.parked_sessions.contains_key(*session);
-    goes_on.then(|| turn.step.clone())
+    let last = open_session(events, state)?;
+    let is_parked = state.parked_sessions.contains_key(last.session);
+    (!is_parked).then(|| last.turn.step.clone())
+}
+
+/// The last session, while its visit is not over.
+fn open_session<'e>(events: &'e [Event], state: &RunState) -> Option<Ran<'e>> {
+    let last = sessions(events).pop()?;
+    let finished = state.nodes.get(last.turn.step)?.last_finished_visit;
+    (finished != Some(last.turn.visit)).then_some(last)
 }
 
 fn failed_step(events: &[Event], state: &RunState) -> Option<NodePath> {
@@ -498,7 +517,13 @@ pub(crate) fn stopped_on(
     state: &RunState,
     host: &HostConfig,
 ) -> Option<StoppedSessionView> {
-    let seats = seats(node, defaults, &state.config);
+    let seats = seats(
+        step,
+        node,
+        defaults,
+        &state.config,
+        state.taken_seat.as_ref(),
+    );
     let loads = loads(node, defaults, &state.config);
     let visit = state.nodes.get(step).map_or(0, |node| node.visits);
     let ran = sessions(events);

@@ -59,9 +59,9 @@ use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
     build_compiled_visit_prompt, build_handover_digest, build_parked_resume_turn_prompt,
     build_system_rules, collect_carried_notes, collect_recommended_gate_menus,
-    collect_resolved_parked_context, find_parked_resume_candidate, load_and_render_prompt,
-    load_node_skills, resolve_context_reads, resolve_runner_chain, resolve_scope_patterns,
-    ParkedResumeCandidate, ResolvedRunner,
+    collect_resolved_parked_context, find_parked_resume_candidate, line_of_the_step,
+    load_and_render_prompt, load_node_skills, resolve_context_reads, resolve_runner_chain,
+    resolve_scope_patterns, ParkedResumeCandidate, ResolvedRunner,
 };
 use crate::exec_loop::witness::{CertificateCheck, LoginChange, LoginWatch};
 use crate::exec_loop::{
@@ -546,7 +546,9 @@ pub async fn execute_run_agent(
         if !ensure_candidate()? {
             return Ok(false);
         }
-        let seats = wf_node.seats(&checked.workflow.defaults);
+        let defaults = &checked.workflow.defaults;
+        let taken = state.taken_seat.as_ref();
+        let seats = crate::reach::seats(&node, wf_node, defaults, &state.config, taken);
         if seats.len() != agent_node.runners.len() {
             return Err(ProtocolError::invalid(
                 "review_role",
@@ -556,10 +558,8 @@ pub async fn execute_run_agent(
         let distinct = crate::reach::distinct(&wf_node.kind);
         let mut pending = Vec::new();
         for seat in &seats {
-            // A single resume override cannot represent several independent roles.
-            let models = &state.models;
             let mut chain =
-                resolve_runner_chain(&launch_config, models, &[], &node, loads, Some(seat))?;
+                resolve_runner_chain(&launch_config, &state.models, &node, loads, seat)?;
             if distinct.is_some() {
                 // A fallback may share another role's identity.
                 chain.truncate(1);
@@ -631,7 +631,8 @@ pub async fn execute_run_agent(
         pending.retain(|(role, _)| !reports.contains_key(*role));
         // A review made on other inputs is made again, with the model its reviewer has now.
         reviewed.retain(|role, _| reports.contains_key(role));
-        let place = crate::reach::place(node.clone(), wf_node, &checked.workflow, &state.config);
+        let workflow = &checked.workflow;
+        let place = crate::reach::place(node.clone(), wf_node, workflow, &state.config, taken);
         let alike = place.and_then(|place| {
             let place = Place { reviewed, ..place };
             Reviewers::of(&place, &launch_config, &state.models)?.alike(&launch_config.host)
@@ -817,14 +818,7 @@ pub async fn execute_run_agent(
         return Ok(!completed);
     }
 
-    let runners = resolve_runner_chain(
-        &launch_config,
-        &state.models,
-        events,
-        &node,
-        loads,
-        wf_node.seats(&checked.workflow.defaults).first(),
-    )?;
+    let runners = line_of_the_step(&launch_config, state, &node, wf_node, &checked.workflow)?;
 
     let outcome = Box::pin(run_confined_session(
         engine,

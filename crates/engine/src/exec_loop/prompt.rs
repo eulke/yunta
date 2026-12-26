@@ -19,8 +19,8 @@ use yunta_domain::id::{
 use yunta_domain::model::{Candidate, RunModels};
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{
-    NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec, Seat,
-    SkillRef,
+    Node, NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec, Seat,
+    SkillRef, Workflow,
 };
 use yunta_exec::command::run_confined_command;
 use yunta_exec::prompt::{compile_visit_prompt, HandoverDigest, PromptLayers};
@@ -39,7 +39,7 @@ use crate::exec_loop::{
     DEFAULT_INLINE_LIMIT_BYTES, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::projection::decision_diff_files;
-use crate::reach::default_seat;
+use crate::reach::{loads, seats};
 use crate::tools::session_handler::{CarriedNoteInfo, PlanDraft};
 use crate::tools::validate::is_safe_tree_relative_path;
 use crate::workflows::WorkflowStore;
@@ -63,53 +63,45 @@ pub(crate) struct ResolvedRunner {
     pub(crate) effort: Option<String>,
 }
 
-/// The runners a session of `node` that loads `loads` tries, in order. `named` is the seat the
-/// workflow gives it; without one it takes the first configured runner, or the default CLI.
+/// The models that the sessions of `node` of `workflow`, at `path`, try in order, for a step with
+/// one seat.
+pub(crate) fn line_of_the_step(
+    config: &Config,
+    state: &RunState,
+    path: &NodePath,
+    node: &Node,
+    workflow: &Workflow,
+) -> Result<Vec<ResolvedRunner>, ProtocolError> {
+    let defaults = &workflow.defaults;
+    let loads = loads(node, defaults, &state.config);
+    let seats = seats(
+        path,
+        node,
+        defaults,
+        &state.config,
+        state.taken_seat.as_ref(),
+    );
+    let line = seats.first();
+    let line = line.map(|seat| resolve_runner_chain(config, &state.models, path, loads, seat));
+    line.unwrap_or_else(|| Ok(Vec::new()))
+}
+
+/// The models that the session in `seat` of `node`, which loads `loads`, tries, in order.
 pub(crate) fn resolve_runner_chain(
     config: &Config,
     models: &RunModels,
-    events: &[Event],
     node: &NodePath,
     loads: LoadsPolicy,
-    named: Option<&Seat>,
+    seat: &Seat,
 ) -> Result<Vec<ResolvedRunner>, ProtocolError> {
-    // Only the interrupted visit owns a resume override. A newer resume
-    // without a runner clears it even if an older resume names one.
-    let resume_override = events.iter().rposition(|e| matches!(e.body, EventBody::RunResumed { .. }))
-        .and_then(|index| {
-            let (before, rest) = events.split_at(index);
-            let EventBody::RunResumed {runner_override: Some(name)} = &rest.first()?.body else {return None};
-            if rest.iter().any(|event| matches!(&event.body, EventBody::NodeFinished {node: completed, ..} if completed == node)) {
-                return None;
-            }
-            let owner = before.iter().rev().find_map(|e| match &e.body {
-                EventBody::SessionOpened { node, .. } | EventBody::NodeStarted { node, .. } => Some(node),
-                _ => None,
-            });
-            (owner == Some(node)).then(|| name.clone())
-        });
-
-    let mut seats: Vec<Seat> = resume_override.map(Seat::alone).into_iter().collect();
-    seats.extend(named.cloned());
-    let of_nobody = seats.is_empty();
-    if of_nobody {
-        seats.extend(default_seat(&config.run));
-    }
-    let candidates = models.candidates_of(&config.run, loads, node, &seats);
-    let resolved = candidates.into_iter().map(|candidate| {
-        let is_default_cli = of_nobody && !config.run.runners.contains_key(&candidate.runner);
-        let name = if is_default_cli {
-            "default"
-        } else {
-            candidate.runner.as_str()
-        };
-        resolve_single_runner(name, &candidate, config)
-    });
+    let candidates = models.candidates(&config.run, loads, node, seat);
+    let resolved = candidates
+        .iter()
+        .map(|next| resolve_single_runner(next, config));
     resolved.collect()
 }
 
 fn resolve_single_runner(
-    name: &str,
     candidate: &Candidate,
     config: &Config,
 ) -> Result<ResolvedRunner, ProtocolError> {
@@ -137,7 +129,7 @@ fn resolve_single_runner(
         .map_err(|msg| ProtocolError::invalid("unknown_provider", msg))?;
     let kind = decl.kind;
     Ok(ResolvedRunner {
-        name: name.to_string(),
+        name: candidate.runner.to_string(),
         provider_id: canonical_id,
         kind,
         declaration: decl,
@@ -3292,10 +3284,7 @@ mod tests {
 
     /// Reached by: `crates/domain/src/config.rs`, `crates/providers/src/declaration.rs`, `crates/engine/src/exec_loop/session.rs`
     #[test]
-    fn effort_follows_the_effective_profile_after_an_override() {
-        use yunta_domain::event::Actor;
-        use yunta_domain::id::{Seq, Timestamp};
-
+    fn a_task_takes_the_effort_of_the_runner_it_starts_on() {
         let config = yunta_domain::config::parse_single_config(
             r#"version: 1
 providers:
@@ -3312,12 +3301,11 @@ runners:
         )
         .unwrap();
         let models = RunModels::default();
-        let seat = |runner: &str| Seat::alone(RunnerName::parse(runner).unwrap());
         let node = NodePath::parse("build").unwrap();
-        let chain = |events: &[Event], runner: &str| {
-            let seat = seat(runner);
+        let chain = |runner: &str| {
+            let seat = Seat::alone(RunnerName::parse(runner).unwrap());
             let loads = config.run.default_loads;
-            resolve_runner_chain(&config, &models, events, &node, loads, Some(&seat)).unwrap()
+            resolve_runner_chain(&config, &models, &node, loads, &seat).unwrap()
         };
         let mut simple = TasksDocument::example().tasks[0].clone();
         simple.invariants.clear();
@@ -3341,7 +3329,7 @@ runners:
                 Some("adaptive"),
             ),
         ] {
-            let chain = chain(&[], name);
+            let chain = chain(name);
             assert_eq!(
                 task_effort(&chain[0], Some(&simple), false).as_deref(),
                 narrow,
@@ -3363,41 +3351,6 @@ runners:
                 "{name}"
             );
         }
-        let event = |seq, body| Event {
-            run: RunId::example(),
-            seq: Seq::new(seq).unwrap(),
-            body,
-            actor: Actor::engine(),
-            at: Timestamp::from_millis(100),
-        };
-        let events = [
-            event(
-                1,
-                EventBody::NodeStarted {
-                    node: node.clone(),
-                    visit: 1,
-                    base_commit: "base".into(),
-                    reads: Vec::new(),
-                    owed_by_route: None,
-                    run_changed_digest: None,
-                },
-            ),
-            event(
-                2,
-                EventBody::RunResumed {
-                    runner_override: Some(RunnerName::parse("explicit").unwrap()),
-                },
-            ),
-        ];
-        let chain = chain(&events, "native");
-        assert_eq!(
-            task_effort(&chain[0], Some(&complex), false).as_deref(),
-            Some("medium")
-        );
-        assert_eq!(
-            task_effort(&chain[1], Some(&complex), false).as_deref(),
-            Some("high")
-        );
     }
 
     #[test]
@@ -3450,7 +3403,7 @@ nodes:
                 let models = RunModels::default();
                 let candidates =
                     models.candidates_without_picks(&cfg.run, cfg.run.default_loads, &dev);
-                let resolved = resolve_single_runner("dev", &candidates[0], &cfg).unwrap();
+                let resolved = resolve_single_runner(&candidates[0], &cfg).unwrap();
                 assert_eq!(resolved.model.as_deref(), Some("haiku"));
                 assert_eq!(resolved.kind, ProviderKind::Acp);
                 assert_eq!(resolved.declaration.builtin, None);
@@ -3483,7 +3436,7 @@ nodes:
         let runner = RunnerName::parse("my-acp").unwrap();
         let models = RunModels::default();
         let candidates = models.candidates_without_picks(&cfg.run, cfg.run.default_loads, &runner);
-        let resolved = resolve_single_runner("my-acp", &candidates[0], &cfg).unwrap();
+        let resolved = resolve_single_runner(&candidates[0], &cfg).unwrap();
         assert_eq!(resolved.kind, ProviderKind::Acp);
         assert_eq!(resolved.declaration.id, "my-acp");
         assert_eq!(resolved.declaration.binary, "my-agent");

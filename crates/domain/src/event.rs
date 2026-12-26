@@ -922,9 +922,16 @@ pub enum EventBody {
     RunStopped {
         reason: StopReason,
     },
+    /// The run goes on: a person started it again, or the engine did after a restart of its
+    /// daemon, which goes on with what that person left.
     RunResumed {
+        /// The runner a person named to go on with.
         #[serde(default)]
         runner_override: Option<RunnerName>,
+        /// The step whose seat that runner takes, which is the one the run goes back to. Absent
+        /// without a runner, and for a run that goes back to no session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<NodePath>,
     },
     RunFinished {
         outcome: RunOutcome,

@@ -7,6 +7,8 @@
 //!
 //! - A pick that names nothing is for the session the run stopped on, the one the person is asked
 //!   about.
+//! - A runner takes the seat of that session's step ([`TakenSeat`]) and brings its own fallbacks.
+//!   Several reviewers have no single seat, so there a person picks a model for one of them.
 //! - A failed step whose question is open takes its model with the answer. A resume only goes back
 //!   to the question, so one that picks for that step is refused. One that picks for a runner is
 //!   for its other sessions too: the resume keeps it, and a later retry takes it.
@@ -20,10 +22,10 @@ use std::collections::BTreeMap;
 
 use yunta_domain::config::LoadsPolicy;
 use yunta_domain::event::{DecisionKind, Event, EventBody};
-use yunta_domain::fold::RunState;
-use yunta_domain::id::{NodePath, OptionId, RunId, WorkflowName};
+use yunta_domain::fold::{RunState, TakenSeat};
+use yunta_domain::id::{NodePath, OptionId, RunId, RunnerName, WorkflowName};
 use yunta_domain::model::{ModelPick, PickedModel, RunModels};
-use yunta_domain::workflow::Seat;
+use yunta_domain::workflow::{Seat, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunResumeParams;
 use yunta_protocol::views::StoppedSessionView;
@@ -34,14 +36,19 @@ use crate::engine::{
 };
 use crate::launch_check::LaunchCheck;
 use crate::model_picks::{read, runner_warnings, Asked, Reviewers};
-use crate::model_views::{failures_that_wait, reviews_done, stopped_on, stopped_step};
-use crate::reach::{loads, Place, RecordedCalls};
+use crate::model_views::{
+    failures_that_wait, reviews_done, step_to_go_back_to, stopped_on, stopped_step,
+};
+use crate::reach::{loads, seats, Place, RecordedCalls};
 use crate::refusal::launch_refusal;
 
 /// What a person gives a run that is going, as the engine read it.
 #[derive(Debug, Default)]
 pub(crate) struct ToGoOn {
     pub(crate) picks: Vec<PickedModel>,
+    /// The seat that the runner they resume with takes. `None` without a runner, and when the run
+    /// goes back to no session.
+    pub(crate) seat: Option<TakenSeat>,
     /// What a launch report would say of the model or the runner they gave.
     pub(crate) warnings: Vec<String>,
 }
@@ -49,7 +56,9 @@ pub(crate) struct ToGoOn {
 impl ToGoOn {
     /// The picks as the log keeps them, for the request that `asked` for them.
     pub(crate) fn recorded(self, asked: &ModelPick) -> Vec<EventBody> {
-        let Self { picks, warnings } = self;
+        let Self {
+            picks, warnings, ..
+        } = self;
         let picks = picks.into_iter();
         picks
             .map(|pick| EventBody::ModelPicked {
@@ -70,6 +79,21 @@ impl Engine {
         state: &RunState,
         path: &NodePath,
     ) -> Option<StoppedSessionView> {
+        let workflow = self.workflow_of_step(run_id, events, state, path)?;
+        let node = workflow.nodes.get(&path.leaf())?;
+        // A configuration that does not resolve stops the launch with its own reason.
+        let host = self.run_host_config(state).unwrap_or_default();
+        stopped_on(path, node, &workflow.defaults, events, state, &host)
+    }
+
+    /// The workflow the step at `path` is of, as the run of `state` runs it there.
+    fn workflow_of_step(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        state: &RunState,
+        path: &NodePath,
+    ) -> Option<Workflow> {
         let mut workflow = self.workflow_for_node_path(run_id, events, path)?;
         if let Some(call) = path.parent() {
             apply_call_overrides_raw(
@@ -82,10 +106,7 @@ impl Engine {
             )
             .ok()?;
         }
-        let node = workflow.nodes.get(&path.leaf())?;
-        // A configuration that does not resolve stops the launch with its own reason.
-        let host = self.run_host_config(state).unwrap_or_default();
-        stopped_on(path, node, &workflow.defaults, events, state, &host)
+        Some(workflow)
     }
 
     /// The session a stopped run was on, for a resume with another model.
@@ -99,20 +120,57 @@ impl Engine {
         self.session_step_failed_on(run_id, events, state, &step)
     }
 
-    /// What the step a stopped run goes back to loads, for a runner that takes its session over.
-    pub(crate) fn loads_where_it_stopped(
+    /// What the sessions of `step` load in the run of `state`.
+    pub(crate) fn loads_of_step(
         &self,
         run_id: &RunId,
         events: &[Event],
         state: &RunState,
+        step: &NodePath,
     ) -> LoadsPolicy {
         let of_step = || {
-            let step = stopped_step(events, state)?;
-            let workflow = self.workflow_for_node_path(run_id, events, &step)?;
+            let workflow = self.workflow_of_step(run_id, events, state, step)?;
             let node = workflow.nodes.get(&step.leaf())?;
             Some(loads(node, &workflow.defaults, &state.config))
         };
         of_step().unwrap_or(state.config.default_loads)
+    }
+
+    /// The seat `runner` takes when a person resumes the run of `state` with it, or why it can take
+    /// none: several reviewers have no single one. `None` when the run goes back to no session.
+    fn seat_to_take(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        state: &RunState,
+        runner: &RunnerName,
+    ) -> Result<Option<TakenSeat>, ProtocolError> {
+        let found = || {
+            let step = step_to_go_back_to(events, state)?;
+            let workflow = self.workflow_of_step(run_id, events, state, &step)?;
+            let node = workflow.nodes.get(&step.leaf())?;
+            Some((
+                seats(&step, node, &workflow.defaults, &state.config, None),
+                step,
+            ))
+        };
+        let Some((seats, step)) = found() else {
+            return Ok(None);
+        };
+        if let [one, _, ..] = seats.as_slice() {
+            return Err(ProtocolError::invalid(
+                "runner_for_reviewers",
+                format!(
+                    "{step} has several reviewers, each with its own runner. Pick a model for one \
+                     of them, as {step}@{}=codex/gpt-6.3-astra.",
+                    one.role
+                ),
+            ));
+        }
+        Ok((!seats.is_empty()).then(|| TakenSeat {
+            step,
+            runner: runner.clone(),
+        }))
     }
 
     /// What `params` gives the run of `state` to go on with, or why it cannot: a model, a runner,
@@ -123,10 +181,16 @@ impl Engine {
         state: &RunState,
     ) -> Result<ToGoOn, ProtocolError> {
         let Some(pick) = &params.model else {
-            return Ok(ToGoOn {
-                warnings: self.warnings_of_the_runner(params, state)?,
+            let Some(runner) = &params.runner_override else {
+                return Ok(ToGoOn::default());
+            };
+            let events = self.events_for_run(&params.run_id)?;
+            let mut given = ToGoOn {
+                seat: self.seat_to_take(&params.run_id, &events, state, runner)?,
                 ..ToGoOn::default()
-            });
+            };
+            given.warnings = self.warnings_of_the_runner(params, state, &given)?;
+            return Ok(given);
         };
         if params.runner_override.is_some() {
             return Err(ProtocolError::invalid(
@@ -192,12 +256,10 @@ impl Engine {
         &self,
         params: &RunResumeParams,
         state: &RunState,
+        given: &ToGoOn,
     ) -> Result<Vec<String>, ProtocolError> {
-        if params.runner_override.is_none() {
-            return Ok(Vec::new());
-        }
         let config = self.run_launch_config(state)?;
-        let launches = self.launches_resumed(params, state, &[], &config)?;
+        let launches = self.launches_resumed(params, state, given, &config)?;
         let runners = launches.iter().map(|candidate| &candidate.runner);
         Ok(runner_warnings(runners, &config, &self.providers(&config)))
     }
@@ -298,6 +360,7 @@ impl Engine {
         Ok(ToGoOn {
             picks: picked.picks,
             warnings: read.warnings,
+            seat: None,
         })
     }
 }
