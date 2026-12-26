@@ -425,7 +425,8 @@ nodes:
             assert_eq!(runner.as_str(), "builder");
             assert_eq!(config.provider.as_str(), "codex");
             assert_eq!(config.model.as_deref(), Some("gpt-5.3-codex"));
-            let model = versions.own.as_ref().expect("the version it stands for");
+            let own = versions[runner].own.as_ref();
+            let model = own.expect("the version it stands for");
             assert_eq!(
                 (&*model.id, &*model.name),
                 ("gpt-5.3-codex", "GPT 5.3 Codex")

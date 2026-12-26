@@ -4243,6 +4243,7 @@ impl Dispatcher {
                     }
                     if p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Project {
                         let effective = &report.effective;
+                        diagnostics.extend(target_engine.levels_written_wrong(effective));
                         for (runner_name, runner) in &effective.run.runners {
                             for (message, fix) in runner.level_mistakes(&effective.host.providers) {
                                 diagnostics.push(WorkflowDiagnosticView {

@@ -122,6 +122,17 @@ pub struct ProviderModels {
     pub models: Vec<Model>,
 }
 
+/// What a text that names no model was meant to ask for: `opus:hgih` is Opus at a level that
+/// was written wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeantAsLevel<'a> {
+    pub model: &'a Model,
+    /// How the text names the model: `opus`.
+    pub model_as_written: &'a str,
+    /// The level it asks for, in lowercase. It can be one the model has.
+    pub level: String,
+}
+
 /// What the configuration of a runner says about its model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -667,6 +678,25 @@ impl ProviderModels {
         }
     }
 
+    /// What `text`, as a runner's `model:` or an entry of a list writes it, was meant to ask for
+    /// when it is no model listed here and what stands before its last `:` is one: the rest would
+    /// reach the CLI as part of an ID. `None` too for an agent whose levels nobody says, which
+    /// may well have an ID like it.
+    #[must_use]
+    pub fn meant_as_level<'a>(&'a self, text: &'a str) -> Option<MeantAsLevel<'a>> {
+        let listed = |text| self.today(&ModelRule::read(Some(text), self));
+        if listed(text).is_some() {
+            return None;
+        }
+        let (model_as_written, level) = text.rsplit_once(':')?;
+        let model = listed(model_as_written)?;
+        (model.efforts.is_some() || self.cli.is_some()).then(|| MeantAsLevel {
+            model,
+            model_as_written,
+            level: level.trim().to_lowercase(),
+        })
+    }
+
     /// The newest version of the family of a fixed model, when that model is an older one.
     #[must_use]
     pub fn newer_than(&self, rule: &ModelRule) -> Option<&Model> {
@@ -887,14 +917,7 @@ impl RunModels {
         if let Some(own) = self.fixed(run, loads, name) {
             return Some(Candidate::of(name, own, Origin::Runner));
         }
-        let of_its_name = |provider| RunnerConfig {
-            provider,
-            model: None,
-            effort: None,
-            fallback: Vec::new(),
-        };
-        let nobodys = || ProviderId::parse(name.as_str()).ok().map(of_its_name);
-        let definition = run.runners.get(name).cloned().or_else(nobodys)?;
+        let definition = run.definition_of(name)?;
         Some(Candidate::written(name, definition, Origin::Runner))
     }
 
@@ -910,15 +933,32 @@ impl RunModels {
         last.map(|pick| &pick.model)
     }
 
-    /// Gives `runner` another definition, which stands for `versions`, from here on. What people
-    /// picked in its place goes with the definition it replaced.
-    pub fn rebind(&mut self, runner: &RunnerName, versions: RunnerVersions) {
-        self.picks.retain(|pick| pick.runner != *runner);
-        if versions.is_empty() {
-            self.runners.remove(runner);
-        } else {
-            self.runners.insert(runner.clone(), versions);
+    /// Fixes what the run lacks of `versions` and gives back what it fixed: a version stays until
+    /// its runner is redefined.
+    pub fn fix(
+        &mut self,
+        mut versions: BTreeMap<RunnerName, RunnerVersions>,
+    ) -> BTreeMap<RunnerName, RunnerVersions> {
+        versions.retain(|runner, lacked| {
+            if let Some(had) = self.runners.get(runner) {
+                lacked.own = lacked.own.take().filter(|_| had.own.is_none());
+                (lacked.fallback).retain(|model, _| !had.fallback.contains_key(model));
+            }
+            !lacked.is_empty()
+        });
+        for (runner, lacked) in &versions {
+            let has = self.runners.entry(runner.clone()).or_default();
+            has.own = has.own.take().or_else(|| lacked.own.clone());
+            has.fallback.extend(lacked.fallback.clone());
         }
+        versions
+    }
+
+    /// Forgets what `runner` stood for, and what people picked in its place: it has another
+    /// definition from here on, whose versions [`Self::fix`] brings.
+    pub fn redefine(&mut self, runner: &RunnerName) {
+        self.picks.retain(|pick| pick.runner != *runner);
+        self.runners.remove(runner);
     }
 }
 
@@ -1888,10 +1928,49 @@ mod tests {
             .push(picked(None, "reviewer", None, "claude-opus-5-4"));
         assert_eq!(model(&run, "review", "review-2", "reviewer"), opus("5.4"));
 
-        run.rebind(&name("reviewer"), stands_for("claude-opus-5-5"));
+        run.redefine(&name("reviewer"));
         assert_eq!(model(&run, "review", "review-2", "reviewer"), None);
-        let own = run.runners[&name("reviewer")].own.as_ref().unwrap();
-        assert_eq!(own.name, "Opus 5.5");
+    }
+
+    /// A run that lacks a version fixes the one it is told, and one it has stays until its runner
+    /// is redefined. What it gives back is what it fixed, and that alone.
+    #[test]
+    fn a_fixed_version_stays_until_its_runner_is_redefined() {
+        let fallback = |text: &str, id: &str| (text.parse::<FallbackModel>().unwrap(), exact(id));
+        let astra = fallback("codex/gpt-astra", "gpt-6.3-astra");
+        let mut run = RunModels::default();
+        run.fix(BTreeMap::from([
+            (name("builder"), stands_for("claude-opus-5-5")),
+            (name("spare"), RunnerVersions::default()),
+        ]));
+        let fixed: Vec<_> = run.runners.keys().map(RunnerName::as_str).collect();
+        assert_eq!(fixed, ["builder"], "nothing says a version of spare");
+
+        let today = RunnerVersions {
+            fallback: BTreeMap::from([astra.clone()]),
+            ..stands_for("claude-opus-5-6")
+        };
+        let told = BTreeMap::from([
+            (name("builder"), today.clone()),
+            (name("spare"), stands_for("gpt-6.3-astra")),
+        ]);
+        let of_the_list = RunnerVersions {
+            own: None,
+            fallback: BTreeMap::from([astra.clone()]),
+        };
+        let lacked = BTreeMap::from([
+            (name("builder"), of_the_list),
+            (name("spare"), stands_for("gpt-6.3-astra")),
+        ]);
+        assert_eq!(run.fix(told.clone()), lacked);
+        let builder = &run.runners[&name("builder")];
+        assert_eq!(builder.own, stands_for("claude-opus-5-5").own);
+        assert_eq!(builder.fallback, BTreeMap::from([astra]));
+        assert_eq!(run.fix(told.clone()), BTreeMap::new());
+
+        run.redefine(&name("builder"));
+        let again = BTreeMap::from([(name("builder"), today)]);
+        assert_eq!(run.fix(told), again);
     }
 
     /// A pick replaces the model of the runner the step asks for and never a fallback's, so the
@@ -2189,7 +2268,7 @@ runners:
             fallback: BTreeMap::from(fallback.map(|(text, model)| (text.parse().unwrap(), model))),
         };
         let mut run = RunModels::default();
-        run.rebind(&name("builder"), versions);
+        run.fix(BTreeMap::from([(name("builder"), versions)]));
         let expected = [
             "builder: claude claude-opus-5-6 high",
             "builder: claude claude-haiku-5-5 low",
@@ -2208,7 +2287,7 @@ runners:
         let (opus, haiku) = (Some("claude-opus-5-6"), Some("claude-haiku-5-5"));
         assert_eq!(asked, [opus, haiku, None]);
 
-        run.rebind(&name("builder"), RunnerVersions::default());
+        run.redefine(&name("builder"));
         assert!(run.is_empty());
         assert_eq!(
             line(&config, &run),
@@ -2270,13 +2349,11 @@ runners:
             ..exact("gpt-6.3-astra")
         };
         let mut run = run;
-        run.rebind(
-            &name("builder"),
-            RunnerVersions {
-                own: None,
-                fallback: BTreeMap::from([(default, astra)]),
-            },
-        );
+        let versions = RunnerVersions {
+            own: None,
+            fallback: BTreeMap::from([(default, astra)]),
+        };
+        run.fix(BTreeMap::from([(name("builder"), versions)]));
         assert_eq!(
             line(&config, &run),
             ["builder: claude high", "builder: codex gpt-6.3-astra"]

@@ -4783,6 +4783,45 @@ async fn a_runner_chooses_among_what_its_provider_has() {
     }
 }
 
+/// A provider in a list runs its default, so its bare name says when the organization refuses that
+/// model, and when it refuses every model the provider has while nobody says the default. A
+/// default nobody says may be one of those it allows.
+/// Reached by: `crates/tui/src/settings.rs`, `crates/cli/src/commands/config.rs`
+#[tokio::test]
+async fn a_provider_in_a_list_says_when_what_it_runs_is_refused() {
+    let preview = json!({
+        "source":"version: 1\n", "values":{}, "fields":[],
+        "catalog":{
+            "providers":[{"id":"claude","cli":"claude","efforts":["low"]}],
+            "runners":[{"name":"build","provider":"claude","model":"opus","effort":null,"fallback":[]}],
+            "environments":[],"commands":[],"secrets":[]
+        }
+    });
+    let (opus, haiku) = ("claude-opus-5-6", "claude-haiku-5-5");
+    for (default, refused, marked) in [
+        (Some(opus), json!([opus]), true),
+        (Some(opus), json!([haiku]), false),
+        (None, json!([opus]), false),
+        (None, json!([opus, haiku]), true),
+        (None, json!([]), false),
+    ] {
+        let mut lists = listed_models();
+        lists[0]["provider"] = json!("claude-corp");
+        lists[0]["aliases"] = json!(["claude"]);
+        lists[0]["default_model"] = json!(default);
+        lists[0]["refused"] = refused.clone();
+        let read = json!({"scope":"project","source":"version: 1\n","revision":"rev"});
+        let answers = vec![Ok(read), Ok(preview.clone()), Ok(lists)];
+        let tx = RecordingTransport::with_responses(answers);
+        let args = argv(&["config", "options", "runners.build.fallback"]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        let mark = if marked { " (not allowed)" } else { "" };
+        let said = format!("  claude · Provider · claude{mark}");
+        let case = format!("{default:?} of {refused}: {out:?}");
+        assert!(out.stdout.lines().any(|line| line == said), "{case}");
+    }
+}
+
 /// A runner's effort is judged against the levels of the model its rule stands for: `options`
 /// lists those, and `set` refuses one the model lacks.
 /// Reached by: `crates/cli/src/commands/config.rs`, `crates/mcp/src/config.rs`
