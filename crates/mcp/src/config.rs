@@ -492,7 +492,10 @@ mod tests {
         let lacks = "Opus 5.6 does not have that effort. Choose low, high for runner build, or remove its effort.";
         let none = "Haiku 5.5 takes no effort level. Remove the effort of runner build.";
         let unknown = "Choose a supported effort for runner build or remove its override.";
-        let lacks_in_a_list = "Opus 5.6 does not have that effort. Choose low, high for a fallback of runner build, or remove its effort.";
+        let lacks_in_a_list = |level: &str| {
+            format!("Opus 5.6 does not have that effort. Choose low, high for the fallback `{written}/opus:{level}` of runner build, or remove its effort.")
+        };
+        let (max, hgih) = (lacks_in_a_list("max"), lacks_in_a_list("hgih"));
         let unresolved = "A fallback is unresolved. Check before launch.";
         let twice = "Remove self references and duplicate fallbacks from runner build.";
         let no_model = "Write each fallback of runner build as a runner, a provider or <provider>/<model>[:<effort>], as codex/gpt-6.3-astra:high.";
@@ -511,9 +514,27 @@ mod tests {
             ),
             (
                 json!({}),
+                json!({ "fallback": ["codex/gpt-astra:hgih", format!("{written}/opus:hgih")] }),
+                None,
+                Err(hgih.as_str()),
+            ),
+            (
+                json!({}),
                 json!({ "fallback": [format!("{written}/opus:max")] }),
                 None,
-                Err(lacks_in_a_list),
+                Err(max.as_str()),
+            ),
+            (
+                json!({}),
+                json!({ "fallback": [format!("{written}/opus:high:low")] }),
+                None,
+                Err(no_model),
+            ),
+            (
+                json!({ "fallback": [format!("{written}/opus:hgih")] }),
+                json!({ "fallback": [format!("{written}/opus:hgih"), "nobody/large"] }),
+                None,
+                Ok(Some(unresolved)),
             ),
             (
                 json!({ "fallback": [format!("{written}/opus:max")] }),

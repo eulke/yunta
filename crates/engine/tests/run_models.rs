@@ -121,6 +121,13 @@ impl Project {
     /// An engine whose sessions the protocol double runs in `mode`, and whose Claude Code and
     /// Codex listed what [`offer`] says of them.
     fn engine(&self, mode: ProtocolTestMode) -> Engine {
+        let engine = self.engine_before_codex_lists(mode);
+        offer(&engine, "codex", &[ASTRA, SOL]);
+        engine
+    }
+
+    /// [`Self::engine`] while nobody has asked Codex for its models.
+    fn engine_before_codex_lists(&self, mode: ProtocolTestMode) -> Engine {
         let clock: Clock = Arc::new(|| Timestamp::from_millis(1_780_000_000_000));
         let engine = Engine::open(
             self.dir("repo"),
@@ -139,7 +146,6 @@ impl Project {
             "claude",
             &["claude-opus-5-6", "claude-opus-5-5", "claude-haiku-5-5"],
         );
-        offer(&engine, "codex", &["gpt-6.3-astra", "gpt-6.2-sol"]);
         engine
     }
 
@@ -2283,6 +2289,345 @@ async fn a_rebind_drops_the_model_picked_for_its_runner() {
         })
         .collect();
     assert_eq!(rebound, ["GPT 6.3 Astra · Medium"]);
+}
+
+/// Why the open failure of `run` does not offer `rebind`, or `None` when it does.
+fn rebind_withheld(engine: &Engine, run: &RunView) -> Option<String> {
+    let mut menu = failure(engine, run).menu.into_iter();
+    let rebind = menu
+        .find(|entry| entry.option.as_str() == "rebind")
+        .unwrap();
+    assert_eq!(rebind.offered, rebind.not_offered_reason.is_none());
+    rebind.not_offered_reason
+}
+
+/// A run can start before a CLI lists its models. The runner a person resumes it with stands for
+/// the version listed at that moment, whether it names a family, leaves the model to its provider
+/// or is that provider's bare name. The run says that version, and a retry and a restart launch
+/// it again whatever came out meanwhile. An organization that allows only that version allows it.
+///
+/// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/launches.rs`, `crates/engine/src/model_picks.rs`, `crates/domain/src/model.rs`, `crates/domain/src/fold.rs`
+#[tokio::test]
+async fn a_run_fixes_the_version_of_the_runner_a_resume_names() {
+    for (runner, limited) in ["spare", "plain", "codex"]
+        .into_iter()
+        .flat_map(|runner| [(runner, false), (runner, true)])
+    {
+        let project = Project::new(&[("build", BUILD)]);
+        project.configure(
+            "version: 1\nrunners:\n  builder: { provider: claude, model: opus, effort: high }\n  \
+             spare: { provider: codex, model: gpt-astra }\n  plain: { provider: codex }\n",
+        );
+        let started = |mode: ProtocolTestMode| {
+            let engine = project.engine_before_codex_lists(mode);
+            if limited {
+                only(&engine, &[OPUS, ASTRA]);
+            }
+            engine
+        };
+        let engine = started(quota_spent(2));
+        let run = start(&engine, "build", &[]).await;
+        let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+
+        offer(&engine, "codex", &[ASTRA, SOL]);
+        let run = resume(&engine, &stopped, Some(runner), None).await;
+        let run = run.unwrap_or_else(|refused| panic!("{runner}, limited {limited}: {refused:?}"));
+        let says = format!("{runner}: GPT 6.3 Astra · Medium");
+        assert_eq!(seats(&run, "build"), [says], "limited {limited}");
+        let sees = failure(&engine, &run).stopped_on.unwrap().model.unwrap();
+        assert_eq!(sees.id, ASTRA);
+
+        let newer = ["gpt-6.4-astra", ASTRA];
+        offer(&engine, "codex", &newer);
+        from_here_on(&engine, ProtocolTestMode::WaitForSteerOrInterrupt);
+        stop_the_daemon_in(&engine, answer(&engine, &run, "retry", None)).await;
+        drop(engine);
+        let engine = started(ProtocolTestMode::AutoFulfill);
+        offer(&engine, "codex", &newer);
+        let run = goes_on_by_itself(&engine, &run.id).await;
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        let astra = "build: gpt-6.3-astra";
+        assert_eq!(
+            asked_of_the_clis(&engine, &run),
+            ["build: claude-opus-5-6", astra, astra, astra],
+            "{runner}, limited {limited}"
+        );
+    }
+}
+
+/// A resume with a runner fixes the versions the run lacks, of that runner and of everyone in its
+/// line, and moves none it had fixed.
+///
+/// Reached by: `crates/domain/src/model.rs`, `crates/engine/src/live_models.rs`, `crates/engine/src/model_picks.rs`
+#[tokio::test]
+async fn a_resume_fixes_the_line_of_its_runner_and_moves_nothing() {
+    let project = Project::new(&[("build", BUILD)]);
+    project.configure(
+        "version: 1
+runners:
+  builder: { provider: claude, model: haiku }
+  spare: { provider: claude, model: opus, fallback: [codex/gpt-astra:low, last] }
+  last: { provider: codex, model: gpt-sol }
+",
+    );
+    let engine = project.engine_before_codex_lists(ProtocolTestMode::AlwaysQuotaExhausted);
+    let run = start(&engine, "build", &[]).await;
+    let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+
+    offer(&engine, "claude", &["claude-opus-5-7", OPUS, HAIKU]);
+    offer(&engine, "codex", &[ASTRA, SOL]);
+    let run = resume(&engine, &stopped, Some("spare"), None)
+        .await
+        .unwrap();
+    let line = [
+        "build spare: Opus 5.6 medium",
+        "build spare: GPT 6.3 Astra low",
+        "build last: GPT 6.2 Sol medium",
+    ];
+    assert_eq!(ran(&run)[1..], line);
+
+    offer(&engine, "codex", &["gpt-6.4-astra", "gpt-6.4-sol"]);
+    let run = answer(&engine, &run, "retry", None).await.unwrap();
+    assert_eq!(ran(&run)[4..], line);
+}
+
+/// A rebind gives its runner the versions listed at that moment, and fixes those the run lacks of
+/// a runner that the new list names, which did not change itself.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/model_picks.rs`, `crates/domain/src/model.rs`, `crates/domain/src/fold.rs`
+#[tokio::test]
+async fn a_rebind_fixes_what_the_run_lacks_of_the_runners_in_the_list() {
+    let project = Project::new(&[("build", BUILD)]);
+    let listing = |next: &str| {
+        project.configure(&format!(
+            "version: 1\nrunners:\n  builder: {{ provider: claude, model: opus, fallback: [{next}] }}\n  \
+             spare: {{ provider: codex, model: gpt-astra }}\n"
+        ));
+    };
+    listing("");
+    let engine = project.engine_before_codex_lists(quota_spent(1));
+    let run = start(&engine, "build", &[]).await;
+
+    listing("spare");
+    offer(&engine, "claude", &["claude-opus-5-7", OPUS]);
+    offer(&engine, "codex", &[ASTRA, SOL]);
+    from_here_on(&engine, quota_spent(2));
+    let run = answer(&engine, &run, "rebind", None).await.unwrap();
+    let line = ["build: claude-opus-5-7", "build: gpt-6.3-astra"];
+    assert_eq!(asked_of_the_clis(&engine, &run)[1..], line);
+
+    offer(&engine, "codex", &["gpt-6.4-astra", ASTRA]);
+    from_here_on(&engine, quota_spent(1));
+    let run = answer(&engine, &run, "retry", None).await.unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(asked_of_the_clis(&engine, &run)[3..], line);
+}
+
+/// A version nobody says stops a resume with a runner and a rebind as it stops a start, before
+/// anything is written. The question still offers `rebind`, because its answer asks the CLIs for
+/// the lists first.
+///
+/// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/model_picks.rs`
+#[tokio::test]
+async fn a_version_nobody_says_stops_what_a_person_gives_a_live_run() {
+    let project = Project::new(&[("build", BUILD)]);
+    let engine = project.engine_before_codex_lists(quota_spent(1));
+    let run = start(&engine, "build", &[]).await;
+    let before = events(&engine, &run);
+    let astra = "Codex has not listed its models, so the newest GPT Astra is not known. Pick a \
+                 version, or look for new models and try again.";
+    let refused = |answered: Result<RunView, ProtocolError>| {
+        let refusal = answered.map(|run| ran(&run)).unwrap_err();
+        assert_eq!(refusal.rule.as_deref(), Some("models_not_listed"));
+        refusal.fix
+    };
+
+    project.configure(&RUNNERS.replace(
+        "builder: { provider: claude, model: opus, effort: high }",
+        "builder: { provider: codex, model: gpt-astra }",
+    ));
+    assert_eq!(rebind_withheld(&engine, &run), None);
+    let said = refused(answer(&engine, &run, "rebind", None).await);
+    assert_eq!(said, astra);
+    assert_eq!(events(&engine, &run), before);
+
+    let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+    let before = events(&engine, &run);
+    for runner in ["spare", "backed"] {
+        let said = refused(resume(&engine, &stopped, Some(runner), None).await);
+        assert_eq!(said, astra, "{runner}");
+    }
+    only(&engine, &[OPUS, ASTRA]);
+    let said = refused(resume(&engine, &stopped, Some("codex"), None).await);
+    assert_eq!(
+        said,
+        "Codex has not listed its models, so its default is not known. Pick a version, or look \
+         for new models and try again."
+    );
+    assert_eq!(events(&engine, &run), before);
+}
+
+/// The runner a request puts in a step of a call is the one a rebind changes there. The one the
+/// called workflow names runs nothing of it, so a change of that one is no change.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/live_models.rs`
+#[tokio::test]
+async fn a_rebind_inside_a_call_is_of_the_runner_the_step_runs_on() {
+    let calls = "version: 1\nnodes:\n  first: { kind: call, workflow: build }\n";
+    let project = Project::new(&[("build", BUILD), ("calls", calls)]);
+    let engine = project.engine(quota_spent(1));
+    let request = RunRequest {
+        runners: BTreeMap::from([(
+            "first/build".to_owned(),
+            RunnerName::parse("spare").unwrap(),
+        )]),
+        ..request("calls", &[])
+    };
+    let run = engine.start_run(&request, alice()).await.unwrap();
+    let builder = "builder: { provider: claude, model: opus, effort: high }";
+    let unused = RUNNERS.replace(builder, "builder: { provider: claude, model: haiku }");
+
+    project.configure(&unused);
+    let refused = answer(&engine, &run, "rebind", None).await.unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("rebind_unchanged"));
+
+    project.configure(&unused.replace(
+        "spare: { provider: codex, model: gpt-astra }",
+        "spare: { provider: codex, model: gpt-sol }",
+    ));
+    let drift = failure(&engine, &run).config_drift.expect("a new spare");
+    let changed: Vec<&str> = (drift.runners.iter())
+        .map(|change| change.runner.as_str())
+        .collect();
+    assert_eq!(changed, ["spare"]);
+    let run = answer(&engine, &run, "rebind", None).await.unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(
+        ran(&run),
+        [
+            "first/build spare: GPT 6.3 Astra medium",
+            "first/build spare: GPT 6.2 Sol medium"
+        ]
+    );
+}
+
+/// What a start refuses of a runner's definition, a rebind to it refuses in the same words before
+/// the run moves, and the question says it instead of offering it: a list that names nobody, a
+/// level written wrong in one, and reviewers that would share a model.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/live_models.rs`, `crates/engine/src/model_picks.rs`
+#[tokio::test]
+async fn a_rebind_a_start_would_refuse_is_withheld() {
+    let builder = "builder: { provider: claude, model: opus, effort: high }";
+    let reviewer = "reviewer-alt: { provider: codex, model: gpt-astra }";
+    for (workflow, spent, was, is, rule) in [
+        (
+            "build",
+            "claude",
+            builder,
+            "builder: { provider: claude, model: opus, fallback: [opsu] }",
+            "unknown_provider",
+        ),
+        (
+            "build",
+            "claude",
+            builder,
+            "builder: { provider: claude, model: haiku, fallback: [\"claude/opus:hgih\"] }",
+            "effort_not_offered",
+        ),
+        (
+            "reviewed",
+            "codex",
+            reviewer,
+            "reviewer-alt: { provider: claude, model: opus }",
+            "reviewers_share_model",
+        ),
+    ] {
+        let project = Project::new(&[("build", BUILD), ("reviewed", REVIEWED)]);
+        let message = "You've hit your limit".to_owned();
+        let engine = project.engine(refused_by(
+            spent,
+            SessionFailureCause::QuotaExhausted { message },
+        ));
+        let run = start(&engine, workflow, &[]).await;
+        let before = events(&engine, &run);
+
+        project.configure(&RUNNERS.replace(was, is));
+        let started = engine.start_run(&request(workflow, &[]), alice()).await;
+        let of_a_start = started.map(|run| ran(&run)).unwrap_err();
+        assert_eq!(of_a_start.rule.as_deref(), Some(rule));
+        let withheld = rebind_withheld(&engine, &run);
+        assert_eq!(withheld.as_ref(), Some(&of_a_start.fix), "{is}");
+        let refused = answer(&engine, &run, "rebind", None).await;
+        let refused = refused.map(|run| ran(&run)).unwrap_err();
+        assert_eq!(
+            (&refused.rule, &refused.fix),
+            (&of_a_start.rule, &of_a_start.fix),
+            "{is}"
+        );
+        assert_eq!(events(&engine, &run), before);
+    }
+}
+
+/// What follows a listed model in an entry of a list was meant as its level, so an entry with a
+/// level written wrong is refused as a pick is, before its text reaches a CLI as an ID. An entry
+/// of a provider with no list says nothing, because an ID may hold a `:` of its own.
+///
+/// Reached by: `crates/engine/src/model_picks.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/live_models.rs`, `crates/domain/src/model.rs`
+#[tokio::test]
+async fn a_level_written_wrong_in_a_list_is_refused_as_in_a_pick() {
+    let project = Project::new(&[("build", BUILD)]);
+    let engine = project.engine(quota_spent(1));
+    let levels = "Use Low, Medium or High.";
+    for (next, refused) in [
+        (
+            "claude/opus:hgih",
+            Some("builder falls back to `claude/opus:hgih`, and Opus 5.6 has no Hgih."),
+        ),
+        (
+            "codex/gpt-6.2-sol:hgih",
+            Some("builder falls back to `codex/gpt-6.2-sol:hgih`, and GPT 6.2 Sol has no Hgih."),
+        ),
+        ("local/llama3:8b", None),
+        ("claude/opus:low", None),
+    ] {
+        project.configure(&format!(
+            "version: 1\nproviders: {{ local: {{ acp: [local-agent] }} }}\nrunners:\n  \
+             builder: {{ provider: claude, model: haiku, fallback: [\"{next}\"] }}\n"
+        ));
+        let report = preflight(&engine, &request("build", &[]));
+        let said = report.issues.iter().find_map(|issue| match &issue.kind {
+            PreflightIssueKind::Provider { issue: rule, .. } if rule == "effort_not_offered" => {
+                Some((issue.message.as_str(), issue.fix.as_str()))
+            }
+            _ => None,
+        });
+        assert_eq!(said, refused.map(|message| (message, levels)), "{next}");
+        let Some(message) = refused else { continue };
+        assert_eq!(
+            report.warnings, [""; 0],
+            "it is not passed as it is written"
+        );
+        let started = engine.start_run(&request("build", &[]), alice()).await;
+        let started = started.map(|run| ran(&run)).unwrap_err();
+        assert_eq!(started.rule.as_deref(), Some("effort_not_offered"));
+        assert_eq!(started.fix, format!("{message} {levels}"));
+    }
+
+    project.configure(
+        "version: 1
+runners:
+  builder: { provider: claude, model: haiku }
+  spare: { provider: codex, model: gpt-astra, fallback: [\"claude/opus:hgih\"] }
+",
+    );
+    let run = start(&engine, "build", &[]).await;
+    let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+    let before = events(&engine, &run);
+    let resumed = resume(&engine, &stopped, Some("spare"), None).await;
+    let resumed = resumed.map(|run| ran(&run)).unwrap_err();
+    assert_eq!(resumed.rule.as_deref(), Some("effort_not_offered"));
+    assert_eq!(events(&engine, &run), before);
 }
 
 /// A model is enough for a runner nobody configured: the run defines it for itself, and the

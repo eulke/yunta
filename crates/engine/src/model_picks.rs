@@ -1661,9 +1661,26 @@ runners:
             [
                 "`claude/haiku:max` asks for Max, which Haiku 5.5 does not have. It runs at High.",
                 "Claude Code does not list `claude-opus-7-0`. Yunta passes it as you wrote it.",
-                "Claude Code does not list `opus:hihg`. Yunta passes it as you wrote it.",
             ],
-            "a level it takes from its runner and its own are no mistake of the list"
+            "a level it takes from its runner and its own are no mistake of the list, and one \
+             written wrong is refused"
+        );
+    }
+
+    /// Two runners can ask for the same model, and the sentence about it names neither.
+    #[test]
+    fn a_warning_is_said_once() {
+        let config = config(
+            "version: 1\nrunners:\n  builder: {provider: claude, model: claude-opus-7-0}\n  reviewer: {provider: claude, model: claude-opus-7-0}\n",
+        );
+        let providers = Providers::new(&config.host, offered);
+        let models = providers.fixed(&config, Vec::new());
+        let loads = config.run.default_loads;
+        let line = |runner| models.line_of_a_runner(&config, loads, &name(runner));
+        let launches = [line("builder"), line("reviewer")].concat();
+        assert_eq!(
+            runner_warnings(&launches, &config, &providers),
+            ["Claude Code does not list `claude-opus-7-0`. Yunta passes it as you wrote it."]
         );
     }
 
