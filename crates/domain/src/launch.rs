@@ -411,6 +411,15 @@ impl LaunchIssue {
         }
     }
 
+    /// [`Self::fix`] for a private question about a run.
+    #[must_use]
+    pub fn fix_for_a_question(&self, remote: bool) -> String {
+        if let Self::Provider { issue } = self {
+            return issue.fix_for_a_question(remote);
+        }
+        self.fix(remote)
+    }
+
     /// The part of the launch the issue stops.
     #[must_use]
     pub const fn part(&self) -> LaunchPart {
@@ -1233,6 +1242,18 @@ impl ProviderIssue {
     /// What the person does about it, for its reader.
     #[must_use]
     pub fn fix(&self, remote: bool) -> String {
+        self.fix_with(remote, own_credential_exits)
+    }
+
+    /// [`Self::fix`] for a private question about a run, which never runs in the person's own
+    /// home.
+    #[must_use]
+    pub fn fix_for_a_question(&self, remote: bool) -> String {
+        self.fix_with(remote, question_credential_exits)
+    }
+
+    /// `credential_exits` says what keeps the launch of a provider off the person's login.
+    fn fix_with(&self, remote: bool, credential_exits: fn(&str) -> String) -> String {
         match self {
             Self::UnknownProvider { .. } => {
                 "configure it under `providers:` or name a built-in CLI".to_string()
@@ -1260,9 +1281,9 @@ impl ProviderIssue {
             }
             Self::CodexLoginInKeyring { provider, .. } => format!(
                 "set `cli_auth_credentials_store = \"file\"` in `~/.codex/config.toml` and run `codex login`; or {}",
-                own_credential_exits(provider)
+                credential_exits(provider)
             ),
-            Self::LoginFileNotShareable { provider, .. } => own_credential_exits(provider),
+            Self::LoginFileNotShareable { provider, .. } => credential_exits(provider),
             Self::NoLogin { provider, .. } => format!(
                 "run `codex login`; or declare `providers.{provider}.secrets.{}`",
                 codex_credential_variable()
@@ -1286,7 +1307,7 @@ impl ProviderIssue {
                 ..
             } => format!(
                 "make `{config_file}` a readable UTF-8 TOML file inside the home, within the size Yunta reads; or {}",
-                own_credential_exits(provider)
+                credential_exits(provider)
             ),
             Self::LoginLockNotRegular { lock, .. } => {
                 format!("remove `{lock}`; Codex creates it again as a regular file")
@@ -1495,6 +1516,15 @@ fn own_credential_exits(provider: &str) -> String {
     format!(
         "declare `providers.{provider}.secrets.{}` so a secret carries the credential; or set `providers.{provider}.loads: person`",
         codex_credential_variable()
+    )
+}
+
+/// The two exits a private question has from it.
+fn question_credential_exits(provider: &str) -> String {
+    format!(
+        "declare `providers.{provider}.secrets.{}` so a secret carries the credential; or set `side_chat.runner` to a runner of {}",
+        codex_credential_variable(),
+        KnownCli::Claude.profile().name
     )
 }
 
@@ -1834,5 +1864,21 @@ mod tests {
         }
         assert!(keyring.contains("cli_auth_credentials_store = \"file\""));
         assert!(!unshareable.contains("cli_auth_credentials_store"));
+    }
+
+    /// A question loads nothing of the person's whatever the configuration says, so their own
+    /// home is no way out of it.
+    #[test]
+    fn a_question_is_not_sent_to_the_persons_own_home() {
+        let issue = LaunchIssue::from(ProviderIssue::LoginFileNotShareable {
+            provider: "codex".to_string(),
+            backend: SandboxBackend::Bubblewrap,
+        });
+        assert_eq!(
+            issue.fix_for_a_question(false),
+            "declare `providers.codex.secrets.OPENAI_API_KEY` so a secret carries the credential; or set `side_chat.runner` to a runner of Claude Code"
+        );
+        let other = LaunchIssue::from(NetworkCeilingIssue::OpenNetwork);
+        assert_eq!(other.fix_for_a_question(false), other.fix(false));
     }
 }

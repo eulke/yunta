@@ -84,6 +84,7 @@ side_chat:
 ```
 
 - **Name a runner** when the run uses Antigravity or another ACP CLI. Those CLIs keep their conversations, so they cannot answer.
+- **Give Codex an API key** on Linux, or when it keeps its login in the Keychain. A question cannot use those logins. Declare the key as a [secret of the provider](../reference/language.md#provider-gateways-and-secrets-providersidgateway-providersidsecrets).
 - **Turn it off** with `side_chat.enabled: false`. A project file can turn it off and lower the day's ceiling. It cannot name the runner or raise the ceiling.
 - **Nobody can ask** with `sandbox: external`, or while the project is at its own spending ceiling.
 

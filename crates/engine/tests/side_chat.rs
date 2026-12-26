@@ -1098,6 +1098,31 @@ async fn an_answer_is_charged_what_it_cost_or_what_it_reserved() {
     assert_eq!(chat.spent.weighted_tokens, RESERVED + 900 + RESERVED);
 }
 
+/// A provider that refuses the account or the model ran nothing. Of any other failure nobody knows
+/// what it spent.
+#[tokio::test]
+async fn a_question_the_provider_refused_costs_nothing() {
+    let mut world = World::at_the_gate().await;
+    let fails = |message: &str| {
+        let message = message.to_string();
+        turn_ended(StopReason::Error { message }, Some(Usage::default()))
+    };
+    let out_of_quota = SessionFailureCause::QuotaExhausted {
+        message: "You've hit your limit".to_string(),
+    };
+    for (end, charged) in [
+        (fails("Invalid API key"), 0),
+        (SessionEvent::Ended(SessionEnd::Failed(out_of_quota)), 0),
+        (fails("the stream closed"), RESERVED),
+    ] {
+        world.asks(&local(), "Why?").await;
+        world.cli().await.events.send(end).await.unwrap();
+        let chat = world.sees_the_end(&local()).await;
+        assert!(matches!(last(&chat).state, ExchangeState::Failed { .. }));
+        assert_eq!(chat.spent.weighted_tokens, charged);
+    }
+}
+
 /// Somebody away from the daemon's machine learns nothing of its directories, also from an answer
 /// that was cut in the middle of one.
 #[tokio::test]
@@ -1685,11 +1710,17 @@ async fn the_organization_and_the_project_decide_who_answers() {
     assert_eq!(chat.unavailable.unwrap().code, "side_chat_project_ceiling");
 }
 
+/// The box of Linux cannot let a question refresh Codex's login, so there it answers with a key.
+const CODEX_KEY: &str = "
+secrets: { KEY: { exec: [echo, sk-answers] } }
+providers: { codex: { cli: codex, secrets: [{ OPENAI_API_KEY: KEY }] } }
+";
+
 /// A CLI that never said which versions it has is asked by the rule, and the rule is its name.
 #[tokio::test]
 async fn a_model_nobody_listed_answers_by_its_rule() {
     let mut world = World::at_the_gate().await;
-    world.the_person_sets("side_chat: { runner: codex }");
+    world.the_person_sets(&format!("side_chat: {{ runner: codex }}\n{CODEX_KEY}"));
     let chat = world.asks(&local(), "Why?").await;
     assert_eq!(chat.answered_by.as_deref(), Some("Codex default"));
     let cli = world.cli().await;
@@ -1756,6 +1787,11 @@ async fn a_question_through_the_gateway_spends_under_an_id_of_its_own() {
 #[tokio::test]
 async fn a_chat_that_cannot_answer_says_why_and_what_would() {
     let world = World::at_the_gate().await;
+    std::fs::write(
+        world.root.path().join("home/.codex/config.toml"),
+        "cli_auth_credentials_store = \"keyring\"\n",
+    )
+    .unwrap();
     let viewer = Reader {
         can_ask: false,
         ..named("vera")
@@ -1796,6 +1832,13 @@ async fn a_chat_that_cannot_answer_says_why_and_what_would() {
             &me,
             "side_chat_runner_unknown",
             "`runners`",
+        ),
+        (
+            "side_chat: { runner: codex }\nproviders: { codex: { cli: codex, loads: person } }",
+            &world.daemon,
+            &me,
+            "codex_login_in_keyring",
+            "to a runner of Claude Code",
         ),
     ] {
         world.the_person_sets(setting);

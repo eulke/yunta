@@ -81,14 +81,23 @@ export interface Clis {
 
 /**
  * Installs in `homeDir` a `claude` and a `codex` signed in to an invented account, and returns the
- * directory that holds them. A launch opens that one whole in its box. On Linux the box covers
- * `/tmp`, so anywhere else there a double would not find the script it reads.
+ * directory that holds them. A launch opens that one whole in its box, and a question about a run
+ * sees nothing else of the machine, so the doubles and the scripts they read are in it.
  */
 export function plantClis(homeDir: string, { spent, codexAlone, answers }: Clis = {}): string {
   const dir = path.join(homeDir, ".local/bin");
   fs.mkdirSync(dir, { recursive: true });
-  // As in `plant`: a page would wait for the first start of each.
-  for (const double of DOUBLES) spawnSync(double);
+  for (const double of DOUBLES) {
+    const own = path.join(dir, path.basename(double));
+    try {
+      fs.linkSync(double, own);
+    } catch {
+      // The home is on another disk.
+      fs.copyFileSync(double, own);
+    }
+    // As in `plant`: a page would wait for the first start of each.
+    spawnSync(own);
+  }
   if (!codexAlone) plantClaude(dir, spent);
   plantCodex(dir, homeDir, answers);
   return dir;
@@ -111,7 +120,7 @@ for each in "$@"; do
   [ "$before" = --model ] && [ -f "${dir}/claude.$each.json" ] && script="${dir}/claude.$each.json"
   before=$each
 done
-exec '${BIN_DIR}/fake-claude' --script "$script" "$@"`,
+exec '${dir}/fake-claude' --script "$script" "$@"`,
   );
 }
 
@@ -132,7 +141,7 @@ function plantCodex(dir: string, homeDir: string, answers: string | undefined): 
 script='${dir}/codex.json'
 # A question about a run is asked in a directory of this name.
 case "$PWD" in */desk) script='${dir}/codex.question.json' ;; esac
-exec '${BIN_DIR}/fake-codex' --script "$script" "$@"`,
+exec '${dir}/fake-codex' --script "$script" "$@"`,
   );
   const codexHome = path.join(homeDir, ".codex");
   fs.mkdirSync(codexHome, { recursive: true });
@@ -153,7 +162,9 @@ exec '${BIN_DIR}/fake-codex' --script "$script" "$@"`,
   fs.mkdirSync(yuntaHome, { recursive: true });
   fs.writeFileSync(
     path.join(yuntaHome, "config.yaml"),
-    "providers: { codex: { cli: codex, loads: person } }\n",
+    `secrets: { KEY: { exec: [echo, sk-double] } }
+providers: { codex: { cli: codex, secrets: [{ OPENAI_API_KEY: KEY }] } }
+`,
   );
 }
 

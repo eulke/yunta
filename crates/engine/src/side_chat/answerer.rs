@@ -62,7 +62,11 @@ fn refusal(code: &str, message: impl Into<String>, fix: impl Into<String>) -> Si
 }
 
 pub(super) fn launch_refusal(issue: &LaunchIssue, remote: bool) -> SideChatRefusal {
-    refusal(issue.code(), issue.message(remote), issue.fix(remote))
+    refusal(
+        issue.code(),
+        issue.message(remote),
+        issue.fix_for_a_question(remote),
+    )
 }
 
 impl Engine {

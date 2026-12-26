@@ -15,8 +15,8 @@ use yunta_domain::id::RunId;
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
 use yunta_providers::launch::{derive_launch, write_launch_files, LaunchSite, RunToken};
 use yunta_providers::port::{
-    DefaultPolicyBroker, ProviderError, Session, SessionEnd, SessionEvent, SessionFailureCause,
-    SessionSpec, StopReason, ToolDetails, ToolPhase, Turn, Usage,
+    classify_provider_error, DefaultPolicyBroker, ProviderError, Session, SessionEnd, SessionEvent,
+    SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase, Turn, Usage,
 };
 use yunta_sandbox::env::{SecretRedactor, StreamingRedactor};
 use yunta_sandbox::process::ProcessMark;
@@ -135,7 +135,9 @@ impl Engine {
 
     async fn open_side_session(&self, ask: &Ask) -> Result<Opened, Failure> {
         let remote = ask.remote;
-        let refused = |issue: LaunchIssue| Failure::new(issue.message(remote), issue.fix(remote));
+        let refused = |issue: LaunchIssue| {
+            Failure::new(issue.message(remote), issue.fix_for_a_question(remote))
+        };
         let broken = |what: &str| {
             Failure::new(
                 format!("{what} could not be prepared."),
@@ -410,11 +412,15 @@ async fn converse(
                     )),
                     StopReason::MaxTokens => End::Failed(too_much()),
                     StopReason::Error { message } => {
+                        spent.fails(&classify_provider_error(&message));
                         End::Failed(cli_failed(&words.clean(&message), ask.remote))
                     }
                 });
             }
             Some(SessionEvent::Ended(ended)) => {
+                if let SessionEnd::Failed(cause) = &ended {
+                    spent.fails(cause);
+                }
                 break Some(End::Failed(ended_early(&ended, &words, ask.remote)));
             }
             Some(_) => {}
@@ -456,6 +462,14 @@ impl Spent {
         self.whole = usage
             .filter(|usage| !usage.is_zero())
             .or_else(|| (!self.so_far.is_zero()).then_some(self.so_far));
+    }
+
+    /// A provider that refuses the account or the model runs nothing, so a turn it counted
+    /// nothing for cost nothing, as in a run.
+    fn fails(&mut self, cause: &SessionFailureCause) {
+        if cause.is_refusal() && self.so_far.is_zero() {
+            self.whole.get_or_insert_default();
+        }
     }
 
     fn weighted(&self) -> u64 {
