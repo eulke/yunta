@@ -1689,8 +1689,12 @@ async fn the_organization_and_the_project_decide_who_answers() {
         let cli = world.cli().await;
         assert_eq!(cli.spec.model.as_deref(), Some(model));
         assert_eq!(cli.spec.effort.as_deref(), effort);
+        cli.says("It asks for a plan.").await;
         cli.ends(Some(spends(10))).await;
-        world.sees_the_end(&me).await;
+        let chat = world.sees_the_end(&me).await;
+        assert_eq!(last(&chat).model_name.as_deref(), Some(name));
+        // An earlier answer keeps the name of who wrote it.
+        assert_eq!(chat.exchanges[0].model_name.as_deref(), Some("Haiku 5.5"));
     }
 
     world.daemon.set_active_policy(Some(OrgPolicy {
@@ -1752,6 +1756,64 @@ async fn an_answer_of_another_model_says_who_wrote_it() {
     cli.ends(None).await;
     let chat = world.sees_the_end(&me).await;
     assert_eq!(last(&chat).stand_in, None);
+}
+
+/// A CLI gives the text of the whole turn at its end, with the words of the model before too. One
+/// that took over and said nothing has no answer.
+///
+/// Reached by: `crates/engine/src/side_chat/session.rs`, `crates/providers/src/claude.rs`, `crates/providers/src/codex.rs`
+#[tokio::test]
+async fn a_silent_stand_in_does_not_inherit_the_first_models_words() {
+    let mut world = World::at_the_gate().await;
+    let me = local();
+    world.asks(&me, "Is it safe?").await;
+    let cli = world.cli().await;
+    let first_words = "I still need to read the parser.";
+    cli.says(first_words).await;
+    cli.moves_to("claude-opus-4-8").await;
+    cli.events
+        .send(SessionEvent::TurnEnded {
+            turn_id: "question".to_string(),
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+            response_text: first_words.to_string(),
+        })
+        .await
+        .unwrap();
+
+    let chat = world.sees_the_end(&me).await;
+    let exchange = last(&chat);
+    assert!(
+        exchange.answer.is_empty() && matches!(exchange.state, ExchangeState::Failed { .. }),
+        "the stand-in said nothing, but the saved exchange reads {exchange:?}"
+    );
+}
+
+/// A question ends where the CLI moves to a model the organization does not allow, and what was
+/// written until then is not of that one.
+///
+/// Reached by: `crates/engine/src/side_chat/session.rs`, `crates/engine/src/exec_loop/session_policy.rs`
+#[tokio::test]
+async fn a_refused_stand_in_gets_no_credit_for_the_first_models_words() {
+    let mut world = World::at_the_gate().await;
+    let me = local();
+    world.daemon.set_active_policy(Some(OrgPolicy {
+        models_allow: vec!["haiku".to_string()],
+        ..OrgPolicy::default()
+    }));
+    world.asks(&me, "Is it safe?").await;
+    let cli = world.cli().await;
+    cli.says("Let me read the parser.").await;
+    cli.moves_to("claude-opus-4-8").await;
+    cli.ends(None).await;
+
+    let chat = world.sees_the_end(&me).await;
+    let exchange = last(&chat);
+    assert!(
+        matches!(exchange.state, ExchangeState::Failed { .. }),
+        "{exchange:?}"
+    );
+    assert_eq!(exchange.stand_in, None, "{exchange:?}");
 }
 
 /// Nothing of a model the organization does not allow is shown: the question ends there, and says

@@ -6,11 +6,10 @@
 
 use surco_core::{Block, Document, RichText, WrapMode};
 use surco_tokens::{Tone, TypeRole};
-use yunta_domain::relay::Figure;
 use yunta_protocol::side_chat::{ExchangeState, SideChat, SideChatExchange};
 
 use crate::blocks::{list_block, note, problem_callout, prose, section, titled_doc};
-use crate::run_window::{side_chat_cost, SIDE_CHAT_INTRO};
+use crate::run_window::{side_chat_cost, written_by, SIDE_CHAT_INTRO};
 
 /// Renders everything the reader asked about a run, under the moment of the run it was asked at,
 /// with what they could ask next.
@@ -30,7 +29,7 @@ pub fn render_side_chat(chat: &SideChat) -> Document {
                 None => exchange.question.clone(),
             };
             std::iter::once(paragraph(RichText::toned(Tone::Strong, question)))
-                .chain(answer_blocks(exchange))
+                .chain(answer_blocks(chat, exchange))
         });
         doc = doc.with(section(moment, exchanges.collect()));
     }
@@ -49,7 +48,7 @@ pub fn render_side_chat(chat: &SideChat) -> Document {
 /// Renders the answer to one question, as far as it goes.
 #[must_use]
 pub fn render_side_answer(chat: &SideChat, exchange: &SideChatExchange) -> Document {
-    let answer = answer_blocks(exchange)
+    let answer = answer_blocks(chat, exchange)
         .into_iter()
         .fold(Document::new(), Document::with);
     with_what_it_cost(answer, chat)
@@ -62,9 +61,8 @@ fn with_what_it_cost(doc: Document, chat: &SideChat) -> Document {
     }
 }
 
-fn answer_blocks(exchange: &SideChatExchange) -> Vec<Block> {
-    let stand_in = exchange.stand_in.as_ref();
-    let by = stand_in.map(|it| note(Figure::of_stand_in(it, None).to_string()));
+fn answer_blocks(chat: &SideChat, exchange: &SideChatExchange) -> Vec<Block> {
+    let by = written_by(chat, exchange).map(note);
     let answer = exchange.answer.split("\n\n").map(str::trim);
     let answer = answer.filter(|words| !words.is_empty());
     let answer = answer.map(|words| paragraph(with_inline_code(words)));

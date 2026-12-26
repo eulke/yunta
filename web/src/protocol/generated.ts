@@ -3608,6 +3608,7 @@ export type SideChatExchange = {
   cites: Array<RunReference>;
   draft?: string | null | undefined;
   id: number;
+  model_name?: string | null | undefined;
   moment: string;
   question: string;
   stand_in?: StandInView | null | undefined;

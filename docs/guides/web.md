@@ -112,7 +112,7 @@ The row then says both, `builder · Opus 5.6 → Opus 4.8`. Inside it, a line sa
 
 - Open that line to read what happened: `Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.`
 - After a flagged request, **Choose who takes over** opens the list of that runner in **Settings**. Whoever you put there takes the next one, before the CLI chooses. Go back in the browser to return to the run. The link does not show for a reviewer that must differ from the others, whom nobody takes over from, or when you cannot change the project's configuration.
-- An answer of the side chat says the same change over it.
+- An answer of the side chat says who wrote it, when it is not the model that answers there now.
 
 ### Write to an agent
 

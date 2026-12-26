@@ -699,10 +699,7 @@ export interface ExchangeView {
   readonly question: string;
   /** `Reading the diff`, while nothing is written yet. */
   readonly reading: string | null;
-  /**
-   * `Haiku 5.5 → Opus 4.8 (flagged request)`, when another model than the one that answers this
-   * chat wrote the answer.
-   */
+  /** Who wrote it, as `writtenIn` says. */
   readonly by: string | null;
   readonly answer: string;
   readonly cites: readonly RunReference[];
@@ -2083,6 +2080,17 @@ function isFinal(run: RunView): boolean {
 }
 
 // ---- The side chat.
+
+/**
+ * Who wrote the answer of `exchange`, when it is not the model that answers `chat` now:
+ * `Haiku 5.5 → Opus 4.8 (flagged request)` where the CLI put another one in its place, and
+ * `Haiku 5.5` where the chat answers with another one since then.
+ */
+function writtenIn(chat: SideChat, exchange: SideChatExchange): string | null {
+  if (exchange.stand_in) return plainFigure(figureOfStandIn(exchange.stand_in, null));
+  const asked = exchange.answer === "" ? null : (exchange.model_name ?? null);
+  return asked === chat.answered_by ? null : asked;
+}
 
 /** `haiku · about $0.01, outside the run's budget`. */
 function costSays({ answered_by, spent }: SideChat): string {
@@ -4983,7 +4991,7 @@ export class RunWindow {
       about: exchange.about?.label ?? null,
       question: exchange.question,
       reading: !ended && !answer ? `Reading ${state.reading ?? "the run"}` : null,
-      by: exchange.stand_in ? plainFigure(figureOfStandIn(exchange.stand_in, null)) : null,
+      by: this.chat && writtenIn(this.chat, exchange),
       answer,
       cites: exchange.cites,
       draft: exchange.draft && ended && !used ? (this.draftGoes()?.label ?? null) : null,

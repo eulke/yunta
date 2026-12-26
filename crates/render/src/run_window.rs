@@ -72,6 +72,7 @@ use going_on::Stop;
 use listening::Listening;
 use writing::{Drafts, Outgoing, SentStart};
 
+pub(crate) use asking::written_by;
 pub use asking::{side_chat_cost, ChatAct, ChatBox, ChatRow, ExchangeView, SIDE_CHAT_INTRO};
 pub use confirming::{Acknowledge, Confirmation, LimitForm, NoteGoing, RunAct, ARMED_AFTER_MS};
 pub use deciding::{

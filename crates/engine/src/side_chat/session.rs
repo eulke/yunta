@@ -370,10 +370,11 @@ impl Author {
     fn hears(&mut self, report: ModelReport) -> Result<bool, Failure> {
         let wrote = self.model.now().id.clone();
         let said = self.policy.said_of(self.model.own(), report);
-        self.model.hears(&said);
+        // What is written so far is not of a model that is turned down.
         if let Some(turned_down) = self.policy.turned_down() {
             return Err(Failure::new(turned_down.words, NAME_ANOTHER));
         }
+        self.model.hears(&said);
         Ok(self.model.now().id != wrote)
     }
 }
@@ -581,6 +582,8 @@ struct Words<'a> {
     /// What it had said before that look, for a CLI that answers and then looks at one file
     /// more.
     before: String,
+    /// Another model spoke before the one that writes, so the text of the whole turn is not of one.
+    follows_another: bool,
     secrets: StreamingRedactor,
     redactor: SecretRedactor,
     reading: Option<String>,
@@ -607,6 +610,7 @@ impl<'a> Words<'a> {
             ask,
             raw: String::new(),
             before: String::new(),
+            follows_another: false,
             secrets: redactor.streaming(),
             redactor,
             reading: None,
@@ -627,7 +631,9 @@ impl<'a> Words<'a> {
     /// The CLI says which model writes. An answer has one author, so another one begins it again.
     fn moves_to(&mut self, report: ModelReport) -> Result<(), Failure> {
         if self.author.hears(report)? {
-            self.secrets = self.redactor.streaming();
+            let held = self.secrets.finish();
+            let said = [&self.before, &self.raw, &held];
+            self.follows_another |= said.iter().any(|words| !words.trim().is_empty());
             self.raw.clear();
             self.before.clear();
             self.fresh = true;
@@ -654,8 +660,10 @@ impl<'a> Words<'a> {
     }
 
     fn signed(&self, answer: Answer) -> Answer {
+        let model = &self.author.model;
         Answer {
-            by: self.author.model.stand_in_view(),
+            model_name: Some(model.own().name.clone()),
+            by: model.stand_in_view(),
             ..answer
         }
     }
@@ -681,7 +689,7 @@ impl<'a> Words<'a> {
 
     fn falls_back_on(&mut self, response: &str) {
         if self.raw.trim().is_empty() {
-            self.raw = if response.trim().is_empty() {
+            self.raw = if self.follows_another || response.trim().is_empty() {
                 std::mem::take(&mut self.before)
             } else {
                 self.redactor.redact(response)

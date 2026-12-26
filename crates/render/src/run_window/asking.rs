@@ -147,8 +147,7 @@ pub struct ExchangeView {
     /// `Reading the diff`, while nothing is written yet.
     pub reading: Option<String>,
     pub answer: String,
-    /// `Haiku 5.5 → Opus 4.8 (flagged request)`, when the CLI put another model in the place of the
-    /// one that answers this chat.
+    /// Who wrote it, as [`written_by`] says.
     pub by: Option<String>,
     pub cites: Vec<RunReference>,
     /// `Add to my note`, or what it does with what the box takes. Absent without a draft or a
@@ -493,7 +492,7 @@ impl RunWindow {
                 _ => None,
             },
             answer: exchange.answer.clone(),
-            by: (exchange.stand_in.as_ref()).map(|it| Figure::of_stand_in(it, None).to_string()),
+            by: (self.chat.chat.as_ref()).and_then(|chat| written_by(chat, exchange)),
             cites: exchange.cites.clone(),
             draft: offered
                 .and_then(|_| self.draft_goes())
@@ -544,6 +543,20 @@ const fn can_ask_again(exchange: &SideChatExchange) -> bool {
         exchange.state,
         ExchangeState::Failed { .. } | ExchangeState::Stopped
     )
+}
+
+/// Who wrote the answer of `exchange`, when it is not the model that answers `chat` now:
+/// `Haiku 5.5 → Opus 4.8 (flagged request)` where the CLI put another one in its place, and
+/// `Haiku 5.5` where the chat answers with another one since then.
+pub(crate) fn written_by(chat: &SideChat, exchange: &SideChatExchange) -> Option<String> {
+    if let Some(stand_in) = &exchange.stand_in {
+        return Some(Figure::of_stand_in(stand_in, None).to_string());
+    }
+    let asked = exchange.model_name.as_ref();
+    let asked = asked.filter(|_| !exchange.answer.is_empty());
+    asked
+        .filter(|asked| chat.answered_by.as_ref() != Some(*asked))
+        .cloned()
 }
 
 /// `haiku · about $0.01, outside the run's budget`. Empty when nothing can answer.

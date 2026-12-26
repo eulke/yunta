@@ -36512,6 +36512,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "model_name": {
+                "description": "The model that was asked: `Haiku 5.5`. The chat can answer with another one since then.\nAbsent until its CLI starts.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "moment": {
                 "description": "The run's moment when it was asked. Two exchanges with different ones have a divider\nbetween them.",
                 "type": "string"
@@ -36528,7 +36535,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model that wrote the answer, when the CLI put it in the place of the one that answers\nthis chat."
+                "description": "The model that wrote the answer, when the CLI put it in the place of the one that was asked."
               },
               "state": {
                 "$ref": "#/$defs/ExchangeState"
@@ -37217,6 +37224,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "model_name": {
+                "description": "The model that was asked: `Haiku 5.5`. The chat can answer with another one since then.\nAbsent until its CLI starts.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "moment": {
                 "description": "The run's moment when it was asked. Two exchanges with different ones have a divider\nbetween them.",
                 "type": "string"
@@ -37233,7 +37247,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model that wrote the answer, when the CLI put it in the place of the one that answers\nthis chat."
+                "description": "The model that wrote the answer, when the CLI put it in the place of the one that was asked."
               },
               "state": {
                 "$ref": "#/$defs/ExchangeState"
@@ -37744,6 +37758,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "model_name": {
+                "description": "The model that was asked: `Haiku 5.5`. The chat can answer with another one since then.\nAbsent until its CLI starts.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "moment": {
                 "description": "The run's moment when it was asked. Two exchanges with different ones have a divider\nbetween them.",
                 "type": "string"
@@ -37760,7 +37781,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model that wrote the answer, when the CLI put it in the place of the one that answers\nthis chat."
+                "description": "The model that wrote the answer, when the CLI put it in the place of the one that was asked."
               },
               "state": {
                 "$ref": "#/$defs/ExchangeState"

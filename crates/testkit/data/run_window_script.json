@@ -3534,6 +3534,35 @@
       "spent": { "weighted_tokens": 12400, "cost_usd": 0.004 },
       "mark": "m4"
     },
+    "answered_by_two_models": {
+      "run": "01J00000000000000000RETRY1",
+      "answered_by": "Sonnet 5.6",
+      "exchanges": [
+        {
+          "id": 1,
+          "asked_at": 1766570400000,
+          "moment": "Building the plan",
+          "question": "Is it on track?",
+          "state": { "kind": "answered" },
+          "answer": "Yes. Both agents work.",
+          "cites": [],
+          "model_name": "Haiku 5.5"
+        },
+        {
+          "id": 2,
+          "asked_at": 1766570460000,
+          "moment": "Building the plan",
+          "question": "Why two agents at once?",
+          "state": { "kind": "answered" },
+          "answer": "Neither task needs the other.",
+          "cites": [],
+          "model_name": "Sonnet 5.6"
+        }
+      ],
+      "suggestions": [],
+      "spent": { "weighted_tokens": 12400, "cost_usd": 0.004 },
+      "mark": "m11"
+    },
     "answered_before_a_failure": {
       "run": "01J00000000000000000RETRY1",
       "answered_by": "Haiku 5.5",
@@ -8722,6 +8751,35 @@
           ]
         },
         { "step": "chat_box_shows", "cost": "Haiku 5.5 · about $0.01, outside the run's budget" }
+      ]
+    },
+    {
+      "name": "an_earlier_answer_keeps_the_name_of_who_wrote_it",
+      "rule": "The chat answers with another model since then, so its own name is under it.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_chat" },
+        { "step": "chat_is", "chat": "answered_by_two_models" },
+        {
+          "step": "chat_shows",
+          "rows": [
+            {
+              "kind": "exchange",
+              "question": "Is it on track?",
+              "answer": "Yes. Both agents work.",
+              "by": "Haiku 5.5",
+              "offers": ["Copy"]
+            },
+            {
+              "kind": "exchange",
+              "question": "Why two agents at once?",
+              "answer": "Neither task needs the other.",
+              "offers": ["Copy"]
+            }
+          ]
+        },
+        { "step": "chat_box_shows", "cost": "Sonnet 5.6 · about $0.01, outside the run's budget" }
       ]
     },
     {
