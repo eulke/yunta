@@ -2165,6 +2165,29 @@ async fn a_resume_sent_again_as_the_first_sets_the_run_going_gets_its_answer() {
     }
 }
 
+/// Only the same resume sent again is judged where the first one found the run. A model that comes
+/// after somebody else's resume hears that the run goes on, and not what it would have heard while
+/// the run was stopped: whoever corrected that would be refused again.
+///
+/// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/launches.rs`
+#[tokio::test]
+async fn a_model_sent_after_another_resume_hears_that_the_run_goes_on() {
+    let project = Project::new(&[("reviewed", REVIEWED)]);
+    let engine = project.engine(ProtocolTestMode::WaitForSteerOrInterrupt);
+    let stopped = stopped_in_a_session(&engine, "reviewed").await;
+    let one_for_both = to_resume(&stopped, None, Some("review=claude-haiku-5-5"));
+    let why = || {
+        let checked = engine.launches_of_a_resume(&one_for_both).unwrap_err();
+        let recorded = engine.commit_resume(&one_for_both, alice(), None);
+        assert_eq!(recorded.unwrap_err(), checked);
+        checked.rule.unwrap()
+    };
+    assert_eq!(why(), "reviewers_share_model");
+    let plain = to_resume(&stopped, None, None);
+    engine.commit_resume(&plain, alice(), None).unwrap();
+    assert_eq!(why(), "run_not_stopped");
+}
+
 /// A resume sent again once a newer version came out asks for that one, so it is another resume.
 /// A run that waits for an answer takes it, and one that goes on refuses it as it does any other
 /// model. Neither says a model that the run does not go on with.

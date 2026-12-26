@@ -896,8 +896,9 @@ pub(crate) fn runners_picks_define(
 /// What a person should know of `line`, the candidates `config` puts there, and does not stop a
 /// run that launches with them: an effort the model lacks, a model its provider does not list.
 /// Each sentence once, whoever it is about. What a person picked is judged as it is read
-/// ([`read`]), and what stops a launch is no warning ([`what_stops`]). A run that goes on launches
-/// the version and the level it fixed, so a list that came since says nothing of them.
+/// ([`read`]), and what stops a launch is no warning ([`what_stops`]). An effort is judged by the
+/// version that launches: a run that goes on keeps the one it fixed, whatever its provider lists
+/// since then, and nothing is said of a default that only the session will know.
 pub(crate) fn runner_warnings<'c>(
     line: impl IntoIterator<Item = &'c Candidate>,
     config: &Config,
@@ -1185,7 +1186,7 @@ pub(crate) fn what_stops<'c>(
 mod tests {
     use super::*;
 
-    use yunta_domain::config::{parse_config, ConfigScope};
+    use yunta_domain::config::{parse_config, ConfigScope, LoadsPolicy};
     use yunta_domain::model::{models, ListedModel};
 
     const CONFIG: &str = r#"
@@ -1263,7 +1264,7 @@ runners:
         };
         Place {
             path: step(path),
-            loads: yunta_domain::config::LoadsPolicy::Run,
+            loads: LoadsPolicy::Run,
             seats: runners.iter().enumerate().map(seat).collect(),
             distinct,
             reviewed: BTreeMap::new(),
@@ -1826,6 +1827,34 @@ runners:
             let said = runner_warnings(&line, &config, &providers);
             assert_eq!(said, [""; 0], "{since}");
         }
+    }
+
+    /// The default of a provider is another one in a session that loads otherwise, and nobody knows
+    /// it before that session opens.
+    #[test]
+    fn nothing_is_said_of_a_default_that_only_the_session_will_know() {
+        let config = config("version: 1\nrunners: {builder: {provider: claude, effort: max}}\n");
+        let cli = Some(KnownCli::Claude);
+        let lists = |_: &ProviderId| ProviderModels {
+            cli,
+            default_model: Some("claude-haiku-5-5".to_owned()),
+            models: models(
+                cli,
+                vec![listed("claude-haiku-5-5", &["high"], Some("high"))],
+            ),
+        };
+        let providers = Providers::new(&config.host, lists);
+        let fixed = providers.fixed(&config, Vec::new());
+        let warnings = |loads| {
+            let line = fixed.line_of_a_runner(&config, loads, &name("builder"));
+            runner_warnings(&line, &config, &providers)
+        };
+        assert_eq!(config.run.default_loads, LoadsPolicy::Run);
+        assert_eq!(
+            warnings(LoadsPolicy::Run),
+            ["builder asks for Max, which Haiku 5.5 does not have. It runs at High."]
+        );
+        assert_eq!(warnings(LoadsPolicy::Person), [""; 0]);
     }
 
     /// Two runners can ask for the same model, and the sentence about it names neither.

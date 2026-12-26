@@ -19,10 +19,10 @@
 //! - A reviewer that finished opens no session. Its review stays, so a pick is for the others, and
 //!   they must differ from what it ran.
 //! - A resume sent again before the run did anything is judged on the run as the first one found it
-//!   ([`at_the_last_resume`]). The first one moved what both ask about: the run says no longer
+//!   ([`Engine::repeated_resume`]). The first one moved what both ask about: the run says no longer
 //!   which step it stopped on, and has the versions it lacked. When it would write what the first
-//!   one wrote, both are one. When it would write anything else, such as the version of a list that
-//!   changed meanwhile, it is another resume, judged on the run as it is now.
+//!   one wrote, both are one. Any other is judged on the run as it is now, also one that names the
+//!   version of a list that changed meanwhile, or that the run would have refused there.
 //!
 //! Nothing here writes. The caller appends the picks with the answer or the resume that carries
 //! them, so a refusal leaves the run as it was.
@@ -105,10 +105,20 @@ impl ToGoOn {
     }
 }
 
-/// Splits the `events` of a run before the resume that ends them, which `params` may ask for again:
-/// what it would write there says so. `None` when it cannot be that one, because it names another
-/// runner, or because it brings more tokens, which would count again.
-pub(crate) fn at_the_last_resume<'e>(
+/// The resume that ends the log of a run, asked for again before the run did anything.
+pub(crate) struct RepeatedResume<'e> {
+    /// The run as that resume found it.
+    events: &'e [Event],
+    state: RunState,
+    /// What it answered.
+    pub(crate) model: Option<ExactModel>,
+    pub(crate) warnings: Vec<String>,
+}
+
+/// Splits the `events` of a run before the resume that ends them, which `params` may ask for again.
+/// `None` when it cannot be that one, because it names another runner, or because it brings more
+/// tokens, which would count again.
+fn at_the_last_resume<'e>(
     params: &RunResumeParams,
     events: &'e [Event],
 ) -> Option<(&'e [Event], &'e [Event])> {
@@ -128,21 +138,39 @@ pub(crate) fn at_the_last_resume<'e>(
 }
 
 impl Engine {
-    /// The run `params` resumes, as its resume reads it. One sent again before the run did anything
-    /// reads the run as the first did, so both get one answer. Any other is refused here when the
-    /// run goes on and cannot take it.
+    /// The resume that ends `events`, when `params` asks for it again: on the run as that one found
+    /// it, it would write the same. `None` for any other resume.
+    pub(crate) fn repeated_resume<'e>(
+        &self,
+        params: &RunResumeParams,
+        events: &'e [Event],
+    ) -> Option<RepeatedResume<'e>> {
+        let (before, written) = at_the_last_resume(params, events)?;
+        let state = before.iter().fold(RunState::default(), fold);
+        let given = self.checked_resume(params, before, &state).ok()?;
+        let (model, warnings) = (given.model.clone(), given.warnings.clone());
+        let again = given.resumes(params);
+        let is_the_same = written.iter().map(|event| &event.body).eq(&again);
+        is_the_same.then_some(RepeatedResume {
+            events: before,
+            state,
+            model,
+            warnings,
+        })
+    }
+
+    /// The run `params` resumes, as its resume reads it. A repeated one reads the run as the first
+    /// did, so both get one answer. Any other is refused here when the run goes on and cannot take
+    /// it.
     pub(crate) fn run_to_resume(
         &self,
         params: &RunResumeParams,
     ) -> Result<(Vec<Event>, RunState), ProtocolError> {
-        let (mut events, state) = self.existing_run(&params.run_id)?;
-        let Some(before) = at_the_last_resume(params, &events).map(|(before, _)| before.len())
-        else {
-            self.sets_going(params, &events, &state)?;
-            return Ok((events, state));
-        };
-        events.truncate(before);
-        let state = events.iter().fold(RunState::default(), fold);
+        let (events, state) = self.existing_run(&params.run_id)?;
+        if let Some(first) = self.repeated_resume(params, &events) {
+            return Ok((first.events.to_vec(), first.state));
+        }
+        self.sets_going(params, &events, &state)?;
         Ok((events, state))
     }
 
