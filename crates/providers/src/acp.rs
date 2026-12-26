@@ -180,7 +180,6 @@ struct AcpControl {
     voice_redactor: Arc<Mutex<StreamingRedactor>>,
     prev_usage: Arc<Mutex<AcpUsageState>>,
     first_turn_prefix: Arc<Mutex<Option<String>>>,
-    terminal_emitted: Arc<AtomicBool>,
     activity: ActivityTracker,
     redactor: SecretRedactor,
     closed: Arc<Mutex<bool>>,
@@ -231,7 +230,6 @@ impl SessionControl for AcpControl {
             let turn_text_arc = Arc::clone(&self.turn_text);
             let voice_redactor_arc = Arc::clone(&self.voice_redactor);
             let prev_usage_arc = Arc::clone(&self.prev_usage);
-            let terminal_arc = Arc::clone(&self.terminal_emitted);
             let redactor = self.redactor.clone();
             let turn_id = turn.id;
             tokio::spawn(async move {
@@ -306,8 +304,7 @@ impl SessionControl for AcpControl {
                                 })
                                 .await;
                         }
-                        let redacted = redactor.redact(&err.message);
-                        let cause = classify_provider_error(&redacted);
+                        let cause = classify_provider_error(&redactor.redact(&err.message));
                         let raw_text = turn_text_arc
                             .lock()
                             .map(|mut g| std::mem::take(&mut *g))
@@ -317,19 +314,11 @@ impl SessionControl for AcpControl {
                         let _ = events_tx
                             .send(SessionEvent::TurnEnded {
                                 turn_id,
-                                stop_reason: StopReason::Error {
-                                    message: redacted.clone(),
-                                },
+                                stop_reason: StopReason::Failed(cause),
                                 usage: None,
                                 response_text: text,
                             })
                             .await;
-                        if cause.is_refusal() && !terminal_arc.swap(true, Ordering::SeqCst) {
-                            // best-effort: emit terminal failure cause at most once.
-                            let _ = events_tx
-                                .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
-                                .await;
-                        }
                     }
                 }
             });
@@ -868,8 +857,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         *guard = Some(session_id);
     }
 
-    // The session opened and ends here, as one whose first turn is refused does for the other
-    // CLIs, so whoever reads its events learns which model was refused the same way.
+    // The agent refuses the model before a turn could say so, so the end of the session does.
     if let Some(message) = refused {
         terminal_emitted_arc.store(true, Ordering::SeqCst);
         let message = spec.redactor.redact(&message);
@@ -919,7 +907,6 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         voice_redactor: voice_redactor_arc,
         prev_usage: prev_usage_arc,
         first_turn_prefix: Arc::new(Mutex::new(first_turn_prefix)),
-        terminal_emitted: terminal_emitted_arc,
         activity,
         redactor: spec.redactor.clone(),
         closed: closed_arc,

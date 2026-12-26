@@ -5534,7 +5534,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -7550,7 +7550,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -9771,7 +9771,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -11633,7 +11633,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -13971,7 +13971,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -15842,7 +15842,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -18322,7 +18322,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -20150,7 +20150,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -30608,7 +30608,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -32625,7 +32625,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -35088,7 +35088,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },
@@ -62333,7 +62333,7 @@
                 "description": "The provider of `model`."
               },
               "refused": {
-                "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
+                "description": "The models a provider refused the last time this run asked for them, and the ones that did\nnot take a flagged request of this step, so no screen proposes one. A person can still pick\nit.",
                 "items": {
                   "$ref": "#/$defs/ExactModel"
                 },

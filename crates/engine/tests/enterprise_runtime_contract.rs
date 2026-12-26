@@ -1553,7 +1553,7 @@ async fn a_failed_probe_turn_shows_the_cli_error_locally_and_a_fixed_line_remote
     .unwrap();
     let engine = spy_engine(&machine, "version: 1\n");
     engine.set_provider_factory(ProtocolTestProvider::factory(
-        ProtocolTestMode::TurnErrorOnly {
+        ProtocolTestMode::FailsFirst {
             message: TURN_ERROR_MARKER.to_string(),
             fail_count: usize::MAX,
         },
@@ -4068,12 +4068,10 @@ async fn a_session_failing_against_an_untrusted_issuer_names_the_host_and_the_fi
             "{}{bundle}providers:\n  claude-corp:\n    cli: claude\n    gateway:\n      url: \"https://localhost:{port}\"\n      access: private\n",
             fx.sound_org_layer()
         ));
-        let engine = fx.engine_with(
-            yunta_testkit::agent_double::ProtocolTestMode::TurnErrorOnly {
-                message: cli_error.clone(),
-                fail_count: 1,
-            },
-        );
+        let engine = fx.engine_with(yunta_testkit::agent_double::ProtocolTestMode::FailsFirst {
+            message: cli_error.clone(),
+            fail_count: 1,
+        });
         let run_id = fx.start(&engine).await;
         pass_gate(&engine, &run_id).await.unwrap();
         let (question, cause) = failed_session(&engine, &run_id);
@@ -4569,7 +4567,9 @@ impl yunta_providers::port::ProviderRuntime for WaveDouble {
         Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
     > {
         use std::sync::atomic::Ordering;
-        use yunta_providers::port::{SessionEnd, SessionEvent, StopReason, Usage};
+        use yunta_providers::port::{
+            classify_provider_error, SessionEnd, SessionEvent, StopReason, Usage,
+        };
 
         let double = self.clone();
         Box::pin(async move {
@@ -4598,9 +4598,7 @@ impl yunta_providers::port::ProviderRuntime for WaveDouble {
                         double.trace.repairs.fetch_add(1, Ordering::SeqCst);
                         match &double.twist {
                             WaveTwist::RepairFails { message } => {
-                                stop = StopReason::Error {
-                                    message: message.clone(),
-                                };
+                                stop = StopReason::Failed(classify_provider_error(message));
                             }
                             twist => {
                                 if let (WaveTwist::LoginInRepair { login: replaced }, Some(file)) =

@@ -195,7 +195,7 @@ async fn run_live_canary(decl: &ProviderDeclaration, yunta_bin: &Path) -> Result
                         stop_reason_label(&stop_reason),
                         response_text.trim().replace('\n', " ")
                     );
-                    if let StopReason::Error { message } = stop_reason {
+                    if let StopReason::Failed(cause) = stop_reason {
                         // best-effort: close errored session before returning.
                         let _ = session.control.close().await;
                         let stats = proxy.close().await;
@@ -204,8 +204,9 @@ async fn run_live_canary(decl: &ProviderDeclaration, yunta_bin: &Path) -> Result
                             serde_json::to_string(&stats.bytes_by_host).unwrap_or_default()
                         );
                         return Err(format!(
-                            "canary `{}` turn {tid} errored: {message}",
-                            decl.id
+                            "canary `{}` turn {tid} errored: {}",
+                            decl.id,
+                            cause.message()
                         ));
                     }
                     break;
@@ -459,6 +460,6 @@ fn stop_reason_label(sr: &StopReason) -> &'static str {
         StopReason::EndTurn => "end_turn",
         StopReason::Interrupted => "interrupted",
         StopReason::MaxTokens => "max_tokens",
-        StopReason::Error { .. } => "error",
+        StopReason::Failed(_) => "failed",
     }
 }

@@ -22,8 +22,9 @@ use yunta_domain::launch::SandboxBackend;
 use yunta_domain::session_model::RelayCause;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
-    BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
-    SessionEvent, SessionFailureCause, SessionSpec, StopReason, Turn, Usage, WhenFlagged,
+    classify_provider_error, BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session,
+    SessionControl, SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, Turn,
+    Usage, WhenFlagged,
 };
 
 /// Capacity of the session event channel for test double sessions.
@@ -71,10 +72,9 @@ pub enum ProtocolTestMode {
         provider: String,
         cause: SessionFailureCause,
     },
-    /// Emit only `TurnEnded { stop_reason: StopReason::Error { message } }` (without a
-    /// follow-up `Ended` event) for the first `fail_count` opened sessions, then fulfill
-    /// subsequent sessions cleanly.
-    TurnErrorOnly { message: String, fail_count: usize },
+    /// Fail the first `fail_count` opened sessions with the cause a driver reads in `message`,
+    /// then fulfill subsequent sessions cleanly.
+    FailsFirst { message: String, fail_count: usize },
     /// Exit cleanly (`Ended(SessionEnd::Clean)`) immediately on turn 1 without emitting `TurnEnded`.
     PrematureCleanExit,
     /// Emit `TurnEnded { stop_reason: StopReason::MaxTokens }` on every turn (testing truncation handling).
@@ -332,18 +332,24 @@ impl ProviderRuntime for ProtocolTestProvider {
                             until(&interrupted, &interrupt_notify).await;
                             Some(StopReason::Interrupted)
                         }
-                        TurnWork::Refused => Some(StopReason::Error {
-                            message: "API Error: safeguards flagged this message".to_owned(),
-                        }),
+                        TurnWork::Refused => {
+                            Some(StopReason::Failed(SessionFailureCause::FlaggedRequest {
+                                message: "API Error: safeguards flagged this message".to_owned(),
+                            }))
+                        }
                     };
-                    if let Some(stop_reason) = ends {
-                        let used = Usage::from_counters(TEST_UNCACHED_INPUT_TOKENS, 0, 0, 0, None);
+                    let used = Usage::from_counters(TEST_UNCACHED_INPUT_TOKENS, 0, 0, 0, None);
+                    let ends = ends.map(|stop| (stop, Some(used))).or_else(|| {
+                        let cause = refused_in(&mode, ordinal, &spec)?;
+                        Some((StopReason::Failed(cause), None))
+                    });
+                    if let Some((stop_reason, usage)) = ends {
                         // best-effort: notify receiver if test session is still open.
                         let _ = events_tx
                             .send(SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason,
-                                usage: Some(used),
+                                usage,
                                 response_text: words,
                             })
                             .await;
@@ -358,59 +364,6 @@ impl ProviderRuntime for ProtocolTestProvider {
                             let _ = events_tx
                                 .send(SessionEvent::Model(ModelReport::of(model)))
                                 .await;
-                        }
-                        ProtocolTestMode::RefusedBy { provider, cause }
-                            if *provider == spec.provider.declaration.id =>
-                        {
-                            // best-effort: notify receiver if test session is still open.
-                            let _ = events_tx
-                                .send(SessionEvent::Ended(SessionEnd::Failed(cause.clone())))
-                                .await;
-                            return;
-                        }
-                        ProtocolTestMode::AlwaysQuotaExhausted => {
-                            // best-effort: notify receiver if test session is still open.
-                            let _ = events_tx
-                                .send(SessionEvent::Ended(SessionEnd::Failed(
-                                    SessionFailureCause::QuotaExhausted {
-                                        message: "account quota exhausted".to_string(),
-                                    },
-                                )))
-                                .await;
-                            return;
-                        }
-                        ProtocolTestMode::QuotaExhaustedFirst { fail_count }
-                            if ordinal < *fail_count =>
-                        {
-                            // best-effort: notify receiver if test session is still open.
-                            let _ = events_tx
-                                .send(SessionEvent::Ended(SessionEnd::Failed(
-                                    SessionFailureCause::QuotaExhausted {
-                                        message: format!(
-                                            "quota exhausted on attempt {}",
-                                            ordinal + 1
-                                        ),
-                                    },
-                                )))
-                                .await;
-                            return;
-                        }
-                        ProtocolTestMode::TurnErrorOnly {
-                            message,
-                            fail_count,
-                        } if ordinal < *fail_count => {
-                            // best-effort: emit only `TurnEnded(Error)` without `Ended`.
-                            let _ = events_tx
-                                .send(SessionEvent::TurnEnded {
-                                    turn_id: turn.id.clone(),
-                                    stop_reason: StopReason::Error {
-                                        message: message.clone(),
-                                    },
-                                    usage: None,
-                                    response_text: String::new(),
-                                })
-                                .await;
-                            return;
                         }
                         ProtocolTestMode::PrematureCleanExit => {
                             // best-effort: notify receiver of premature clean exit without `TurnEnded`.
@@ -608,6 +561,29 @@ fn said_in(mode: &ProtocolTestMode, turn: usize, spec: &SessionSpec) -> SaidInTu
             }
         }
         _ => SaidInTurn::default(),
+    }
+}
+
+/// The cause every turn of the session number `ordinal`, the one of `spec`, fails for in `mode`.
+fn refused_in(
+    mode: &ProtocolTestMode,
+    ordinal: usize,
+    spec: &SessionSpec,
+) -> Option<SessionFailureCause> {
+    let spent = |message: String| Some(SessionFailureCause::QuotaExhausted { message });
+    match mode {
+        ProtocolTestMode::RefusedBy { provider, cause } => {
+            (*provider == spec.provider.declaration.id).then(|| cause.clone())
+        }
+        ProtocolTestMode::AlwaysQuotaExhausted => spent("account quota exhausted".to_owned()),
+        ProtocolTestMode::QuotaExhaustedFirst { fail_count } if ordinal < *fail_count => {
+            spent(format!("quota exhausted on attempt {}", ordinal + 1))
+        }
+        ProtocolTestMode::FailsFirst {
+            message,
+            fail_count,
+        } if ordinal < *fail_count => Some(classify_provider_error(message)),
+        _ => None,
     }
 }
 

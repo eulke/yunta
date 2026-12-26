@@ -634,9 +634,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                     let named = turn.pointer("/error/codexErrorInfo");
                                     let cause = match named.and_then(Value::as_str) {
                                         Some("modelNotFound") => {
-                                            SessionFailureCause::RefusedModel {
-                                                message: redacted.clone(),
-                                            }
+                                            SessionFailureCause::RefusedModel { message: redacted }
                                         }
                                         _ => classify_provider_error(&redacted),
                                     };
@@ -644,21 +642,11 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                     let _ = tx_bg
                                         .send(SessionEvent::TurnEnded {
                                             turn_id: logical_turn_id,
-                                            stop_reason: StopReason::Error {
-                                                message: redacted.clone(),
-                                            },
+                                            stop_reason: StopReason::Failed(cause),
                                             usage,
                                             response_text,
                                         })
                                         .await;
-                                    if cause.is_refusal()
-                                        && !terminal_bg.swap(true, Ordering::SeqCst)
-                                    {
-                                        // best-effort: emit terminal failure classification.
-                                        let _ = tx_bg
-                                            .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
-                                            .await;
-                                    }
                                 }
                                 _ => {
                                     // best-effort: emit normal turn end.

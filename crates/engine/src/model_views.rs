@@ -316,7 +316,7 @@ pub(crate) fn reviews_of<'e>(
                 ..
             } if node == step => {
                 if let Some(model) = models.of(session) {
-                    let own = Some(model.own()).filter(|_| own_wrote.contains(session));
+                    let own = own_wrote.contains(session).then_some(model.own());
                     let put_there = model.stand_in().into_iter().chain(model.earlier());
                     let put_there: Vec<_> = put_there.map(|it| &it.model).collect();
                     reviews.push(Review {
@@ -589,7 +589,7 @@ pub(crate) fn stopped_on(
         role: is_one_of_several.then(|| seat.role.clone()),
         provider,
         model,
-        refused: refused_models(events),
+        refused: refused_models(events, step),
         distinct: distinct.map(|by| DistinctFrom {
             by,
             others: others.collect(),
@@ -618,25 +618,31 @@ fn last_visit<'r, 'e>(ran: &'r [Ran<'e>], events: &[Event], step: &NodePath) -> 
     of_visit.collect()
 }
 
-/// The models whose last session in `events` was refused by its provider, which does not have
-/// them for the account.
-fn refused_models(events: &[Event]) -> Vec<ExactModel> {
+/// The models whose last session in `events` says that one more would end as it did: its provider
+/// does not have them for the account, or they did not take a flagged request of `step`. Another
+/// step makes requests of its own.
+fn refused_models(events: &[Event], step: &NodePath) -> Vec<ExactModel> {
     let refusals = events.iter().filter_map(|event| match &event.body {
         EventBody::SessionLost {
             session,
-            refusal: Some(SessionFailureCause::RefusedModel),
+            refusal: Some(cause),
             ..
-        } => Some(session),
+        } => Some((session, cause)),
         _ => None,
     });
-    let refusals: BTreeSet<&SessionId> = refusals.collect();
+    let refusals: BTreeMap<&SessionId, _> = refusals.collect();
     let mut refused: Vec<ExactModel> = Vec::new();
     for ran in sessions(events) {
         let Some(model) = ran.known() else {
             continue;
         };
         refused.retain(|it| (&it.provider, &it.id) != (&model.provider, &model.id));
-        if refusals.contains(ran.session) {
+        let is_refused = match refusals.get(ran.session) {
+            Some(SessionFailureCause::RefusedModel) => true,
+            Some(SessionFailureCause::FlaggedRequest) => ran.work.step == step,
+            _ => false,
+        };
+        if is_refused {
             refused.push(model);
         }
     }

@@ -1084,6 +1084,16 @@ pub async fn execute_run_tasks(
                                                         | Failure::Guards { .. },
                                                     )) => {}
                                                     Ok(VisitOutcome::Failed(failure)) => {
+                                                        if let Failure::Session { cause } = &failure
+                                                        {
+                                                            lose_live(
+                                                                engine,
+                                                                &mut live_session,
+                                                                &mut login_changed,
+                                                                cause,
+                                                            )
+                                                            .await;
+                                                        }
                                                         blocking_failure = Some(failure);
                                                     }
                                                     Err(error) => {
@@ -1540,6 +1550,22 @@ async fn close_live(
                 .ok()
                 .and_then(ProcessEnd::into_login_change),
         );
+    }
+}
+
+/// Closes the wave's live task session as lost to `cause`, so the question of the failed step says
+/// which model could not go on. Not [`close_live`], which says that its work is done.
+async fn lose_live(
+    engine: &Engine,
+    live: &mut Option<Box<OpenTaskSession>>,
+    login_changed: &mut Option<LoginChange>,
+    cause: &DomainSessionFailureCause,
+) {
+    if let Some(open) = live.take() {
+        let lost = open.close_lost(engine, cause.message(), Some(cause.clone()));
+        // best-effort: a session that fails to close has no login change to report.
+        let end = lost.await.ok();
+        note_login_change(login_changed, end.and_then(ProcessEnd::into_login_change));
     }
 }
 

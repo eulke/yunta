@@ -321,8 +321,9 @@ pub struct StoppedSessionView {
     /// whoever ran last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ExactModel>,
-    /// The models a provider refused the last time this run asked for them, so no screen proposes
-    /// one. A person can still pick it.
+    /// The models a provider refused the last time this run asked for them, and the ones that did
+    /// not take a flagged request of this step, so no screen proposes one. A person can still pick
+    /// it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<ExactModel>,
     /// What the step's reviewers must not share, and the models of the others.

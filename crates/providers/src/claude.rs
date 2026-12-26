@@ -27,6 +27,7 @@ use crate::port::{
     classify_exit_failure, classify_provider_error, name_at, BoxFuture, LastReport, ModelReport,
     PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl,
     SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
+    WhenFlagged,
 };
 use crate::skills::materialize_skills;
 use crate::transport::{
@@ -72,6 +73,12 @@ pub const CLAUDE_COMPETING_CREDENTIAL_ENVS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_CUSTOM_HEADERS",
 ];
+
+/// The model Claude Code signs with what it writes itself, such as why a request failed.
+const SYNTHETIC: &str = "<synthetic>";
+
+/// Turns off Claude Code's own move to another model when a request is flagged as unsafe.
+const DISABLE_REFUSAL_FALLBACK: &str = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK";
 
 struct ClaudeControl {
     writer: StdioWriter,
@@ -187,8 +194,7 @@ impl ClaudeModel {
                     because: Some(RelayCause::Flagged),
                 }
             }
-            // An answer inside a tool call is a subagent's, and the CLI signs its own words as
-            // `<synthetic>`.
+            // An answer inside a tool call is a subagent's.
             (kind @ ("assistant" | "stream_event"), _)
                 if (frame.get("parent_tool_use_id")).is_none_or(Value::is_null) =>
             {
@@ -197,7 +203,7 @@ impl ClaudeModel {
                     _ if kind == "assistant" => name_at(frame, "/message/model")?,
                     _ => return None,
                 };
-                if model == "<synthetic>" {
+                if model == SYNTHETIC {
                     return None;
                 }
                 ModelReport::of(model)
@@ -307,6 +313,10 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
     // The guard exists before the process does, so an open that fails still removes them.
     let private_files = Arc::new(write_launch_files(&spec.launch.files).await?);
     pin_claude_tmpdir(&spec.session_dir, &mut spec.launch.confinement.env).await?;
+    if spec.when_flagged == WhenFlagged::HandsOver {
+        let env = &mut spec.launch.confinement.env;
+        env.insert(DISABLE_REFUSAL_FALLBACK.into(), "1".into());
+    }
     let wrapped = wrap_command(&spec.launch.confinement, &spec.launch.program, &args)?;
     let backend = wrapped.backend;
     let mut confined = ConfinedChild::spawn(wrapped, spec.process_mark.clone())?;
@@ -458,8 +468,13 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                 "assistant" => {
                     model_refused =
                         val.get("error").and_then(Value::as_str) == Some("model_not_found");
+                    // What the CLI writes itself is no answer of a model. The end of the turn
+                    // carries it when it says why a turn failed.
+                    let by_the_cli =
+                        val.pointer("/message/model").and_then(Value::as_str) == Some(SYNTHETIC);
                     if let Some(content) = val
                         .get("message")
+                        .filter(|_| !by_the_cli)
                         .and_then(|m| m.get("content"))
                         .and_then(Value::as_array)
                     {
@@ -600,6 +615,11 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
+                    let stop_reason_field =
+                        val.get("stop_reason").and_then(Value::as_str).unwrap_or("");
+                    // The model did not take the request, and no other one of the CLI did.
+                    let flagged = stop_reason_field == "refusal";
+                    let failed = is_error || flagged || subtype.starts_with("error");
                     let cost = val.get("total_cost_usd").and_then(Value::as_f64);
                     let (remainder, reported_turn_usage) =
                         std::mem::take(&mut usage).finish_report(val.get("usage"), cost);
@@ -622,7 +642,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    if turn_text.is_empty() && !result_str.is_empty() && !is_error {
+                    if turn_text.is_empty() && !result_str.is_empty() && !failed {
                         turn_text = redactor.redact(&result_str);
                     }
                     // Redact the complete assembled response text so split-chunk secrets cannot leak.
@@ -633,12 +653,12 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                         .map(|g| g.clone())
                         .unwrap_or_else(|_| "turn".to_string());
 
-                    if is_error || subtype.starts_with("error") {
+                    if failed {
                         let msg = redactor.redact(&result_str);
-                        let cause = if model_refused {
-                            SessionFailureCause::RefusedModel {
-                                message: msg.clone(),
-                            }
+                        let cause = if flagged {
+                            SessionFailureCause::FlaggedRequest { message: msg }
+                        } else if model_refused {
+                            SessionFailureCause::RefusedModel { message: msg }
                         } else {
                             classify_provider_error(&msg)
                         };
@@ -646,22 +666,12 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                         let _ = tx
                             .send(SessionEvent::TurnEnded {
                                 turn_id,
-                                stop_reason: StopReason::Error {
-                                    message: msg.clone(),
-                                },
+                                stop_reason: StopReason::Failed(cause),
                                 usage: reported_turn_usage,
                                 response_text,
                             })
                             .await;
-                        if cause.is_refusal() && !terminal_bg.swap(true, Ordering::SeqCst) {
-                            // best-effort: emit terminal failure classification.
-                            let _ = tx
-                                .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
-                                .await;
-                        }
                     } else {
-                        let stop_reason_field =
-                            val.get("stop_reason").and_then(Value::as_str).unwrap_or("");
                         let stop_reason = if subtype == "interrupted" || subtype == "cancelled" {
                             StopReason::Interrupted
                         } else if subtype == "max_tokens" || stop_reason_field == "max_tokens" {

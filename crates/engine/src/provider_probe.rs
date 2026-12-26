@@ -1152,7 +1152,7 @@ impl ProofSteps<'_> {
                     } if ended == turn_id => {
                         return match stop_reason {
                             StopReason::EndTurn => Ok(()),
-                            StopReason::Error { message } => Err(message),
+                            StopReason::Failed(cause) => Err(cause.message().to_owned()),
                             StopReason::Interrupted => Err("the turn was interrupted".to_string()),
                             StopReason::MaxTokens => {
                                 Err("the turn stopped at its token limit".to_string())

@@ -158,13 +158,19 @@ A named profile under `providers:` follows the CLI it runs: `cli: claude` takes 
 
 ### When a CLI changes the model
 
-A CLI can put another model in the place of the one a session was asked to run. Claude Code and Codex do it when a request is flagged as unsafe. Claude Code also does it when its settings name fallback models and the first one does not answer or is not available on the account. Yunta does not turn that off, and it tells every change it can see.
+A CLI can put another model in the place of the one a session was asked to run. Claude Code and Codex do it when a request is flagged as unsafe. Claude Code also does it when its settings name fallback models and the first one does not answer or is not available on the account. Yunta tells every change it can see, and one of them it decides itself:
+
+- **A flagged request goes to the runner's fallbacks.** The next one of the list takes over the work in a session of its own, with what was done and what you said. The model the CLI would put there does not answer: Claude Code starts with its own switch for it off, and where a CLI moves all the same, Yunta stops the turn and takes nothing of it. The next step starts on its own runner again.
+- **With nobody left in the list,** or no list, the model the CLI chooses goes on. That is so for a reviewer under `independence` too, which has no fallbacks. When the CLI chooses none, the step stops and [asks you for another model](../guides/recovery.md#go-on-with-another-model).
+- **Every provider keeps its own controls.** Yunta turns none of them off, and the next model judges the request with those of its provider.
+
+What holds for every change:
 
 - **The model you picked stays.** Screens and receipts keep naming it, and say beside it who took over, with the reason when the CLI gives one: `Fable 5.2 · High. Opus 4.8 took over, because Fable 5.2 does not take requests flagged as unsafe`. An answer that another model wrote says so on itself.
 - **A retry or a resume** starts on the model you picked, not on the one that took over.
 - **Spending and permission** follow the model that answers. Each turn counts for the model that ended it, and [`models_allow`](../guides/organizations.md#allow-models) judges a model the CLI moves to.
 - **Reviewers under `independence: model`** must end on different models. When two of them end on one, the step fails and says which: `review failed: logic and compatibility both ran on Haiku 5.5, and this step asks for different models.` A retry runs one of them again, the one whose CLI moved when only one did, and can take another model for it.
-- **Behind a gateway,** Yunta neither tells nor stops a change to a name it cannot place, such as `corp-large`, unless the CLI says that it moved to it.
+- **Behind a gateway,** Yunta neither tells nor stops a change to a name it cannot place, such as `corp-large`, unless the CLI says that it moved to it. Codex gives no reason there that Yunta can trust, so a request it flags does not go to the fallbacks.
 
 Run `yunta provider status` to see what each runner stands for, and `yunta check --config` to check the file. `yunta migrate --apply --id config.project.auto_models` takes out the versions an earlier starter configuration wrote.
 

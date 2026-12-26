@@ -847,21 +847,13 @@ mod unix_driver_contract {
                 })
                 .await
                 .unwrap();
-            let mut saw_quota = false;
-            while let Some(ev) = s.events.recv().await {
-                if matches!(
-                    ev,
-                    SessionEvent::Ended(SessionEnd::Failed(
-                        SessionFailureCause::QuotaExhausted { .. }
-                    ))
-                ) {
-                    saw_quota = true;
-                    break;
-                }
-            }
+            let (_, stop, _) = collect_until_turn_end(&mut s.events).await;
             assert!(
-                saw_quota,
-                "driver {} must classify QuotaExhausted",
+                matches!(
+                    stop,
+                    StopReason::Failed(SessionFailureCause::QuotaExhausted { .. })
+                ),
+                "driver {} must classify QuotaExhausted, got {stop:?}",
                 kind.as_str()
             );
             s.control.close().await.unwrap();
@@ -892,22 +884,16 @@ mod unix_driver_contract {
                 })
                 .await
                 .unwrap();
-            let mut saw_limit = false;
-            while let Some(ev) = s.events.recv().await {
-                if matches!(
-                    ev,
-                    SessionEvent::Ended(SessionEnd::Failed(SessionFailureCause::Limit {
+            let (_, stop, _) = collect_until_turn_end(&mut s.events).await;
+            assert!(
+                matches!(
+                    stop,
+                    StopReason::Failed(SessionFailureCause::Limit {
                         come_back_at: Some(_),
                         ..
-                    }))
-                ) {
-                    saw_limit = true;
-                    break;
-                }
-            }
-            assert!(
-                saw_limit,
-                "driver {} must classify transient Limit",
+                    })
+                ),
+                "driver {} must classify transient Limit, got {stop:?}",
                 kind.as_str()
             );
             s.control.close().await.unwrap();
@@ -2786,7 +2772,13 @@ done
             };
             session.control.send(turn).await.unwrap();
             let (events, stop, text) = collect_until_turn_end(&mut session.events).await;
-            assert_ne!(stop, StopReason::EndTurn, "{when_flagged:?}: {events:?}");
+            assert!(
+                matches!(
+                    stop,
+                    StopReason::Failed(SessionFailureCause::FlaggedRequest { .. })
+                ),
+                "{when_flagged:?}: {stop:?}"
+            );
             assert_eq!(text, "the first words", "{when_flagged:?}");
             let voice = events.iter().filter_map(|event| match event {
                 SessionEvent::Voice { delta } => Some(delta.as_str()),
@@ -2892,10 +2884,11 @@ done
         }
     }
 
-    /// A model the provider does not run ends the session with that cause, whatever the CLI calls
-    /// it, and an ACP agent does not go on with another of the models it lists.
+    /// A model the provider does not run is said as that cause, whatever the CLI calls it: by the
+    /// turn it refuses, or by the end of the session of an ACP agent, which refuses it before a
+    /// turn and does not go on with another of the models it lists.
     #[tokio::test]
-    async fn a_refused_model_ends_the_session_as_one_across_all_drivers() {
+    async fn a_refused_model_is_said_as_one_across_all_drivers() {
         for kind in ALL_KINDS {
             let h = Harness::new().await;
             let script = DoubleScript {
@@ -2928,19 +2921,26 @@ done
                     prompt: "go".into(),
                 })
                 .await;
-            let mut ends = Vec::new();
+            let mut said = None;
             while let Some(event) = session.events.recv().await {
-                if let SessionEvent::Ended(end) = event {
-                    ends.push(end);
-                    break;
-                }
+                said = match event {
+                    SessionEvent::Ended(SessionEnd::Failed(cause)) => Some((cause, true)),
+                    SessionEvent::TurnEnded {
+                        stop_reason: StopReason::Failed(cause),
+                        ..
+                    } => Some((cause, false)),
+                    _ => continue,
+                };
+                break;
             }
+            let ends_the_session = kind == ProviderKind::Acp;
             assert!(
                 matches!(
-                    ends.as_slice(),
-                    [SessionEnd::Failed(SessionFailureCause::RefusedModel { .. })]
+                    &said,
+                    Some((SessionFailureCause::RefusedModel { .. }, ended))
+                        if *ended == ends_the_session
                 ),
-                "{kind:?}: {ends:?}"
+                "{kind:?}: {said:?}"
             );
             session.control.close().await.unwrap();
             assert!(

@@ -129,14 +129,14 @@ yunta resume <run-id> --model opus:high
 `yunta status <run-id>` prints the command with a model that can run, and `yunta provider models` lists the others. A model is written as [`[<provider>/]<model>[:<effort>]`](../reference/cli-and-config.md#pick-the-models-of-one-run). The web app, the desktop app and the terminal UI offer the same list beside **Retry** and **Resume**.
 
 - **What it covers:** A pick is for the runner of the session that stopped, in the sessions the run has yet to open. When the step asks its reviewers to differ, it is for that one reviewer in this run. A review that finished stays as it was.
-- **What Yunta proposes:** The same model while it can still run, or the first one that can. It never proposes a model its provider refused in this run, nor a provider that ran out of quota within the last hour. You can still pick those.
+- **What Yunta proposes:** The same model while it can still run, or the first one that can. It never proposes a model its provider refused in this run, one that did not take a flagged request of that step, nor a provider that ran out of quota within the last hour. You can still pick those.
 - **While the question is open:** Stopping the run does not answer it. A resume goes back to the question, so the model of that step goes with `retry`. One for a runner (`--model @builder=opus`) goes with either.
 - **Checks:** The pick passes the checks a start makes: the provider can launch, the organization allows the model, and reviewers that must not share a model or a provider still differ from the ones that finished. A refusal changes nothing in the run and says what to pick instead. What a start only warns about, such as a model its provider does not list, is said before the run goes on.
 - **What stays:** The configuration and the runner's fallbacks stay as the run started with them. A later pick for the same session wins over an earlier one, and `rebind` drops the picks of the runners it changes.
 
 ### Rebind a runner after an account failure
 
-A runner whose account runs out of quota, or refuses its credential or its model, with no fallback runner left, fails its node. So does one whose CLI moved to a model your organization does not allow. The failure decision offers `retry`, `rebind`, and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same refusal. When you change the runner in your configuration after the failure, the decision shows what changed:
+A runner whose account runs out of quota, or refuses its credential or its model, with no fallback runner left, fails its node. So does one whose model does not take a request flagged as unsafe when its CLI has no other model for it, and one whose CLI moved to a model your organization does not allow. The failure decision offers `retry`, `rebind`, and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same refusal. When you change the runner in your configuration after the failure, the decision shows what changed:
 
 ```text
 Claude Code ran out of quota

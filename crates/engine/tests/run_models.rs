@@ -39,7 +39,9 @@ use yunta_protocol::views::{
     StoppedSessionView,
 };
 use yunta_providers::declaration::ProviderKind;
-use yunta_providers::port::{ModelReport, SessionEnd, SessionEvent, SessionFailureCause};
+use yunta_providers::port::{
+    ModelReport, SessionEnd, SessionEvent, SessionFailureCause, ToolPhase,
+};
 use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::{
     ProtocolTestMode, ProtocolTestProvider, SaidInTurn, TestProviderTrace, TurnWork,
@@ -1954,7 +1956,16 @@ fn moves_anyway(provider: &str, from: &str, to: &str, because: RelayCause) -> Pr
     ProtocolTestMode::Saying {
         provider: provider.to_owned(),
         turns: vec![SaidInTurn {
-            before_its_work: vec![moves(from, to, Some(because)), says(TURNED_DOWN)],
+            before_its_work: vec![
+                moves(from, to, Some(because)),
+                says(TURNED_DOWN),
+                SessionEvent::ToolActivity {
+                    call_id: "call-1".to_owned(),
+                    tool: "Edit".to_owned(),
+                    phase: ToolPhase::Started,
+                    details: Box::default(),
+                },
+            ],
             work: TurnWork::FulfillOnceInterrupted,
             after_its_end: Vec::new(),
         }],
@@ -2044,8 +2055,9 @@ async fn a_flagged_request_goes_to_the_next_one_of_the_line() {
 
 /// A CLI writes its first words some milliseconds after it says that it moved, before any interrupt
 /// can reach it. Nothing of a model that was turned down is taken from that notice on, whether its
-/// request goes to the next one or the organization does not allow it: no words of it are shown or
-/// told to the next session, and Yunta's own tools answer it that the session is over.
+/// request goes to the next one or the organization does not allow it: no words or calls of it are
+/// shown, none of its words are told to the next session, and Yunta's own tools answer it that the
+/// session is over. What the turn used counts for that model.
 ///
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/tools/mod.rs`
 #[tokio::test]
@@ -2067,8 +2079,10 @@ async fn nothing_of_a_model_that_was_turned_down_is_taken() {
         engine.set_voice_sink(Arc::new(move |voice| {
             keeps.lock().unwrap().push((voice.session_id, voice.text));
         }));
+        let spent = spend(&engine);
         let run = start(&engine, "build", &[]).await;
         assert_eq!(run.status, RunStatus::Finished, "{because:?}: {run:#?}");
+        assert_eq!(spent.lock().unwrap()[0], HAIKU, "{because:?}");
         assert_eq!(run.sessions.len(), 2, "{because:?}");
         let turned_down = &run.sessions[0].id;
 
@@ -2089,12 +2103,6 @@ async fn nothing_of_a_model_that_was_turned_down_is_taken() {
             [Some("session-over".to_owned()), None],
             "{because:?}: {answers:#?}"
         );
-        let events = events(&engine, &run);
-        let accepted = events.iter().filter_map(|event| match &event.body {
-            EventBody::DocumentAccepted { session, .. } => session.as_ref(),
-            _ => None,
-        });
-        assert_eq!(accepted.collect::<Vec<_>>(), [&run.sessions[1].id]);
     }
 }
 
@@ -2163,18 +2171,20 @@ async fn the_step_after_a_flagged_request_starts_on_its_own_model() {
 /// A person can turn off the switch of Claude Code themselves, and then no model goes on with a
 /// flagged request that has nobody next. The same model would meet the same request, so no route of
 /// the workflow starts it again: the person decides, and reads which model did not take it and why
-/// the step was on it. What they go on with starts at the top of the line.
+/// the step was on it. What they go on with starts at the top of the line, and no screen proposes a
+/// model that did not take the request.
 ///
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/model_views.rs`, `crates/engine/src/projection.rs`, `crates/domain/src/event.rs`
 #[tokio::test]
 async fn a_flagged_request_nobody_takes_asks_the_person() {
     let quota = ProtocolTestMode::AlwaysQuotaExhausted;
-    for (runner, claude, codex, sessions, question) in [
+    let [opus, astra] = ["Opus 5.6", "GPT 6.3 Astra"];
+    for (runner, claude, codex, refused, question) in [
         (
             "builder",
             flags("claude", None),
             ProtocolTestMode::AutoFulfill,
-            1,
+            vec![opus],
             "Opus 5.6 does not take requests flagged as unsafe\nThe build step was using Opus \
              5.6, and builder has no fallback. Go on with another model.",
         ),
@@ -2182,7 +2192,7 @@ async fn a_flagged_request_nobody_takes_asks_the_person() {
             "backed",
             flags("claude", None),
             flags("codex", None),
-            2,
+            vec![opus, astra],
             "Opus 5.6 does not take requests flagged as unsafe\nThe build step was using Opus \
              5.6, and its fallbacks could not go on either. Go on with another model.",
         ),
@@ -2190,7 +2200,7 @@ async fn a_flagged_request_nobody_takes_asks_the_person() {
             "backed",
             quota.clone(),
             flags("codex", None),
-            2,
+            vec![astra],
             "GPT 6.3 Astra does not take requests flagged as unsafe\nThe build step went on with \
              GPT 6.3 Astra because Opus 5.6 ran out of quota. Go on with another model.",
         ),
@@ -2198,7 +2208,7 @@ async fn a_flagged_request_nobody_takes_asks_the_person() {
             "backed",
             flags("claude", None),
             quota,
-            2,
+            vec![opus],
             "Codex ran out of quota\nThe build step went on with GPT 6.3 Astra because Opus 5.6 \
              does not take requests flagged as unsafe. Wait and retry, or go on with another model.",
         ),
@@ -2212,11 +2222,14 @@ async fn a_flagged_request_nobody_takes_asks_the_person() {
         apart(&engine, claude, codex);
         let run = start(&engine, "build", &[]).await;
         assert_eq!(run.status, RunStatus::Waiting, "{question}: {run:#?}");
+        let sessions = if runner == "backed" { 2 } else { 1 };
         assert_eq!(run.sessions.len(), sessions, "{question}: {run:#?}");
         let asks = failure(&engine, &run);
         assert_eq!(asks.question, question);
         let selector = asks.stopped_on.unwrap();
-        assert_eq!(selector.model.unwrap().name, "Opus 5.6", "{question}");
+        assert_eq!(selector.model.unwrap().name, opus, "{question}");
+        let not_proposed = selector.refused.iter().map(|model| model.name.as_str());
+        assert_eq!(not_proposed.collect::<Vec<_>>(), refused, "{question}");
 
         from_here_on(&engine, ProtocolTestMode::AutoFulfill);
         let run = answer(&engine, &run, "retry", None).await.unwrap();
