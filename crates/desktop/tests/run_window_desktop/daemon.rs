@@ -10,16 +10,18 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot, Notify};
 use yunta_desktop::connection::EpochNotification;
 use yunta_desktop::{DaemonOption, DesktopTransport};
+use yunta_domain::config::ConfigScope;
 use yunta_domain::id::SessionId;
+use yunta_domain::settings::{form, ConfigEdit, ConfigForm};
 use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{Method, Role};
+use yunta_protocol::methods::{ConfigEditParams, Method, Role, RunPreflightParams};
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::RunThread;
 use yunta_protocol::views::{
     DaemonStatusView, MigrationPlanView, Page, RunChange, RunView, SubscriptionEvent, VoiceMessage,
 };
-use yunta_testkit::new_run::NewRunScript;
+use yunta_testkit::new_run::{NewRunScript, Verdict};
 use yunta_testkit::run_window::{Moment, RunWindowScript, SentWords};
 
 /// The daemon of the desk. It is a remote one, so a run has an address a person can copy.
@@ -56,6 +58,9 @@ pub struct Served {
     pub voices: BTreeMap<SessionId, String>,
     /// What one session said, when no page of the script does.
     pub said: Option<(SessionId, Page<VoiceMessage>)>,
+    /// The session at work on the first task of the plan. Nobody is at the tasks without it.
+    pub at_the_task: Option<SessionId>,
+    pub receipt: Value,
     /// Every read waits for [`ScriptDaemon::answer_reads`].
     pub holds: bool,
     held: Vec<Waits>,
@@ -160,6 +165,8 @@ impl ScriptDaemon {
             chat: script.chat("empty")?,
             voices: BTreeMap::new(),
             said: None,
+            at_the_task: None,
+            receipt: Value::Null,
             holds: false,
             held: Vec::new(),
             reads: Vec::new(),
@@ -406,7 +413,8 @@ impl ScriptDaemon {
                 Ok(json!(run))
             }
             Method::RunThread => {
-                let mut thread = thread_with_parts(served.words.thread(&served.at));
+                let thread = served.words.thread(&served.at);
+                let mut thread = thread_with_parts(thread, served.at_the_task.as_ref());
                 thread["run"] = params["run_id"].clone();
                 Ok(thread)
             }
@@ -485,7 +493,28 @@ impl ScriptDaemon {
                 let opened = served.opened.join(",");
                 Ok(json!({ "ok": true, "detail": opened }))
             }
+            Method::ConfigGet if !sent.params["scope"].is_null() => Ok(json!({
+                "scope": sent.params["scope"],
+                "source": runners()?.source,
+                "revision": "rev",
+            })),
+            Method::ConfigEdit => {
+                let asked: ConfigEditParams = (serde_json::from_value(sent.params.clone()))
+                    .map_err(|error| refusal(ErrorCode::Invalid, &error.to_string()))?;
+                let edited = form(&asked.source, ConfigScope::Project, &asked.edits, None);
+                let edited =
+                    edited.map_err(|error| refusal(ErrorCode::Internal, &error.to_string()))?;
+                Ok(json!(edited))
+            }
+            Method::ConfigCheck => Ok(json!({ "ok": true, "diagnostics": [] })),
+            Method::RunPreflight => {
+                let asked: RunPreflightParams = (serde_json::from_value(sent.params.clone()))
+                    .map_err(|error| refusal(ErrorCode::Invalid, &error.to_string()))?;
+                let says = Verdict::default();
+                Ok(json!(self.new_run.report(&asked.run, asked.mode, says)))
+            }
             Method::RunPlan => Ok(plan()),
+            Method::RunReceipt => Ok(self.served().receipt.clone()),
             Method::RunChanges => Ok(changes()),
             Method::RunEvents | Method::DecisionList | Method::InitiativeList => listed(json!([])),
             _ => Ok(json!({ "ok": true })),
@@ -606,6 +635,16 @@ const TASKS: [(&str, &str, &str); 2] = [
     ),
 ];
 
+/// The runners of the project, as its Settings read them.
+fn runners() -> Result<ConfigForm, ProtocolError> {
+    let runners = ["builder", "reviewer"].map(|name| ConfigEdit::Set {
+        path: vec!["runners".into(), name.into()],
+        value: json!({ "provider": "claude", "model": "opus" }),
+    });
+    form("", ConfigScope::Project, &runners, None)
+        .map_err(|error| refusal(ErrorCode::Internal, &error.to_string()))
+}
+
 fn choices() -> Value {
     json!([{
         "id": "where",
@@ -615,7 +654,7 @@ fn choices() -> Value {
     }])
 }
 
-fn thread_with_parts(thread: RunThread) -> Value {
+fn thread_with_parts(thread: RunThread, at_the_task: Option<&SessionId>) -> Value {
     let mut thread = json!(thread);
     let entries = thread["entries"].as_array_mut().into_iter().flatten();
     for body in entries.map(|entry| &mut entry["body"]) {
@@ -638,6 +677,10 @@ fn thread_with_parts(thread: RunThread) -> Value {
             })
         });
         body["tasks"] = json!(tasks);
+        if let Some(session) = at_the_task {
+            body["tasks"][0]["state"] = json!("working");
+            body["tasks"][0]["sessions"] = json!([session]);
+        }
         body["choices"] = choices();
     }
     thread

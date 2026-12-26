@@ -220,8 +220,10 @@ impl RunWindowView {
         let at_down = at.clone();
         let (down, over) = (spot.clone(), spot.clone());
         let (text_down, text_over) = (words.plain.clone(), words.plain.clone());
+        let selector = spot.id();
         div()
             .id(spot.id())
+            .debug_selector(move || selector.to_string())
             .role(Role::Label)
             .aria_label(words.plain.clone())
             .cursor_text()

@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 
+use gpui::Pixels;
 use serde_json::{json, Value};
 use yunta_desktop::run_window::{Evidence, Pointed};
 use yunta_desktop::workspace::{ConnectionState, FactorySection, TabKind};
@@ -23,11 +24,15 @@ use yunta_domain::id::{DecisionId, RunId, SessionId};
 use yunta_domain::model::ModelPick;
 use yunta_protocol::methods::{DecisionGetParams, DecisionNoteParams, Method, PartNote};
 use yunta_protocol::thread::ThreadEntryBody;
-use yunta_render::run_window::{ANSWER, RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK};
+use yunta_render::relay::CHOOSE_WHO_TAKES_OVER;
+use yunta_render::run_window::{
+    Said, TalkLine, ANSWER, RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK,
+};
 use yunta_testkit::run_window::{
-    RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownAsks, ShownBox,
-    ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing,
-    ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion, ShownSaid, Step,
+    RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownAlong, ShownAsks,
+    ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus,
+    ShownGoing, ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion,
+    ShownSaid, Step,
 };
 
 use crate::daemon::{refusal, ScriptDaemon, Sent};
@@ -276,6 +281,20 @@ impl<'a> Driver<'a> {
         self.desk.goes_to_the_run(&self.run.clone())
     }
 
+    /// Starts the run from New run, which takes the person to its window.
+    fn starts_the_run(&mut self, warnings: &[String]) -> Outcome {
+        self.desk.press(&primary("n"))?;
+        self.desk
+            .write("new-run-text", "Cap the delay between retries")?;
+        self.desk.click("new-run-start")?;
+        let mut started = json!(self.desk.daemon.served().at.run);
+        started["warnings"] = json!(warnings);
+        (self.desk.daemon).answer(&[Method::RunStart], |_| Ok(started))?;
+        self.taken(Method::RunStart)?;
+        self.is_here = true;
+        self.desk.settle()
+    }
+
     fn uncovers(&mut self) -> Outcome {
         if !self.desk.shows("run-thread") && self.desk.shows("run-close-evidence") {
             self.desk.click("run-close-evidence")?;
@@ -456,6 +475,7 @@ impl<'a> Driver<'a> {
             self.desk.settle()?;
         }
         match step {
+            Step::BeganWith { warnings } => self.starts_the_run(warnings),
             Step::Open {} => self.opens_the_run(),
             Step::Leave {} => {
                 self.is_here = false;
@@ -930,10 +950,12 @@ impl<'a> Driver<'a> {
 
     fn opens(&mut self, opens: &ShownOpens) -> Outcome {
         match opens {
-            ShownOpens::Run { id: run, .. } => {
+            ShownOpens::Run { id: run, warnings } => {
                 let active = |s: &yunta_desktop::DesktopStore| s.active_session_id.clone();
                 let shown = self.desk.store.read_with(&self.desk.cx, |s, _| active(s));
                 same(&shown.as_str(), &run.as_str())?;
+                let done = labels(self.numbered("run-done-"));
+                stated("warnings", done, Some(&heard(warnings)))?;
                 // What follows is about the run this one started from.
                 self.desk.goes_to_the_run(&self.run.clone())
             }
@@ -1036,8 +1058,9 @@ impl<'a> Driver<'a> {
                 said,
                 further_back,
             } => {
-                let row = format!("{}/{session}", self.entry_of_session(session)?);
-                same(&self.said(&row, said)?, said)?;
+                let entry = self.entry_of_session(session)?;
+                same(&self.said(&entry, session, said)?, said)?;
+                let row = format!("{entry}/{session}");
                 same(&self.desk.shows(&format!("{row}/before")), further_back)
             }
             Step::LiveLineSays {
@@ -1365,12 +1388,31 @@ impl<'a> Driver<'a> {
 
     /// What a session said, as `expected` tells it. A group of calls that rests folded opens to
     /// be read and closes again, and one of an agent at work leaves to its live line what it runs.
-    fn said(&mut self, row: &str, expected: &[ShownSaid]) -> Outcome<Vec<ShownSaid>> {
+    fn said(
+        &mut self,
+        entry: &str,
+        session: &SessionId,
+        expected: &[ShownSaid],
+    ) -> Outcome<Vec<ShownSaid>> {
+        let row = format!("{entry}/{session}");
         let talk = format!("{row}/talk#");
         let tools = format!("{row}/tools:");
+        let things = self.things(entry, session);
+        let is_a_relay = |id: &str| things.iter().any(|(name, relay)| *relay && name == id);
         let mut said: Vec<ShownSaid> = Vec::new();
         let mut last_group = String::new();
         for at in self.desk.painted() {
+            if is_a_relay(&at.id) {
+                said.push(self.relay(&at)?);
+                continue;
+            }
+            if at.id.starts_with(&row) && at.id.ends_with("/by") {
+                match said.last_mut() {
+                    Some(ShownSaid::Prose { by, .. }) => *by = Some(at.label),
+                    other => return Err(format!("`{}` is after {other:?}", at.label)),
+                }
+                continue;
+            }
             if at.id.starts_with(&talk) {
                 // What it said and what a command printed are told apart by the eye.
                 let printed = matches!(expected.get(said.len()), Some(ShownSaid::Output { .. }));
@@ -1397,17 +1439,137 @@ impl<'a> Driver<'a> {
                 Some(ShownSaid::Tools { calls, .. }) => calls.clone(),
                 _ => Vec::new(),
             };
-            said.push(self.tools(row, &format!("{tools}{seq}"), &told)?);
+            said.push(self.tools(&row, &format!("{tools}{seq}"), &told)?);
             last_group = seq;
         }
         // A group of an agent at work whose only call is the one its live line says has no row.
         if let Some(ShownSaid::Tools { summary, calls, .. }) = expected.get(said.len()) {
             if summary.is_empty() && calls.iter().all(|call| call.status == "running") {
-                let group = self.tools(row, "nothing", calls)?;
+                let group = self.tools(&row, "nothing", calls)?;
                 said.push(group);
             }
         }
+        let lines = self.lines(&row, &things)?;
+        for (said, line) in said.iter_mut().zip(lines) {
+            match said {
+                ShownSaid::Relay { along, .. } => {
+                    *along = line.ok_or("a relay has no line")?;
+                }
+                ShownSaid::Prose { along, .. }
+                | ShownSaid::Tools { along, .. }
+                | ShownSaid::Output { along, .. } => *along = line,
+            }
+        }
         Ok(said)
+    }
+
+    /// The relay `at`, opened to be read. The list its link leads to is read in Settings, and the
+    /// person comes back.
+    fn relay(&mut self, at: &Painted) -> Outcome<ShownSaid> {
+        same(&at.open, &false)?;
+        let (models, label) = at.label.rsplit_once(", ").ok_or("a relay says no reason")?;
+        self.desk.click(&at.id)?;
+        let sentence = self.desk.label(&format!("{}/why", at.id));
+        let link = format!("{}/choose", at.id);
+        let choose = if self.desk.shows(&link) {
+            same(&self.desk.at(&link)?.label.as_str(), &CHOOSE_WHO_TAKES_OVER)?;
+            self.desk.click(&link)?;
+            let list = self.desk.at("runner-fallbacks")?.label;
+            let runner = list
+                .strip_prefix("If ")
+                .and_then(|list| list.strip_suffix(" can't run"));
+            let runner = runner.ok_or_else(|| format!("`{list}` is no list of a runner"))?;
+            self.desk.press("escape")?;
+            self.desk
+                .click(&format!("center-tab-session:{}", self.run))?;
+            Some(runner.to_string())
+        } else {
+            None
+        };
+        self.desk.click(&at.id)?;
+        Ok(ShownSaid::Relay {
+            models: signs(models),
+            label: label.to_string(),
+            sentence,
+            choose,
+            // Read with the lines of what follows.
+            along: ShownAlong::Ends,
+        })
+    }
+
+    /// The rows that begin each thing `session` said in the step `entry`, and which are relays.
+    fn things(&self, entry: &str, session: &SessionId) -> Vec<(String, bool)> {
+        let row = format!("{entry}/{session}");
+        let talk = self.desk.store.read_with(&self.desk.cx, |s, _| {
+            let window = &s.run_screen(&self.run)?.window;
+            let mut entries = window.thread()?.entries.iter();
+            let step = entries.find(|held| held.id == entry)?;
+            let ThreadEntryBody::Step { sessions, .. } = &step.body else {
+                return None;
+            };
+            Some(window.talk(sessions, session))
+        });
+        let mut told = 0;
+        let mut names = Vec::new();
+        for line in talk.unwrap_or_default() {
+            let said = match line {
+                TalkLine::Relay(relay, _) => {
+                    let name = format!("{entry}/{}/relay:{}", relay.session, relay.nth);
+                    names.push((name, true));
+                    continue;
+                }
+                TalkLine::Said { said, .. } => said,
+            };
+            let name = match said {
+                Said::Prose { seq, .. } => format!("{row}/say:{seq}:0"),
+                Said::Output { seq, .. } => format!("{row}/out:{seq}:0"),
+                Said::Tools(_) => format!("{row}/tools:{told}"),
+            };
+            names.push((name, false));
+            told += 1;
+        }
+        names
+    }
+
+    /// How far the line of its stretch goes beside each of `things`, by where the eye finds it: it
+    /// goes on to the next thing when one line starts where the other ends, and it fades where
+    /// nothing says yet what follows.
+    fn lines(&mut self, row: &str, things: &[(String, bool)]) -> Outcome<Vec<Option<ShownAlong>>> {
+        // From the first to the last pixel of the line beside each thing, and whether it fades.
+        let mut beside = Vec::new();
+        for (name, is_relay) in things {
+            let over = is_relay.then(|| self.desk.bounds(&format!("line-over:{name}")));
+            let mut runs: Option<(Pixels, Pixels, bool)> = None;
+            let calls = self.numbered(&format!("{name}/"));
+            let calls = calls.into_iter().map(|call| call.id);
+            for name in std::iter::once(name.clone()).chain(calls) {
+                let line = self.desk.bounds(&format!("line:{name}"));
+                let fades = self.desk.bounds(&format!("line-fades:{name}"));
+                let Some(line) = line.or(fades) else {
+                    continue;
+                };
+                let top = runs.map_or(line.top(), |(top, ..)| top);
+                runs = Some((top, line.bottom(), fades.is_some()));
+            }
+            let top = over.flatten().map(|over| over.top());
+            beside.push(runs.map(|(from, to, fades)| (top.unwrap_or(from), to, fades)));
+        }
+        let live = self.desk.bounds(&format!("line-fades:{row}/live"));
+        let after = live.map(|live| (live.top(), live.bottom(), true));
+        let next = beside.iter().skip(1).copied().chain([None]);
+        let mut lines = Vec::new();
+        for (at, (line, next)) in beside.iter().zip(next).enumerate() {
+            let is_last = at + 1 == beside.len();
+            let goes_to = if is_last { after } else { next };
+            let joins = |to: Pixels| goes_to.is_some_and(|(from, ..)| from == to);
+            lines.push(line.map(|(_, to, fades)| match (fades, joins(to)) {
+                (true, _) => ShownAlong::GoesOn,
+                (false, true) if is_last => ShownAlong::GoesOn,
+                (false, true) => ShownAlong::Through,
+                (false, false) => ShownAlong::Ends,
+            }));
+        }
+        Ok(lines)
     }
 
     fn tools(&mut self, row: &str, group: &str, told: &[ShownCall]) -> Outcome<ShownSaid> {
@@ -1474,7 +1636,7 @@ impl<'a> Driver<'a> {
                 about: word(format!("{row}/question/place")),
                 reading: word(format!("{row}/reading")),
                 answer: word(format!("{row}/answer#0")).unwrap_or_default(),
-                by: None,
+                by: word(format!("{row}/by")).map(|by| signs(&by)),
                 draft: draft.map(ToString::to_string),
                 used: word(format!("{row}/used")),
                 problem: word(format!("{row}/problem#0")),
@@ -1502,6 +1664,11 @@ impl<'a> Driver<'a> {
         stated("can_ask", can_ask, it.can_ask.as_ref())?;
         stated("cost", cost, it.cost.as_ref())
     }
+}
+
+/// The models of a relay in the signs the eye reads: `Opus 5.6 → Opus 4.8`.
+fn signs(spoken: &str) -> String {
+    spoken.replace(" then ", " → ").replace(" and ", " + ")
 }
 
 /// What an exchange offers whatever its answer is.
