@@ -606,8 +606,9 @@ CREATE INDEX IF NOT EXISTS idx_side_chat_spending_day
     ON side_chat_spending(person, at);";
 
 /// Keeps a ticket by the work it asks for, where a row said only its project. Each row takes the
-/// team and the workflow of its run. A row that names no run, or another project than its run's,
-/// says nothing about any work and is left behind.
+/// team and the workflow of its run. The key says `default` for a run whose starter names no
+/// project. A row that names no run, or another project than its run's, says nothing about any work
+/// and is left behind.
 pub(crate) const INCIDENTS_BY_WORK_SQL: &str = "CREATE TABLE incidents_moving AS
 SELECT
     substr(i.fingerprint, length('proj:' || s.project_id || ':') + 1) AS fingerprint,
@@ -620,7 +621,12 @@ SELECT
 FROM incidents i
 JOIN runs r ON r.run_id = i.active_run_id
 JOIN events e ON e.run_id = i.active_run_id AND e.seq = 1
-JOIN run_starters s ON s.run_id = i.active_run_id
+JOIN (
+    SELECT run_id, COALESCE(
+        NULLIF(NULLIF(trim(project_id), ''), '01J00000000000000000000000'), 'default'
+    ) AS project_id
+    FROM run_starters
+) s ON s.run_id = i.active_run_id
     AND substr(i.fingerprint, 1, length('proj:' || s.project_id || ':'))
         = 'proj:' || s.project_id || ':';
 
@@ -2142,7 +2148,7 @@ mod tests {
             "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
             "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
             "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
-            "0292b5d527fe4716d8bc19e302d1cdc0a54d2f94bf1d1bc86d03de77b7fdd2ce",
+            "7674d383341188388d522e251d3c48da8e8b316b527cc9f06b053b948283fc93",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

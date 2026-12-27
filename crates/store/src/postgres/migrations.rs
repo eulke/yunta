@@ -580,6 +580,14 @@ WHERE fingerprint NOT LIKE 'proj:%'
 const POSTGRES_MIGRATION_6_SQL: &str =
     "ALTER TABLE gateway_run_usage ADD COLUMN reserved_tokens BIGINT NOT NULL DEFAULT 0;";
 
+/// An older schema marker can come back over the table of today, whose rows stay as they are.
+const UNLESS_INCIDENTS_ARE_KEPT_BY_WORK_SQL: &str = "DO $$ BEGIN IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'incidents' AND column_name = 'workflow'
+) THEN
+";
+
+/// The parts of each migration, which run as one batch.
 const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
     (1, &[POSTGRES_MIGRATION_1_SQL]),
     (2, &[POSTGRES_MIGRATION_2_SQL]),
@@ -593,7 +601,9 @@ const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
     (
         10,
         &[
+            UNLESS_INCIDENTS_ARE_KEPT_BY_WORK_SQL,
             INCIDENTS_BY_WORK_SQL,
+            "\nEND IF; END $$;",
             RUN_TICKETS_SQL,
             DROP_ACTIVE_BRANCHES_SQL,
         ],
@@ -876,11 +886,9 @@ pub(crate) async fn apply_migrations_locked(
             .transaction()
             .await
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
-        for part in parts {
-            tx.batch_execute(part).await.map_err(|e| {
-                StoreError::Migration(format!("postgres migration {version} failed: {e}"))
-            })?;
-        }
+        tx.batch_execute(&parts.concat()).await.map_err(|e| {
+            StoreError::Migration(format!("postgres migration {version} failed: {e}"))
+        })?;
         if version == 4 {
             // Malformed-JSON-safe `audit.allowed` backfill parsed via `serde_json` in Rust
             // rather than casting untrusted TEXT `detail_json` to `jsonb`.
@@ -1048,7 +1056,7 @@ mod tests {
             ),
             (
                 10u32,
-                "1f72beddc119c662c03b43d615f43b2a76b3f16f4ed6d9e7e771aad85a5f5721",
+                "208d4972758592f5e7124d673c321cf3f52e3935a0152d155f390325eb000fce",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

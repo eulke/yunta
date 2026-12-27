@@ -926,16 +926,21 @@ fn postgres_one_work_asked_for_at_once_gives_one_run() {
 
 /// A store whose tickets were kept by project alone goes on: the run of a ticket holds its own
 /// work, and a row that names no run, or says something else than its run does, is left behind.
-/// `lose_first_event` makes the first event of a run unreadable, and `go_back` sets the version
-/// that kept the tickets that way.
+/// `lose_first_event` makes the first event of a run unreadable, and `go_back` sets the version of
+/// the store. The first of `older` is the last one that kept the tickets that way, and each of them
+/// can come back over the table of today, whose rows stay.
 fn check_tickets_kept_by_project(
     open: impl Fn() -> ControlStore,
     sql: impl Fn(&str),
     lose_first_event: impl Fn(&RunId) -> String,
-    go_back: &str,
+    go_back: impl Fn(u32) -> String,
+    older: [u32; 2],
 ) {
     let run = |nth| RunId::from_parts(1_700_000_350_000, nth);
     let [of_a_team, alone, unreadable, gone] = [1, 2, 3, 4].map(run);
+    // What a starter without a project says, each with a run.
+    let no_project = ["", "  ", "01J00000000000000000000000"];
+    let no_project: Vec<_> = no_project.into_iter().zip((5..).map(run)).collect();
     let created = |run: &RunId, project: &str, workspace: Option<&str>| {
         let mut created = run_created_event(run);
         if let EventBody::RunCreated {
@@ -975,8 +980,16 @@ fn check_tickets_kept_by_project(
         ] {
             store.append(&event).unwrap();
         }
+        for (_, run) in &no_project {
+            store.append(&created(run, "default", None)).unwrap();
+        }
     }
     sql(&lose_first_event(&unreadable));
+    for (said, run) in &no_project {
+        sql(&format!(
+            "UPDATE run_starters SET project_id = '{said}' WHERE run_id = '{run}'"
+        ));
+    }
     sql(&format!(
         "DROP TABLE incidents;
          CREATE TABLE incidents (
@@ -994,8 +1007,15 @@ fn check_tickets_kept_by_project(
              ('proj:default:github:acme/shop#5', NULL, 1, NULL),
              ('proj:mobile:github:acme/shop#1', '{of_a_team}', 1, 1700000060000),
              ('github:acme/shop#1', '{of_a_team}', 1, 1700000060000);
-         {go_back}"
+         {}",
+        go_back(older[0])
     ));
+    for (_, run) in &no_project {
+        sql(&format!(
+            "INSERT INTO incidents (fingerprint, active_run_id)
+             VALUES ('proj:default:jira:acme:{run}', '{run}')"
+        ));
+    }
 
     let store = open();
     let of_the_team = IncidentKey {
@@ -1017,18 +1037,39 @@ fn check_tickets_kept_by_project(
             occurrence_count: 2,
         }
     );
+    for (said, active) in no_project {
+        assert_eq!(
+            ask(&store, &work(&format!("jira:acme:{active}")), &run(12)),
+            IncidentCheck::Deduplicated {
+                active_run_id: active,
+                occurrence_count: 2,
+            },
+            "{said:?}"
+        );
+    }
     let left_behind = [
         work("github:acme/shop#3"),
         work("github:acme/shop#4"),
         work("github:acme/shop#5"),
         IncidentKey {
             project_id: "mobile".to_owned(),
-            ..of_the_team
+            ..of_the_team.clone()
         },
     ];
     for (nth, key) in left_behind.iter().enumerate() {
         let answer = ask(&store, key, &run(20 + nth as u128));
         assert_eq!(answer, IncidentCheck::Accepted, "{key:?}");
+    }
+    drop(store);
+
+    for (nth, version) in older.into_iter().enumerate() {
+        sql(&go_back(version));
+        let answer = ask(&open(), &of_the_team, &run(30));
+        let again = IncidentCheck::Deduplicated {
+            active_run_id: run(1),
+            occurrence_count: 6 + nth as u64,
+        };
+        assert_eq!(answer, again, "from {version}");
     }
 }
 
@@ -1054,24 +1095,9 @@ fn sqlite_tickets_kept_by_project_keep_their_runs() {
         open,
         sql,
         |run| format!("UPDATE events SET body_json = '{{' WHERE run_id = '{run}'"),
-        &go_back(13),
+        go_back,
+        [13, 8],
     );
-
-    // An older marker over the table of today keeps its rows.
-    for version in [13, 8] {
-        sql(&go_back(version));
-        let again = IncidentKey {
-            project_id: "shop".to_owned(),
-            workspace: Some("checkout".to_owned()),
-            ..work("github:acme/shop#1")
-        };
-        let answer = ask(&open(), &again, &RunId::from_parts(1_700_000_360_000, 1));
-        assert!(
-            matches!(&answer, IncidentCheck::Deduplicated { active_run_id, .. }
-                if *active_run_id == RunId::from_parts(1_700_000_350_000, 1)),
-            "from {version}: {answer:?}"
-        );
-    }
 }
 
 /// Reached by: `crates/store/src/postgres/migrations.rs`
@@ -1094,8 +1120,13 @@ fn postgres_tickets_kept_by_project_keep_their_runs() {
             postgres_sql(&dsn, &schema, batch);
         },
         |run| format!("DELETE FROM events WHERE run_id = '{run}'"),
-        "UPDATE meta SET value = '9' WHERE key = 'schema_version';
-         DELETE FROM schema_migrations WHERE version = 10;",
+        |version| {
+            format!(
+                "UPDATE meta SET value = '{version}' WHERE key = 'schema_version';
+                 DELETE FROM schema_migrations WHERE version > {version};"
+            )
+        },
+        [9, 6],
     );
 }
 
