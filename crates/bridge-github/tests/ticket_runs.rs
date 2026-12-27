@@ -745,8 +745,8 @@ async fn a_question_is_the_last_word_about_its_comment() {
     server.stop().await;
 }
 
-/// The daemon says whose command counts, also when the command needs an answer first. GitHub hides
-/// that a member is one when they keep it private, so the connector cannot tell.
+/// The daemon says whose command counts, also when the command needs an answer first. GitHub may not
+/// say that somebody is a member when they keep it private, so the connector cannot tell.
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/client/src/bridge.rs`
 #[tokio::test]
 async fn only_somebody_who_can_act_on_a_run_is_told_which_runs_an_issue_has() {

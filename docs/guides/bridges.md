@@ -44,9 +44,9 @@ One ticket can need work in several projects. Each project gets a run of its own
 
 `--project` and `--workspace` can stand anywhere in the command. Put them in quotes, or write `--` before them, when they are part of your words.
 
-A request that repeats the ticket, the project, the workspace, the workflow and the words of a run that is not over joins that run. On a server without workspaces, a comment then says which run does the work and how to close it if you want to start again. It also says when a project you asked for could not start.
+A request that repeats the ticket, the project, the workspace, the workflow and the words of a run that is not over joins that run. On a server without workspaces, an answer then says which run does the work and how to close it if you want to start again. It also says when a project you asked for could not start. On GitHub and Jira the answer is a comment, and in Slack only you see it.
 
-On a server without workspaces, only people the bridge or the server knows can name a project. Nothing starts when somebody else does, and they get no answer.
+On a server without workspaces, only people the bridge or the server knows can name a project. Nothing starts when somebody else does, and the ticket says nothing about it.
 
 - On GitHub they are the owner of the repository and the members of its organization. GitHub may not say so about a member who keeps that private.
 - On Jira they are the people in an allowed group, or every Atlassian account when you set no group.
@@ -191,7 +191,9 @@ Send Jira issue and comment events to `POST /webhook`. Use a shared webhook secr
 
 For a direct run, the ticket shows the review separately from the transition. Read **What happens next** to distinguish another planning round from implementation. If the review requires answers, open the linked decision in Yunta. The issue comment omits note text and submitted operation inputs.
 
-A change to a ticket starts only the work it brings, such as that of a label you add. A ticket with several runs moves to Done when the last one is over, as long as one of them finished. Until then, the comment of a finished run says which ones are still going.
+A change to a ticket starts only the work it brings, such as that of a label you add. A ticket with several runs moves to Done when the last one is over, as long as one of them finished. Until then, the comment of a finished run says which ones are still going. If you open a ticket again, start a run and close it, the ticket stays open.
+
+When only some people can read a comment, the answer of the bridge leaves out what the comment said, because everybody who sees the issue can read that answer.
 
 If Jira receives a run update, follow the issue comment to the open decision, stopped run, or final receipt. If Jira denies a transition, the comment stays on the issue. Check the bridge log for the issue key and transition ID, confirm which transitions the service account can perform from the current status and move the issue manually if needed. Replaying a recorded comment leaves the issue status alone.
 
@@ -231,7 +233,7 @@ On a server without workspaces, a failure card shows the step and its last avail
 
 Use a test issue on a connected project, inspect the run ID and wait for a decision. If it never appears, check webhook delivery and signatures, then inspect routing and trust. If a comment fails to resolve a decision, check the actor mapping, decision ID and allowed choices. A repeated delivery gets the run it already started, also when that run is over.
 
-When the server cannot take a ticket for the moment, the bridge answers `503` and does not count the delivery as seen. Jira sends it again by itself. On GitHub, open the webhook's recent deliveries and choose **Redeliver**.
+When the server cannot take a ticket for the moment, for example because as many runs as it allows are at work, the bridge answers `503` and does not count the delivery as seen. Work that did start is not started twice when the delivery comes again. Jira sends it again by itself. On GitHub, open the webhook's recent deliveries and choose **Redeliver**.
 
 For a custom consumer, read public events with a named cursor. Acknowledge only the last position your consumer processes successfully. Replace `42` with that position.
 

@@ -68,7 +68,8 @@ All notable product releases of Yunta are documented here.
 - A comment about a run says its project and its workflow. Jira moves a ticket to Done once the last of its runs is over. Before, the first run that finished moved it.
 - An issue goes on hearing from a run that opens its pull request in another repository. Before, the GitHub bridge said nothing more on it. You can run one bridge for each repository on the same machine, each with its own `--reader`.
 - Each run works in a folder and on a branch that no other run has, also when the project names them after the ticket. Before, the second run of a ticket could take the folder of the first one, with the work it had not committed.
-- When the server cannot take a ticket for the moment, the bridges answer `503`, so Jira sends it again.
+- When the server cannot take a ticket for the moment, or has no place for another run, the bridges answer `503`, so Jira sends it again.
+- A `#` in a command is part of your words. Before, the bridges dropped everything after it.
 
 ### Choosing models
 - Whoever starts a run picks an exact version, grouped by provider, with the effort levels that model has. New run says `Opus 5.6 · High` in the web app, the desktop app and the terminal UI, for the whole run or step by step. On the command line it is `yunta run <workflow> --model opus:high --model review=codex/gpt-6.3-astra`, and `--preflight` shows the models before anything starts. MCP and the protocol take the same picks in `models`.

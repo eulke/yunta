@@ -89,28 +89,22 @@ struct Way {
     answers: tokio::sync::Mutex<()>,
 }
 
-/// A way to the daemon at `daemon`. A request for work that comes again is answered as it was the
-/// first time, when its run started.
+/// A way to the daemon at `daemon`.
 async fn way_to(daemon: SocketAddr, way: Arc<Way>) -> SocketAddr {
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let requests = Arc::<Mutex<BTreeSet<String>>>::default();
     let pass = move |headers: HeaderMap, call: String| {
-        let (http, way, requests) = (http.clone(), Arc::clone(&way), Arc::clone(&requests));
+        let (http, way) = (http.clone(), Arc::clone(&way));
         async move {
             let read: Value = serde_json::from_str(&call).unwrap();
             let method = read["method"].as_str().unwrap().to_owned();
             way.calls.lock().unwrap().push(method.clone());
             let sent = http.post(format!("http://{daemon}/rpc")).headers(headers);
             let answer = sent.body(call).send().await.unwrap();
-            let (status, mut text) = (answer.status(), answer.text().await.unwrap());
+            let answer = (answer.status(), answer.text().await.unwrap());
             if method == "ingestion.submit" {
                 let _kept_back = way.answers.lock().await;
-                let request = read["params"]["envelope"]["idempotency_key"].to_string();
-                if !requests.lock().unwrap().insert(request) {
-                    text = text.replace("\"started\":false", "\"started\":true");
-                }
             }
-            (status, text)
+            answer
         }
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
