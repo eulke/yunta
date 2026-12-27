@@ -1,12 +1,9 @@
 //! Commands on a GitHub issue that has a run in each of two projects, sent through the signed
 //! webhook to a daemon that starts and drives those runs.
-#![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -14,14 +11,14 @@ use axum::routing::post;
 use axum::Router;
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use yunta_bridge_github::{sign_github_webhook, GitHubBridgeConfig, GitHubBridgeServer};
-use yunta_client::http::HttpClient;
+use yunta_bridge::{DefaultPlace, RunningBridge};
+use yunta_bridge_github::{start, GitHubBridgeConfig, Repository};
 use yunta_domain::event::{RunStatus, Surface};
 use yunta_domain::id::Timestamp;
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::Engine;
 use yunta_forge::port::InMemoryForge;
-use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::methods::Role;
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::RunView;
 use yunta_server::auth::AuthContext;
@@ -30,7 +27,7 @@ use yunta_server::http::RemoteServer;
 use yunta_testkit::agent_double::OpenHold;
 use yunta_testkit::parity::until;
 
-const SECRET: &str = "gh-ticket-secret";
+use crate::support::{self, comment, commit_project, follow, knows, labeled, GitHub, Who, ALICE};
 
 /// The config of each project. Until a person trusts a project more, its runs edit nothing but tests.
 const CONFIG: &str = "version: 1
@@ -84,16 +81,10 @@ nodes:
 /// An hour in milliseconds, longer than the daemon keeps the work of a run from starting again.
 const HOUR_MS: i64 = 3_600_000;
 
-/// A GitHub that has the issue or the pull request `number`, which are numbered together. It takes
-/// comments on the numbers it has.
+/// A GitHub that has the issue or the pull request `number` alone.
 fn forge_with(number: u64) -> Arc<InMemoryForge> {
     let forge = InMemoryForge::new();
-    let known = json!({
-        "number": number, "url": format!("https://github.com/acme/app/issues/{number}"),
-        "title": "Fix the cart", "body": "", "state": "open", "draft": false, "head_branch": "",
-        "base_branch": "main", "head_sha": "",
-    });
-    forge.seed_pull_request(serde_json::from_value(known).unwrap());
+    knows(&forge, number);
     Arc::new(forge)
 }
 
@@ -121,18 +112,18 @@ async fn way_to(daemon: SocketAddr, refused: Refused) -> SocketAddr {
     address
 }
 
-/// A daemon with the projects `shop` and `mobile` behind a GitHub connector. Agents open their
-/// session once `hold` lets them.
+/// A daemon with the projects `shop` and `mobile` behind a bridge. Agents open their session once
+/// `hold` lets them.
 struct Server {
-    _tmp: TempDir,
+    folder: TempDir,
     daemon: Arc<Dispatcher>,
-    /// The address a connector reaches it at, and its token.
+    /// The address a bridge reaches it at, and its token.
     daemon_at: (String, String),
     remote: RemoteServer,
-    bridge: GitHubBridgeServer,
+    bridge: RunningBridge,
     forge: Arc<InMemoryForge>,
     hold: OpenHold,
-    http: reqwest::Client,
+    github: GitHub,
     /// What the clock of the daemon says.
     now_ms: Arc<AtomicI64>,
     /// Whether the daemon refuses new work.
@@ -146,40 +137,27 @@ impl Server {
 
     /// Starts with `rules` added to the config that the daemon reads its rules from.
     async fn with_rules(rules: &str) -> Self {
-        let tmp = TempDir::new().unwrap();
-        std::fs::create_dir_all(tmp.path().join("person")).unwrap();
+        let folder = TempDir::new().unwrap();
+        std::fs::create_dir_all(folder.path().join("person")).unwrap();
         for project in ["shop", "mobile"] {
-            let root = tmp.path().join(project);
-            std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
             // The daemon reads its rules from the project it is opened in.
             let rules = if project == "shop" { rules } else { "" };
-            let config = format!("{CONFIG}{rules}");
-            std::fs::write(root.join(".yunta/config.yaml"), config).unwrap();
-            for (name, workflow) in [("fix", FIX_WF), ("ship", SHIP_WF)] {
-                let path = root.join(format!(".yunta/workflows/{name}.yaml"));
-                std::fs::write(path, workflow).unwrap();
-            }
-            for args in [
-                &["init", "-b", "main"][..],
-                &["config", "user.email", "test@example.com"][..],
-                &["config", "user.name", "Test"][..],
-                &["add", "."][..],
-                &["commit", "-m", "init"][..],
-            ] {
-                let git = std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(&root)
-                    .output();
-                assert!(git.unwrap().status.success());
-            }
+            commit_project(
+                &folder.path().join(project),
+                &[
+                    (".yunta/config.yaml", &format!("{CONFIG}{rules}")),
+                    (".yunta/workflows/fix.yaml", FIX_WF),
+                    (".yunta/workflows/ship.yaml", SHIP_WF),
+                ],
+            );
         }
 
         let forge = forge_with(7);
         let now_ms = Arc::new(AtomicI64::new(1_760_000_000_000));
-        let data = tmp.path().join("data");
+        let data = folder.path().join("data");
         let engine = Engine::open(
-            tmp.path().join("shop"),
-            tmp.path().join("person"),
+            folder.path().join("shop"),
+            folder.path().join("person"),
             data.clone(),
             forge.clone(),
             Arc::new({
@@ -187,7 +165,7 @@ impl Server {
                 move || Timestamp::from_millis(now_ms.load(Ordering::Relaxed))
             }),
             true,
-            yunta_testkit::host::host_paths(tmp.path().join("home")),
+            yunta_testkit::host::host_paths(folder.path().join("home")),
         )
         .unwrap();
         let hold = OpenHold::default();
@@ -197,33 +175,19 @@ impl Server {
         let daemon = Arc::new(daemon);
         daemon.attach_self(&daemon);
         allow_requests(&daemon, None);
-        daemon
-            .engine()
-            .set_identity_mapping("github", "alice", "alice")
-            .unwrap();
+        support::link(&daemon, "alice", "alice");
 
-        let token = |name: &str, role| {
-            let token = TokenCreateParams {
-                name: name.into(),
-                role,
-                project: None,
-                purpose: TokenPurpose::Service,
-                expires_at_ms: None,
-            };
-            daemon.tokens().create(&token).unwrap().token
-        };
-        token("alice", Role::Admin);
-        let relay = token("gh-relay", Role::BridgeRelay);
+        let relay = support::token(&daemon, "github", Role::BridgeRelay);
         let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&daemon));
         let remote = remote.await.unwrap();
         let refused = Refused::default();
         let address = way_to(remote.local_addr(), Arc::clone(&refused)).await;
         let daemon_at = (address.to_string(), relay);
         let server = Self {
-            bridge: connect(&daemon_at, GitHubBridgeConfig::default(), &forge).await,
+            bridge: connect(&daemon_at, config(), &forge).await,
             daemon_at,
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
-            _tmp: tmp,
+            github: GitHub::new(),
+            folder,
             daemon,
             remote,
             forge,
@@ -232,7 +196,7 @@ impl Server {
             refused,
         };
         for project in ["shop", "mobile"] {
-            let path = server._tmp.path().join(project);
+            let path = server.folder.path().join(project);
             server
                 .admin("project.add", json!({"name": project, "path": path}))
                 .await;
@@ -301,9 +265,10 @@ impl Server {
 
     /// Adds `label` with an event that comes as `delivery`, which is empty when GitHub names none.
     async fn label_in(&self, delivery: &str, label: &str, labels: &[&str]) -> Value {
-        let labeled = labeled(label, labels);
+        let labeled = labeled(&issue(labels), label, ALICE);
         let (status, answer) = self
-            .send_to(&self.bridge, "issues", delivery, &labeled)
+            .github
+            .sends(&self.bridge, "issues", delivery, &labeled)
             .await;
         assert_eq!(status, 200, "{label}: {answer}");
         answer
@@ -311,57 +276,16 @@ impl Server {
 
     /// Sends the comment `id` with `body` on issue #7 as `delivery`, by alice.
     async fn deliver(&self, delivery: &str, id: u64, body: &str) -> (u16, Value) {
-        self.deliver_by((10, "alice", "MEMBER"), delivery, id, body)
-            .await
+        self.deliver_by(ALICE, delivery, id, body).await
     }
 
-    /// Sends a comment by somebody, given by their account, their login and what GitHub says they
-    /// are to the repository.
-    async fn deliver_by(
-        &self,
-        (account, login, association): (u64, &str, &str),
-        delivery: &str,
-        id: u64,
-        body: &str,
-    ) -> (u16, Value) {
-        let person = json!({"id": account, "login": login, "type": "User"});
-        let payload = json!({
-            "action": "created",
-            "repository": {"full_name": "acme/app"},
-            "sender": person,
-            "issue": {
-                "number": 7, "title": "Fix the cart", "body": "It is empty on Mondays",
-                "author_association": "MEMBER",
-                "labels": [{"name": "app-shop"}, {"name": "app-mobile"}],
-            },
-            "comment": {
-                "id": id, "body": body, "author_association": association, "user": person
-            },
-        });
-        self.send_to(&self.bridge, "issue_comment", delivery, &payload)
+    /// As [`Self::deliver`], by `who`.
+    async fn deliver_by(&self, who: Who, delivery: &str, id: u64, body: &str) -> (u16, Value) {
+        let issue = issue(&["app-shop", "app-mobile"]);
+        let event = comment("acme/app", &issue, id, body, who);
+        self.github
+            .sends(&self.bridge, "issue_comment", delivery, &event)
             .await
-    }
-
-    /// Sends `payload` to `bridge` as GitHub signs it.
-    async fn send_to(
-        &self,
-        bridge: &GitHubBridgeServer,
-        event: &str,
-        delivery: &str,
-        payload: &Value,
-    ) -> (u16, Value) {
-        let payload = serde_json::to_vec(payload).unwrap();
-        let sent = self
-            .http
-            .post(format!("http://{}/webhook", bridge.local_addr()))
-            .header("x-github-event", event)
-            .header("x-github-delivery", delivery)
-            .header("x-hub-signature-256", sign_github_webhook(SECRET, &payload))
-            .body(payload)
-            .send()
-            .await
-            .unwrap();
-        (sent.status().as_u16(), sent.json().await.unwrap())
     }
 
     /// Sends `body` as a new comment on issue #7 and gives back the webhook's answer.
@@ -396,7 +320,7 @@ impl Server {
         self.admin("decision.resolve", answer).await;
     }
 
-    /// What the connector answered on the issue to commands that left work without a new run.
+    /// What the bridge answered on the issue to commands that left work without a new run.
     fn answers(&self) -> Vec<String> {
         let comments = self.forge.comments_for(7).into_iter();
         let answers = comments.filter(|comment| {
@@ -429,47 +353,34 @@ fn allow_requests(daemon: &Dispatcher, per_minute: Option<u32>) {
         rate_limit_per_minute: per_minute,
         ..OrgPolicy::default()
     };
-    // The daemon compares the age of a policy with the system's clock.
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let now = i64::try_from(now.as_millis()).unwrap();
-    let saved = daemon.policy().save_policy(policy, now, None, false);
-    saved.unwrap();
-    let engine = daemon.engine();
-    engine.set_active_policy(daemon.policy().active_policy());
+    follow(daemon, policy);
 }
 
-/// The event of `label` on issue #7, which has `labels` then.
-fn labeled(label: &str, labels: &[&str]) -> Value {
+/// Issue #7, by a member of the organization.
+fn issue(labels: &[&str]) -> Value {
     let named = |name: &&str| json!({"name": name});
     json!({
-        "action": "labeled",
-        "repository": {"full_name": "acme/app"},
-        "sender": {"id": 10, "login": "alice", "type": "User"},
-        "label": {"name": label},
-        "issue": {
-            "number": 7, "title": "Fix the cart", "body": "It is empty on Mondays",
-            "author_association": "MEMBER", "labels": labels.iter().map(named).collect::<Vec<_>>(),
-        },
+        "number": 7, "title": "Fix the cart", "body": "It is empty on Mondays",
+        "author_association": "MEMBER", "labels": labels.iter().map(named).collect::<Vec<_>>(),
     })
 }
 
-/// A connector that is set up as `config` says and speaks in `forge`.
+/// A bridge that is told of no project and no workflow.
+fn config() -> GitHubBridgeConfig {
+    GitHubBridgeConfig {
+        place: DefaultPlace::default(),
+        ..support::config()
+    }
+}
+
+/// A bridge that is set up as `config` says and speaks in `forge`.
 async fn connect(
     (address, token): &(String, String),
     config: GitHubBridgeConfig,
     forge: &Arc<InMemoryForge>,
-) -> GitHubBridgeServer {
-    let reader = &config.reader_name;
-    let client = HttpClient::connect(address, token, reader, "0.1.0", Surface::Bridge);
-    let client = client.await.unwrap();
-    let config = GitHubBridgeConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        webhook_secret: SECRET.into(),
-        poll_interval: Duration::from_millis(25),
-        ..config
-    };
-    let bridge = GitHubBridgeServer::bind(config, client, forge.clone());
-    bridge.await.unwrap()
+) -> RunningBridge {
+    let bridge = support::connect(address, token).await;
+    start(config, bridge, forge.clone()).await.unwrap()
 }
 
 /// The command a question offers for `run`.
@@ -489,8 +400,8 @@ fn sent_to(run: &RunView) -> Value {
 }
 
 /// Each comment starts a run in the project it names, which works from the words of the comment, or
-/// from the issue when it has none. Only somebody the connector or the server knows chooses it.
-/// Reached by: `crates/client/src/command_words.rs`, `crates/server/src/dispatch/ingestion.rs`
+/// from the issue when it has none. Only somebody GitHub or Yunta knows chooses it.
+/// Reached by: `crates/bridge/src/command_words.rs`, `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn a_comment_starts_work_in_the_project_it_names() {
     let server = Server::start().await;
@@ -516,7 +427,7 @@ async fn a_comment_starts_work_in_the_project_it_names() {
 
 /// A comment whose work has no new run is answered once, with the run that has it or with why its
 /// place refused it. A run that starts speaks for itself, and a stranger hears nothing.
-/// Reached by: `crates/client/src/not_started.rs`, `crates/server/src/dispatch/ingestion.rs`
+/// Reached by: `crates/bridge/src/work.rs`, `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn a_comment_that_starts_nothing_new_is_answered_once() {
     let server = Server::start().await;
@@ -544,7 +455,7 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
     let (status, answer) = server.deliver("delivery-5-again", 5, run).await;
     assert_eq!(status, 200, "{answer}");
 
-    // The server knows alice, whatever GitHub says of them, and the connector alone knows carol.
+    // The server knows alice, whatever GitHub says of them, and the bridge alone knows carol.
     let (alice, carol) = ((10, "alice", "NONE"), (11, "carol", "MEMBER"));
     let elsewhere = "/yunta run fix --project payments";
     let (status, answer) = server.deliver_by(alice, "delivery-6", 6, elsewhere).await;
@@ -582,13 +493,13 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
 
 /// Two rules send the issue to two apps. The reason of one that cannot start comes with the command
 /// for that app alone, because the comment sent again would ask for the other one too.
-/// Reached by: `crates/client/src/not_started.rs`, `crates/server/src/dispatch/ingestion.rs`
+/// Reached by: `crates/bridge/src/work.rs`, `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn the_app_that_does_not_start_is_told_with_its_own_command() {
     let server = Server::with_rules(RULES).await;
     let without_fix = |project: &str| {
         let fix = format!("{project}/.yunta/workflows/fix.yaml");
-        std::fs::remove_file(server._tmp.path().join(fix)).unwrap();
+        std::fs::remove_file(server.folder.path().join(fix)).unwrap();
         format!(
             "- `not found [not_found]: /yunta run fix --project {project}`\n\
              - `fix: verify 'workflow' identifier 'fix' exists`"
@@ -609,7 +520,7 @@ async fn the_app_that_does_not_start_is_told_with_its_own_command() {
 
 /// GitHub alone knows carol, which is enough to ask for a run here. A person like that reads why
 /// their run did not start, also when the command is written wrong, and nothing of other commands.
-/// Reached by: `crates/client/src/bridge.rs`
+/// Reached by: `crates/bridge/src/refusal.rs`
 #[tokio::test]
 async fn a_member_reads_only_why_their_own_run_did_not_start() {
     let server = Server::start().await;
@@ -638,7 +549,7 @@ async fn a_member_reads_only_why_their_own_run_did_not_start() {
 async fn no_folder_of_the_server_is_named_on_an_issue() {
     let server = Server::start().await;
     server.run_for(7, "mobile").await;
-    let folder = server._tmp.path();
+    let folder = server.folder.path();
     std::fs::rename(folder.join("mobile"), folder.join("elsewhere")).unwrap();
     let commands = ["/yunta run fix --project mobile", "/yunta say Hello"];
     for (id, command) in (1..).zip(commands) {
@@ -657,7 +568,7 @@ async fn no_folder_of_the_server_is_named_on_an_issue() {
 
 /// A delivery that comes while the daemon takes no work can be sent again, and starts it then.
 /// Nothing is said of it before, because no person has to do anything.
-/// Reached by: `crates/client/src/not_started.rs`, `crates/client/src/http.rs`
+/// Reached by: `crates/bridge/src/work.rs`, `crates/bridge/src/refusal.rs`, `crates/client/src/http.rs`
 #[tokio::test]
 async fn a_delivery_the_daemon_cannot_take_now_counts_when_it_comes_again() {
     let server = Server::start().await;
@@ -683,22 +594,23 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_it_comes_again() {
     server.stop().await;
 }
 
-/// A connector without a trigger asks the daemon whether it sends issues to teams. With no answer
+/// A bridge without a trigger asks the daemon whether it sends issues to teams. With no answer
 /// it cannot leave the issue out, so the delivery has to come again.
-/// Reached by: `crates/client/src/bridge.rs`
+/// Reached by: `crates/bridge/src/connection.rs`
 #[tokio::test]
 async fn an_issue_is_not_left_out_while_the_daemon_does_not_answer() {
     let server = Server::start().await;
     let no_trigger = GitHubBridgeConfig {
-        reader_name: "no-trigger".into(),
+        reader: "no-trigger".into(),
         trigger_label: String::new(),
-        ..GitHubBridgeConfig::default()
+        ..config()
     };
     let bridge = connect(&server.daemon_at, no_trigger, &server.forge).await;
-    let labeled = labeled("app-shop", &["app-shop"]);
+    let labeled = labeled(&issue(&["app-shop"]), "app-shop", ALICE);
     let send = async || {
-        server
-            .send_to(&bridge, "issues", "delivery-1", &labeled)
+        let github = &server.github;
+        github
+            .sends(&bridge, "issues", "delivery-1", &labeled)
             .await
     };
     server.refuse(Some("workspace.enabled"));
@@ -714,7 +626,7 @@ async fn an_issue_is_not_left_out_while_the_daemon_does_not_answer() {
 
 /// Four runs at a time have a place. A label whose work finds none starts it when its delivery comes
 /// again and one of them is over. Whoever writes a command is told, and writes it again.
-/// Reached by: `crates/client/src/not_started.rs`, `crates/engine/src/engine.rs`
+/// Reached by: `crates/bridge/src/work.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn work_that_finds_no_place_starts_later() {
     let server = Server::with_rules(RULES).await;
@@ -728,11 +640,10 @@ async fn work_that_finds_no_place_starts_later() {
         .await;
         at_work.push(run);
     }
-    let labeled = labeled("ai-ready", &["app-shop", "ai-ready"]);
+    let labeled = labeled(&issue(&["app-shop", "ai-ready"]), "ai-ready", ALICE);
     let label = async || {
-        server
-            .send_to(&server.bridge, "issues", "label", &labeled)
-            .await
+        let Server { github, bridge, .. } = &server;
+        github.sends(bridge, "issues", "label", &labeled).await
     };
     let (status, answer) = label().await;
     assert_eq!(status, 503, "{answer}");
@@ -815,7 +726,7 @@ async fn a_label_added_later_starts_the_work_it_brings() {
 /// With a run in each of two projects, a command on the issue goes to the run it names or to the
 /// only one whose state it fits. Otherwise it goes to none, and the issue gets one answer with the
 /// command for each run.
-/// Reached by: `crates/client/src/written_command.rs`, `crates/client/src/bridge.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+/// Reached by: `crates/bridge/src/written_command.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     let server = Server::start().await;
@@ -895,7 +806,7 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
 
 /// A comment that got a question is delivered again when one of the runs is over. Its command would
 /// fit the other one now, and still goes to none: its writer did not choose that run.
-/// Reached by: `crates/client/src/bridge.rs`, `crates/server/src/dispatch.rs`
+/// Reached by: `crates/bridge/src/written_command.rs`, `crates/server/src/dispatch/bridges.rs`
 #[tokio::test]
 async fn a_question_is_the_last_word_about_its_comment() {
     let server = Server::start().await;
@@ -940,8 +851,8 @@ async fn a_comment_that_two_webhooks_bring_counts_once() {
 }
 
 /// The daemon says whose command counts, also when the command needs an answer first. GitHub may not
-/// say that somebody is a member when they keep it private, so the connector cannot tell.
-/// Reached by: `crates/server/src/dispatch.rs`, `crates/client/src/bridge.rs`
+/// say that somebody is a member when they keep it private, so the bridge cannot tell.
+/// Reached by: `crates/server/src/dispatch/bridges.rs`, `crates/bridge/src/refusal.rs`
 #[tokio::test]
 async fn only_somebody_who_can_act_on_a_run_is_told_which_runs_an_issue_has() {
     let server = Server::start().await;
@@ -973,7 +884,7 @@ async fn only_somebody_who_can_act_on_a_run_is_told_which_runs_an_issue_has() {
 
 /// Every comment about a run names its project and its workflow beside its short id, because the
 /// issue can have a run in another project.
-/// Reached by: `crates/client/src/written_command.rs`
+/// Reached by: `crates/bridge/src/written_command.rs`
 #[tokio::test]
 async fn a_comment_about_a_run_names_its_project_and_workflow() {
     let server = Server::start().await;
@@ -1003,16 +914,16 @@ async fn a_comment_about_a_run_names_its_project_and_workflow() {
     server.stop().await;
 }
 
-/// A run can open its pull request in another repository than its issue's. The connector of each
+/// A run can open its pull request in another repository than its issue's. The bridge of each
 /// repository tells its own, and a number of one is never used in the other, also when both have it.
-/// Reached by: `crates/domain/src/ticket.rs`
+/// Reached by: `crates/bridge-github/src/ticket.rs`
 #[tokio::test]
 async fn a_run_is_told_on_its_issue_and_on_its_pull_request_in_another_repository() {
     let server = Server::start().await;
     server
         .forge
         .set_repository_url("https://github.com/acme/mobile");
-    let mut connectors = Vec::new();
+    let mut bridges = Vec::new();
     for (reader, repository) in [
         ("app", Some("acme/app")),
         ("mobile", Some("acme/mobile")),
@@ -1021,21 +932,19 @@ async fn a_run_is_told_on_its_issue_and_on_its_pull_request_in_another_repositor
     ] {
         let forge = forge_with(8);
         let config = GitHubBridgeConfig {
-            reader_name: reader.into(),
-            configured_repo: repository.map(Into::into),
-            ..GitHubBridgeConfig::default()
+            reader: reader.into(),
+            repository: repository.and_then(Repository::parse),
+            ..config()
         };
         let bridge = connect(&server.daemon_at, config, &forge).await;
-        connectors.push((reader, forge, bridge));
+        bridges.push((reader, forge, bridge));
     }
     let told = |words: &str| {
         let count = |forge: &Arc<InMemoryForge>| {
             let comments = forge.comments_for(8);
             comments.iter().filter(|said| said.contains(words)).count()
         };
-        let counts = connectors
-            .iter()
-            .map(|(name, forge, _)| (*name, count(forge)));
+        let counts = bridges.iter().map(|(name, forge, _)| (*name, count(forge)));
         counts.collect::<Vec<_>>()
     };
 
@@ -1065,7 +974,7 @@ async fn a_run_is_told_on_its_issue_and_on_its_pull_request_in_another_repositor
         told("run finished") == [("app", 1), ("mobile", 1), ("none", 1), ("other", 0)]
     })
     .await;
-    for (_, _, bridge) in connectors {
+    for (_, _, bridge) in bridges {
         bridge.stop().await;
     }
     server.stop().await;

@@ -3,13 +3,15 @@
 //! A tool sends an event again when it is not sure that it arrived, also after the bridge started
 //! again. What people ask counts once in the server too, by the same names. This is for the rest: an
 //! event that brings nothing to the server, and a message that would be in the tool twice.
+//!
+//! The names of events and those of messages are kept together, so the two have to differ.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::Mutex;
 use yunta_protocol::error::ProtocolError;
 
 /// Names kept: days of a busy tool, in less than a megabyte.
@@ -25,7 +27,6 @@ struct Names {
 
 impl Names {
     fn add(&mut self, name: &str) {
-        self.at_work.remove(name);
         if !self.handled.insert(name.to_owned()) {
             return;
         }
@@ -42,8 +43,21 @@ impl Names {
 pub struct Deliveries {
     names: Mutex<Names>,
     /// Held from the write of a name in the file until it is counted.
-    writing: Mutex<()>,
+    writing: tokio::sync::Mutex<()>,
     file: Option<PathBuf>,
+}
+
+/// A name that nobody else handles meanwhile. Dropped, it is free again, also when the tool hung up
+/// and nobody waits for its event any more.
+struct AtWork<'a> {
+    deliveries: &'a Deliveries,
+    name: &'a str,
+}
+
+impl Drop for AtWork<'_> {
+    fn drop(&mut self) {
+        self.deliveries.names().at_work.remove(self.name);
+    }
 }
 
 impl Deliveries {
@@ -58,52 +72,60 @@ impl Deliveries {
         }
         Self {
             names: Mutex::new(names),
-            writing: Mutex::default(),
+            writing: tokio::sync::Mutex::default(),
             file,
         }
     }
 
-    /// Takes `name` to handle it. `false` when it was handled, or is at work now.
-    pub async fn begin(&self, name: &str) -> bool {
-        let mut names = self.names.lock().await;
-        !names.handled.contains(name) && names.at_work.insert(name.to_owned())
-    }
-
-    /// Leaves `name` for the next time it comes, because this one failed.
-    pub async fn give_up(&self, name: &str) {
-        self.names.lock().await.at_work.remove(name);
-    }
-
-    /// Counts `name` as handled, from now on and after a restart. When the file cannot be written it
-    /// is left for the next time it comes.
-    pub async fn finish(&self, name: &str) -> Result<(), ProtocolError> {
+    /// Handles the `event` of the tool that has this `name`, which counts from then on. `None` when
+    /// it was handled, or is at work now. One that fails, or that the file cannot keep, is left for
+    /// the next time it comes.
+    pub async fn handle<Done>(
+        &self,
+        name: &str,
+        event: impl Future<Output = Result<Done, ProtocolError>>,
+    ) -> Result<Option<Done>, ProtocolError> {
+        let Some(_at_work) = self.begin(name) else {
+            return Ok(None);
+        };
+        let done = event.await?;
         let _writing = self.writing.lock().await;
-        let written = self.write_with(name).await;
-        let mut names = self.names.lock().await;
-        match written {
-            Ok(()) => names.add(name),
-            Err(_) => drop(names.at_work.remove(name)),
-        }
-        written
+        self.write_with(name).await?;
+        self.names().add(name);
+        Ok(Some(done))
     }
 
-    /// Leaves `message` in the tool, unless the one called `name` is there already. It counts as
-    /// there also when the file cannot be written: whoever reads it would get it twice.
-    pub async fn once<Left>(&self, name: &str, message: Left) -> Result<(), ProtocolError>
-    where
-        Left: Future<Output = Result<(), ProtocolError>>,
-    {
-        if !self.begin(name).await {
+    /// Leaves `message` in the tool, unless the one that has this `name` is there already. It counts
+    /// as there also when the file cannot keep it: whoever reads it would get it twice.
+    pub async fn once(
+        &self,
+        name: &str,
+        message: impl Future<Output = Result<(), ProtocolError>>,
+    ) -> Result<(), ProtocolError> {
+        let Some(_at_work) = self.begin(name) else {
             return Ok(());
-        }
-        if let Err(error) = message.await {
-            self.give_up(name).await;
-            return Err(error);
-        }
+        };
+        message.await?;
         let _writing = self.writing.lock().await;
         let written = self.write_with(name).await;
-        self.names.lock().await.add(name);
+        self.names().add(name);
         written
+    }
+
+    /// `None` when `name` was handled, or is at work now.
+    fn begin<'a>(&'a self, name: &'a str) -> Option<AtWork<'a>> {
+        let mut names = self.names();
+        if names.handled.contains(name) || !names.at_work.insert(name.to_owned()) {
+            return None;
+        }
+        Some(AtWork {
+            deliveries: self,
+            name,
+        })
+    }
+
+    fn names(&self) -> MutexGuard<'_, Names> {
+        self.names.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Writes the file with `name` in it. Whoever calls holds `writing` until `name` is counted, or
@@ -113,13 +135,15 @@ impl Deliveries {
             return Ok(());
         };
         let mut kept = String::new();
+        for name in self
+            .names()
+            .in_order
+            .iter()
+            .map(String::as_str)
+            .chain([name])
         {
-            let names = self.names.lock().await;
-            let earlier = names.in_order.iter().map(String::as_str);
-            for name in earlier.chain([name]) {
-                kept.push_str(name);
-                kept.push('\n');
-            }
+            kept.push_str(name);
+            kept.push('\n');
         }
         let written = tokio::task::spawn_blocking(move || write_whole(&file, &kept)).await;
         let written = written.unwrap_or_else(|lost| Err(std::io::Error::other(lost)));
@@ -155,22 +179,47 @@ mod tests {
     use std::sync::Arc;
     use tokio::task::JoinSet;
 
+    /// Whether the event `name` is handled now, because it was not before.
+    async fn is_handled(deliveries: &Deliveries, name: &str) -> bool {
+        let handled = deliveries.handle(name, async { Ok(()) }).await;
+        handled.unwrap().is_some()
+    }
+
+    async fn refused() -> Result<(), ProtocolError> {
+        Err(ProtocolError::internal("the tool is down"))
+    }
+
     #[tokio::test]
-    async fn a_delivery_counts_once_also_after_a_restart() {
+    async fn an_event_counts_once_also_after_a_restart() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("state").join("deliveries.log");
         let deliveries = Deliveries::open(Some(file.clone())).await;
-        assert!(deliveries.begin("one").await);
-        assert!(!deliveries.begin("one").await, "it is at work");
-        deliveries.finish("one").await.unwrap();
-        assert!(!deliveries.begin("one").await);
+        let event = async {
+            assert!(!is_handled(&deliveries, "one").await, "it is at work");
+            Ok("done")
+        };
+        let done = deliveries.handle("one", event).await.unwrap();
+        assert_eq!(done, Some("done"));
+        assert!(!is_handled(&deliveries, "one").await);
 
-        assert!(deliveries.begin("failed").await);
-        deliveries.give_up("failed").await;
-
+        assert!(deliveries.handle("failed", refused()).await.is_err());
         let again = Deliveries::open(Some(file)).await;
-        assert!(!again.begin("one").await);
-        assert!(again.begin("failed").await);
+        assert!(!is_handled(&again, "one").await);
+        for deliveries in [deliveries, again] {
+            assert!(is_handled(&deliveries, "failed").await);
+        }
+    }
+
+    /// A tool hangs up on a bridge that takes long, and sends the event again.
+    #[tokio::test]
+    async fn an_event_that_nobody_waits_for_any_more_can_come_again() {
+        let deliveries = Deliveries::open(None).await;
+        tokio::select! {
+            biased;
+            _ = deliveries.handle("slow", std::future::pending::<Result<(), _>>()) => {}
+            handled = is_handled(&deliveries, "slow") => assert!(!handled, "it is at work"),
+        }
+        assert!(is_handled(&deliveries, "slow").await);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -181,14 +230,12 @@ mod tests {
         let mut at_work = JoinSet::new();
         for name in 0..32 {
             let deliveries = Arc::clone(&deliveries);
-            at_work.spawn(async move { deliveries.finish(&name.to_string()).await });
+            at_work.spawn(async move { is_handled(&deliveries, &name.to_string()).await });
         }
-        for done in at_work.join_all().await {
-            done.unwrap();
-        }
+        assert_eq!(at_work.join_all().await, [true; 32]);
         let again = Deliveries::open(Some(file)).await;
         for name in 0..32 {
-            assert!(!again.begin(&name.to_string()).await, "{name}");
+            assert!(!is_handled(&again, &name.to_string()).await, "{name}");
         }
     }
 
@@ -199,13 +246,13 @@ mod tests {
         let many: String = (0..KEPT).map(|n| format!("{n}\n")).collect();
         std::fs::write(&file, many).unwrap();
         let deliveries = Deliveries::open(Some(file.clone())).await;
-        assert!(!deliveries.begin("0").await);
-        assert!(deliveries.begin("new").await);
-        deliveries.finish("new").await.unwrap();
-        for deliveries in [deliveries, Deliveries::open(Some(file)).await] {
-            assert!(!deliveries.begin("new").await);
-            assert!(!deliveries.begin("1").await);
-            assert!(deliveries.begin("0").await);
+        assert!(!is_handled(&deliveries, "0").await);
+        assert!(is_handled(&deliveries, "new").await);
+        let again = Deliveries::open(Some(file)).await;
+        for deliveries in [deliveries, again] {
+            for (name, is_new) in [("new", false), ("1", false), ("0", true)] {
+                assert_eq!(is_handled(&deliveries, name).await, is_new, "{name}");
+            }
         }
     }
 
@@ -217,16 +264,22 @@ mod tests {
         std::fs::write(&taken, "a file, not a folder").unwrap();
         let deliveries = Deliveries::open(Some(taken.join("deliveries.log"))).await;
 
-        assert!(deliveries.begin("event").await);
-        assert!(deliveries.finish("event").await.is_err());
-        assert!(deliveries.begin("event").await);
+        let mut handled = 0;
+        for _ in 0..2 {
+            let event = async {
+                handled += 1;
+                Ok(())
+            };
+            assert!(deliveries.handle("event", event).await.is_err());
+        }
+        assert_eq!(handled, 2);
 
         assert!(deliveries.once("message", async { Ok(()) }).await.is_err());
         let twice = async { panic!("the message is there") };
         deliveries.once("message", twice).await.unwrap();
 
-        let refused = async { Err(ProtocolError::internal("the tool is down")) };
-        assert!(deliveries.once("later", refused).await.is_err());
-        assert!(deliveries.begin("later").await);
+        for _ in 0..2 {
+            assert!(deliveries.once("later", refused()).await.is_err());
+        }
     }
 }

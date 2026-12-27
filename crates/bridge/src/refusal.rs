@@ -64,6 +64,19 @@ impl Commander {
     }
 }
 
+/// Why a command does nothing to a run of a server with workspaces, where a bridge gets no event of
+/// any run and shows none. The server would take it: a person can command from a bridge the runs they
+/// can open. Whether one may be reached from a place of the tool is for each bridge to say.
+#[must_use]
+pub fn runs_of_teams() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Refused,
+        Some("runs_of_teams"),
+        "The runs of this server belong to teams, so a command written here cannot reach them. \
+         Open the run in Yunta.",
+    )
+}
+
 /// What the person who wrote `command` reads of its `refusal`, in the words of `refused`, which
 /// writes a command and why it is refused. A `/yunta run` that several places refused has a reason in
 /// each.

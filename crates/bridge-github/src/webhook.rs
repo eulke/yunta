@@ -1,0 +1,519 @@
+//! What GitHub sends, and what becomes of each event.
+//!
+//! GitHub waits ten seconds for an answer, and keeps it where whoever set the webhook up can read
+//! it. So the answer says what was done with the event or why nothing was, and no event waits for a
+//! run to go on.
+//!
+//! The same event can come twice. Sent again it has the same delivery, and counts once. A repository
+//! and its organization can also have a webhook each, and then a comment comes in two deliveries: it
+//! is told by its own number.
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use yunta_bridge::domain::event::RunStatus;
+use yunta_bridge::domain::ingestion::{
+    ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemTriggerActor,
+};
+use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::protocol::methods::RunSyncParams;
+use yunta_bridge::protocol::views::RunView;
+use yunta_bridge::refusal::Commander;
+use yunta_bridge::webhook::{is_signed, status_of};
+use yunta_bridge::written_command::{asks_for_a_run, written_command};
+
+use crate::command::CommentCommand;
+use crate::comment::MARK;
+use crate::ticket::Repository;
+use crate::{GitHub, REPOSITORY, TYPE};
+
+/// Who an event is by when GitHub names nobody. No login has parentheses, so nobody is linked to it,
+/// and Yunta does not take the event for one of the bridge itself, as it would without an account.
+const NOBODY: &str = "(nobody)";
+
+pub(crate) fn routes(github: Arc<GitHub>) -> Router {
+    Router::new()
+        .route("/webhook", post(receive))
+        .route("/github/webhook", post(receive))
+        .with_state(github)
+}
+
+async fn receive(State(github): State<Arc<GitHub>>, headers: HeaderMap, body: Bytes) -> Response {
+    let header = |name| {
+        let said = headers.get(name).and_then(|said| said.to_str().ok());
+        said.map(str::trim).unwrap_or_default()
+    };
+    let (secret, signature) = (&github.config.webhook_secret, header("x-hub-signature-256"));
+    if !is_signed(secret, "sha256=", &body, signature) {
+        let refused = Json(json!({ "error": "invalid_signature" }));
+        return (StatusCode::UNAUTHORIZED, refused).into_response();
+    }
+    let delivery = Some(header("x-github-delivery")).filter(|delivery| !delivery.is_empty());
+    match github
+        .handle(header("x-github-event"), delivery, &body)
+        .await
+    {
+        Ok(done) => Json(done).into_response(),
+        Err(why) => (status_of(why.code), Json(json!({ "error": why }))).into_response(),
+    }
+}
+
+/// An event of GitHub, of any kind.
+#[derive(Deserialize)]
+struct Event {
+    #[serde(default)]
+    action: String,
+    repository: Option<SentRepository>,
+    sender: Option<Account>,
+    issue: Option<Issue>,
+    comment: Option<Comment>,
+    label: Option<Label>,
+    pull_request: Option<PullRequest>,
+}
+
+#[derive(Deserialize)]
+struct SentRepository {
+    #[serde(default)]
+    full_name: String,
+}
+
+/// Somebody on GitHub, or a bot.
+#[derive(Deserialize)]
+struct Account {
+    id: Option<u64>,
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct Label {
+    name: String,
+}
+
+/// An issue, or a pull request as an issue.
+#[derive(Deserialize)]
+pub(crate) struct Issue {
+    pub(crate) number: u64,
+    /// Its web address, which is what a run that opened it as a pull request is known by.
+    #[serde(default)]
+    pub(crate) html_url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    /// What its author is to the repository.
+    #[serde(default)]
+    author_association: String,
+    #[serde(default)]
+    labels: Vec<Label>,
+    /// Only there when it is a pull request.
+    #[serde(default)]
+    pull_request: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Comment {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    author_association: String,
+    user: Option<Account>,
+}
+
+#[derive(Deserialize)]
+struct PullRequest {
+    /// Its web address, which is what the run that opened it is known by.
+    #[serde(default)]
+    html_url: String,
+    head: Option<Branch>,
+    base: Option<Branch>,
+}
+
+/// One side of a pull request.
+#[derive(Deserialize)]
+struct Branch {
+    /// Gone when somebody deleted the repository of a fork.
+    repo: Option<SentRepository>,
+}
+
+impl SentRepository {
+    fn named(&self) -> Option<Repository> {
+        Repository::parse(&self.full_name)
+    }
+}
+
+impl Account {
+    /// What a person's account is linked by. GitHub takes any case for a login, so it is said in one.
+    fn name(account: Option<&Self>) -> String {
+        let login = account.map(|account| account.login.trim().to_ascii_lowercase());
+        let login = login.filter(|login| !login.is_empty());
+        login.unwrap_or_else(|| NOBODY.into())
+    }
+
+    /// Whether this is `account`, a login or an account id.
+    fn is(&self, account: &str) -> bool {
+        self.login.eq_ignore_ascii_case(account)
+            || self.id.is_some_and(|id| id.to_string() == account)
+    }
+}
+
+impl Issue {
+    pub(crate) const fn is_pull_request(&self) -> bool {
+        self.pull_request.is_some()
+    }
+
+    /// Whether GitHub says that its author is one of the organization's own.
+    pub(crate) fn content_trust(&self) -> ContentTrust {
+        if is_own(&self.author_association) {
+            ContentTrust::Internal
+        } else {
+            ContentTrust::ExternalUntrusted
+        }
+    }
+
+    /// The issue as Yunta takes it, in `repository`.
+    pub(crate) fn work_item(&self, repository: &Repository) -> WorkItemPayload {
+        let what = if self.is_pull_request() {
+            "PullRequest"
+        } else {
+            "Issue"
+        };
+        WorkItemPayload {
+            title: self.title.clone(),
+            body_markdown: self.body.clone().unwrap_or_default(),
+            labels: self.labels.iter().map(|label| label.name.clone()).collect(),
+            facts: [
+                (REPOSITORY, repository.to_string()),
+                (TYPE, what.to_owned()),
+            ]
+            .into(),
+            artifacts: Vec::new(),
+        }
+    }
+}
+
+impl PullRequest {
+    /// Whether it comes from another repository than `base`, where anybody can push. Also when
+    /// GitHub does not say where it comes from.
+    fn is_from_a_fork(&self, base: &Repository) -> bool {
+        let named = |side: &Option<Branch>| side.as_ref()?.repo.as_ref()?.named();
+        let base = named(&self.base).unwrap_or_else(|| base.clone());
+        named(&self.head) != Some(base)
+    }
+}
+
+/// Whether `association` is what GitHub calls people of the organization.
+fn is_own(association: &str) -> bool {
+    ["MEMBER", "OWNER"]
+        .iter()
+        .any(|own| association.eq_ignore_ascii_case(own))
+}
+
+fn ignored(why: &str) -> Value {
+    json!({ "ok": true, "ignored": why })
+}
+
+/// The run that a change of a pull request is about, among the `runs` that opened it: one at work
+/// goes before one that stopped, and that before one that is over.
+fn about(runs: Vec<RunView>) -> Option<RunView> {
+    runs.into_iter().max_by_key(|run| {
+        let at_work = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+        (at_work, !run.status.is_final(), run.id.clone())
+    })
+}
+
+impl GitHub {
+    /// Does what the event of this `kind` asks for, once. Gives what GitHub is answered.
+    async fn handle(
+        self: &Arc<Self>,
+        kind: &str,
+        delivery: Option<&str>,
+        body: &[u8],
+    ) -> Result<Value, ProtocolError> {
+        if kind == "ping" {
+            return Ok(json!({ "ok": true, "event": "ping" }));
+        }
+        let event: Event = serde_json::from_slice(body).map_err(|why| {
+            let why = format!("malformed GitHub webhook JSON: {why}");
+            ProtocolError::invalid("invalid_payload", why)
+        })?;
+        let is_of_pull_request = matches!(kind, "pull_request" | "pull_request_review");
+        if is_of_pull_request && delivery.is_none() {
+            return Err(without_a_name());
+        }
+        let is_mine = |by: &Account| by.is(&self.config.bot_account);
+        if event.sender.as_ref().is_some_and(is_mine) {
+            return Ok(ignored("bot_sender"));
+        }
+        let repository = self.repository_of(&event)?;
+        if !is_of_pull_request && !matches!(kind, "issues" | "issue_comment") {
+            return Ok(ignored("unsupported_event"));
+        }
+        let handled = async {
+            match kind {
+                "issues" => self.issue_changed(&repository, event, delivery).await,
+                "issue_comment" => self.commented(&repository, event, delivery).await,
+                _ => self.pull_request_changed(&repository, event).await,
+            }
+        };
+        let Some(delivery) = delivery else {
+            return handled.await;
+        };
+        let name = format!("event/{delivery}");
+        let once = self.deliveries.handle(&name, handled).await?;
+        once.ok_or_else(|| {
+            let why = format!("GitHub delivery `{delivery}` was already processed or is in flight");
+            ProtocolError::new(ErrorCode::Conflict, Some("duplicate_webhook_delivery"), why)
+        })
+    }
+
+    /// The repository of `event`, when this bridge is for it.
+    fn repository_of(&self, event: &Event) -> Result<Repository, ProtocolError> {
+        let sent = event.repository.as_ref().ok_or_else(|| {
+            let why = "GitHub webhook payload missing `repository`";
+            ProtocolError::invalid("missing_repository", why)
+        })?;
+        let sent = sent.named().ok_or_else(|| {
+            let why = "GitHub webhook `repository` must include non-empty owner and name";
+            ProtocolError::invalid("invalid_repository", why)
+        })?;
+        match &self.config.repository {
+            Some(own) if *own != sent => {
+                let why =
+                    format!("GitHub webhook repository `{sent}` does not match configured `{own}`");
+                Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("repository_mismatch"),
+                    why,
+                ))
+            }
+            _ => Ok(sent),
+        }
+    }
+
+    /// An issue that is opened, or gets a label, asks for the work of every rule that holds for it.
+    async fn issue_changed(
+        &self,
+        repository: &Repository,
+        event: Event,
+        delivery: Option<&str>,
+    ) -> Result<Value, ProtocolError> {
+        let Some(issue) = event.issue else {
+            return Ok(ignored("missing_issue"));
+        };
+        let item = issue.work_item(repository);
+        if item.body_markdown.contains(MARK) {
+            return Ok(ignored("bridge_marker"));
+        }
+        let added = match (event.action.as_str(), event.label) {
+            ("opened", _) => None,
+            ("labeled", Some(label)) => Some(label.name),
+            _ => return Ok(ignored("untriggered_issue_action")),
+        };
+        // The trigger brings an issue in, whatever other labels it has. A label added to one that is
+        // already in is news too, because a rule can wait for it.
+        let trigger = self.config.trigger_label.trim();
+        let is_trigger = |label: &str| label.eq_ignore_ascii_case(trigger);
+        let is_in = if trigger.is_empty() {
+            self.bridge.has_workspaces().await?
+        } else {
+            item.labels
+                .iter()
+                .chain(&added)
+                .any(|label| is_trigger(label))
+        };
+        if !is_in {
+            return Ok(ignored("untriggered_issue_action"));
+        }
+        let before = added.filter(|label| !is_trigger(label)).map(|added| {
+            let mut before = item.clone();
+            before
+                .labels
+                .retain(|label| !label.eq_ignore_ascii_case(&added));
+            before
+        });
+        let ticket = repository.ticket(issue.number);
+        let place = &self.config.place;
+        let envelope = WorkItemEnvelope {
+            trigger_actor: WorkItemTriggerActor {
+                external_account_id: Account::name(event.sender.as_ref()),
+                trusted: false,
+            },
+            content_trust: issue.content_trust(),
+            before,
+            // Without the name of its delivery, nothing tells this event from another of the issue.
+            ..self.bridge.work_item(ticket, delivery, place, item)
+        };
+        let ingested = self.bridge.submit_event(envelope).await?;
+        Ok(json!({ "ok": true, "ingested": ingested }))
+    }
+
+    /// A comment can give a command.
+    async fn commented(
+        self: &Arc<Self>,
+        repository: &Repository,
+        event: Event,
+        delivery: Option<&str>,
+    ) -> Result<Value, ProtocolError> {
+        if event.action != "created" {
+            return Ok(ignored("non_created_comment"));
+        }
+        let (Some(issue), Some(comment)) = (event.issue, event.comment) else {
+            return Ok(ignored("missing_comment"));
+        };
+        if comment.body.contains(MARK) {
+            return Ok(ignored("bridge_marker"));
+        }
+        let is_mine = |by: &Account| by.is(&self.config.bot_account);
+        if comment.user.as_ref().is_some_and(is_mine) {
+            return Ok(ignored("bot_commenter"));
+        }
+        let Some(written) = written_command(&comment.body) else {
+            return Ok(ignored("no_command"));
+        };
+        let of_comment = comment.id.map(|id| format!("comment-{id}"));
+        let name = of_comment.or_else(|| delivery.map(Into::into));
+        let name = name.ok_or_else(without_a_name)?;
+        let account = Account::name(comment.user.as_ref().or(event.sender.as_ref()));
+        let by = Commander {
+            person: self.bridge.person(account, format!("{repository}:{name}")),
+            vouched: asks_for_a_run(written) && self.is_member(&issue, &comment).await,
+        };
+        let command = CommentCommand {
+            ticket: repository.ticket(issue.number),
+            issue: &issue,
+            name,
+            written,
+            goes_on: comment.body.trim().contains(['\r', '\n']),
+            by,
+        };
+        self.obey(&command).await
+    }
+
+    /// Whether GitHub says that whoever wrote `comment` is one of the organization's own. Not on a
+    /// pull request from a fork, where anybody can put words in front of them.
+    async fn is_member(&self, issue: &Issue, comment: &Comment) -> bool {
+        is_own(&comment.author_association)
+            && !(issue.is_pull_request() && self.is_from_a_fork(issue.number).await)
+    }
+
+    /// Whether the pull request `number` comes from a fork. One that GitHub does not show counts as
+    /// if it did.
+    async fn is_from_a_fork(&self, number: u64) -> bool {
+        let forge = Arc::clone(&self.forge);
+        let read = tokio::task::spawn_blocking(move || forge.get_pull_request(number)).await;
+        !matches!(read, Ok(Ok(shown)) if !shown.is_fork)
+    }
+
+    /// A change of a pull request, or a review of it, has the run that opened it look at it now
+    /// instead of at its next turn.
+    async fn pull_request_changed(
+        &self,
+        repository: &Repository,
+        event: Event,
+    ) -> Result<Value, ProtocolError> {
+        let Some(pull_request) = event.pull_request else {
+            return Ok(ignored("missing_pull_request"));
+        };
+        if pull_request.is_from_a_fork(repository) {
+            return Ok(ignored("fork_pull_request"));
+        }
+        let opened_it = self.bridge.runs_of([pull_request.html_url]).await?;
+        let Some(run) = about(opened_it) else {
+            return Ok(ignored("untracked_pr"));
+        };
+        let sync = RunSyncParams {
+            run_id: run.id,
+            return_after_commit: true,
+        };
+        let _: RunView = self.bridge.call("run.sync", &sync).await?;
+        Ok(json!({ "ok": true, "synced": true, "run_id": sync.run_id }))
+    }
+}
+
+/// The refusal of an event that nothing tells from the same one sent again.
+fn without_a_name() -> ProtocolError {
+    let why = "GitHub webhook requires a non-empty X-GitHub-Delivery header";
+    ProtocolError::invalid("missing_delivery_id", why)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::comment::tests::run_of;
+    use yunta_bridge::domain::id::RunId;
+
+    /// Several runs can have opened one pull request, and it is news for the one at work.
+    #[test]
+    fn a_change_of_a_pull_request_is_about_the_run_at_work() {
+        let id = |last: u8| RunId::parse(format!("01ARZ3NDEKTSV4RRFFQ69G5FH{last}")).unwrap();
+        let mut runs = Vec::new();
+        assert_eq!(about(runs.clone()), None);
+        for (last, status) in [
+            (4, RunStatus::Finished),
+            (3, RunStatus::Stopped),
+            (1, RunStatus::Waiting),
+            (2, RunStatus::Running),
+        ] {
+            runs.push(run_of(10, &id(last), status));
+            let run = about(runs.clone()).unwrap();
+            assert_eq!(run.id, id(last), "{status:?}");
+        }
+    }
+
+    /// Anybody can push to a fork. A pull request whose origin GitHub does not say counts as one.
+    #[test]
+    fn a_pull_request_is_of_the_repository_only_when_github_says_so() {
+        let app = Repository::parse("acme/app").unwrap();
+        let is_from_a_fork = |sides: Value| {
+            let sent: PullRequest = serde_json::from_value(sides).unwrap();
+            sent.is_from_a_fork(&app)
+        };
+        let of = |name: &str| json!({ "repo": { "full_name": name } });
+        for (sides, from_a_fork) in [
+            (
+                json!({ "head": of("Acme/App"), "base": of("acme/app") }),
+                false,
+            ),
+            (json!({ "head": of("acme/app") }), false),
+            (
+                json!({ "head": of("mallory/app"), "base": of("acme/app") }),
+                true,
+            ),
+            (
+                json!({ "head": { "repo": null }, "base": of("acme/app") }),
+                true,
+            ),
+            (json!({ "head": of(""), "base": of("acme/app") }), true),
+            (json!({}), true),
+        ] {
+            assert_eq!(is_from_a_fork(sides.clone()), from_a_fork, "{sides}");
+        }
+    }
+
+    /// An account is linked by one text, whatever case somebody writes their login in, and an event
+    /// of nobody is never one of the bridge itself, which has no account.
+    #[test]
+    fn an_account_is_said_in_one_way() {
+        let account = |login: &str| Account {
+            id: Some(7),
+            login: login.into(),
+        };
+        assert_eq!(Account::name(Some(&account("OctoCat"))), "octocat");
+        for nobody in [None, Some(&account(" "))] {
+            assert_eq!(Account::name(nobody), NOBODY);
+        }
+        let bot = account("Yunta-Bot");
+        assert!(bot.is("yunta-bot") && bot.is("7") && !bot.is("yunta"));
+    }
+}

@@ -13,6 +13,7 @@ backon.workspace = true
 clap.workspace = true
 const-hex.workspace = true
 hmac.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -28,6 +29,10 @@ yunta-render.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+yunta-engine.workspace = true
+yunta-forge.workspace = true
+yunta-server.workspace = true
+yunta-testkit.workspace = true
 
 [lints]
 workspace = true

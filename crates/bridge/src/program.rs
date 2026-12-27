@@ -17,7 +17,7 @@ use std::time::Duration;
 use clap::builder::NonEmptyStringValueParser;
 use tracing_subscriber::EnvFilter;
 use yunta_client::home::default_data_dir;
-use yunta_client::http::ClientCaBundle;
+use yunta_client::http::{http_client_builder, ClientCaBundle};
 use yunta_domain::bridges::BridgeDescription;
 use yunta_protocol::error::ProtocolError;
 
@@ -95,11 +95,13 @@ pub fn said(option: Option<String>) -> Option<String> {
     option.filter(|said| !said.trim().is_empty())
 }
 
-/// The certificates that every connection of a bridge trusts, also those to its tool: the ones of
-/// the system and the ones in `YUNTA_CA_CERT`.
-pub async fn trusted_certificates() -> Result<ClientCaBundle, NotStarted> {
+/// The start of the client that calls the API of the tool. It trusts what the connection with Yunta
+/// does: the certificates of the system and the ones in `YUNTA_CA_CERT`.
+pub async fn http_client() -> Result<reqwest::ClientBuilder, NotStarted> {
+    let refused = |why: &dyn fmt::Display| NotStarted::option(format!("`YUNTA_CA_CERT`: {why}"));
     let trusted = ClientCaBundle::from_env().await;
-    trusted.map_err(|why| NotStarted::option(format!("`YUNTA_CA_CERT`: {why}")))
+    let trusted = trusted.map_err(|why| refused(&why))?;
+    http_client_builder(&trusted).map_err(|why| refused(&why))
 }
 
 /// Why the program of a bridge ends before the bridge is at work.

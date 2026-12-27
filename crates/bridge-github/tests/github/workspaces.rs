@@ -1,54 +1,23 @@
-//! Signed GitHub webhook integration tests verifying that the bridge transports
-//! issue context while the server decides workspace, project, and workflow
-//! centrally through declarative automation rules.
-#![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+//! A server with workspaces, whose rules send each issue to a team.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use yunta_bridge_github::{sign_github_webhook, GitHubBridgeConfig, GitHubBridgeServer};
-use yunta_client::http::HttpClient;
-use yunta_domain::event::Surface;
-use yunta_domain::id::Timestamp;
+use yunta_bridge::DefaultPlace;
+use yunta_bridge_github::{start, GitHubBridgeConfig};
+use yunta_domain::event::{EventBody, Surface};
+use yunta_domain::id::{RunId, Timestamp};
 use yunta_engine::engine::Engine;
 use yunta_forge::port::InMemoryForge;
-use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::methods::Role;
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
+use yunta_testkit::parity::until;
 
-fn init_git_project(root: &std::path::Path, workflows: &[(&str, &str)]) {
-    std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
-    std::fs::write(root.join(".yunta/config.yaml"), "version: 1\n").unwrap();
-    std::fs::write(root.join("README.md"), "# Service\n").unwrap();
-    for (name, yaml) in workflows {
-        std::fs::write(root.join(format!(".yunta/workflows/{name}.yaml")), yaml).unwrap();
-    }
-    for args in [
-        &["init", "-b", "main"][..],
-        &["add", "."][..],
-        &[
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "user.name=Test",
-            "commit",
-            "-m",
-            "init",
-        ][..],
-    ] {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-    }
-}
+use crate::support::{comment, commit_project, config, connect, knows, link, token, GitHub, Who};
 
 const FIX_WF: &str = r#"version: 1
 description: Fix checkout webhook retries
@@ -61,269 +30,160 @@ nodes:
     options: [{id: approve, label: Approve}]
 "#;
 
+/// The person `alice` has an account there of another name.
+const OCTO_ALICE: Who = (10, "Octo-Alice", "MEMBER");
+
+/// The bridge says what an issue is, and the rules of the server say which team it is for. Whoever
+/// brings it starts only what they may, and somebody that Yunta does not know starts nothing. Runs
+/// belong to teams there and an issue can be public. So nothing is told of them on the issue, and no
+/// command reaches one.
+///
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/bridges.rs`, `crates/domain/src/workspaces.rs`, `crates/bridge/src/refusal.rs`
 #[tokio::test]
 async fn signed_github_issue_routes_via_server_workspace_automation_and_blocks_unauthorized_actors()
 {
-    let tmp = TempDir::new().unwrap();
-    std::fs::create_dir_all(tmp.path().join("person")).unwrap();
-    init_git_project(&tmp.path().join("shop"), &[("fix", FIX_WF)]);
-    init_git_project(&tmp.path().join("vault"), &[("fix", FIX_WF)]);
-
-    let data = tmp.path().join("data");
+    let folder = TempDir::new().unwrap();
+    std::fs::create_dir_all(folder.path().join("person")).unwrap();
+    for project in ["shop", "vault"] {
+        let files = [
+            (".yunta/config.yaml", "version: 1\n"),
+            (".yunta/workflows/fix.yaml", FIX_WF),
+        ];
+        commit_project(&folder.path().join(project), &files);
+    }
+    let data = folder.path().join("data");
     let engine = Engine::open(
-        tmp.path().join("shop"),
-        tmp.path().join("person"),
+        folder.path().join("shop"),
+        folder.path().join("person"),
         data.clone(),
         Arc::new(InMemoryForge::new()),
         Arc::new(|| Timestamp::from_millis(1_760_000_000_000)),
         true,
-        yunta_testkit::host::host_paths(tmp.path().join("home")),
+        yunta_testkit::host::host_paths(folder.path().join("home")),
     )
     .unwrap();
-    let disp = Arc::new(
-        Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap(),
-    );
-    let admin = AuthContext::local_admin("admin".into());
-    for name in ["shop", "vault"] {
-        let r = disp
-            .handle_with_auth(
-                RpcRequest::new(
-                    RpcId::Number(1),
-                    "project.add",
-                    json!({ "name": name, "path": tmp.path().join(name) }),
-                ),
-                Surface::Cli,
-                &admin,
-            )
-            .await;
-        assert!(r.error.is_none(), "{:?}", r.error);
-    }
-
-    let save = disp
-        .handle_with_auth(
-            RpcRequest::new(
-                RpcId::Number(1),
-                "workspace.save",
-                json!({
-                    "workspace": {
-                        "id": "commerce",
-                        "name": "Commerce",
-                        "projects": ["shop", "vault"],
-                        "members": [
-                            { "subject": "alice", "project": "shop", "access": "run" }
-                        ],
-                        "automations": [
-                            {
-                                "id": "gh-shop-retries",
-                                "source": "github",
-                                "pattern": "*retry*",
-                                "project": "shop",
-                                "workflow": "fix",
-                                "enabled": true,
-                                "conditions": {
-                                    "repository": "acme/shop",
-                                    "labels": ["bug"]
-                                }
-                            },
-                            {
-                                "id": "gh-vault-secret",
-                                "source": "github",
-                                "pattern": "*secret*",
-                                "project": "vault",
-                                "workflow": "fix",
-                                "enabled": true,
-                                "conditions": { "repository": "acme/vault" }
-                            }
-                        ]
-                    }
-                }),
-            ),
-            Surface::Cli,
-            &admin,
-        )
-        .await;
-    assert!(save.error.is_none(), "{:?}", save.error);
-
-    disp.engine()
-        .set_identity_mapping("github", "octo-alice", "alice")
-        .unwrap();
-
-    let token = disp
-        .tokens()
-        .create(&TokenCreateParams {
-            name: "gh-relay".into(),
-            role: Role::BridgeRelay,
-            project: None,
-            purpose: TokenPurpose::Service,
-            expires_at_ms: None,
-        })
-        .unwrap()
-        .token;
-    let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&disp))
-        .await
-        .unwrap();
-    let client = HttpClient::connect(
-        &remote.local_addr().to_string(),
-        &token,
-        "gh-workspace-routing",
-        "0.1.0",
-        Surface::Bridge,
-    )
-    .await
-    .unwrap();
-
-    let secret = "gh-workspace-secret";
-    let forge = Arc::new(InMemoryForge::new());
-    let issue = json!({
-        "number": 42, "url": "https://github.com/acme/shop/issues/42", "title": "", "body": "",
-        "state": "open", "draft": false, "head_branch": "", "base_branch": "main", "head_sha": "",
-    });
-    forge.seed_pull_request(serde_json::from_value(issue).unwrap());
-    let bridge = GitHubBridgeServer::bind(
-        GitHubBridgeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            webhook_secret: secret.into(),
-            trigger_label: String::new(),
-            default_project_id: String::new(),
-            default_workflow: String::new(),
-            poll_interval: Duration::from_millis(25),
-            ..Default::default()
-        },
-        client,
-        forge.clone(),
-    )
-    .await
-    .unwrap();
-
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let post_webhook = async |event: &str, delivery: &str, payload: Value| {
-        let body = serde_json::to_vec(&payload).unwrap();
-        let sig = sign_github_webhook(secret, &body);
-        http.post(format!("http://{}/webhook", bridge.local_addr()))
-            .header("content-type", "application/json")
-            .header("x-github-event", event)
-            .header("x-github-delivery", delivery)
-            .header("x-hub-signature-256", sig)
-            .body(body)
-            .send()
-            .await
-            .unwrap()
+    let daemon =
+        Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap();
+    let daemon = Arc::new(daemon);
+    let admin = async |method: &str, params: Value| {
+        let request = RpcRequest::new(RpcId::Number(1), method, params);
+        let admin = AuthContext::local_admin("admin".into());
+        let answer = daemon.handle_with_auth(request, Surface::Cli, &admin).await;
+        assert!(answer.error.is_none(), "{method}: {:?}", answer.error);
     };
-
-    let ok_resp = post_webhook(
-        "issues",
-        "deliv-1",
+    for name in ["shop", "vault"] {
+        let project = json!({"name": name, "path": folder.path().join(name)});
+        admin("project.add", project).await;
+    }
+    let rule = |id: &str, pattern: &str, project: &str, conditions: Value| {
         json!({
-            "action": "opened",
-            "repository": { "full_name": "acme/shop" },
-            "sender": { "login": "octo-alice" },
-            "issue": {
-                "number": 42,
-                "title": "Webhook retry loop stalls",
-                "body": "Repro steps",
-                "author_association": "MEMBER",
-                "labels": [{ "name": "bug" }]
-            }
-        }),
-    )
-    .await;
-    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
-    let body: Value = ok_resp.json().await.unwrap();
-    assert_eq!(body["ingested"]["runs"][0]["started"], true);
-    assert_eq!(body["ingested"]["runs"][0]["gated_untrusted"], true);
-    let run_id = body["ingested"]["runs"][0]["run_id"].as_str().unwrap();
+            "id": id, "source": "github", "pattern": pattern, "project": project,
+            "workflow": "fix", "conditions": conditions,
+        })
+    };
+    let of = |repository: &str| json!({"facts": {"repository": repository}});
+    let mut bugs_of_shop = of("acme/shop");
+    bugs_of_shop["labels"] = json!(["bug"]);
+    let workspace = json!({
+        "id": "commerce",
+        "name": "Commerce",
+        "projects": ["shop", "vault"],
+        "members": [{"subject": "alice", "project": "shop", "access": "run"}],
+        "automations": [
+            rule("retries", "*retry*", "shop", bugs_of_shop),
+            rule("secrets", "*secret*", "vault", of("acme/vault")),
+        ],
+    });
+    admin("workspace.save", json!({"workspace": workspace})).await;
+    link(&daemon, "octo-alice", "alice");
 
-    let events = disp
-        .handle_with_auth(
-            RpcRequest::new(RpcId::Number(1), "run.events", json!({ "run_id": run_id })),
-            Surface::Cli,
-            &admin,
-        )
-        .await
-        .result
-        .unwrap();
-    let created = events["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["body"]["kind"] == "run_created")
-        .unwrap();
-    assert_eq!(
-        created["body"]["inputs"]["automation_rule"],
-        "gh-shop-retries"
+    let relay = token(&daemon, "github", Role::BridgeRelay);
+    let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&daemon));
+    let remote = remote.await.unwrap();
+    let forge = Arc::new(InMemoryForge::new());
+    knows(&forge, 42);
+    let every_issue = GitHubBridgeConfig {
+        trigger_label: String::new(),
+        place: DefaultPlace::default(),
+        ..config()
+    };
+    let bridge = connect(&remote.local_addr().to_string(), &relay).await;
+    let bridge = start(every_issue, bridge, forge.clone()).await.unwrap();
+    let github = GitHub::new();
+    let opened = async |repository: &str, issue: &Value, (id, login, _): Who| {
+        let event = json!({
+            "action": "opened",
+            "repository": {"full_name": repository},
+            "sender": {"id": id, "login": login, "type": "User"},
+            "issue": issue,
+        });
+        let delivery = format!("{login} opened {}", issue["title"]);
+        github.sends(&bridge, "issues", &delivery, &event).await
+    };
+    let stalls = json!({
+        "number": 42, "title": "Webhook retry loop stalls", "body": "Repro steps",
+        "author_association": "MEMBER", "labels": [{"name": "bug"}],
+    });
+    let (status, answer) = opened("acme/shop", &stalls, OCTO_ALICE).await;
+    assert_eq!(status, 200, "{answer}");
+    let started = &answer["ingested"]["runs"][0];
+    assert_eq!(started["started"], json!(true), "{answer}");
+    assert_eq!(started["gated_untrusted"], json!(true), "{answer}");
+    let run: RunId = serde_json::from_value(started["run_id"].clone()).unwrap();
+    let log = daemon.engine().events_for_run(&run).unwrap();
+    let inputs = log.iter().find_map(|event| match &event.body {
+        EventBody::RunCreated { inputs, .. } => Some(inputs),
+        _ => None,
+    });
+    let of_rule = |name: &str| inputs.unwrap().get(name).map(String::as_str);
+    assert_eq!(of_rule("automation_rule"), Some("retries"));
+    assert_eq!(of_rule("automation_source"), Some("github"));
+
+    let secret = json!({
+        "number": 7, "title": "Leak secret ledger", "author_association": "MEMBER", "labels": [],
+    });
+    let (status, answer) = opened("acme/vault", &secret, OCTO_ALICE).await;
+    assert_eq!(status, 403, "{answer}");
+    let told = answer["error"].to_string();
+    assert!(
+        !told.contains("vault") && !told.contains("commerce"),
+        "{told}"
     );
-    assert_eq!(created["body"]["inputs"]["automation_source"], "github");
+    let stranger = (77, "stranger", "NONE");
+    let (status, answer) = opened("acme/shop", &stalls, stranger).await;
+    assert_eq!(status, 403, "{answer}");
 
-    let denied_resp = post_webhook(
-        "issues",
-        "deliv-2",
-        json!({
-            "action": "opened",
-            "repository": { "full_name": "acme/vault" },
-            "sender": { "login": "octo-alice" },
-            "issue": {
-                "number": 7,
-                "title": "Leak secret ledger",
-                "body": "",
-                "author_association": "MEMBER",
-                "labels": []
-            }
-        }),
-    )
-    .await;
-    assert_eq!(denied_resp.status(), reqwest::StatusCode::FORBIDDEN);
-    let denied_text = denied_resp.text().await.unwrap();
-    assert!(!denied_text.contains("vault"));
-
-    let outsider_resp = post_webhook(
-        "issues",
-        "deliv-3",
-        json!({
-            "action": "opened",
-            "repository": { "full_name": "acme/shop" },
-            "sender": { "login": "unmapped-stranger" },
-            "issue": {
-                "number": 43,
-                "title": "Webhook retry attempt",
-                "body": "",
-                "author_association": "NONE",
-                "labels": [{ "name": "bug" }]
-            }
-        }),
-    )
-    .await;
-    assert_eq!(outsider_resp.status(), reqwest::StatusCode::FORBIDDEN);
-
-    // An issue can be public and its runs belong to teams, so a command whose work a run already has
-    // is not answered there.
-    let joined_resp = post_webhook(
-        "issue_comment",
-        "deliv-4",
-        json!({
-            "action": "created",
-            "repository": { "full_name": "acme/shop" },
-            "sender": { "login": "octo-alice" },
-            "issue": {
-                "number": 42,
-                "title": "Webhook retry loop stalls",
-                "body": "Repro steps",
-                "author_association": "MEMBER",
-                "labels": [{ "name": "bug" }]
-            },
-            "comment": {
-                "id": 1,
-                "body": "/yunta run",
-                "author_association": "MEMBER",
-                "user": { "login": "octo-alice" }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(joined_resp.status(), reqwest::StatusCode::OK);
-    let joined: Value = joined_resp.json().await.unwrap();
-    assert_eq!(joined["ingested"]["runs"][0]["run_id"], run_id);
-    assert_eq!(joined["ingested"]["runs"][0]["started"], false);
+    let commands = async |id: u64, body: &str, who: Who| {
+        let event = comment("acme/shop", &stalls, id, body, who);
+        let delivery = format!("comment-{id}");
+        github
+            .sends(&bridge, "issue_comment", &delivery, &event)
+            .await
+    };
+    let (status, answer) = commands(1, "/yunta run", OCTO_ALICE).await;
+    assert_eq!(status, 200, "{answer}");
+    let joined = &answer["ingested"]["runs"][0];
+    assert_eq!(
+        (&joined["run_id"], &joined["started"]),
+        (&json!(run), &json!(false))
+    );
     assert_eq!(forge.comments_for(42), [""; 0]);
+
+    // Somebody of a team reads why, and learns nothing of the runs. Nobody else reads anything.
+    let teams = json!("runs_of_teams");
+    let member = (78, "carol", "MEMBER");
+    let (status, answer) = commands(2, "/yunta stop", member).await;
+    assert_eq!((status, &answer["error"]["rule"]), (400, &teams));
+    let (status, answer) = commands(3, "/yunta stop", OCTO_ALICE).await;
+    assert_eq!((status, &answer["refused"]["rule"]), (200, &teams));
+    until("the answer on the issue", || {
+        !forge.comments_for(42).is_empty()
+    })
+    .await;
+    let told = forge.comments_for(42);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("Open the run in Yunta"), "{told:?}");
+    assert!(!told[0].contains(run.short_id()), "{told:?}");
 
     bridge.stop().await;
     remote.stop().await;

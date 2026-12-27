@@ -1,8 +1,9 @@
 //! What happens in the runs of a server, told to a bridge one event after the other.
 //!
-//! The server keeps how far a reader got, so a bridge that starts again goes on where it stopped, and
-//! one that is new to it hears nothing of the runs of before. An event can come twice, when the bridge stops between handling it and saying so: whoever writes in
-//! a tool from here gives its message a name, as [`Deliveries::once`] takes it.
+//! The server keeps how far a reader got, so a bridge that starts again goes on where it stopped,
+//! and one that is new to it hears nothing of the runs of before. An event can come twice, when the
+//! bridge stops between handling it and saying so. So whoever writes in a tool from here gives its
+//! message a name, as [`Deliveries::once`] takes it.
 //!
 //! An event that the tool can take later waits, and the ones after it with it. One that it will
 //! never take is left behind, or nothing else would arrive.

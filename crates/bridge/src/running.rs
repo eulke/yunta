@@ -24,6 +24,7 @@ use crate::webhook::MAX_EVENT_BYTES;
 /// said something it never hears.
 pub struct RunningBridge {
     bridge: Bridge,
+    address: Option<SocketAddr>,
     stopping: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -34,18 +35,19 @@ impl RunningBridge {
     pub fn new(bridge: &Bridge) -> Self {
         Self {
             bridge: bridge.clone(),
+            address: None,
             stopping: watch::Sender::new(false),
             tasks: Vec::new(),
         }
     }
 
     /// Answers the tool with `routes` at `address`, and whoever asks whether the bridge is there at
-    /// `/healthz`. Gives back where it listens, also when it was told to take any free port.
+    /// `/healthz`.
     pub async fn listen(
         &mut self,
         address: SocketAddr,
         routes: Router,
-    ) -> Result<SocketAddr, ProtocolError> {
+    ) -> Result<(), ProtocolError> {
         let cannot =
             |error| ProtocolError::internal(format!("cannot listen at {address}: {error}"));
         let listener = TcpListener::bind(address).await.map_err(cannot)?;
@@ -66,7 +68,14 @@ impl RunningBridge {
             }
         }));
         tracing::info!(%address, "the bridge listens to its tool");
-        Ok(address)
+        self.address = Some(address);
+        Ok(())
+    }
+
+    /// Where it listens, with the port it got when it was told to take any.
+    #[must_use]
+    pub const fn address(&self) -> Option<SocketAddr> {
+        self.address
     }
 
     /// Hands `on_event` what happens in the runs of the server, in order, asking for it `every` so

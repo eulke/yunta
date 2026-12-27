@@ -6993,9 +6993,6 @@ dependencies = [
  "vergen-gitcl",
  "vt100",
  "walkdir",
- "yunta-bridge-github",
- "yunta-bridge-jira",
- "yunta-bridge-slack",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
@@ -7028,6 +7025,7 @@ dependencies = [
  "clap",
  "const-hex",
  "hmac",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -7039,8 +7037,12 @@ dependencies = [
  "url",
  "yunta-client",
  "yunta-domain",
+ "yunta-engine",
+ "yunta-forge",
  "yunta-protocol",
  "yunta-render",
+ "yunta-server",
+ "yunta-testkit",
 ]
 
 [[package]]
@@ -7048,6 +7050,7 @@ name = "yunta-bridge-github"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "clap",
  "reqwest",
  "serde",
  "serde_json",
@@ -7056,12 +7059,12 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "yunta-bridge",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
  "yunta-forge",
  "yunta-protocol",
- "yunta-render",
  "yunta-server",
  "yunta-testkit",
 ]
@@ -7508,6 +7511,7 @@ version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
+ "shlex",
  "tempfile",
  "tokio",
  "yunta-domain",
