@@ -34,6 +34,27 @@ On GitHub and Jira, an explicit prompt **replaces** the body or description for 
 
 In Slack, put the essential request in the slash command. Yunta does not fetch the channel backlog.
 
+## Ask for work in several apps
+
+One ticket can need work in several projects. Each project gets a run of its own, with its own folder, branch and pull request, and no run waits for another.
+
+- **By hand.** Send one command for each project, such as `/yunta run yunta/fix --project shop` and then `/yunta run yunta/fix --project mobile`. Words you add take the place of the ticket's description in that run only, as in `/yunta run yunta/fix --project mobile Keep the cart when the app closes`.
+- **With a rule for each app.** On a server with workspaces, every [automation](#route-work-with-workspace-automations) that matches a GitHub or Jira ticket starts its own run. On a server without them, the first rule that matches decides, unless it says [`continue: true`](ingestion-and-adoption.md#send-one-ticket-to-several-projects).
+- **Later on.** Add the label of the second app once you know that it needs work too. Only the rules that the new label brings in start a run, so the work the first app finished is not done again. On a server without workspaces, the rule of the first app needs `continue: true` here too.
+
+`--project` and `--workspace` can stand anywhere in the command. Put them in quotes, or write `--` before them, when they are part of your words.
+
+A request that repeats the ticket, the project, the workspace, the workflow and the words of a run that is not over joins that run. On a server without workspaces, a comment then says which run does the work and how to close it if you want to start again. It also says when a project you asked for could not start.
+
+On a server without workspaces, only people the bridge or the server knows can name a project. Nothing starts when somebody else does, and they get no answer.
+
+- On GitHub they are the owner of the repository and the members of its organization. GitHub may not say so about a member who keeps that private.
+- On Jira they are the people in an allowed group, or every Atlassian account when you set no group.
+- In Slack they are the allowed users.
+- On any of them, it is enough that the server has the account [mapped to an identity](#connect-a-bridge-to-a-team-server).
+
+On a server with workspaces, your access to the project decides.
+
 ## Choose a project from Slack
 
 In a channel connected to a Yunta workspace, replies are visible only to you. The Slack team and channel identify the workspace. Your access and the installed workflow determine which projects you can choose.
@@ -87,7 +108,7 @@ The bridge forwards the signed origin and issue context while the server evaluat
 
 - An explicit permitted destination always takes priority over automation rules.
 - A denied explicit destination or a rule matching an unauthorized project fails closed and never redirects to another project or reveals private repositories.
-- Conflicting matching rules never pick arbitrarily; Slack requests ask you to select among authorized projects, and issue ingestion refuses ambiguous matches until narrowed.
+- Every rule that matches a GitHub or Jira ticket starts a run of its own, in its workspace, its project and with its workflow. Two rules that lead to the same place start one run. A rule that cannot start, for example because its workflow is not installed, does not stop the others. A Slack request that matches several rules asks you to choose a project.
 - Only unscoped server administrators and owners of the workspace's organization can view and edit `automations`. Delegated workspace administrators cannot see or change them (see [authority boundaries](organizations.md#authority-boundaries)).
 - Matched issue automations run through the same actor identity mapping, preflight checks, untrusted-content approval gate, deduplication, and idempotency checks as direct ingestion, recording the matched rule, workspace, and source in the run's immutable inputs.
 
@@ -111,12 +132,13 @@ If your own workflow depends on that operation, use `/yunta run yunta/fix --proj
 
 Open Yunta for live instructions and decisions. The bridge skips public updates, message shortcuts and thread replies while the server manages workspaces.
 
-On a server without workspace configuration, the bridge starts runs directly. A channel command targets the latest active run or an explicit `--run <id>`. An authorized reply in the linked thread can steer a live session. Use a decision card, a thread message shortcut or the confirmation dialog for decisions.
+On a server without workspace configuration, the bridge starts runs directly. Each run has a message of its own, and an authorized reply in its thread can steer a live session. A command in the channel goes to [the run it fits](#continue-a-run) among those that started there, or to the one you name with `--run <id>`. Use a decision card, a thread message shortcut or the confirmation dialog for decisions.
 
 ## Continue a run
 
 Check the run revision on a decision notification and open the linked review for the latest evidence. Review open findings before choosing an option. When a step fails, retry repeats that step on the same base. Stop preserves the run history.
 
+- When a ticket or a Slack channel has several runs, the bridge looks for the one your command is about. `/yunta resume` goes to the stopped run, and `/yunta decide <option>` to the one that waits for a decision. When more than one could take it, none of them gets it. The answer lists each run with its project, and your command ready to copy with `--run <id>` in it. Only somebody who can act on a run gets that answer, and in Slack nobody else sees it. `/yunta say` always asks while two runs are not over, because an agent would act on words meant for another one.
 - Add a live instruction with `/yunta say Keep the existing currency rounding`. If several sessions are active, identify one with `--session`.
 - Use `/yunta note <address> <text>` for a review note. A note stays attached to the selected passage. If several decisions are open, use `--decision` with the ID the bridge lists.
 - Read the available options before using `/yunta decide <option>`. The same workflow checks apply to every client. A bridge cannot accept a change while the engine offers only retry and stop. A bridge's answer to a decision, the Slack modal's included, does not say what a `rebind` or a `grant` applied; read it in the run's events (`yunta events <run-id>`) or on a screen.
@@ -141,7 +163,7 @@ The relay identifies the service. Human actions also need a verified mapping to 
 
 ## Connect GitHub
 
-Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. Enable the issue label trigger if you want to start from a label. Pull request reviews can request a forge sync.
+Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. Enable the issue label trigger if you want to start from a label. A label added later starts only the work it asks for, not the work the ticket asked for before. Pull request reviews can request a forge sync.
 
 Post `/yunta note <anchor> <text>` on one line in its own comment. If the comment spans multiple lines, the bridge leaves the original text in GitHub and replies **Note not added**. To keep the line breaks, copy the note into **Add note** in the linked review. To try again in GitHub, post a new single-line comment. Edits to an existing comment do not trigger another attempt.
 
@@ -164,6 +186,8 @@ yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
 Send Jira issue and comment events to `POST /webhook`. Use a shared webhook secret or the supported Connect JWT verification. Configure the organization groups that can supply trusted content. The bridge can post formatted comments, PR links and configured issue transitions.
 
 For a direct run, the ticket shows the review separately from the transition. Read **What happens next** to distinguish another planning round from implementation. If the review requires answers, open the linked decision in Yunta. The issue comment omits note text and submitted operation inputs.
+
+A change to a ticket starts only the work it brings, such as that of a label you add. A ticket with several runs moves to Done when the last one is over, as long as one of them finished. Until then, the comment of a finished run says which ones are still going.
 
 If Jira receives a run update, follow the issue comment to the open decision, stopped run, or final receipt. If Jira denies a transition, the comment stays on the issue. Check the bridge log for the issue key and transition ID, confirm which transitions the service account can perform from the current status and move the issue manually if needed. Replaying a recorded comment leaves the issue status alone.
 
@@ -201,7 +225,9 @@ On a server without workspaces, a failure card shows the step and its last avail
 
 ## Check the round trip
 
-Use a test issue on a connected project, inspect the run ID and wait for a decision. If it never appears, check webhook delivery and signatures, then inspect routing and trust. If a comment fails to resolve a decision, check the actor mapping, decision ID and allowed choices. A repeated delivery can refer to an existing run.
+Use a test issue on a connected project, inspect the run ID and wait for a decision. If it never appears, check webhook delivery and signatures, then inspect routing and trust. If a comment fails to resolve a decision, check the actor mapping, decision ID and allowed choices. A repeated delivery joins the run that already does its work.
+
+When the server cannot take a ticket for the moment, the bridge answers `503` and does not count the delivery as seen. Jira sends it again by itself. On GitHub, open the webhook's recent deliveries and choose **Redeliver**.
 
 For a custom consumer, read public events with a named cursor. Acknowledge only the last position your consumer processes successfully. Replace `42` with that position.
 

@@ -82,7 +82,7 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta initiative <check\|define\|start\|list\|pause\|resume\|abort>` | Coordinate ordered multi-repository rollouts |
 | `yunta adoption <status\|promote>` / `yunta deployment status` | Track gradual adoption levels and report deployment outcomes |
 | `yunta workspace preview` | Preview branch and worktree naming templates before running |
-| `yunta ingest submit <envelope.json>` | Submit a normalized external work item |
+| `yunta ingest submit <envelope.json>` | Submit a normalized external work item, and list the run of each project it needs work in |
 | `yunta audit export [--jsonl]` | Export the separate protocol authorization audit log |
 | `yunta schema [document]` / `yunta completions <shell>` | Print JSON schemas or generate shell completion scripts |
 

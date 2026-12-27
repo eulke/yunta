@@ -25,11 +25,6 @@ Paths: `crates/engine/src/engine.rs`, `crates/engine/src/merge_queue.rs`, `crate
 
 The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. So does a daemon that ended between creating the run of a stage or of a merge repair and binding it to its stage or queue item. The key outlives the daemon once a store keeps it with its run.
 
-### Two workspaces that send one ticket share its first run
-Paths: `crates/server/src/dispatch/work.rs`
-
-A ticket that arrives again joins the run it started, whichever workspace sends it. When a second workspace of the same project sends it, `link_ingestion` refuses the link after the run took the ticket, so the audit gets an allowed row and a denied one. Each workspace gets a run of its own, or the second is refused before anything is recorded, once the product says which.
-
 ### Quota, credential and rate-limit causes come from the CLI's text
 Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
 

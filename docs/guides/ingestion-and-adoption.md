@@ -3,18 +3,39 @@
 A customer files a bug. A maintainer adds a label. A webhook retries the delivery. Yunta needs to answer three questions before work starts.
 
 1. **Which project and workflow own the request?** The bridge submits a target. The server can apply routing and input mappings.
-2. **Is this a repeat?** A stable fingerprint ties the issue to its incident. Check the returned run ID before submitting again.
+2. **Is this work under way already?** The ticket alone does not say, because one ticket can need work in several projects. Yunta compares the ticket, the project, the workspace, the workflow and the words of a person it knows. Check the returned run IDs before submitting again.
 3. **Who can authorize the work?** A trusted maintainer can trigger work on untrusted content. Keep the reporter's trust level separate from the actor's permission to act.
 
 [Walk through GitHub, Jira and Slack](bridges.md) to see the request and reply from the user's perspective.
 
 ## Select a workspace for an incoming issue
 
-On a [managed server](workspace-and-knowledge.md), the server checks the GitHub or Jira actor against the project that the route selects. Map the external account to a subject or grant the provider identity, such as `github:442`, access to that project. If more than one workspace grants execution, supply `target.workspace` in the envelope. A retry returns the original run and work ID. A fresh run after the incident closes and its cooldown expires gets a separate work ID. Inspect both requests with `yunta work list`.
+On a [managed server](workspace-and-knowledge.md), the server checks the GitHub or Jira actor against the project that the route selects. Map the external account to a subject or grant the provider identity, such as `github:442`, access to that project. Every automation rule that matches starts a run of its own, linked to the work of its workspace. When a request names a project that several workspaces share, it also has to say which workspace it is for, with `--workspace` in a command or `asked.workspace` in an envelope. A retry returns the original run and work ID. A new run of the same work gets a separate work ID. Inspect both requests with `yunta work list`.
 
 A [Slack request](bridges.md) uses a signed team and channel binding. Its private reply can ask the sender to choose a project before confirming the run.
 
 Each accepted run freezes its destination (`project_id`, stable `repository_id`, optional public repository name, workspace, and work item) alongside its authorized read context, declared and dynamic write scope, protected path patterns, and delivery conditions. Replay, preflight, and receipts keep that launch snapshot even if a project alias or Git remote changes later, while tree-audit paths remain labeled as observed changes separate from `delivered_commit` and rejected scope or protected attempts.
+
+## Send one ticket to several projects
+
+On a server without workspaces, `server.ingestion.routing` says where tickets go. Yunta reads its rules in order and stops at the first one that matches. Add `continue: true` to a rule when the ones after it should be tried too:
+
+```yaml
+server:
+  ingestion:
+    routing:
+      - match: { source: github, labels: [shop] }
+        project_id: shop
+        workflow: yunta/fix
+        continue: true
+      - match: { source: github, labels: [mobile] }
+        project_id: mobile
+        workflow: yunta/fix
+```
+
+A ticket with both labels starts a run in `shop` and another one in `mobile`. A ticket with one of them starts one run. On a server with workspaces, every matching [automation](bridges.md#route-work-with-workspace-automations) starts its own run without such a key.
+
+What a person writes in a command comes first, so a project or a workflow they name wins over the rules. On a server without workspaces, a rule wins over the project and workflow the connector is set up with. On a server with workspaces those win over the rules, so [leave them empty](bridges.md#route-work-with-workspace-automations) to let the automations decide.
 
 ## Normalized ingestion and deduplication
 
@@ -23,8 +44,13 @@ External bridges submit normalized `WorkItemEnvelope` payloads carrying:
 - `source` (`github`, `jira`, `sentry`, `datadog`, `snyk`, `zendesk`, `schedule`)
 - `external_id` and canonical deduplication `fingerprint` (`github:<owner>/<repo>#<number>`, `jira:<site_id>:<issue_key>`)
 - `idempotency_key`, target `(project_id, workflow, priority)` (optionally resolved by `server.ingestion.routing` rules with `input_map`), `trigger_actor`, `content_trust`, and normalized `payload`
+- `asked`, when a person's command sent the envelope, with the `workspace`, `project`, `workflow` and `words` they wrote. The rules and the target decide what they left out.
+- `trigger_actor.trusted`, which says whether the connector knows that person. The server also knows a person whose account is mapped to an identity. On a server without workspaces, only a known person can name a project, and only their words make a request of its own.
+- `before`, the `payload` as it was before the event, when the event changed a ticket that Yunta could already see. A rule that matched it starts nothing, because an earlier event started that work.
 
-Every submission checks the `incidents` table atomically inside a transaction. Repeat webhooks while a run is active or within the cooldown window increment `occurrence_count` and return `deduplicated: true` with the existing `run_id` instead of spawning duplicate runs.
+The answer lists `runs`, one for each place the ticket needs work in. `started` is `false` for a run that was already doing the work. `refused` lists the places that could not start, each with its error. The call fails only when no place has a run, and both lists are empty when the event brought no new work.
+
+Every submission checks the `incidents` table atomically inside a transaction, under the ticket, the project, the workspace, the workflow and the words. A repeat increments `occurrence_count` and joins the run while that run is not over, and for 30 minutes after its start. The command of a known person does not wait for those 30 minutes, so it starts the work again as soon as the run is over. `cooldown_ms` in the request sets another time.
 
 Submit an envelope directly from CLI or MCP:
 
