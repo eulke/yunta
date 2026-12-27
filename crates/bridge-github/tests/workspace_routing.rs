@@ -173,6 +173,12 @@ async fn signed_github_issue_routes_via_server_workspace_automation_and_blocks_u
     .unwrap();
 
     let secret = "gh-workspace-secret";
+    let forge = Arc::new(InMemoryForge::new());
+    let issue = json!({
+        "number": 42, "url": "https://github.com/acme/shop/issues/42", "title": "", "body": "",
+        "state": "open", "draft": false, "head_branch": "", "base_branch": "main", "head_sha": "",
+    });
+    forge.seed_pull_request(serde_json::from_value(issue).unwrap());
     let bridge = GitHubBridgeServer::bind(
         GitHubBridgeConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -184,18 +190,18 @@ async fn signed_github_issue_routes_via_server_workspace_automation_and_blocks_u
             ..Default::default()
         },
         client,
-        Arc::new(InMemoryForge::new()),
+        forge.clone(),
     )
     .await
     .unwrap();
 
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let post_webhook = async |delivery: &str, payload: Value| {
+    let post_webhook = async |event: &str, delivery: &str, payload: Value| {
         let body = serde_json::to_vec(&payload).unwrap();
         let sig = sign_github_webhook(secret, &body);
         http.post(format!("http://{}/webhook", bridge.local_addr()))
             .header("content-type", "application/json")
-            .header("x-github-event", "issues")
+            .header("x-github-event", event)
             .header("x-github-delivery", delivery)
             .header("x-hub-signature-256", sig)
             .body(body)
@@ -205,6 +211,7 @@ async fn signed_github_issue_routes_via_server_workspace_automation_and_blocks_u
     };
 
     let ok_resp = post_webhook(
+        "issues",
         "deliv-1",
         json!({
             "action": "opened",
@@ -248,6 +255,7 @@ async fn signed_github_issue_routes_via_server_workspace_automation_and_blocks_u
     assert_eq!(created["body"]["inputs"]["automation_source"], "github");
 
     let denied_resp = post_webhook(
+        "issues",
         "deliv-2",
         json!({
             "action": "opened",
@@ -268,6 +276,7 @@ async fn signed_github_issue_routes_via_server_workspace_automation_and_blocks_u
     assert!(!denied_text.contains("vault"));
 
     let outsider_resp = post_webhook(
+        "issues",
         "deliv-3",
         json!({
             "action": "opened",
@@ -284,6 +293,37 @@ async fn signed_github_issue_routes_via_server_workspace_automation_and_blocks_u
     )
     .await;
     assert_eq!(outsider_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // An issue can be public and its runs belong to teams, so a command whose work a run already has
+    // is not answered there.
+    let joined_resp = post_webhook(
+        "issue_comment",
+        "deliv-4",
+        json!({
+            "action": "created",
+            "repository": { "full_name": "acme/shop" },
+            "sender": { "login": "octo-alice" },
+            "issue": {
+                "number": 42,
+                "title": "Webhook retry loop stalls",
+                "body": "Repro steps",
+                "author_association": "MEMBER",
+                "labels": [{ "name": "bug" }]
+            },
+            "comment": {
+                "id": 1,
+                "body": "/yunta run",
+                "author_association": "MEMBER",
+                "user": { "login": "octo-alice" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(joined_resp.status(), reqwest::StatusCode::OK);
+    let joined: Value = joined_resp.json().await.unwrap();
+    assert_eq!(joined["ingested"]["runs"][0]["run_id"], run_id);
+    assert_eq!(joined["ingested"]["runs"][0]["started"], false);
+    assert_eq!(forge.comments_for(42), [""; 0]);
 
     bridge.stop().await;
     remote.stop().await;

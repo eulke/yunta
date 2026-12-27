@@ -4,12 +4,14 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -60,11 +62,33 @@ const RULES: &str = "server:
       - {match: {labels: [app-mobile]}, project_id: mobile, workflow: fix}
 ";
 
-/// What the clock of the daemon says first, in Unix milliseconds.
+/// What the clocks say first, in Unix milliseconds. Comments are written then.
 const NOW_MS: i64 = 1_760_000_000_000;
 
-/// An hour in milliseconds, longer than the daemon keeps the work of a run from starting again.
+/// An hour in milliseconds, longer than the daemon keeps the work of a run from starting again
+/// and than the age at which the connector turns a body away.
 const HOUR_MS: i64 = 3_600_000;
+
+/// A way to the daemon at `daemon` that takes no new work while it is `closed`.
+async fn way_to(daemon: SocketAddr, closed: Arc<AtomicBool>) -> SocketAddr {
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let pass = move |headers: HeaderMap, call: String| {
+        let (http, closed) = (http.clone(), Arc::clone(&closed));
+        async move {
+            if closed.load(Ordering::Relaxed) && call.contains("ingestion.submit") {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let sent = http.post(format!("http://{daemon}/rpc")).headers(headers);
+            let answer = sent.body(call).send().await.unwrap();
+            (answer.status(), answer.text().await.unwrap()).into_response()
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let way = Router::new().route("/rpc", post(pass));
+    tokio::spawn(async move { axum::serve(listener, way).await });
+    address
+}
 
 /// What Jira holds of an issue. A transition to Done from Done is refused, as Jira does with one
 /// that does not leave the status an issue is in.
@@ -133,7 +157,9 @@ struct Server {
     http: reqwest::Client,
     /// How many times an issue was updated, so that each update is an event of its own.
     updates: AtomicU64,
-    /// What the clock of the daemon says.
+    /// Whether the daemon refuses new work.
+    closed: Arc<AtomicBool>,
+    /// What the clocks of the daemon and of the connector say.
     now_ms: Arc<AtomicI64>,
 }
 
@@ -241,6 +267,7 @@ impl Server {
             hold,
             issues,
             updates: AtomicU64::new(0),
+            closed: Arc::default(),
             now_ms,
         };
         for project in ["shop", "mobile"] {
@@ -257,7 +284,8 @@ impl Server {
     }
 
     async fn connect_with(&self, config: JiraBridgeConfig) -> JiraBridgeServer {
-        let address = self.remote.local_addr().to_string();
+        let way = way_to(self.remote.local_addr(), Arc::clone(&self.closed));
+        let address = way.await.to_string();
         let client = HttpClient::connect(
             &address,
             &self.relay,
@@ -277,7 +305,10 @@ impl Server {
             poll_interval: Duration::from_millis(25),
             ..config
         };
-        let bridge = JiraBridgeServer::bind(config, client.await.unwrap(), Some(api));
+        let now_ms = Arc::clone(&self.now_ms);
+        let clock = Arc::new(move || now_ms.load(Ordering::Relaxed));
+        let client = client.await.unwrap();
+        let bridge = JiraBridgeServer::bind_with_clock(config, client, Some(api), clock);
         bridge.await.unwrap()
     }
 
@@ -364,6 +395,7 @@ impl Server {
     ) -> (u16, Value) {
         let payload = json!({
             "webhookEvent": "comment_created",
+            "timestamp": NOW_MS,
             "issue": {"key": issue, "fields": {
                 "summary": "Fix the cart", "description": "It is empty on Mondays",
             }},
@@ -486,6 +518,70 @@ async fn a_comment_starts_work_in_the_project_it_names() {
     assert_eq!(status, 403, "{answer}");
     assert_eq!(answer["error"]["rule"], "untrusted_destination");
     assert_eq!(server.runs("PAY-7").len(), 2);
+    server.stop(bridge).await;
+}
+
+/// A comment whose work a run already has is answered once, also after a restart of the connector.
+/// A customer of a service desk hears nothing.
+/// Reached by: `crates/client/src/not_started.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_comment_that_starts_nothing_new_is_answered_once() {
+    let server = Server::start().await;
+    let bridge = server.connect().await;
+    let run = "/yunta run fix --project shop";
+    let answers = || server.comments_that_say("PAY-1", "nothing new started");
+    server.comment(&bridge, "PAY-1", 1, run).await;
+    let customer = ("acct-mallory", "customer");
+    server
+        .comment_by(customer, &bridge, "PAY-1", 2, "/yunta run fix")
+        .await;
+    assert_eq!(answers(), [""; 0]);
+
+    let (status, answer) = server.comment(&bridge, "PAY-1", 3, run).await;
+    assert_eq!(status, 200, "{answer}");
+    let short = server.runs("PAY-1")[0].id.short_id().to_owned();
+    let joined = format!(
+        "Run {short} (shop, fix) already has this work and is waiting, so nothing new started. \
+         To start again, close that run with /yunta --run {short} close and send your command again."
+    );
+    assert_eq!(answers(), [joined.as_str()]);
+
+    bridge.stop().await;
+    let bridge = server.connect().await;
+    let (status, answer) = server.comment(&bridge, "PAY-1", 3, run).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answers(), [joined.as_str()]);
+    server.stop(bridge).await;
+}
+
+/// Jira sends again what the daemon could not take, minutes later, when a signed body is old. That
+/// delivery counts, and any other old one is turned away.
+/// Reached by: `crates/client/src/not_started.rs`, `crates/client/src/bridge.rs`
+#[tokio::test]
+async fn a_delivery_the_daemon_cannot_take_now_counts_when_jira_sends_it_again() {
+    let server = Server::start().await;
+    let bridge = server.connect().await;
+    let send = async |id| {
+        let run = "/yunta run fix --project shop";
+        server.comment(&bridge, "PAY-1", id, run).await
+    };
+    server.closed.store(true, Ordering::Relaxed);
+    for _ in 0..2 {
+        let (status, answer) = send(1).await;
+        assert_eq!(status, 503, "{answer}");
+    }
+    let told = "Workflow fix did not start in project shop. Yunta cannot take it now. \
+                If nothing starts in a few minutes, send your command again. Rule: http_status.";
+    assert_eq!(server.comments_that_say("PAY-1", "did not start"), [told]);
+
+    server.closed.store(false, Ordering::Relaxed);
+    server.now_ms.fetch_add(HOUR_MS, Ordering::Relaxed);
+    assert_eq!(send(2).await.0, 401);
+    let (status, answer) = send(1).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(server.runs("PAY-1").len(), 1);
+    assert_eq!(server.comments_that_say("PAY-1", "did not start"), [told]);
+    assert_eq!(send(1).await.0, 401);
     server.stop(bridge).await;
 }
 

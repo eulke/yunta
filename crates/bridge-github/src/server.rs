@@ -21,6 +21,7 @@ use yunta_client::bridge::{
     MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
+use yunta_client::not_started::{submit_from_ticket, Commander};
 use yunta_client::ticket_command::{RunChoice, TicketCommand};
 use yunta_domain::event::RunStatus;
 use yunta_domain::ingestion::{
@@ -30,9 +31,7 @@ use yunta_domain::ingestion::{
 use yunta_domain::ticket::GitHubTicket;
 use yunta_forge::port::ForgePort;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{
-    DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, RunSyncParams,
-};
+use yunta_protocol::methods::{DelegatedActor, RunSyncParams};
 use yunta_protocol::views::RunView;
 
 use crate::{
@@ -813,17 +812,8 @@ async fn dispatch_github_event_inner(
                     thread_ref: external_id,
                 }),
             };
-            let res: IngestionSubmitResult = state
-                .client
-                .call(
-                    "ingestion.submit",
-                    &IngestionSubmitParams {
-                        envelope,
-                        cooldown_ms: None,
-                    },
-                )
-                .await?;
-            Ok(json!({ "ok": true, "ingested": res }))
+            let submitted = submit_from_ticket(&state.client, envelope, None, |_| async { Ok(()) });
+            Ok(json!({ "ok": true, "ingested": submitted.await? }))
         }
         "issue_comment" => {
             if payload.action != "created" {
@@ -851,6 +841,23 @@ async fn dispatch_github_event_inner(
                 .as_ref()
                 .or(payload.sender.as_ref())
                 .map_or_else(|| "unknown".to_string(), GhActor::account_id);
+            let event_id = delivery_id
+                .map(|d| format!("github:{d}"))
+                .or_else(|| comment.id.map(|id| format!("github:comment-{id}")))
+                .ok_or_else(|| {
+                    ProtocolError::invalid(
+                        "missing_delivery_id",
+                        "GitHub comment webhook requires X-GitHub-Delivery header or comment.id",
+                    )
+                })?;
+            let source = comment
+                .id
+                .map_or_else(|| event_id.clone(), |id| id.to_string());
+            let delegated = DelegatedActor {
+                provider: "github".to_string(),
+                external_account_id: actor.clone(),
+                webhook_event_id: event_id,
+            };
             if let BridgeCommand::Run(asked) = command.command {
                 let from_fork = if issue.pull_request.is_some() {
                     pr_is_from_fork(&state.forge, issue.number).await
@@ -912,36 +919,21 @@ async fn dispatch_github_event_inner(
                         thread_ref: external_id,
                     }),
                 };
-                let res: IngestionSubmitResult = state
-                    .client
-                    .call(
-                        "ingestion.submit",
-                        &IngestionSubmitParams {
-                            envelope,
-                            cooldown_ms: None,
-                        },
-                    )
-                    .await?;
-                return Ok(json!({ "ok": true, "ingested": res }));
+                let commander = Commander {
+                    actor: delegated,
+                    trusted: comment_trust == ContentTrust::Internal,
+                };
+                let answer = |text: String| {
+                    let text =
+                        crate::decorate_github_comment(&text, None, crate::GITHUB_COMMENT_LIMIT);
+                    let identity = format!("not-started/{}/{source}", issue.number);
+                    state.post_once(identity, issue.number, text)
+                };
+                let submitted =
+                    submit_from_ticket(&state.client, envelope, Some(commander), answer).await?;
+                return Ok(json!({ "ok": true, "ingested": submitted }));
             }
 
-            let event_id = delivery_id
-                .map(|d| format!("github:{d}"))
-                .or_else(|| comment.id.map(|id| format!("github:comment-{id}")))
-                .ok_or_else(|| {
-                    ProtocolError::invalid(
-                        "missing_delivery_id",
-                        "GitHub comment webhook requires X-GitHub-Delivery header or comment.id",
-                    )
-                })?;
-            let source = comment
-                .id
-                .map_or_else(|| event_id.clone(), |id| id.to_string());
-            let delegated = DelegatedActor {
-                provider: "github".to_string(),
-                external_account_id: actor,
-                webhook_event_id: event_id,
-            };
             let fingerprint = WorkItemEnvelope::github_fingerprint(owner, repo, issue.number);
             let runs = runs_of_ticket(&state.client, fingerprint, Some(delegated.clone())).await?;
             let Some(choice) = command.choose_run(&runs) else {

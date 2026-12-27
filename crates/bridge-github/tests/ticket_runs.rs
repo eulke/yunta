@@ -3,10 +3,15 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use axum::Router;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use yunta_bridge_github::{sign_github_webhook, GitHubBridgeConfig, GitHubBridgeServer};
@@ -92,6 +97,27 @@ fn forge_with(number: u64) -> Arc<InMemoryForge> {
     Arc::new(forge)
 }
 
+/// A way to the daemon at `daemon` that takes no new work while it is `closed`.
+async fn way_to(daemon: SocketAddr, closed: Arc<AtomicBool>) -> SocketAddr {
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let pass = move |headers: HeaderMap, call: String| {
+        let (http, closed) = (http.clone(), Arc::clone(&closed));
+        async move {
+            if closed.load(Ordering::Relaxed) && call.contains("ingestion.submit") {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let sent = http.post(format!("http://{daemon}/rpc")).headers(headers);
+            let answer = sent.body(call).send().await.unwrap();
+            (answer.status(), answer.text().await.unwrap()).into_response()
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let way = Router::new().route("/rpc", post(pass));
+    tokio::spawn(async move { axum::serve(listener, way).await });
+    address
+}
+
 /// A daemon with the projects `shop` and `mobile` behind a GitHub connector. Agents open their
 /// session once `hold` lets them.
 struct Server {
@@ -106,6 +132,8 @@ struct Server {
     http: reqwest::Client,
     /// What the clock of the daemon says.
     now_ms: Arc<AtomicI64>,
+    /// Whether the daemon refuses new work.
+    closed: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -194,7 +222,9 @@ impl Server {
         let relay = token("gh-relay", Role::BridgeRelay);
         let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&daemon));
         let remote = remote.await.unwrap();
-        let daemon_at = (remote.local_addr().to_string(), relay);
+        let closed = Arc::new(AtomicBool::new(false));
+        let address = way_to(remote.local_addr(), Arc::clone(&closed)).await;
+        let daemon_at = (address.to_string(), relay);
         let server = Self {
             bridge: connect(&daemon_at, "issues", None, &forge).await,
             daemon_at,
@@ -205,6 +235,7 @@ impl Server {
             forge,
             hold,
             now_ms,
+            closed,
         };
         for project in ["shop", "mobile"] {
             let path = server._tmp.path().join(project);
@@ -354,6 +385,17 @@ impl Server {
         self.admin("decision.resolve", answer).await;
     }
 
+    /// What the connector answered on the issue to commands that left work without a new run.
+    fn answers(&self) -> Vec<String> {
+        let comments = self.forge.comments_for(7).into_iter();
+        let answers = comments.filter(|comment| {
+            comment.contains("nothing new started") || comment.contains("did not start")
+        });
+        answers
+            .map(|answer| answer.split("<!--").next().unwrap().trim().to_owned())
+            .collect()
+    }
+
     async fn stop(self) {
         self.bridge.stop().await;
         self.remote.stop().await;
@@ -419,6 +461,92 @@ async fn a_comment_starts_work_in_the_project_it_names() {
     assert_eq!(status, 403, "{answer}");
     assert_eq!(answer["error"]["rule"], "untrusted_destination");
     assert_eq!(server.runs().len(), 2);
+    server.stop().await;
+}
+
+/// A comment whose work has no new run is answered once, with the run that has it or with why its
+/// place refused it. A run that starts speaks for itself, and a stranger hears nothing.
+/// Reached by: `crates/client/src/not_started.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_comment_that_starts_nothing_new_is_answered_once() {
+    let server = Server::start().await;
+    let run = "/yunta run fix --project shop";
+    server.comment(1, run).await;
+    let shop = server.runs().remove(0);
+    server.hold.opening.notified().await;
+    let stranger = (99, "mallory", "NONE");
+    for (id, body) in [(2, run), (3, "/yunta run fix"), (4, "/yunta run nothing")] {
+        server
+            .deliver_by(stranger, &format!("delivery-{id}"), id, body)
+            .await;
+    }
+    assert_eq!(server.answers(), [""; 0]);
+
+    server.comment(5, run).await;
+    let short = shop.id.short_id();
+    let is_there = format!(
+        "Run `{short}` (`shop`, `fix`) already has this work and is running, so nothing new started."
+    );
+    let close = format!("/yunta --run {short} close");
+    let joined = format!(
+        "{is_there} To start again, close that run with `{close}` and send your command again."
+    );
+    assert_eq!(server.answers(), [joined.as_str()]);
+    let (status, answer) = server.deliver("delivery-5-again", 5, run).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(server.answers().len(), 1);
+
+    // The server knows alice, whatever GitHub says of her, and the connector alone knows carol.
+    let private = (10, "alice", "NONE");
+    let elsewhere = "/yunta run fix --project payments";
+    server.deliver_by(private, "delivery-6", 6, elsewhere).await;
+    let nothing = "/yunta run nothing --project mobile";
+    let (status, answer) = server.deliver("delivery-7", 7, nothing).await;
+    assert_eq!(status, 404, "{answer}");
+    let carol = (11, "carol", "MEMBER");
+    server.deliver_by(carol, "delivery-8", 8, run).await;
+    assert_eq!(
+        server.answers()[1..],
+        [
+            "Workflow `fix` did not start in project `payments`. \
+             There is no such project or workflow. Rule: `not_found`.",
+            "Workflow `nothing` did not start in project `mobile`. \
+             There is no such project or workflow. Rule: `not_found`.",
+            &format!("{is_there} To start again, somebody who can act on that run closes it in Yunta first."),
+        ]
+    );
+
+    assert_eq!(server.comment(9, &close).await, sent_to(&shop));
+    server.comment(10, run).await;
+    let of_shop = server.runs().into_iter();
+    let of_shop = of_shop.filter(|run| run.project.as_deref() == Some("shop"));
+    assert_eq!(of_shop.count(), 2);
+    assert_eq!(server.answers().len(), 4);
+    server.stop().await;
+}
+
+/// A delivery that comes while the daemon takes no work can be sent again, and starts it then.
+/// Reached by: `crates/client/src/not_started.rs`, `crates/client/src/http.rs`
+#[tokio::test]
+async fn a_delivery_the_daemon_cannot_take_now_counts_when_it_comes_again() {
+    let server = Server::start().await;
+    let run = "/yunta run fix --project shop";
+    server.closed.store(true, Ordering::Relaxed);
+    for _ in 0..2 {
+        let (status, answer) = server.deliver("delivery-1", 1, run).await;
+        assert_eq!(status, 503, "{answer}");
+    }
+    let told = "Workflow `fix` did not start in project `shop`. Yunta cannot take it now. \
+                If nothing starts in a few minutes, send your command again. Rule: `http_status`.";
+    assert_eq!(server.answers(), [told]);
+    assert_eq!(server.runs().len(), 0);
+
+    server.closed.store(false, Ordering::Relaxed);
+    let (status, answer) = server.deliver("delivery-1", 1, run).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(server.runs().len(), 1);
+    assert_eq!(server.deliver("delivery-1", 1, run).await.0, 409);
+    assert_eq!(server.answers(), [told]);
     server.stop().await;
 }
 

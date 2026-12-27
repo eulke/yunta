@@ -173,7 +173,7 @@ pub fn run_name(run: &RunView) -> String {
 }
 
 /// `text` as inline code, inside more backticks than it holds together.
-fn code(text: &str) -> String {
+pub(crate) fn code(text: &str) -> String {
     let held = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(held + 1);
     if held == 0 {
@@ -185,17 +185,17 @@ fn code(text: &str) -> String {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use yunta_domain::document::TokenTotals;
     use yunta_domain::id::DecisionId;
 
     /// A run of a ticket: its project, its status and its decisions, each with whether it is open.
-    type Of<'a> = (&'a str, RunStatus, &'a [(&'a DecisionId, bool)]);
+    pub(crate) type Of<'a> = (&'a str, RunStatus, &'a [(&'a DecisionId, bool)]);
 
     /// The runs of a ticket, oldest first.
-    fn runs(of: &[Of]) -> Vec<RunView> {
+    pub(crate) fn runs(of: &[Of]) -> Vec<RunView> {
         let run = |(place, (project, status, decisions)): (usize, &Of)| {
             let decision = |(id, open): &(&DecisionId, bool)| json!({"id": id, "kind": "gate", "node": "approve", "open": open, "note_count": 0});
             let decisions: Vec<_> = decisions.iter().map(decision).collect();

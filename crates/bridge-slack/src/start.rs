@@ -8,12 +8,15 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
+use yunta_client::not_started::{Commander, NotStarted};
 use yunta_domain::ingestion::{
     AskedWork, ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
     WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{IngestedRun, IngestionSubmitParams, IngestionSubmitResult};
+use yunta_protocol::methods::{
+    DelegatedActor, IngestedRun, IngestionSubmitParams, IngestionSubmitResult,
+};
 
 use super::{
     map_err_response, markdown_section_block, workspaces, SlackServerState, SlackSlashForm,
@@ -38,7 +41,16 @@ pub(super) async fn start_work(
         let workflow = asked.workflow.as_ref().unwrap_or(&config.default_workflow);
         format!("Slack run ({workflow})")
     });
-    let envelope = envelope_of(state, form, channel, thread, &title, asked);
+    let envelope = envelope_of(state, form, channel, thread, &title, asked.clone());
+    let work = envelope.fingerprint.clone();
+    let commander = Commander {
+        actor: DelegatedActor {
+            provider: "slack".into(),
+            external_account_id: form.user_id.clone(),
+            webhook_event_id: envelope.idempotency_key.clone(),
+        },
+        trusted: envelope.trigger_actor.trusted,
+    };
     let submitted: Result<IngestionSubmitResult, ProtocolError> = state
         .client
         .call(
@@ -49,10 +61,22 @@ pub(super) async fn start_work(
             },
         )
         .await;
-    let runs = match submitted {
-        Ok(submitted) => submitted.runs,
-        Err(error) if error.code == ErrorCode::Forbidden => return workspaces::unavailable(),
-        Err(error) => return map_err_response(error),
+    let told = match NotStarted::of(Some(&asked), &submitted) {
+        Some(not_started) => {
+            let told = not_started.answer_to(&commander, &state.client, &work);
+            // A daemon that cannot take work can be one that says nothing of its runs either.
+            let refusals = || commander.trusted.then(|| not_started.refusals());
+            told.await.unwrap_or_else(|_| refusals())
+        }
+        None => None,
+    };
+    let runs = match (submitted, &told) {
+        (Ok(submitted), _) => submitted.runs,
+        (Err(_), Some(told)) => return privately(told, &[]),
+        (Err(error), None) if error.code == ErrorCode::Forbidden => {
+            return workspaces::unavailable()
+        }
+        (Err(error), None) => return map_err_response(error),
     };
     let started: Vec<_> = runs.iter().filter(|run| run.started).collect();
     // The thread of the command can hold one run. Several get a message each in the channel.
@@ -60,9 +84,21 @@ pub(super) async fn start_work(
     for run in &started {
         present(state, channel, thread, run, &title).await;
     }
-    let ids: Vec<_> = runs.iter().map(|run| run.run_id.as_str()).collect();
-    let text = format!("Run submitted ({}).", ids.join(", "));
-    let answer = json!({"response_type": "ephemeral", "text": text, "run_ids": ids});
+    let ids = |runs: &[&IngestedRun]| -> Vec<_> {
+        runs.iter().map(|run| run.run_id.to_string()).collect()
+    };
+    let all: Vec<_> = runs.iter().collect();
+    let text = match told {
+        Some(told) if started.is_empty() => told,
+        Some(told) => format!("Run submitted ({}).\n\n{told}", ids(&started).join(", ")),
+        None => format!("Run submitted ({}).", ids(&all).join(", ")),
+    };
+    privately(&text, &ids(&all))
+}
+
+/// The answer that only the person who sent the command sees, with the `runs` that have its work.
+fn privately(text: &str, runs: &[String]) -> Response {
+    let answer = json!({"response_type": "ephemeral", "text": text, "run_ids": runs});
     (StatusCode::OK, Json(answer)).into_response()
 }
 

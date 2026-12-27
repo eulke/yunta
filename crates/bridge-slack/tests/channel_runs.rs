@@ -216,11 +216,17 @@ impl Server {
 
     /// Types `/yunta <text>` in the channel, by alice, as the command `trigger`.
     async fn command(&self, trigger: &str, text: &str) -> Value {
+        self.command_in("", trigger, text).await
+    }
+
+    /// Types a command in `thread`, or in the channel when it is empty.
+    async fn command_in(&self, thread: &str, trigger: &str, text: &str) -> Value {
         let form = [
             ("command", "/yunta"),
             ("text", text),
             ("user_id", "U_ALICE"),
             ("channel_id", "C_APPS"),
+            ("thread_ts", thread),
             ("trigger_id", trigger),
         ];
         let form = serde_urlencoded::to_string(form).unwrap();
@@ -319,5 +325,43 @@ async fn each_project_gets_a_run_with_a_thread_of_its_own() {
             assert_eq!(server.status(&other.id), RunStatus::Running);
         }
     }
+    server.stop().await;
+}
+
+/// Somebody the connector knows reads why a place started nothing, without the message of the
+/// daemon, or which run has the work already. The channel hears nothing of it.
+/// Reached by: `crates/client/src/not_started.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_command_that_starts_nothing_is_answered_in_private() {
+    let server = Server::start().await;
+    let answer = server
+        .command("one", "run nothing Fix the cart --project mobile")
+        .await;
+    assert_eq!(answer["response_type"], "ephemeral");
+    assert_eq!(
+        answer["text"],
+        "Workflow `nothing` did not start in project `mobile`. \
+         There is no such project or workflow. Rule: `not_found`."
+    );
+    assert_eq!(answer["run_ids"], json!([]));
+    assert_eq!(server.messages.lock().unwrap().len(), 0);
+
+    let thread = "1700000001.000000";
+    let work = "run fix --project shop";
+    server.command_in(thread, "two", work).await;
+    let shop = server.run_of("shop");
+    let posted = server.messages.lock().unwrap().len();
+    let answer = server.command_in(thread, "three", work).await;
+    let (id, text) = (shop.id.short_id(), answer["text"].as_str().unwrap());
+    assert!(
+        text.starts_with(&format!("Run `{id}` (`shop`, `fix`) already has this work")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("`/yunta --run {id} close`")),
+        "{text}"
+    );
+    assert_eq!(answer["run_ids"], json!([shop.id]));
+    assert_eq!(server.messages.lock().unwrap().len(), posted);
     server.stop().await;
 }

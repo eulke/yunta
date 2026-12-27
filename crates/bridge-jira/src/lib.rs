@@ -44,6 +44,7 @@ use yunta_client::bridge::{
     MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
+use yunta_client::not_started::{submit_from_ticket, Commander};
 use yunta_client::ticket_command::{run_name, RunChoice, TicketCommand};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
@@ -54,8 +55,7 @@ use yunta_domain::ingestion::{
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    DecisionGetParams, DelegatedActor, IngestionSubmitParams, IngestionSubmitResult,
-    PublicEventRecord, RunIdParams,
+    DecisionGetParams, DelegatedActor, IngestionSubmitResult, PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, RunView};
 use yunta_render::views::{checks_failed, failure_summary, stop_reason_label};
@@ -820,7 +820,7 @@ async fn dispatch_jira_event(
 
     if let Some(mut command) = command {
         if let BridgeCommand::Run(asked) = command.command {
-            let res = submit_jira_envelope(client, config, &ev, Some(asked), None).await?;
+            let res = submit_issue(client, config, api, &ev, Some(asked), None).await?;
             return Ok(JiraWebhookOutcome::Ingested(res));
         }
         // A relay that signs its own payload can name the decision and the run beside the comment,
@@ -832,11 +832,7 @@ async fn dispatch_jira_event(
                 decision.clone_from(&ev.decision_id);
             }
         }
-        let delegated = DelegatedActor {
-            provider: "jira".to_string(),
-            external_account_id: ev.actor_account_id.clone(),
-            webhook_event_id: ev.webhook_event_id.clone(),
-        };
+        let delegated = person_of(&ev);
         let choice = match ev.run_id.clone().filter(|_| command.run.is_none()) {
             Some(named) => RunChoice::Run(named),
             None => {
@@ -854,13 +850,7 @@ async fn dispatch_jira_event(
         let run_id = match choice {
             RunChoice::Run(run_id) => run_id,
             RunChoice::Ask(question) => {
-                if let Some(api) = api {
-                    let about = CommentSubject::Comment(&ev.webhook_event_id);
-                    if !api.has_comment(&ev.issue_key, about).await? {
-                        let body = markdown_to_adf(&question.text);
-                        api.post_comment(&ev.issue_key, &body, about).await?;
-                    }
-                }
+                answer_comment(api, &ev, &question.text).await?;
                 return Ok(JiraWebhookOutcome::NotRelayed {
                     reason: question.reason,
                 });
@@ -899,7 +889,7 @@ async fn dispatch_jira_event(
     }
 
     let before = issue_before(config, &ev);
-    let res = submit_jira_envelope(client, config, &ev, None, before).await?;
+    let res = submit_issue(client, config, api, &ev, None, before).await?;
     Ok(JiraWebhookOutcome::Ingested(res))
 }
 
@@ -939,15 +929,45 @@ fn issue_before(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> Option<Work
     Some(before)
 }
 
+/// Who did what `ev` says, for the daemon to decide by.
+fn person_of(ev: &JiraWebhookEvent) -> DelegatedActor {
+    DelegatedActor {
+        provider: "jira".to_string(),
+        external_account_id: ev.actor_account_id.clone(),
+        webhook_event_id: ev.webhook_event_id.clone(),
+    }
+}
+
+/// Answers the comment of `ev` on its issue, unless it has an answer already.
+async fn answer_comment(
+    api: Option<&JiraApiClient>,
+    ev: &JiraWebhookEvent,
+    markdown: &str,
+) -> Result<(), ProtocolError> {
+    let about = CommentSubject::Comment(&ev.webhook_event_id);
+    let Some(api) = api else { return Ok(()) };
+    if !api.has_comment(&ev.issue_key, about).await? {
+        let body = markdown_to_adf(markdown);
+        api.post_comment(&ev.issue_key, &body, about).await?;
+    }
+    Ok(())
+}
+
 /// Submits the issue of `ev`, with what a person `asked` for in a comment when one did, or with what
-/// the issue was `before` when `ev` only changed it.
-async fn submit_jira_envelope(
+/// the issue was `before` when `ev` only changed it. A comment is answered with what did not start.
+async fn submit_issue(
     client: &HttpClient,
     config: &JiraBridgeConfig,
+    api: Option<&JiraApiClient>,
     ev: &JiraWebhookEvent,
     asked: Option<AskedWork>,
     before: Option<WorkItemPayload>,
 ) -> Result<IngestionSubmitResult, ProtocolError> {
+    let trusted = trust_of_actor(config, ev) == ContentTrust::Internal;
+    let commander = asked.is_some().then(|| Commander {
+        actor: person_of(ev),
+        trusted,
+    });
     let envelope = WorkItemEnvelope {
         source: WorkItemSource::Jira,
         external_id: ev.issue_key.clone(),
@@ -965,7 +985,7 @@ async fn submit_jira_envelope(
         },
         trigger_actor: WorkItemTriggerActor {
             external_account_id: ev.actor_account_id.clone(),
-            trusted: trust_of_actor(config, ev) == ContentTrust::Internal,
+            trusted,
         },
         content_trust: classify_jira_trust(config, ev),
         payload: issue_now(ev),
@@ -976,15 +996,8 @@ async fn submit_jira_envelope(
             thread_ref: ev.issue_key.clone(),
         }),
     };
-    client
-        .call(
-            "ingestion.submit",
-            &IngestionSubmitParams {
-                envelope,
-                cooldown_ms: None,
-            },
-        )
-        .await
+    let answer = |text: String| async move { answer_comment(api, ev, &text).await };
+    submit_from_ticket(client, envelope, commander, answer).await
 }
 
 fn bridge_command_verb(cmd: &BridgeCommand) -> &'static str {
@@ -1254,7 +1267,16 @@ struct JiraReplayCache {
     order: VecDeque<String>,
     set: BTreeSet<String>,
     in_flight: BTreeSet<String>,
+    /// Deliveries that got an answer Jira sends them again for. It does that five minutes later or
+    /// more, when a signed body is old, so these are not turned away for their age. Lost with the
+    /// process, as the wait of a delivery on its way is.
+    to_come_again: VecDeque<String>,
     store_path: Option<PathBuf>,
+}
+
+/// Whether Jira sends a webhook again when it gets `status`.
+fn is_sent_again(status: StatusCode) -> bool {
+    status.is_server_error() || status == StatusCode::CONFLICT
 }
 
 impl JiraReplayCache {
@@ -1270,6 +1292,7 @@ impl JiraReplayCache {
             order: VecDeque::new(),
             set: BTreeSet::new(),
             in_flight: BTreeSet::new(),
+            to_come_again: VecDeque::new(),
             store_path,
         };
         if let Some(raw) = raw {
@@ -1300,6 +1323,20 @@ impl JiraReplayCache {
         self.in_flight.remove(delivery);
     }
 
+    fn expect_again(&mut self, delivery: &str) {
+        self.to_come_again.retain(|expected| expected != delivery);
+        self.to_come_again.push_back(delivery.to_string());
+        if self.to_come_again.len() > MAX_JIRA_CACHE_ENTRIES {
+            self.to_come_again.pop_front();
+        }
+    }
+
+    fn is_expected_again(&self, delivery: &str) -> bool {
+        self.to_come_again
+            .iter()
+            .any(|expected| expected == delivery)
+    }
+
     fn stage_commit(&self, delivery: &str) -> Option<(Option<PathBuf>, Vec<String>)> {
         if self.set.contains(delivery) {
             return None;
@@ -1315,6 +1352,7 @@ impl JiraReplayCache {
 
     fn finish_commit(&mut self, delivery: String) {
         self.in_flight.remove(&delivery);
+        self.to_come_again.retain(|expected| *expected != delivery);
         if self.set.insert(delivery.clone()) {
             self.order.push_back(delivery);
             while self.order.len() > MAX_JIRA_CACHE_ENTRIES {
@@ -1677,8 +1715,15 @@ async fn handle_jira_http_webhook(
             .into_response();
     }
 
+    let replay_key = jira_replay_key(&ev, &body);
     let is_hmac = matches!(auth, JiraAuth::Hmac);
-    if is_hmac {
+    if is_hmac
+        && !state
+            .seen_deliveries
+            .lock()
+            .await
+            .is_expected_again(&replay_key)
+    {
         if let Err(err) = validate_jira_hmac_timestamp(&ev, &headers, (state.now_ms)()) {
             return (
                 http_status_for_error(err.code),
@@ -1688,7 +1733,6 @@ async fn handle_jira_http_webhook(
         }
     }
 
-    let replay_key = jira_replay_key(&ev, &body);
     if !state.seen_deliveries.lock().await.try_begin(&replay_key) {
         let err = ProtocolError::new(
             ErrorCode::Conflict,
@@ -1702,44 +1746,44 @@ async fn handle_jira_http_webhook(
             .into_response();
     }
 
-    let outcome = dispatch_jira_event(&state.client, &state.config, state.api.as_ref(), ev).await;
+    let mut outcome =
+        dispatch_jira_event(&state.client, &state.config, state.api.as_ref(), ev).await;
+    if outcome.is_ok() {
+        let committed = state.commit_delivery(&replay_key).await;
+        outcome = committed.and(outcome);
+    }
 
     match outcome {
-        Ok(res) => {
-            if let Err(err) = state.commit_delivery(&replay_key).await {
-                return (
-                    http_status_for_error(err.code),
-                    Json(json!({ "error": err })),
-                )
-                    .into_response();
+        Ok(res) => match res {
+            JiraWebhookOutcome::IgnoredLoop => (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "ignored": "loop" })),
+            )
+                .into_response(),
+            JiraWebhookOutcome::IgnoredNoTrigger => (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "ignored": "no_trigger" })),
+            )
+                .into_response(),
+            JiraWebhookOutcome::Ingested(ing) => {
+                (StatusCode::OK, Json(json!({ "ok": true, "ingested": ing }))).into_response()
             }
-            match res {
-                JiraWebhookOutcome::IgnoredLoop => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": true, "ignored": "loop" })),
-                )
-                    .into_response(),
-                JiraWebhookOutcome::IgnoredNoTrigger => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": true, "ignored": "no_trigger" })),
-                )
-                    .into_response(),
-                JiraWebhookOutcome::Ingested(ing) => {
-                    (StatusCode::OK, Json(json!({ "ok": true, "ingested": ing }))).into_response()
-                }
-                JiraWebhookOutcome::CommandRelayed { verb } => {
-                    (StatusCode::OK, Json(json!({ "ok": true, "relayed": verb }))).into_response()
-                }
-                JiraWebhookOutcome::NotRelayed { reason } => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": true, "relayed": false, "reason": reason })),
-                )
-                    .into_response(),
+            JiraWebhookOutcome::CommandRelayed { verb } => {
+                (StatusCode::OK, Json(json!({ "ok": true, "relayed": verb }))).into_response()
             }
-        }
+            JiraWebhookOutcome::NotRelayed { reason } => (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "relayed": false, "reason": reason })),
+            )
+                .into_response(),
+        },
         Err(err) => {
-            state.seen_deliveries.lock().await.abort(&replay_key);
             let status = http_status_for_error(err.code);
+            let mut deliveries = state.seen_deliveries.lock().await;
+            deliveries.abort(&replay_key);
+            if is_sent_again(status) {
+                deliveries.expect_again(&replay_key);
+            }
             (status, Json(json!({ "error": err }))).into_response()
         }
     }
