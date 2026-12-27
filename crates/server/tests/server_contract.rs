@@ -1342,7 +1342,9 @@ async fn remote_workflow_save_refuses_person_layer_and_opens_draft_pr() {
     remote.stop().await;
 }
 
-#[tokio::test]
+/// On several threads, as the daemon runs. On the single thread of a plain test, what holds one call
+/// up holds up all of them and their clients, so the time is that of a busy machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_http_rpc_p95_latency_stays_under_100ms() {
     let (_tmp, _forge, disp) = setup_server_fixture();
     let remote = RemoteServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
