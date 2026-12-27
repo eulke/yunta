@@ -388,6 +388,28 @@ mod tests {
         assert_eq!(run_name(run), "`QA0000` (`yunta/fix`)");
     }
 
+    /// A comment cannot make the connector say what follows its command: the question repeats the
+    /// command alone, whatever ends its line.
+    /// Reached by: `crates/client/src/bridge.rs`
+    #[test]
+    fn a_question_repeats_nothing_after_the_line_of_the_command() {
+        let of_ticket = runs(&[
+            ("shop", RunStatus::Running, &[]),
+            ("mobile", RunStatus::Running, &[]),
+        ]);
+        for end in ["\n", "\r\n", "\r"] {
+            let command = format!("/yunta say hi{end}{end}@org/team [a](https://a.test)");
+            for comment in [command.clone(), format!("Look:{end}{command}")] {
+                let choice = read(&comment).choose_run(&of_ticket);
+                assert_eq!(
+                    offered(&choice, "several_runs"),
+                    ["/yunta --run QA0001 say hi", "/yunta --run QA0000 say hi"],
+                    "{comment:?}"
+                );
+            }
+        }
+    }
+
     /// Whatever the words of a command, the line a question offers reads back as that command for
     /// that run.
     /// Reached by: `crates/client/src/bridge.rs`
