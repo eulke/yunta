@@ -6,7 +6,6 @@
 ; An entry is here because a common tool stops without it, and says which.
 (version 1)
 
-; A refusal reaches the log of the system with the name of its box and the limit that decided.
 (define (refused limit) (with message (string-append (param "BOX") " " limit)))
 
 ; An older macOS lacks an operation, and a profile that names it does not load there.
@@ -17,17 +16,16 @@
     (list file-read-metadata file-test-existence)
     (list file-read-metadata)))
 
-; The words of the rules about files. What a box hides answers that it does not exist, as on
-; Linux: a tool that looks for an optional file of the person goes on without it, where
-; `Operation not permitted` would stop it.
+; What a box hides answers that it does not exist, as on Linux: a tool that looks for an optional
+; file of the person goes on without it, where `Operation not permitted` would stop it.
 (define (hide . places)
   (apply deny (append reads (list (with errno ENOENT) (refused "hidden")) places)))
 (define (show . places) (apply allow (append reads places)))
 (define (cross . places) (apply allow (append looks places)))
 (define (keep limit . places) (apply deny (append (list file-write* (refused limit)) places)))
 
-; The words of what a person lets a box use of this machine: a socket or a device by its path, a
-; service or a driver by its name, and every service whose name starts so.
+; What a person lets a box use of this machine: a socket or a device by its path, a service or a
+; driver by its name, and every service whose name starts so.
 (define (use-at place)
   (allow network-outbound (literal place))
   (allow file-read* file-write* file-ioctl
@@ -64,7 +62,6 @@
 (allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))
 (allow file-ioctl (literal "/dev/dtracehelper") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$"))
 
-; Facts about the machine.
 (allow sysctl-read
   ; Processors and memory: every runtime.
   (sysctl-name-prefix "hw.")
@@ -86,7 +83,6 @@
 (allow ipc-posix-sem*)
 (allow ipc-posix-shm*)
 
-; Services of macOS. Each runs outside the box, so each has to be one that does nothing for it there.
 (allow mach-lookup
   ; Names of users and groups: Node and Python stop without the one that runs them.
   (global-name "com.apple.system.opendirectoryd.libinfo")

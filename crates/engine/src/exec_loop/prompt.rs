@@ -313,13 +313,7 @@ pub(crate) fn build_box_rules(
     if confinement.external {
         return String::new();
     }
-    let writes_tree = confinement.writable.contains(&confinement.tree);
-    let places = match (writes_tree, confinement.tools_home.is_some()) {
-        (true, true) => "in the worktree, `$HOME` and `$TMPDIR`",
-        (true, false) => "in the worktree and `$TMPDIR`",
-        (false, true) => "in `$HOME` and `$TMPDIR`, and not in the worktree",
-        (false, false) => "in `$TMPDIR`, and not in the worktree",
-    };
+    let places = confinement.places_it_writes();
     let mut out = format!(
         "\nYour commands run in a sandbox. What it refuses looks like a fault of the machine or of \
          the code: `Operation not permitted`, `Read-only file system`, a host that does not \
@@ -327,7 +321,7 @@ pub(crate) fn build_box_rules(
          thing is refused too. Go on without it, and say in your last message what you needed.\n\
          - A command writes {places}. `$TMPDIR` stands for `/tmp`.\n"
     );
-    if writes_tree {
+    if confinement.writable.contains(&confinement.tree) {
         out.push_str(&format!(
             "- No command changes {}. Yunta commits your work.\n",
             quoted(protected)

@@ -509,8 +509,6 @@ pub fn wrap_with_bin(
         }
     }
 
-    // The sockets of other programs that the mounts so far leave in sight, outside the folders
-    // that the box writes.
     let named = named_places(confinement);
     let in_sight = |socket: &Path| {
         let innermost = ops

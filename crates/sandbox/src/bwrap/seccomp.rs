@@ -41,37 +41,39 @@ struct Calls {
 /// The bit of the calls of x32, the programs of 32 bits with the registers of 64.
 const X32: u32 = 0x4000_0000;
 
+const X86_64: Calls = Calls {
+    architecture: 0xC000_003E,
+    socket: &[41, X32 | 41],
+    io_uring_setup: &[425, X32 | 425],
+    socketcall: None,
+};
+
+const I386: Calls = Calls {
+    architecture: 0x4000_0003,
+    socket: &[359],
+    io_uring_setup: &[425],
+    socketcall: Some(102),
+};
+
+const AARCH64: Calls = Calls {
+    architecture: 0xC000_00B7,
+    socket: &[198],
+    io_uring_setup: &[425],
+    socketcall: None,
+};
+
+const ARM: Calls = Calls {
+    architecture: 0x4000_0028,
+    socket: &[281],
+    io_uring_setup: &[425],
+    socketcall: None,
+};
+
 /// The architectures that Yunta runs on, and those of 32 bits that they run too.
-const ARCHITECTURES: [Calls; 4] = [
-    // x86_64
-    Calls {
-        architecture: 0xC000_003E,
-        socket: &[41, X32 | 41],
-        io_uring_setup: &[425, X32 | 425],
-        socketcall: None,
-    },
-    // i386
-    Calls {
-        architecture: 0x4000_0003,
-        socket: &[359],
-        io_uring_setup: &[425],
-        socketcall: Some(102),
-    },
-    // aarch64
-    Calls {
-        architecture: 0xC000_00B7,
-        socket: &[198],
-        io_uring_setup: &[425],
-        socketcall: None,
-    },
-    // arm
-    Calls {
-        architecture: 0x4000_0028,
-        socket: &[281],
-        io_uring_setup: &[425],
-        socketcall: None,
-    },
-];
+const ARCHITECTURES: [Calls; 4] = [X86_64, I386, AARCH64, ARM];
+
+/// `SYS_SOCKET`: what the first argument of `socketcall` says when it makes a socket.
+const MAKE_A_SOCKET: u32 = 1;
 
 /// One instruction of a filter: `struct sock_filter`. The two jumps count instructions from the
 /// next one.
@@ -152,9 +154,9 @@ fn of_one_architecture(calls: &Calls) -> Vec<Instruction> {
         all.extend(for_call(*number, &[answer(FAIL_WITH | NO_SUCH_CALL)]));
     }
     if let Some(number) = calls.socketcall {
-        // Its first argument says what it does, and 1 makes a socket.
         let mut makes_one = vec![load(FIRST_ARGUMENT)];
-        makes_one.extend(when(1, &[answer(FAIL_WITH | NO_SUCH_FAMILY)]));
+        let refused = [answer(FAIL_WITH | NO_SUCH_FAMILY)];
+        makes_one.extend(when(MAKE_A_SOCKET, &refused));
         all.extend(for_call(number, &makes_one));
     }
     all.push(answer(ALLOW));
@@ -275,22 +277,13 @@ mod tests {
                 let refused = FAIL_WITH | NO_SUCH_CALL;
                 assert_eq!(answer_to(name, *number, 8), refused, "{name:#x}");
             }
-            // Any other call goes on, whatever its first argument is.
             for number in [0, 1, 56, 59, 221, 426, 9999] {
                 assert_eq!(answer_to(name, number, VSOCK), ALLOW, "{name:#x} {number}");
             }
         }
-        let [_, i386, ..] = &ARCHITECTURES;
-        let old_call = i386.socketcall.unwrap();
-        assert_eq!(
-            answer_to(i386.architecture, old_call, 1),
-            FAIL_WITH | NO_SUCH_FAMILY
-        );
-        assert_eq!(
-            answer_to(i386.architecture, old_call, 9),
-            ALLOW,
-            "it still sends"
-        );
+        let old_call = |does| answer_to(I386.architecture, I386.socketcall.unwrap(), does);
+        assert_eq!(old_call(MAKE_A_SOCKET), FAIL_WITH | NO_SUCH_FAMILY);
+        assert_eq!(old_call(9), ALLOW, "it still sends");
         let riscv = 0xC000_00F3;
         assert_eq!(
             answer_to(riscv, 198, VSOCK),

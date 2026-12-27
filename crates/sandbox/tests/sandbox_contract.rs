@@ -2084,9 +2084,6 @@ E"#,
             assert!(!open, "{name} is open");
         }
 
-        // The check of a certificate may fetch an address that the certificate names, from outside
-        // the box, so only a box with a network asks for one. Which ones this machine trusts is
-        // for every box to know.
         let trust = "com.apple.trustd.agent";
         assert!(!asked_of_macos(&plain.conf, &[trust]).await[trust]);
         let roots = "/System/Library/Keychains/SystemRootCertificates.keychain";
@@ -2156,7 +2153,6 @@ E"#,
                 if grep theirs "$HOME/.cache/pip/key"; then exit 1; fi"#)
             .await;
         assert!(ok, "{err}");
-        // A `bwrap` with no layers has empty folders there, and the tools start from nothing.
         let sees_them = cfg!(target_os = "macos")
             || String::from_utf8_lossy(&outside("bwrap --help").stdout).contains("--tmp-overlay");
         assert_eq!(out, if sees_them { "theirstheirs" } else { "" }, "{err}");
@@ -2179,7 +2175,6 @@ E"#;
         plain.conf.loopback_ipc = true;
         let (ok, _, err) = plain.sh(serve).await;
         assert!(ok, "{err}");
-        // A box of Linux has ports of its own, so there is nothing to close.
         if cfg!(target_os = "macos") {
             plain.conf.loopback_ipc = false;
             let (served, _, _) = plain.sh(serve).await;

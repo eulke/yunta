@@ -840,13 +840,11 @@ async fn bind_session_proxy_with_gateway_extras(
     }
     let is_session = declaration.is_some() || !mcp_hosts.is_empty();
     if !is_session && !has_extra_endpoints && !allow_open_public && opened.is_empty() {
-        // A command that reaches no host has no proxy, and its box has no network.
         return Ok(None);
     }
     let of_every_session =
         ceiling != NetworkCeiling::None && !network_spec.is_some_and(NetworkSpec::is_none);
     if declaration.is_some() && of_every_session {
-        // `localhost` among them is a permission of the box: the proxy opens no port here.
         opened.extend(config.run.network_hosts.iter().filter(|h| !is_localhost(h)));
     }
     for host in opened {
@@ -2944,7 +2942,6 @@ mod tests {
                 network_hosts: words(project),
                 ..RunConfig::default()
             };
-            // A ceiling speaks of other machines, so the lowest one changes nothing.
             let policy = OrgPolicy {
                 network_ceiling: NetworkCeiling::None,
                 network_hosts_deny: words(denied),

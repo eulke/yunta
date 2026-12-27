@@ -19376,7 +19376,6 @@ fn normalize_dns_host(host: &str) -> &str {
 fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
     use yunta_domain::policy::NetworkCeiling;
 
-    // The ceiling speaks of other machines: the word for this one stays under it.
     let of_this_machine = |host: &String| yunta_domain::network::is_localhost(host);
     if policy.network_ceiling == NetworkCeiling::None {
         cfg.run.network_hosts.retain(of_this_machine);
@@ -21515,7 +21514,6 @@ nodes:
                 preflight_target.protected_paths
             );
         }
-        // Of the settings of tools, a run names those that its project has.
         assert!(!preflight_target.protected_paths.contains(&".zed/".into()));
         assert_eq!(
             preflight_target.delivery_conditions,

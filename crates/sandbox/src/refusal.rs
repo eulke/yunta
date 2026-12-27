@@ -167,7 +167,6 @@ async fn of_the_system(name: &str, ran_for: Duration, output: &str) -> Vec<Refus
     let mut refused = Vec::new();
     if cfg!(target_os = "macos") {
         if says(&WORDS_OF_A_REFUSAL) {
-            // best-effort: a log that is late, or that this account may not read, says nothing.
             let asked = tokio::time::timeout(LOG_TIME_LIMIT, log_of(name, ran_for)).await;
             refused.extend(of_the_log(&asked.unwrap_or_default(), name));
         }
@@ -383,12 +382,16 @@ impl Refusal {
         const OPENS_HOSTS: &str = "`network` of the step or the command opens hosts.";
         const OPENS_PORTS: &str = "`network: [localhost]` opens the ports of this machine.";
         const OPENS_THE_SYSTEM: &str = "A person opens it with `permissions.system.allow`.";
-        const ITS_PLACES: &str = "It writes in its worktree, `$HOME` and `$TMPDIR`.";
+        let places = confinement.places_it_writes();
+        let other_hosts = match confinement.network {
+            Network::None => OPENS_HOSTS,
+            Network::Proxy(_) => "Other hosts are behind the proxy of `HTTPS_PROXY`.",
+        };
         match self {
             Self::Write(Some(path)) => {
-                format!("A write to `{}`. {ITS_PLACES}", path.display())
+                format!("A write to `{}`. It writes {places}.", path.display())
             }
-            Self::Write(None) => format!("A write outside its folders. {ITS_PLACES}"),
+            Self::Write(None) => format!("A write outside its folders. It writes {places}."),
             Self::Protected(path) => {
                 format!("A change to `{}`, which the run protects.", path.display())
             }
@@ -417,12 +420,11 @@ impl Refusal {
             }
             Self::Port(port) if confinement.loopback_ipc => format!(
                 "A connection to port {port}. Another program had it when the command started, or \
-                 the host is behind the proxy of `HTTPS_PROXY`."
+                 it is of another machine. {other_hosts}"
             ),
-            Self::Port(port) => format!(
-                "A connection to port {port}. {OPENS_PORTS} Other hosts are behind the proxy of \
-                 `HTTPS_PROXY`."
-            ),
+            Self::Port(port) => {
+                format!("A connection to port {port}. {OPENS_PORTS} {other_hosts}")
+            }
             Self::Socket(path) => {
                 format!(
                     "A connection to `{}`, a socket of another program. {OPENS_THE_SYSTEM}",
@@ -432,9 +434,7 @@ impl Refusal {
             Self::Device(path) => {
                 format!("`{}`, a device. {OPENS_THE_SYSTEM}", path.display())
             }
-            Self::Process => {
-                "A signal or a question to a process that it did not start.".to_string()
-            }
+            Self::Process => "A signal to a process that it did not start.".to_string(),
             Self::Hidden(path) => {
                 let instead = if is_temporary_of_all(&canonicalize_best_effort(path)) {
                     "`$TMPDIR` is its temporary folder."
@@ -457,7 +457,7 @@ impl Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::confinement::tests::writable_box;
+    use crate::confinement::{tests::writable_box, ProxyEndpoint};
 
     /// The words are those macOS writes, one report of each kind that a box gives.
     #[test]
@@ -630,12 +630,41 @@ mod tests {
         ];
         assert_eq!(hidden_paths(&plain, &output), hidden.into());
 
-        // A run that prints a path in every line is read from its start, and only so far.
         let line = |at: usize| format!("{}/{at}\n", home.display());
         let long: String = (0..PATHS_LOOKED_UP * 2).map(line).collect();
         let first = hidden_paths(&plain, &long);
         assert_eq!(first.len(), PATHS_LOOKED_UP);
         assert!(first.contains(&home.join("0")));
+    }
+
+    /// A box that only reads the worktree, or that has no proxy, hears of none.
+    #[test]
+    fn a_refusal_speaks_only_of_what_this_box_has() {
+        let writes = writable_box(Path::new("/w"), vec!["/w".into()]);
+        let reads = writable_box(Path::new("/w"), Vec::new());
+        let mut reaches_hosts = writes.clone();
+        reaches_hosts.network = Network::Proxy(ProxyEndpoint::LoopbackTcp {
+            port: 1,
+            token: String::new(),
+        });
+        let (write, port) = (Refusal::Write(None), Refusal::Port(5432));
+        for (refusal, of, said) in [
+            (&write, &writes, "It writes in the worktree and `$TMPDIR`."),
+            (
+                &write,
+                &reads,
+                "It writes in `$TMPDIR`, and not in the worktree.",
+            ),
+            (
+                &port,
+                &writes,
+                "`network` of the step or the command opens hosts.",
+            ),
+            (&port, &reaches_hosts, "behind the proxy of `HTTPS_PROXY`."),
+        ] {
+            let sentence = refusal.sentence(of);
+            assert!(sentence.ends_with(said), "{sentence}");
+        }
     }
 
     /// The text says what opens each thing, the same thing once, and a service of the system only

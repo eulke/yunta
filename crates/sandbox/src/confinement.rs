@@ -257,6 +257,18 @@ impl Confinement {
             .map_or("yunta", String::as_str)
     }
 
+    /// Where the commands of this box write, as a phrase for whoever reads its rules.
+    #[must_use]
+    pub fn places_it_writes(&self) -> &'static str {
+        let in_the_tree = self.writable.contains(&self.tree);
+        match (in_the_tree, self.tools_home.is_some()) {
+            (true, true) => "in the worktree, `$HOME` and `$TMPDIR`",
+            (true, false) => "in the worktree and `$TMPDIR`",
+            (false, true) => "in `$HOME` and `$TMPDIR`, and not in the worktree",
+            (false, false) => "in `$TMPDIR`, and not in the worktree",
+        }
+    }
+
     /// The sockets and the devices of `system`, each at the place where its links lead.
     pub(crate) fn system_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.system.iter().filter_map(|part| match part {

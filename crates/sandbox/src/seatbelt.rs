@@ -431,8 +431,6 @@ fn reads(
         profile.rule(if *hidden { "hide" } else { "show" }, filter);
     }
 
-    // Single files that stay readable under a hidden home or data directory: the program, the
-    // helper, and the sockets.
     let mut files: Vec<PathBuf> = Vec::new();
     for binary in [program, confinement.helper_binary.as_deref()]
         .into_iter()
@@ -1250,8 +1248,6 @@ mod tests {
         assert!(strict.contains("(allow network-outbound (remote ip \"localhost:18787\"))"));
         assert!(!strict.contains("localhost:19000"));
 
-        // Where somebody listens is closed, the pinned gateway and what the launch gives aside. A
-        // denied port stays closed even when it is pinned.
         let ipc = Confinement {
             loopback_ipc: true,
             pinned_loopback: vec![

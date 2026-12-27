@@ -720,7 +720,6 @@ async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential()
 
         let facts = discovered_facts(&engine, provider).await;
         let codex_home = PathBuf::from(&facts["codex_home"]);
-        // The arguments name the folder of the launch, and each one has its own.
         let folder = |of: Option<&Path>| of.unwrap().to_string_lossy().into_owned();
         let args = expected
             .args(["app-server".to_string(), "--stdio".to_string()])

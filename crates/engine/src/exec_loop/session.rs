@@ -3139,7 +3139,7 @@ async fn run_assigned_session(
 
             // Build live policy broker: hard unconditional roots + `org_paths_deny` + `spec` files
             // are never exempt; `config.judges` and project-only `paths_deny` exempt ONLY the exact
-            // human-approved `approved_judge_paths`; the settings of tools, those the scope names.
+            // human-approved `approved_judge_paths`.
             let mut uncond_patterns = hard_unconditional_protected_patterns(&inv.state.config);
             uncond_patterns.extend(closed_settings_patterns(&scope, &inv.state.config));
             let exemptible_patterns = exemptible_protected_patterns(&inv.state.config);
