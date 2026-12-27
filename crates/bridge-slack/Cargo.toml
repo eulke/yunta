@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Slack interactive decision card and slash-command bridge speaking the Yunta daemon protocol."
+description = "Connects Slack with Yunta: commands and mentions ask for work, and decisions are answered in threads."
 
 [dependencies]
 axum.workspace = true
@@ -21,15 +21,15 @@ surco-markdown.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
-yunta-client = { workspace = true, features = ["https"] }
-yunta-domain.workspace = true
-yunta-protocol.workspace = true
-yunta-render.workspace = true
+yunta-bridge.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+yunta-client = { workspace = true, features = ["https"] }
+yunta-domain.workspace = true
 yunta-engine.workspace = true
 yunta-forge.workspace = true
+yunta-protocol.workspace = true
 yunta-server.workspace = true
 yunta-testkit.workspace = true
 

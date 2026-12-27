@@ -1,42 +1,32 @@
 //! A Slack channel on a server without workspaces that has two projects: what a signed `/yunta run`
 //! starts, the message and the thread each run gets, and where the commands of the channel go.
-#![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::routing::post;
-use axum::{Json, Router};
+use axum::Router;
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use yunta_bridge_slack::api::SlackApiClient;
-use yunta_bridge_slack::{sign_slack_request, SlackBridgeConfig, SlackBridgeServer};
-use yunta_client::http::{ClientCaBundle, HttpClient};
-use yunta_domain::event::{RunStatus, Surface};
-use yunta_domain::id::{RunId, Timestamp};
-use yunta_domain::policy::OrgPolicy;
-use yunta_engine::engine::Engine;
-use yunta_forge::port::InMemoryForge;
-use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
-use yunta_protocol::rpc::{RpcId, RpcRequest};
+use yunta_bridge::{DefaultPlace, RunningBridge};
+use yunta_bridge_slack::{start_with_clock, SlackApiClient, SlackBridgeConfig};
+use yunta_domain::event::RunStatus;
+use yunta_domain::id::RunId;
 use yunta_protocol::views::RunView;
-use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_testkit::agent_double::OpenHold;
 use yunta_testkit::parity::until;
 
-const SECRET: &str = "slack-channel-secret";
+use crate::support::{
+    admin, approves_from_a_bridge, commit_project, config, connect, follow, link, open_server,
+    relay, thread_of, At, Slack, SlackApi,
+};
 
-/// The time of the daemon and of the connector, which signs and checks its requests with it.
-const NOW_SECS: i64 = 1_760_000_000;
+/// Whoever types the commands, in the channel of the two apps.
+const ALICE: At = At::channel("U_ALICE");
 
 const FIX_WF: &str = r#"version: 1
 description: Fix what the person says
@@ -56,7 +46,7 @@ runners:
   builder: {provider: claude, model: sonnet}
 ";
 
-/// What the config of the daemon adds so that a command goes to both apps.
+/// What the config of the server adds so that a command goes to both apps.
 const BOTH_APPS: &str = "server:
   ingestion:
     routing:
@@ -74,28 +64,7 @@ nodes:
     options: [{id: approve, label: Approve}]
 "#;
 
-/// What the connector sent to Slack.
-type Messages = Arc<Mutex<Vec<Value>>>;
-
-/// Keeps a message and gives it the timestamp that names its thread. When it is `down`, refuses it.
-async fn keep(
-    State((messages, down)): State<(Messages, Arc<AtomicBool>)>,
-    Json(message): Json<Value>,
-) -> Json<Value> {
-    if down.load(Ordering::Relaxed) {
-        return Json(json!({"ok": false, "error": "fatal_error"}));
-    }
-    let mut messages = messages.lock().unwrap();
-    messages.push(message);
-    Json(json!({"ok": true, "ts": thread_of(messages.len() - 1)}))
-}
-
-/// The timestamp Slack gives the message at `place`.
-fn thread_of(place: usize) -> String {
-    format!("1700000000.{place:06}")
-}
-
-/// What the way between the connector and the daemon does.
+/// What the way between the bridge and the server does.
 #[derive(Default)]
 struct Way {
     /// The methods called, in order.
@@ -104,8 +73,8 @@ struct Way {
     answers: tokio::sync::Mutex<()>,
 }
 
-/// A way to the daemon at `daemon`.
-async fn way_to(daemon: SocketAddr, way: Arc<Way>) -> SocketAddr {
+/// A way to the server at `server`.
+async fn way_to(server: SocketAddr, way: Arc<Way>) -> SocketAddr {
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let pass = move |headers: HeaderMap, call: String| {
         let (http, way) = (http.clone(), Arc::clone(&way));
@@ -113,7 +82,7 @@ async fn way_to(daemon: SocketAddr, way: Arc<Way>) -> SocketAddr {
             let read: Value = serde_json::from_str(&call).unwrap();
             let method = read["method"].as_str().unwrap().to_owned();
             way.calls.lock().unwrap().push(method.clone());
-            let sent = http.post(format!("http://{daemon}/rpc")).headers(headers);
+            let sent = http.post(format!("http://{server}/rpc")).headers(headers);
             let answer = sent.body(call).send().await.unwrap();
             let answer = (answer.status(), answer.text().await.unwrap());
             if method == "ingestion.submit" {
@@ -129,52 +98,34 @@ async fn way_to(daemon: SocketAddr, way: Arc<Way>) -> SocketAddr {
     address
 }
 
-/// A daemon with the projects `shop` and `mobile` behind a Slack connector that knows alice. Agents
-/// open their session once `hold` lets them.
+/// A server with the projects `shop` and `mobile` behind a bridge that knows alice. Agents open their
+/// session once `hold` lets them.
 struct Server {
-    _tmp: TempDir,
-    daemon: Arc<Dispatcher>,
+    folder: TempDir,
+    dispatcher: Arc<Dispatcher>,
     remote: RemoteServer,
     connection: Connection,
-    bridge: SlackBridgeServer,
+    slack: Slack,
+    bridge: RunningBridge,
     way: Arc<Way>,
-    messages: Messages,
-    /// Whether Slack refuses messages.
-    slack_down: Arc<AtomicBool>,
-    /// The confirmations it opened.
-    modals: Messages,
+    api: SlackApi,
     _hold: OpenHold,
-    http: reqwest::Client,
 }
 
-/// What the connector needs each time it starts.
+/// What the bridge needs each time it starts.
 struct Connection {
-    /// The address it reaches the daemon at, and its token.
-    daemon_at: (String, String),
-    slack: SlackApiClient,
-    threads: PathBuf,
+    /// The address it reaches the server at, and its token.
+    server: (String, String),
+    api: SlackApiClient,
+    config: SlackBridgeConfig,
 }
 
 impl Connection {
-    async fn open(&self) -> SlackBridgeServer {
-        let (address, token) = &self.daemon_at;
-        let client = HttpClient::connect(address, token, "slack-runs", "0.1.0", Surface::Bridge);
-        let config = SlackBridgeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            signing_secret: SECRET.into(),
-            default_workflow: "fix".into(),
-            allowed_users: BTreeSet::from(["U_ALICE".to_owned()]),
-            poll_interval: Duration::from_millis(25),
-            thread_store_path: Some(self.threads.clone()),
-            ..SlackBridgeConfig::default()
-        };
-        let bridge = SlackBridgeServer::bind_with_clock(
-            config,
-            client.await.unwrap(),
-            Some(self.slack.clone()),
-            Arc::new(|| NOW_SECS * 1_000),
-        );
-        bridge.await.unwrap()
+    async fn open(&self, slack: &Slack) -> RunningBridge {
+        let bridge = connect(&self.server.0, &self.server.1).await;
+        let (config, api) = (self.config.clone(), self.api.clone());
+        let started = start_with_clock(config, bridge, Some(api), slack.clock());
+        started.await.unwrap()
     }
 }
 
@@ -183,151 +134,71 @@ impl Server {
         Self::with_rules("").await
     }
 
-    /// Starts with `rules` added to the config that the daemon reads its rules from.
+    /// Starts with `rules` added to the config that the server reads its rules from.
     async fn with_rules(rules: &str) -> Self {
-        let tmp = TempDir::new().unwrap();
-        std::fs::create_dir_all(tmp.path().join("person")).unwrap();
+        let folder = TempDir::new().unwrap();
         for project in ["shop", "mobile"] {
-            let root = tmp.path().join(project);
-            std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
-            // The daemon reads its rules from the project it is opened in.
+            // The server reads its rules from the project it is opened in.
             let rules = if project == "shop" { rules } else { "" };
-            let config = format!("{CONFIG}{rules}");
-            std::fs::write(root.join(".yunta/config.yaml"), config).unwrap();
-            for (name, workflow) in [("fix", FIX_WF), ("check", CHECK_WF)] {
-                let path = root.join(format!(".yunta/workflows/{name}.yaml"));
-                std::fs::write(path, workflow).unwrap();
-            }
-            for args in [
-                &["init", "-b", "main"][..],
-                &["config", "user.email", "test@example.com"][..],
-                &["config", "user.name", "Test"][..],
-                &["add", "."][..],
-                &["commit", "-m", "init"][..],
-            ] {
-                let git = std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(&root)
-                    .output();
-                assert!(git.unwrap().status.success());
-            }
+            let files = [
+                (".yunta/config.yaml", &*format!("{CONFIG}{rules}")),
+                (".yunta/workflows/fix.yaml", FIX_WF),
+                (".yunta/workflows/check.yaml", CHECK_WF),
+            ];
+            commit_project(&folder.path().join(project), &files);
+        }
+        let dispatcher = open_server(folder.path(), "shop");
+        let hold = OpenHold::default();
+        dispatcher.engine().set_provider_factory(hold.factory());
+        dispatcher.attach_self(&dispatcher);
+        follow(&dispatcher, approves_from_a_bridge());
+        link(&dispatcher, "T1/U_ALICE", "alice");
+        for project in ["shop", "mobile"] {
+            let path = folder.path().join(project);
+            admin(
+                &dispatcher,
+                "project.add",
+                json!({"name": project, "path": path}),
+            )
+            .await;
         }
 
-        let data = tmp.path().join("data");
-        let engine = Engine::open(
-            tmp.path().join("shop"),
-            tmp.path().join("person"),
-            data.clone(),
-            Arc::new(InMemoryForge::new()),
-            Arc::new(|| Timestamp::from_millis(NOW_SECS * 1_000)),
-            true,
-            yunta_testkit::host::host_paths(tmp.path().join("home")),
-        )
-        .unwrap();
-        let hold = OpenHold::default();
-        engine.set_provider_factory(hold.factory());
-        let daemon =
-            Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap();
-        let daemon = Arc::new(daemon);
-        daemon.attach_self(&daemon);
-        let policy = OrgPolicy {
-            trusted_identity_mapping: true,
-            ..OrgPolicy::default()
-        };
-        // The daemon compares the age of a policy with the system's clock.
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let now = i64::try_from(now.as_millis()).unwrap();
-        let saved = daemon.policy().save_policy(policy, now, None, false);
-        saved.unwrap();
-        let engine = daemon.engine();
-        engine.set_active_policy(daemon.policy().active_policy());
-        engine
-            .set_identity_mapping("slack", "U_ALICE", "alice")
-            .unwrap();
-
-        let token = |name: &str, role| {
-            let token = TokenCreateParams {
-                name: name.into(),
-                role,
-                project: None,
-                purpose: TokenPurpose::Service,
-                expires_at_ms: None,
-            };
-            daemon.tokens().create(&token).unwrap().token
-        };
-        token("alice", Role::Admin);
-        let relay = token("slack-relay", Role::BridgeRelay);
-        let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&daemon));
+        let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&dispatcher));
         let remote = remote.await.unwrap();
-        let (messages, modals) = (Messages::default(), Messages::default());
-        let slack_down = Arc::<AtomicBool>::default();
-        let keeps = |kept: &Messages| post(keep).with_state((Arc::clone(kept), slack_down.clone()));
-        let slack = Router::new()
-            .route("/chat.postMessage", keeps(&messages))
-            .route("/views.open", keeps(&modals));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, slack).await });
-        let api = SlackApiClient::new(&api, "token", &ClientCaBundle::default()).unwrap();
-
         let way = Arc::<Way>::default();
         let address = way_to(remote.local_addr(), Arc::clone(&way)).await;
+        let (api, client) = SlackApi::start().await;
         let connection = Connection {
-            daemon_at: (address.to_string(), relay),
-            slack: api,
-            threads: tmp.path().join("threads.json"),
+            server: (address.to_string(), relay(&dispatcher)),
+            api: client,
+            config: SlackBridgeConfig {
+                allowed_users: BTreeSet::from(["U_ALICE".to_owned()]),
+                place: DefaultPlace {
+                    project: None,
+                    workflow: Some("fix".into()),
+                },
+                threads: Some(folder.path().join("threads.json")),
+                ..config()
+            },
         };
-        let server = Self {
-            bridge: connection.open().await,
+        let slack = Slack::new();
+        Self {
+            bridge: connection.open(&slack).await,
             connection,
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
-            _tmp: tmp,
-            daemon,
+            slack,
+            folder,
+            dispatcher,
             remote,
             way,
-            messages,
-            slack_down,
-            modals,
+            api,
             _hold: hold,
-        };
-        for project in ["shop", "mobile"] {
-            let path = server._tmp.path().join(project);
-            server
-                .admin("project.add", json!({"name": project, "path": path}))
-                .await;
         }
-        server
     }
 
-    /// Stops the connector and starts it again.
-    async fn restart_connector(&mut self) {
-        let again = self.connection.open().await;
+    /// Stops the bridge and starts it again.
+    async fn restart_bridge(&mut self) {
+        let again = self.connection.open(&self.slack).await;
         std::mem::replace(&mut self.bridge, again).stop().await;
-    }
-
-    async fn admin(&self, method: &str, params: Value) -> Value {
-        let request = RpcRequest::new(RpcId::Number(1), method, params);
-        let admin = AuthContext::local_admin("admin".into());
-        let answer = self.daemon.handle_with_auth(request, Surface::Cli, &admin);
-        let answer = answer.await;
-        assert!(answer.error.is_none(), "{method}: {:?}", answer.error);
-        answer.result.unwrap()
-    }
-
-    /// Sends `body` to `path` as Slack does and gives back what the connector answers.
-    async fn send(&self, path: &str, kind: &str, body: String) -> (u16, Value) {
-        let signature = sign_slack_request(SECRET, NOW_SECS, body.as_bytes());
-        let sent = self
-            .http
-            .post(format!("http://{}{path}", self.bridge.local_addr()))
-            .header("content-type", kind)
-            .header("x-slack-request-timestamp", NOW_SECS.to_string())
-            .header("x-slack-signature", signature)
-            .body(body)
-            .send()
-            .await
-            .unwrap();
-        (sent.status().as_u16(), sent.json().await.unwrap())
     }
 
     /// Types `/yunta <text>` in the channel, by alice, as the command `trigger`.
@@ -337,40 +208,24 @@ impl Server {
 
     /// Types a command in `thread`, or in the channel when it is empty.
     async fn command_in(&self, thread: &str, trigger: &str, text: &str) -> Value {
-        let form = [
-            ("command", "/yunta"),
-            ("text", text),
-            ("user_id", "U_ALICE"),
-            ("channel_id", "C_APPS"),
-            ("thread_ts", thread),
-            ("trigger_id", trigger),
-        ];
-        let form = serde_urlencoded::to_string(form).unwrap();
-        let kind = "application/x-www-form-urlencoded";
-        let (status, answer) = self.send("/slack/commands", kind, form).await;
+        let by = ALICE.thread(thread);
+        let sent = self.slack.command(&self.bridge, by, trigger, text);
+        let (status, answer) = sent.await;
         assert_eq!(status, 200, "{text}: {answer}");
         answer
     }
 
-    /// Writes `text` in `thread`, by alice.
+    /// Writes `text` in `thread`, by alice, who writes there once.
     async fn reply(&self, thread: &str, text: &str) -> Value {
-        let event = json!({
-            "type": "event_callback",
-            "event_id": format!("{thread}/{text}"),
-            "event": {
-                "type": "message", "user": "U_ALICE", "channel": "C_APPS",
-                "thread_ts": thread, "text": text,
-            },
-        });
-        let sent = self.send("/slack/events", "application/json", event.to_string());
-        let (status, answer) = sent.await;
+        let (by, name) = (ALICE.thread(thread), format!("Ev{thread}"));
+        let (status, answer) = self.slack.writes(&self.bridge, by, &name, text).await;
         assert_eq!(status, 200, "{text}: {answer}");
         answer
     }
 
     /// The run of `project`, the only one it has.
     fn run_of(&self, project: &str) -> RunView {
-        let mut runs = self.daemon.engine().list_runs().unwrap();
+        let mut runs = self.dispatcher.engine().list_runs().unwrap();
         runs.retain(|run| run.project.as_deref() == Some(project));
         assert_eq!(runs.len(), 1, "{project}");
         runs.remove(0)
@@ -386,12 +241,12 @@ impl Server {
     }
 
     fn status(&self, run: &RunId) -> RunStatus {
-        self.daemon.engine().get_run(run).unwrap().status
+        self.dispatcher.engine().get_run(run).unwrap().status
     }
 
     /// The places of the messages that introduce `run` in the channel.
     fn introductions(&self, run: &RunView) -> Vec<usize> {
-        let messages = self.messages.lock().unwrap();
+        let messages = self.api.public();
         let introduces = |message: &Value| {
             let text = message["text"].as_str().unwrap();
             text.starts_with(&format!("Started Yunta run `{}`", run.id))
@@ -407,7 +262,7 @@ impl Server {
         places[0]
     }
 
-    /// Whether the connector handled the event of a run that started.
+    /// Whether the bridge handled the event of a run that started.
     fn knows_of_a_run(&self) -> bool {
         let calls = self.way.calls.lock().unwrap();
         let read = calls.iter().position(|call| call == "run.get");
@@ -422,7 +277,7 @@ impl Server {
 
 /// `--project` stands anywhere in the command. Each run has a message that names it and its project,
 /// and a thread that leads to it alone.
-/// Reached by: `crates/client/src/command_words.rs`, `crates/server/src/dispatch/ingestion.rs`
+/// Reached by: `crates/bridge/src/command_words.rs`, `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn each_project_gets_a_run_with_a_thread_of_its_own() {
     let server = Server::start().await;
@@ -440,13 +295,13 @@ async fn each_project_gets_a_run_with_a_thread_of_its_own() {
     ] {
         assert_eq!(run.request.as_deref(), Some(request));
         let place = server.message_of(run);
-        let message = server.messages.lock().unwrap()[place].clone();
+        let message = server.api.public()[place].clone();
         let name = format!("(`{project}`, `fix`): {request}");
         assert!(
             message["text"].as_str().unwrap().ends_with(&name),
             "{message}"
         );
-        assert_eq!(message["channel"], "C_APPS");
+        assert_eq!(message["channel"], ALICE.channel);
         assert_eq!(message["thread_ts"], Value::Null);
     }
 
@@ -466,7 +321,7 @@ async fn each_project_gets_a_run_with_a_thread_of_its_own() {
 }
 
 /// A command that comes again does not introduce its run again, also when an event of the run came
-/// before the answer to the command and when the connector started again since. A message that did
+/// before the answer to the command and when the bridge started again since. A message that did
 /// not get through goes out the next time.
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
@@ -475,7 +330,7 @@ async fn a_run_is_introduced_once() {
     let of_mobile = "run fix --project mobile";
     let answers = server.way.answers.lock().await;
     let event_first = async {
-        until("the connector knows of the run", || server.knows_of_a_run()).await;
+        until("the bridge knows of the run", || server.knows_of_a_run()).await;
         drop(answers);
     };
     let (first, ()) = tokio::join!(server.command("one", of_mobile), event_first);
@@ -484,16 +339,16 @@ async fn a_run_is_introduced_once() {
     for _ in 0..2 {
         assert_eq!(server.command("one", of_mobile).await, first);
         assert_eq!(server.introductions(&mobile).len(), 1);
-        server.restart_connector().await;
+        server.restart_bridge().await;
     }
 
     let (thread, of_shop) = ("1700000001.000000", "run fix --project shop");
     for (down, introductions) in [(true, 0), (false, 1), (false, 1)] {
-        server.slack_down.store(down, Ordering::Relaxed);
+        server.api.goes(down);
         server.command_in(thread, "two", of_shop).await;
         let shop = server.run_of("shop");
         assert_eq!(server.introductions(&shop).len(), introductions);
-        server.restart_connector().await;
+        server.restart_bridge().await;
     }
     server.stop().await;
 }
@@ -506,7 +361,7 @@ async fn a_run_is_introduced_after_slack_hangs_up() {
     let answers = server.way.answers.lock().await;
     tokio::select! {
         answer = server.command("one", "run fix --project mobile") => panic!("{answer}"),
-        () = until("the connector knows of the run", || server.knows_of_a_run()) => {}
+        () = until("the bridge knows of the run", || server.knows_of_a_run()) => {}
     }
     drop(answers);
     let mobile = server.run_of("mobile");
@@ -517,9 +372,9 @@ async fn a_run_is_introduced_after_slack_hangs_up() {
     server.stop().await;
 }
 
-/// Somebody the connector knows reads why a place started nothing, or which run has the work
+/// Somebody the bridge knows reads why a place started nothing, or which run has the work
 /// already. The channel hears nothing of it.
-/// Reached by: `crates/client/src/not_started.rs`, `crates/server/src/dispatch/ingestion.rs`
+/// Reached by: `crates/bridge/src/refusal.rs`, `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn a_command_that_starts_nothing_is_answered_in_private() {
     let server = Server::start().await;
@@ -532,13 +387,13 @@ async fn a_command_that_starts_nothing_is_answered_in_private() {
         "not found [not_found]: /yunta run nothing Fix the cart --project mobile\n\
          fix: verify `workflow` identifier `nothing` exists"
     );
-    assert_eq!(server.messages.lock().unwrap().len(), 0);
+    assert_eq!(server.api.public().len(), 0);
 
     let thread = "1700000001.000000";
     let work = "run fix --project shop";
     server.command_in(thread, "two", work).await;
     let shop = server.run_of("shop");
-    let posted = server.messages.lock().unwrap().len();
+    let posted = server.api.public().len();
     let answer = server.command_in(thread, "three", work).await;
     let (id, text) = (shop.id.short_id(), answer["text"].as_str().unwrap());
     assert!(
@@ -550,19 +405,19 @@ async fn a_command_that_starts_nothing_is_answered_in_private() {
         "{text}"
     );
     assert_eq!(answer["run_ids"], json!([shop.id]));
-    assert_eq!(server.messages.lock().unwrap().len(), posted);
+    assert_eq!(server.api.public().len(), posted);
     server.stop().await;
 }
 
 /// A command goes to two apps. The reason of one that cannot start comes with the command for that
 /// app alone, which asks for the same work.
-/// Reached by: `crates/client/src/not_started.rs`, `crates/client/src/command_words.rs`
+/// Reached by: `crates/bridge/src/refusal.rs`, `crates/bridge/src/command_words.rs`
 #[tokio::test]
 async fn the_app_that_does_not_start_is_told_with_its_own_command() {
     let server = Server::with_rules(BOTH_APPS).await;
     let without_fix = |project: &str| {
         let fix = format!("{project}/.yunta/workflows/fix.yaml");
-        std::fs::remove_file(server._tmp.path().join(fix)).unwrap();
+        std::fs::remove_file(server.folder.path().join(fix)).unwrap();
         format!(
             "not found [not_found]: /yunta run fix --project {project} 'Fix the cart, as in #42'\n\
              fix: verify `workflow` identifier `fix` exists"
@@ -583,7 +438,7 @@ async fn the_app_that_does_not_start_is_told_with_its_own_command() {
 /// A command typed in a channel that has the runs of two projects goes to the one its state fits.
 /// When both fit it goes to none, and the person alone gets the command for each. One that names
 /// both is refused.
-/// Reached by: `crates/client/src/written_command.rs`, `crates/server/src/dispatch.rs`
+/// Reached by: `crates/bridge/src/written_command.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_command_in_a_channel_with_two_runs_never_picks_one_by_itself() {
     let server = Server::start().await;
@@ -596,7 +451,7 @@ async fn a_command_in_a_channel_with_two_runs_never_picks_one_by_itself() {
     let (mobile, shop) = (server.run_of("mobile"), server.run_of("shop"));
     let states = || [&mobile, &shop].map(|run| server.status(&run.id));
     until("both runs at work", || states() == [RunStatus::Running; 2]).await;
-    let posted = server.messages.lock().unwrap().len();
+    let posted = server.api.public().len();
 
     let several = "2 runs can take this command, so nothing was sent. ";
     let unknown = "The `--run` of this command names none of the runs here, so nothing was sent. ";
@@ -626,7 +481,7 @@ async fn a_command_in_a_channel_with_two_runs_never_picks_one_by_itself() {
         "{answer}"
     );
     assert_eq!(states(), [RunStatus::Running; 2]);
-    assert_eq!(server.messages.lock().unwrap().len(), posted);
+    assert_eq!(server.api.public().len(), posted);
 
     // The newest run is the one of the shop.
     let answer = server.command("five", "stop").await;
@@ -647,7 +502,7 @@ async fn a_command_in_a_channel_with_two_runs_never_picks_one_by_itself() {
 
 /// A confirmation opens for a run, so `decide` with a decision waiting in each of two runs asks
 /// which one before it opens any.
-/// Reached by: `crates/client/src/written_command.rs`
+/// Reached by: `crates/bridge/src/written_command.rs`
 #[tokio::test]
 async fn a_decision_is_confirmed_once_its_run_is_known() {
     let server = Server::start().await;
@@ -661,9 +516,9 @@ async fn a_decision_is_confirmed_once_its_run_is_known() {
 
     let answer = server.command("three", "decide approve").await;
     let named = Server::offered(&answer, &mobile);
-    assert_eq!(server.modals.lock().unwrap().len(), 0);
+    assert_eq!(server.api.kept("views.open").len(), 0);
     server.command("four", &named).await;
-    let modals = server.modals.lock().unwrap().clone();
+    let modals = server.api.kept("views.open");
     let [modal] = modals.as_slice() else {
         panic!("one confirmation: {modals:?}");
     };

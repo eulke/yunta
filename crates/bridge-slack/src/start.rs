@@ -8,57 +8,48 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
-use yunta_client::bridge::Commander;
-use yunta_client::not_started::{note, submit};
-use yunta_domain::ingestion::{
-    AskedWork, ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
-    WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
+use yunta_bridge::domain::ingestion::{
+    AskedWork, ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemTriggerActor,
 };
-use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::IngestedRun;
-use yunta_render::plan::lines_after_command;
+use yunta_bridge::protocol::error::ProtocolError;
+use yunta_bridge::protocol::methods::IngestedRun;
+use yunta_bridge::refusal::Commander;
+use yunta_bridge::render::plan::lines_after_command;
 
-use super::{
-    blocks::escape_slack_text, markdown_section_block, SlackServerState, SlackSlashForm,
-    MILLIS_PER_SECOND,
-};
+use super::{blocks::escape_slack_text, markdown_section_block, SlackCommand, SlackServerState};
 
-/// Submits what `commander` `asked` for and introduces each run that starts in the channel. The
-/// error is why there is none.
+/// Submits what `commander` `asked` for with `sent` and introduces each run that starts in the
+/// channel. The error is why there is none.
 pub(super) async fn start_work(
     state: &SlackServerState,
-    form: &SlackSlashForm,
+    sent: &SlackCommand,
     commander: &Commander,
     asked: AskedWork,
 ) -> Result<Response, ProtocolError> {
-    let config = &state.config;
-    let channel = Some(form.channel_id.trim())
-        .filter(|channel| !channel.is_empty())
-        .unwrap_or(&config.default_channel);
-    let thread = (form.thread_ts.as_deref())
-        .map(str::trim)
-        .filter(|thread| !thread.is_empty());
-    // A command in a chat has no ticket to take a title from.
+    // A command in a chat has no item to take a title from.
     let title = asked.words.clone().unwrap_or_else(|| {
-        let workflow = asked.workflow.as_ref().unwrap_or(&config.default_workflow);
-        format!("Slack run ({workflow})")
+        let workflow = asked.workflow.as_ref();
+        match workflow.or(state.config.place.workflow.as_ref()) {
+            Some(workflow) => format!("Slack run ({workflow})"),
+            None => "Slack run".into(),
+        }
     });
     let words = asked.words.clone();
-    let envelope = envelope_of(state, form, channel, thread, &title, asked);
+    let envelope = envelope_of(state, sent, commander, &title, asked);
     let work = envelope.fingerprint.clone();
-    let answer = submit(&state.client, envelope).await?;
+    let answer = state.bridge.submit(envelope).await?;
 
     let started: Vec<_> = answer.runs.iter().filter(|run| run.started).collect();
     // The thread of the command can hold one run. Several get a message each in the channel.
-    let thread = thread.filter(|_| started.len() == 1);
+    let channel = sent.place.channel();
+    let thread = sent.place.thread().filter(|_| started.len() == 1);
     for run in &started {
         introduce(state, channel, thread, run, &title).await;
     }
     let refused =
         |command: &str, why: &ProtocolError| lines_after_command(command, Err(why)).join("\n");
-    let words = words.as_deref();
-    let rest = note(&state.client, commander, &work, words, &answer, refused).await;
-    let rest = rest.unwrap_or_else(|error| {
+    let rest = commander.rest_of(&work, words.as_deref(), &answer, refused);
+    let rest = rest.await.unwrap_or_else(|error| {
         tracing::warn!(error = %error, "failed to read what a command leaves without a new run");
         Some("Some of this work has no new run, and Yunta cannot say more now.".into())
     });
@@ -82,58 +73,36 @@ fn privately(text: &str, runs: &[String]) -> Response {
 
 fn envelope_of(
     state: &SlackServerState,
-    form: &SlackSlashForm,
-    channel: &str,
-    thread: Option<&str>,
+    sent: &SlackCommand,
+    commander: &Commander,
     title: &str,
     asked: AskedWork,
 ) -> WorkItemEnvelope {
-    let config = &state.config;
-    let command = if form.trigger_id.trim().is_empty() {
-        let now_secs = (state.now_ms)() / MILLIS_PER_SECOND;
-        format!("{}-{now_secs}", form.channel_id)
-    } else {
-        form.trigger_id.clone()
+    let work = sent.place.named(&sent.name);
+    let payload = WorkItemPayload {
+        title: title.to_owned(),
+        facts: sent.place.facts(),
+        ..WorkItemPayload::default()
     };
-    let external_id = format!("slack:{channel}:{command}");
-    let known = config.allowed_users.contains(&form.user_id);
     WorkItemEnvelope {
-        source: WorkItemSource::Slack,
-        fingerprint: format!("slack:{channel}:{}", thread.unwrap_or(&command)),
-        idempotency_key: format!("slack:{external_id}"),
-        external_id,
-        target: WorkItemTarget {
-            workspace: None,
-            work_item: None,
-            project_id: config.default_project_id.clone(),
-            workflow: config.default_workflow.clone(),
-            priority: WorkItemPriority::default(),
-        },
         trigger_actor: WorkItemTriggerActor {
-            external_account_id: form.user_id.clone(),
-            trusted: known,
+            external_account_id: commander.person.account().to_owned(),
+            trusted: commander.vouched,
         },
-        content_trust: if known {
+        content_trust: if commander.vouched {
             ContentTrust::Internal
         } else {
             ContentTrust::ExternalUntrusted
         },
-        payload: WorkItemPayload {
-            title: title.to_owned(),
-            issue_type: Some("SlackCommand".into()),
-            ..WorkItemPayload::default()
-        },
         asked: Some(asked),
-        before: None,
-        callback: Some(WorkItemCallback {
-            bridge: config.reader_name.clone(),
-            thread_ref: channel.to_owned(),
-        }),
+        ..state
+            .bridge
+            .work_item(work, Some(&sent.name), &state.config.place, payload)
     }
 }
 
 /// Introduces `run` in `thread`, or in the channel, where its message begins the run's own thread.
-/// Slack can send one command twice, and the daemon gives both the same answer: a run is introduced
+/// Slack can send one command twice, and the server gives both the same answer: a run is introduced
 /// once, and again only when its message did not get through.
 async fn introduce(
     state: &SlackServerState,

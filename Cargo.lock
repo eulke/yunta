@@ -7117,12 +7117,12 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "yunta-bridge",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
  "yunta-forge",
  "yunta-protocol",
- "yunta-render",
  "yunta-server",
  "yunta-testkit",
 ]
