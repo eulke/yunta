@@ -16,6 +16,7 @@
 //! - `process`: The [`process::ProcessMark`] every process of a launch carries in `YUNTA_SESSION`, process-group spawning, graceful/forced teardown, mark sweeping, and watchdog sampling.
 //! - `helper`: Linux `--unshare-net` loopback-to-Unix-socket proxy bridge (`yunta sandbox-helper`).
 //! - `loopback_bridge`: Host-side Unix-socket-to-loopback TCP bridge for pinned Linux gateways.
+//! - `refusal`: What a rule of a box holds back ([`refusal::Limit`]), the word each refusal carries.
 //! - `probe`: Cached host confinement verification and actionable remediation reporting.
 
 pub mod bwrap;
@@ -34,4 +35,5 @@ pub mod loopback_bridge;
 pub mod probe;
 pub mod process;
 pub mod proxy;
+pub mod refusal;
 pub mod seatbelt;

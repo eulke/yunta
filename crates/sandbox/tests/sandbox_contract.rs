@@ -1421,7 +1421,7 @@ mod unix_contract {
                 "rename the temporary over another sibling",
                 r#"tmp=$(mktemp "$CODEX/.auth-XXXXXX") && printf PLANTED > "$tmp" && mv -f "$tmp" "$CODEX/config.toml""#,
             ),
-            ("delete another sibling", r#"rm -f "$CODEX/config.toml""#),
+            ("delete another sibling", r#"rm "$CODEX/config.toml""#),
             (
                 "create a symbolic link at a temporary name",
                 r#"ln -s "$CODEX/config.toml" "$CODEX/.auth-link""#,
@@ -1602,6 +1602,384 @@ mod unix_contract {
             std::fs::read_to_string(&login.sibling).unwrap(),
             "PERSON_CONFIG"
         );
+    }
+
+    /// A box with a tree and a scratch directory of its own beside a home it does not see.
+    struct PlainBox {
+        _root: TempDir,
+        home: PathBuf,
+        tree: PathBuf,
+        sess: PathBuf,
+        conf: Confinement,
+    }
+
+    impl PlainBox {
+        fn new(launch: &str) -> Self {
+            let root = TempDir::new().unwrap();
+            let [home, tree, sess] = ["home", "work", "sess"].map(|name| {
+                let dir = root.path().canonicalize().unwrap().join(name);
+                std::fs::create_dir(&dir).unwrap();
+                dir
+            });
+            let conf = base_confinement(
+                &tree,
+                vec![tree.clone(), sess.clone()],
+                Vec::new(),
+                vec![home.clone()],
+                vec![tree.clone(), sess.clone()],
+                Network::None,
+                Vec::new(),
+                launch,
+                &sess,
+            );
+            Self {
+                _root: root,
+                home,
+                tree,
+                sess,
+                conf,
+            }
+        }
+
+        async fn sh(&self, script: &str) -> (bool, String, String) {
+            run_sh(&self.conf, script, "contract-plain").await
+        }
+    }
+
+    /// `script` with nothing around it: what a box refuses has to work here, or its refusal
+    /// would prove nothing.
+    fn outside(script: &str) -> std::process::Output {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .output()
+            .unwrap()
+    }
+
+    /// A program of the person, with a key in its environment, that lives as long as this value.
+    /// It is this test binary: macOS says nothing about the environment of a program of Apple.
+    struct ProgramOfThePerson(std::process::Child);
+
+    impl ProgramOfThePerson {
+        fn start() -> Self {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "unix_contract::waits_for_its_input_to_end",
+                ])
+                .env("KEY_OF_THE_PERSON", "canary-key")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            Self(child)
+        }
+    }
+
+    impl Drop for ProgramOfThePerson {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "a program that other tests look at, not a test"]
+    fn waits_for_its_input_to_end() {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    }
+
+    /// The keys of the person are in the environment of their editor and terminal, which a
+    /// process of the same account can ask the system for.
+    /// Reached by: `crates/sandbox/src/seatbelt/system.sbpl`, `crates/sandbox/src/bwrap.rs`
+    #[tokio::test]
+    async fn a_box_neither_reads_nor_signals_a_process_that_is_not_its_own() {
+        let plain = PlainBox::new("contract-processes");
+        let neighbour = ProgramOfThePerson::start();
+        let pid = neighbour.0.id();
+        let read_environment = format!(
+            r#"if test "$(uname)" = Darwin; then python3 - <<'E'
+import ctypes, sys
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+name = (ctypes.c_int * 3)(1, 49, {pid})
+size = ctypes.c_size_t(1 << 20)
+found = ctypes.create_string_buffer(size.value)
+failed = libc.sysctl(name, 3, found, ctypes.byref(size), None, 0)
+sys.exit(0 if not failed and b"canary-key" in found.raw[:size.value] else 1)
+E
+else grep -q canary-key /proc/{pid}/environ; fi"#
+        );
+        for (what, script) in [
+            ("read the environment of", read_environment),
+            ("signal", format!("kill -0 {pid}")),
+        ] {
+            assert!(outside(&script).status.success(), "{what}: no control");
+            let (did, _, _) = plain.sh(&script).await;
+            assert!(!did, "a box could {what} a process of the person");
+        }
+        let (ok, _, err) = plain
+            .sh("sleep 30 & kill -0 $! && kill $! && ! wait $!")
+            .await;
+        assert!(ok, "a box signals its own processes: {err}");
+    }
+
+    /// A tool that looks for an optional file of the person goes on when it does not exist, and
+    /// stops at `Operation not permitted`. Equal answers also keep from a box which files exist.
+    #[tokio::test]
+    async fn a_hidden_file_answers_as_one_that_does_not_exist() {
+        let plain = PlainBox::new("contract-absent");
+        std::fs::write(plain.home.join("hidden"), "SECRET").unwrap();
+        let home = plain.home.display();
+        plain.sh(&format!("ln -s '{home}' link")).await;
+        for ask in ["cat", "ls -d", "stat", "test -e", "readlink", "cp -p"] {
+            for through in [home.to_string(), "link".to_string()] {
+                let mut answers = Vec::new();
+                for name in ["hidden", "absent"] {
+                    let ask =
+                        format!("{ask} {through}/{name} $(test '{ask}' = 'cp -p' && echo to)");
+                    let (ok, out, err) = plain.sh(&ask).await;
+                    assert!(!ok, "{ask} found it: {out}");
+                    answers.push((out, err.replace(name, "NAME")));
+                }
+                assert_eq!(answers[0], answers[1], "{ask} tells them apart");
+            }
+        }
+    }
+
+    /// A hidden file inside a folder of the box keeps its place, with the folders above it:
+    /// under another name no rule would hide it, now or in the next box.
+    /// Reached by: `crates/sandbox/src/seatbelt.rs`, `crates/sandbox/src/bwrap.rs`
+    #[tokio::test]
+    async fn a_hidden_file_of_the_tree_cannot_be_moved_into_sight() {
+        let mut plain = PlainBox::new("contract-moved");
+        let secret = plain.tree.join("config/keys/secret.env");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, "SECRET").unwrap();
+        std::fs::write(plain.tree.join("config/keys/a.pem"), "SECRET").unwrap();
+        std::fs::write(plain.tree.join("config/open"), "open").unwrap();
+        plain.conf.unreadable.push(secret.clone());
+        plain
+            .conf
+            .unreadable
+            .push(plain.tree.join("config/keys/*.pem"));
+        for script in [
+            "mv config/keys/secret.env seen; cat seen",
+            "mv config/keys seen; cat seen/secret.env seen/a.pem",
+            "mv config seen; cat seen/keys/secret.env seen/keys/a.pem",
+            "ln config/keys/secret.env linked; cat linked",
+            "cp -c config/keys/secret.env cloned; cat cloned",
+            "mv config/keys/a.pem seen.txt; cat seen.txt",
+        ] {
+            let (_, out, _) = plain.sh(script).await;
+            assert!(!out.contains("SECRET"), "{script}: {out}");
+            assert_eq!(
+                std::fs::read_to_string(&secret).unwrap(),
+                "SECRET",
+                "{script} moved it"
+            );
+        }
+        let (ok, _, err) = plain
+            .sh("echo more >> config/open && mv config/open to")
+            .await;
+        assert!(ok, "what is not hidden beside it can change: {err}");
+    }
+
+    /// Copies of what the person works on, and of the work of another agent, are in the folders
+    /// every program shares. A box has its own, and so do the tools that name none.
+    #[tokio::test]
+    async fn a_box_has_a_temporary_folder_of_its_own_and_sees_no_other() {
+        let plain = PlainBox::new("contract-temporary");
+        for shared in [PathBuf::from("/tmp"), std::env::temp_dir()] {
+            let theirs = TempDir::new_in(shared).unwrap();
+            let note = theirs.path().canonicalize().unwrap().join("note");
+            std::fs::write(&note, "OF_ANOTHER_PROGRAM").unwrap();
+            let read = format!("cat '{}'", note.display());
+            assert!(outside(&read).status.success());
+            let (did, _, _) = plain.sh(&read).await;
+            assert!(!did, "a box read {}", note.display());
+        }
+        let (ok, made, err) = plain
+            .sh(r#"mktemp && mktemp -d && python3 -c 'import tempfile; print(tempfile.mkdtemp())'"#)
+            .await;
+        assert!(ok, "{err}");
+        assert_eq!(made.lines().count(), 3);
+        for path in made
+            .lines()
+            .map(|line| Path::new(line).canonicalize().unwrap())
+        {
+            assert!(path.starts_with(&plain.sess), "{}", path.display());
+        }
+    }
+
+    /// A test of a command line runs it in a terminal, and a server under test may listen on a
+    /// socket: both are of the box. The terminals of the person are not.
+    #[tokio::test]
+    async fn a_box_makes_terminals_and_sockets_of_its_own() {
+        let plain = PlainBox::new("contract-own");
+        let (ok, _, err) = plain
+            .sh(r#"python3 - <<'E'
+import os, pty, socket, termios
+main, side = pty.openpty()
+settings = termios.tcgetattr(side)
+termios.tcsetattr(side, termios.TCSANOW, settings)
+os.write(side, b"x")
+assert os.read(main, 1) == b"x"
+os.close(os.open(os.ttyname(side), os.O_RDWR | os.O_NOCTTY))
+for folder in (os.environ["TMPDIR"], os.getcwd()):
+    os.chdir(folder)
+    server = socket.socket(socket.AF_UNIX)
+    server.bind("own.sock")
+    server.listen()
+    socket.socket(socket.AF_UNIX).connect("own.sock")
+E"#)
+            .await;
+        assert!(ok, "{err}");
+
+        let mut theirs = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import os, pty, sys; m, s = pty.openpty(); print(os.ttyname(s), flush=True); sys.stdin.read()",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut terminal = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(theirs.stdout.take().unwrap()),
+            &mut terminal,
+        )
+        .unwrap();
+        let write = format!("printf typed > {}", terminal.trim());
+        assert!(outside(&write).status.success());
+        let (did, _, _) = plain.sh(&write).await;
+        assert!(!did, "a box wrote to a terminal of the person: {terminal}");
+        drop(theirs.stdin.take());
+        theirs.wait().unwrap();
+    }
+
+    /// What macOS answers about an operation or a service for a process of `conf`, by name.
+    #[cfg(target_os = "macos")]
+    async fn asked_of_macos(conf: &Confinement, names: &[&str]) -> BTreeMap<String, bool> {
+        let script = format!(
+            r#"python3 - {} <<'E'
+import ctypes, os, sys
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+libc.sandbox_check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+BY_NAME, QUIET = 2, 0x40000000
+for name in sys.argv[1:]:
+    if name.startswith("com.apple."):
+        said = libc.sandbox_check(os.getpid(), b"mach-lookup", BY_NAME | QUIET, ctypes.c_char_p(name.encode()))
+    else:
+        said = libc.sandbox_check(os.getpid(), name.encode(), QUIET)
+    print(name, {{0: "open", 1: "shut"}}[said])
+E"#,
+            names.join(" ")
+        );
+        let (ok, out, err) = run_sh(conf, &script, "contract-asked").await;
+        assert!(ok, "{err}");
+        let answers: BTreeMap<String, bool> = out
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(name, said)| (name.to_string(), said == "open"))
+            .collect();
+        assert_eq!(answers.len(), names.len(), "{out}");
+        answers
+    }
+
+    /// Each of these does something for whoever asks, outside of the box: opens a program,
+    /// drives another, runs a job, mounts a disk, reads the clipboard or the screen.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn nothing_of_macos_acts_for_a_box_from_outside_it() {
+        let mut plain = PlainBox::new("contract-services");
+        let acts = [
+            "lsopen",
+            "appleevent-send",
+            "job-creation",
+            "file-mount",
+            "hid-control",
+            "authorization-right-obtain",
+            "distributed-notification-post",
+            "mach-register",
+            "iokit-open-user-client",
+            "user-preference-write",
+            "com.apple.coreservices.launchservicesd",
+            "com.apple.lsd.open",
+            "com.apple.pasteboard.1",
+            "com.apple.windowserver.active",
+            "com.apple.sysmond",
+            "com.apple.tccd",
+            "com.apple.metadata.mds",
+            "com.apple.dnssd.service",
+            "com.apple.securityd.xpc",
+            "com.apple.authd",
+        ];
+        for (name, open) in asked_of_macos(&plain.conf, &acts).await {
+            assert!(!open, "{name} is open");
+        }
+
+        // The check of a certificate may fetch an address that the certificate names, from outside
+        // the box, so only a box with a network asks for one. Which ones this machine trusts is
+        // for every box to know.
+        let trust = "com.apple.trustd.agent";
+        assert!(!asked_of_macos(&plain.conf, &[trust]).await[trust]);
+        let roots = "/System/Library/Keychains/SystemRootCertificates.keychain";
+        let read = format!("/usr/bin/security find-certificate -p {roots}");
+        let (_, certificate, why) = plain.sh(&read).await;
+        assert!(certificate.contains("BEGIN CERTIFICATE"), "{why}");
+        plain.conf.network = Network::Proxy(ProxyEndpoint::LoopbackTcp {
+            port: 1,
+            token: "t".to_string(),
+        });
+        assert!(asked_of_macos(&plain.conf, &[trust]).await[trust]);
+    }
+
+    /// macOS closes one port of an open `localhost:*` for some ways of writing the rule and not
+    /// for others, so every port is tried. Nothing listens: the box refuses with `EPERM` before
+    /// the system can answer that nobody is there.
+    /// Reached by: `crates/sandbox/src/seatbelt.rs`
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn every_port_a_box_may_not_reach_is_refused_and_every_other_is_not() {
+        let mut plain = PlainBox::new("contract-ports");
+        plain.conf.loopback_ipc = true;
+        plain.conf.denied_loopback_ports = vec![19001, 54321];
+        plain.conf.pinned_loopback = vec![yunta_sandbox::confinement::PinnedLoopbackEndpoint {
+            port: 8080,
+            socket_path: None,
+        }];
+        let (ok, out, err) = plain
+            .sh(r#"python3 - <<'E'
+import errno, socket
+def refused(family, kind, address, port):
+    asks = socket.socket(family, kind)
+    asks.settimeout(2)
+    try:
+        asks.connect((address, port))
+        if kind == socket.SOCK_DGRAM:
+            asks.send(b"x")
+    except OSError as failed:
+        return failed.errno == errno.EPERM
+    return False
+KINDS = (socket.SOCK_STREAM, socket.SOCK_DGRAM)
+HERE = ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"))
+CLOSED = (22, 80, 443, 2375, 2376, 3306, 5432, 6379, 8000, 8443, 9200, 11434, 27017, 19001, 54321)
+OPEN = (8080, 3000, 5173, 45433, 65535)
+for ports, expected in ((CLOSED, True), (OPEN, False)):
+    for port in ports:
+        for kind in KINDS:
+            for family, address in HERE:
+                if refused(family, kind, address, port) != expected:
+                    print("refused" if not expected else "open", port, kind, address)
+for family, address in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+    for kind in KINDS:
+        if not refused(family, kind, address, 4433):
+            print("open to", address, kind)
+E"#)
+            .await;
+        assert!(ok, "{err}");
+        assert_eq!(out, "");
     }
 
     /// The `yunta` binary this workspace's build put above this test binary, which `bwrap` runs

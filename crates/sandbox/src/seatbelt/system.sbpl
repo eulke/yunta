@@ -1,0 +1,119 @@
+; What a box may do with macOS itself; the rest is refused. macOS has thousands of services and
+; hundreds of operations, and one that no rule names could act for the box from outside it.
+; `seatbelt.rs` appends the rules of each box, about its own files and network. The last rule that
+; matches decides.
+;
+; An entry is here because a common tool stops without it, and says which.
+(version 1)
+
+; A refusal reaches the log of the system with the name of its box and the limit that decided.
+(define (refused limit) (with message (string-append (param "BOX") " " limit)))
+
+; An older macOS lacks an operation, and a profile that names it does not load there.
+(define reads
+  (if (defined? 'file-test-existence) (list file-read* file-test-existence) (list file-read*)))
+(define looks
+  (if (defined? 'file-test-existence)
+    (list file-read-metadata file-test-existence)
+    (list file-read-metadata)))
+
+; The words of the rules about files. What a box hides answers that it does not exist, as on
+; Linux: a tool that looks for an optional file of the person goes on without it, where
+; `Operation not permitted` would stop it.
+(define (hide . places)
+  (apply deny (append reads (list (with errno ENOENT) (refused "hidden")) places)))
+(define (show . places) (apply allow (append reads places)))
+(define (cross . places) (apply allow (append looks places)))
+(define (keep limit . places) (apply deny (append (list file-write* (refused limit)) places)))
+
+(deny default (refused "system"))
+
+; Processes. A box starts what it wants, and sees and signals only its own: another may be an
+; editor or a terminal of the person. A closed default leaves `process-info*` open, and with it
+; the environment of every program of the person, where their keys are. What asks about one asks
+; about them all, `killall` and `lsof` first, so these refusals are not reported.
+(allow process-exec*)
+(allow process-fork)
+(deny process-info* (with no-report))
+(allow process-info* (target same-sandbox))
+; The numbers alone, which `lsof` walks before it asks about each process.
+(allow process-info-listpids)
+(deny signal (refused "process"))
+(allow signal (target same-sandbox))
+
+; Files. The rules of each box take away what it may not read, and give what it may write.
+(show)
+(allow file-map-executable)
+
+; Terminals of its own, for a tool that runs another inside one. macOS marks the ones that the box
+; opened, so the terminals of the person stay closed.
+(allow pseudo-tty)
+(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))
+(allow file-ioctl (literal "/dev/dtracehelper") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$"))
+
+; Facts about the machine.
+(allow sysctl-read
+  ; Processors and memory: every runtime.
+  (sysctl-name-prefix "hw.")
+  (sysctl-name-prefix "machdep.")
+  ; Load and memory in use: `uptime`, the test runners that measure it.
+  (sysctl-name-prefix "vm.")
+  ; Where the tools of the system are, and the names of all these facts.
+  (sysctl-name-prefix "user.")
+  (sysctl-name-prefix "sysctl.")
+  ; The addresses of this machine: Node and Java.
+  (sysctl-name-prefix "net.routetable.")
+  ; Version, limits, the names of the processes. `kern.procargs2` is the arguments and the
+  ; environment of any of them.
+  (require-all (sysctl-name-prefix "kern.") (require-not (sysctl-name-prefix "kern.procargs"))))
+; A question that Java asks through a write: which kind of processor runs a program best.
+(allow sysctl-write (sysctl-name "kern.grade_cputype"))
+
+; Memory and semaphores that processes share by name: pools of Python, databases, browsers.
+(allow ipc-posix-sem*)
+(allow ipc-posix-shm*)
+
+; Services of macOS. Each runs outside the box, so each has to be one that does nothing for it there.
+(allow mach-lookup
+  ; Names of users and groups: Node and Python stop without the one that runs them.
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  ; Changes of files, for a tool that builds again on each one.
+  (global-name "com.apple.FSEvents")
+  ; The proxies of the network. A Rust program with an HTTP client stops when nobody answers.
+  (global-name "com.apple.SystemConfiguration.configd")
+  ; The certificates that this machine trusts, which Codex and other Rust programs read. It also
+  ; opens the Keychain of a person, to a box that reads its files.
+  (global-name "com.apple.SecurityServer"))
+
+; How the processes of a browser under test find each other. Not the browsers of the person.
+(allow mach-register mach-lookup
+  (global-name-regex #"^(org\.chromium\.Chromium|com\.google\.chrome\.for\.testing)\.MachPortRendezvousServer\.[0-9]+$"))
+
+; What most programs ask in passing and do without. Refused with no report, so that the refusals
+; of a box name what stopped something. The first two are refused on purpose: they answer where the
+; temporary and cache folders of the person are, and without an answer macOS uses `$TMPDIR`.
+(deny mach-lookup (with no-report)
+  (global-name "com.apple.bsd.dirhelper")
+  (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.cfprefsd.agent")
+  (global-name "com.apple.cfprefsd.daemon")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.logd.events")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.diagnosticd")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.distributed_notifications@Uv3")
+  (global-name "com.apple.analyticsd")
+  (global-name "com.apple.analyticsd.messagetracer")
+  (global-name "com.apple.CoreServices.coreservicesd")
+  (global-name "com.apple.coreservices.launchservicesd")
+  (global-name "com.apple.metadata.mds")
+  (global-name "com.apple.DiskArbitration.diskarbitrationd"))
+(deny sysctl-read (with no-report)
+  (sysctl-name-prefix "kern.procargs")
+  (sysctl-name-prefix "security.mac.")
+  (sysctl-name-prefix "vfs."))
+(if (defined? 'system-info) (deny system-info (with no-report)))
+(if (defined? 'system-fsctl) (deny system-fsctl (with no-report)))
+(deny user-preference-read (with no-report))
+(deny nvram* (refused "system"))

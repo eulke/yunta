@@ -1,7 +1,7 @@
 //! Linux bubblewrap (`bwrap`) confinement backend.
 //!
 //! Enforces filesystem writes (`--ro-bind / /` + `--bind` writable + pinned
-//! ancestor `--bind` + `--ro-bind` protected), private-home reads (`--tmpfs`
+//! ancestor `--bind` of what is protected or hidden + `--ro-bind` protected), private-home reads (`--tmpfs`
 //! over unreadable roots with `--ro-bind` readable paths on top), network
 //! isolation (`--unshare-net` + proxy Unix socket bridged via `yunta sandbox-helper`),
 //! socket covers (`--tmpfs` over `/run`, `/tmp`, `/var/tmp`, `/dev/shm`), and
@@ -409,6 +409,26 @@ pub fn wrap_with_bin(
             let manifest = write_marker_manifest(md, &rollback_guard.snapshot_for_manifest())?;
             register_absent_mountpoint(&manifest, false);
             rollback_guard.manifest = Some(manifest);
+        }
+    }
+
+    // The directories above a hidden path inside a writable root stay in place too: moved with
+    // one of them, the path would be in sight of the next box, whose mask is at the old name.
+    // One that is itself inside a hidden directory is out of sight already, and a bind would
+    // bring it back.
+    for hidden in &canon_unreadable {
+        let Some(root) = existing_writable_dirs
+            .iter()
+            .filter(|root| hidden.starts_with(root) && hidden != *root)
+            .max_by_key(|root| root.components().count())
+        else {
+            continue;
+        };
+        let out_of_sight = canon_unreadable.iter().any(|dir| {
+            hidden != dir && hidden.starts_with(dir) && dir != root && dir.starts_with(root)
+        });
+        if !out_of_sight && hidden.exists() {
+            pinned_ancestors.extend(intermediate_ancestors(root, hidden));
         }
     }
 

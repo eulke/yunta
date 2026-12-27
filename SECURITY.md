@@ -38,7 +38,21 @@ A writable entry whose path passes through a symbolic link that stands inside a 
 
 ### macOS (`sandbox-exec`)
 
-Yunta compiles a per-session Seatbelt profile denying network and writes by default, allowing only the session's proxy loopback port (`localhost:<port>`), declared Unix sockets, declared writable paths, and declared readable paths inside the denied home directory. Read and metadata access (`file-read-data` and `file-read-metadata`) are ordered by canonical path depth so deeper allowed worktrees and session directories remain reachable while deeper credential denies override enclosing paths and metadata probing under unreadable `$HOME` stays denied. Providers requiring `loopback_ipc` stay blocked from external destinations, undeclared Unix sockets, well-known host ports, daemon HTTP listeners, and other runs' active Compose forwarders. Writable paths are granted by their canonical form, so after every write allow the profile refuses a symbolic link at each writable root's own path: a session cannot replace a root it may write (or remove it and put a link in its place) with a link that the next launch would resolve and grant writes through, which could otherwise widen a later session's sandbox to the link's target. Writes beneath a root stay allowed.
+Each launch gets one Seatbelt profile, and the profile is closed: what no rule opens is refused.
+
+- **Files:** The box writes only in its writable paths. It reads the disk except what it hides: `$HOME` outside the `readable` paths, Yunta's data directory, the credential directories, and the temporary directories that every program shares (`/tmp`, `/var/tmp`, and `/var/folders`), unless `permissions.read.allow` names one. The deeper path wins, so a worktree stays open inside a hidden directory, and a credential stays hidden inside an open one. A hidden path answers that it does not exist. What is hidden or protected inside a writable directory stays in its place, with every directory above it.
+- **Network:** It reaches its egress proxy, the Unix sockets the launch declares, and the sockets it makes in its own directories. A CLI that needs `loopback_ipc` also gets the ports of this machine, except the well-known services, the daemon's listeners, and other runs' Compose forwarders.
+- **Processes:** It sees and signals its own. The arguments and the environment of any other are refused.
+- **Services of macOS:** It gets the names of users and groups, notices of files that change, the network settings, and the certificates this machine trusts. macOS checks a certificate only for a box with a network, because it may fetch an address that the certificate names. The person's Keychain is closed by hiding its files. No service opens a program, sends an event to an application, or mounts a disk for a box.
+
+Writable paths are granted by their canonical form, so the profile refuses a symbolic link at each writable root's own path. Without that rule a session could leave a link in the place of a root, and the next launch would grant writes wherever it leads. Writes beneath a root stay allowed.
+
+What macOS gives no rule for, or common tools need, stays open:
+
+- The names of the processes of this machine can be listed.
+- Notices of files that change can name one that was already deleted or renamed inside a hidden directory, never what it held.
+- `localhost` is every address of this machine for a rule. A server that a box with `loopback_ipc` opens on every address can be reached from the network, like one the person starts.
+- Shared memory and semaphores are reached by name. A box that knows the name another program of the same account gave to one can open it.
 
 Apple marks `sandbox-exec` deprecated in its manual page; it remains functional on current macOS releases and is verified by preflight probes before every run. If a macOS release removes it, preflight refuses runs rather than falling back unconfined.
 

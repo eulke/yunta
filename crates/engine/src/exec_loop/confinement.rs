@@ -1390,6 +1390,11 @@ mod tests {
     use yunta_providers::launch::{ProviderRequest, StateAccess};
     use yunta_sandbox::confinement::ReplaceableFile;
 
+    /// The rule of a macOS profile that shows, or hides, `path` and everything below it.
+    fn rule(verb: &str, path: &Path) -> String {
+        format!("({verb} (subpath \"{}\"))", path.display())
+    }
+
     /// What a local session asks for `provider` under `loads` in the box `input` describes.
     fn launch_request<'a>(
         input: &SessionBoxInput<'a>,
@@ -2269,34 +2274,19 @@ mod tests {
             //    be allowed AFTER `~/.yunta` and `~/.yunta/data` denies in every ReadMode.
             let profile = yunta_sandbox::seatbelt::render_profile(&conf);
             let deny_yunta = profile
-                .rfind(&format!(
-                    "(deny file-read-data (subpath \"{}\"))",
-                    canon_yunta.display()
-                ))
+                .rfind(&rule("hide", &canon_yunta))
                 .expect("yunta deny");
             let deny_data = profile
-                .rfind(&format!(
-                    "(deny file-read-data (subpath \"{}\"))",
-                    canon_data.display()
-                ))
+                .rfind(&rule("hide", &canon_data))
                 .expect("data deny");
             let allow_tree = profile
-                .rfind(&format!(
-                    "(allow file-read-data (subpath \"{}\"))",
-                    canon_tree.display()
-                ))
+                .rfind(&rule("show", &canon_tree))
                 .expect("tree allow");
             let allow_session = profile
-                .rfind(&format!(
-                    "(allow file-read-data (subpath \"{}\"))",
-                    canon_session.display()
-                ))
+                .rfind(&rule("show", &canon_session))
                 .expect("session allow");
             let allow_ro = profile
-                .rfind(&format!(
-                    "(allow file-read-data (subpath \"{}\"))",
-                    canon_ro.display()
-                ))
+                .rfind(&rule("show", &canon_ro))
                 .expect("knowledge allow");
             assert!(
                 allow_tree > deny_yunta && allow_tree > deny_data,
@@ -2312,17 +2302,11 @@ mod tests {
             );
             let canon_cargo = canonicalize_best_effort(&cargo_dir);
             let deny_creds = profile
-                .rfind(&format!(
-                    "(deny file-read-data (subpath \"{}\"))",
-                    canon_creds.display()
-                ))
+                .rfind(&rule("hide", &canon_creds))
                 .expect("mode credential file deny");
             if mode != ReadMode::Open {
                 let allow_cargo = profile
-                    .find(&format!(
-                        "(allow file-read-data (subpath \"{}\"))",
-                        canon_cargo.display()
-                    ))
+                    .find(&rule("show", &canon_cargo))
                     .expect("cargo allow");
                 assert!(
                     deny_creds > allow_cargo,
@@ -2472,16 +2456,10 @@ mod tests {
 
             let profile = yunta_sandbox::seatbelt::render_profile(&conf);
             let allow_tree = profile
-                .rfind(&format!(
-                    "(allow file-read-data (subpath \"{}\"))",
-                    canon_repo.display()
-                ))
+                .rfind(&rule("show", &canon_repo))
                 .expect("tree allow");
             assert!(
-                !profile[allow_tree..].contains(&format!(
-                    "(deny file-read-data (subpath \"{}\"))",
-                    canon_repo.display()
-                )),
+                !profile[allow_tree..].contains(&rule("hide", &canon_repo)),
                 "mode={mode:?}: external tree == project_root must never be denied after allow:\n{profile}"
             );
 
@@ -2529,11 +2507,8 @@ mod tests {
         std::fs::copy(fake_home.join(".local/bin/claude"), &agent).unwrap();
 
         let canon_kc = canonicalize_best_effort(&keychains);
-        let deny_rule = format!("(deny file-read-data (subpath \"{}\"))", canon_kc.display());
-        let allow_rule = format!(
-            "(allow file-read-data (subpath \"{}\"))",
-            canon_kc.display()
-        );
+        let deny_rule = rule("hide", &canon_kc);
+        let allow_rule = rule("show", &canon_kc);
         let empty = BTreeSet::new();
         let empty_env = BTreeMap::new();
         let credential = BTreeMap::from([
