@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +34,12 @@ use yunta_testkit::parity::until;
 
 const SECRET: &str = "jira-ticket-secret";
 
+/// The config of each project.
+const CONFIG: &str = "version: 1
+runners:
+  builder: {provider: claude, model: sonnet}
+";
+
 const FIX_WF: &str = r#"version: 1
 description: Fix what the ticket says
 defaults:
@@ -44,6 +51,20 @@ nodes:
     prompt: Fix it.
     outputs: { summary: text }
 "#;
+
+/// What the config of the daemon adds so that a label sends a ticket to its app.
+const RULES: &str = "server:
+  ingestion:
+    routing:
+      - {match: {labels: [app-shop]}, project_id: shop, workflow: fix, continue: true}
+      - {match: {labels: [app-mobile]}, project_id: mobile, workflow: fix}
+";
+
+/// What the clock of the daemon says first, in Unix milliseconds.
+const NOW_MS: i64 = 1_760_000_000_000;
+
+/// An hour in milliseconds, longer than the daemon keeps the work of a run from starting again.
+const HOUR_MS: i64 = 3_600_000;
 
 /// What Jira holds of an issue. A transition to Done from Done is refused, as Jira does with one
 /// that does not leave the status an issue is in.
@@ -110,20 +131,28 @@ struct Server {
     issues: Issues,
     jira: String,
     http: reqwest::Client,
+    /// How many times an issue was updated, so that each update is an event of its own.
+    updates: AtomicU64,
+    /// What the clock of the daemon says.
+    now_ms: Arc<AtomicI64>,
 }
 
 impl Server {
     async fn start() -> Self {
+        Self::with_rules("").await
+    }
+
+    /// Starts with `rules` added to the config that the daemon reads its rules from.
+    async fn with_rules(rules: &str) -> Self {
         let tmp = TempDir::new().unwrap();
         std::fs::create_dir_all(tmp.path().join("person")).unwrap();
         for project in ["shop", "mobile"] {
             let root = tmp.path().join(project);
             std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
-            std::fs::write(
-                root.join(".yunta/config.yaml"),
-                "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
-            )
-            .unwrap();
+            // The daemon reads its rules from the project it is opened in.
+            let rules = if project == "shop" { rules } else { "" };
+            let config = format!("{CONFIG}{rules}");
+            std::fs::write(root.join(".yunta/config.yaml"), config).unwrap();
             std::fs::write(root.join(".yunta/workflows/fix.yaml"), FIX_WF).unwrap();
             for args in [
                 &["init", "-b", "main"][..],
@@ -140,13 +169,17 @@ impl Server {
             }
         }
 
+        let now_ms = Arc::new(AtomicI64::new(NOW_MS));
         let data = tmp.path().join("data");
         let engine = Engine::open(
             tmp.path().join("shop"),
             tmp.path().join("person"),
             data.clone(),
             Arc::new(InMemoryForge::new()),
-            Arc::new(|| Timestamp::from_millis(1_760_000_000_000)),
+            Arc::new({
+                let now_ms = Arc::clone(&now_ms);
+                move || Timestamp::from_millis(now_ms.load(Ordering::Relaxed))
+            }),
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
@@ -207,6 +240,8 @@ impl Server {
             relay,
             hold,
             issues,
+            updates: AtomicU64::new(0),
+            now_ms,
         };
         for project in ["shop", "mobile"] {
             let path = server._tmp.path().join(project);
@@ -218,6 +253,10 @@ impl Server {
     }
 
     async fn connect(&self) -> JiraBridgeServer {
+        self.connect_with(JiraBridgeConfig::default()).await
+    }
+
+    async fn connect_with(&self, config: JiraBridgeConfig) -> JiraBridgeServer {
         let address = self.remote.local_addr().to_string();
         let client = HttpClient::connect(
             &address,
@@ -236,7 +275,7 @@ impl Server {
             listen: "127.0.0.1:0".parse().unwrap(),
             webhook_secret: SECRET.into(),
             poll_interval: Duration::from_millis(25),
-            ..JiraBridgeConfig::default()
+            ..config
         };
         let bridge = JiraBridgeServer::bind(config, client.await.unwrap(), Some(api));
         bridge.await.unwrap()
@@ -333,7 +372,43 @@ impl Server {
                 "author": {"accountId": account, "accountType": kind},
             },
         });
-        let payload = serde_json::to_vec(&payload).unwrap();
+        self.send(bridge, &payload).await
+    }
+
+    /// Updates `issue`, which has `labels` and `status` then. `changes` are its field, what it said
+    /// before and what it says now.
+    async fn update(
+        &self,
+        bridge: &JiraBridgeServer,
+        issue: &str,
+        (labels, status): (&str, &str),
+        changes: &[[&str; 3]],
+    ) -> Value {
+        let item = |[field, from, to]: &[&str; 3]| json!({"field": field, "fromString": from, "toString": to});
+        let person = json!({"accountId": "acct-alice", "accountType": "atlassian"});
+        let updates = self.updates.fetch_add(1, Ordering::Relaxed);
+        let mut payload = json!({
+            "webhookEvent": "jira:issue_updated",
+            "webhook_event_id": format!("update-{updates}"),
+            "user": person,
+            "issue": {"key": issue, "fields": {
+                "summary": "Fix the cart", "description": "It is empty on Mondays",
+                "labels": labels.split_whitespace().collect::<Vec<_>>(),
+                "status": {"name": status}, "reporter": person,
+            }},
+        });
+        if !changes.is_empty() {
+            let items: Vec<_> = changes.iter().map(item).collect();
+            payload["changelog"] = json!({"items": items});
+        }
+        let (status, answer) = self.send(bridge, &payload).await;
+        assert_eq!(status, 200, "{changes:?}: {answer}");
+        answer
+    }
+
+    /// Sends `payload` as Jira signs it.
+    async fn send(&self, bridge: &JiraBridgeServer, payload: &Value) -> (u16, Value) {
+        let payload = serde_json::to_vec(payload).unwrap();
         let sent = self
             .http
             .post(format!("http://{}/webhook", bridge.local_addr()))
@@ -412,6 +487,90 @@ async fn a_comment_starts_work_in_the_project_it_names() {
     assert_eq!(answer["error"]["rule"], "untrusted_destination");
     assert_eq!(server.runs("PAY-7").len(), 2);
     server.stop(bridge).await;
+}
+
+/// The trigger starts the work of every rule that holds. A label added after it starts the work it
+/// brings and no other, and any other edit starts none, also when the first run is over.
+/// Reached by: `crates/domain/src/ingestion.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn an_update_starts_the_work_it_brings() {
+    let server = Server::with_rules(RULES).await;
+    let by_label = server.connect().await;
+    let by_status = JiraBridgeConfig {
+        trigger_label: String::new(),
+        trigger_status: Some("Ready".into()),
+        reader_name: "by-status".into(),
+        ..JiraBridgeConfig::default()
+    };
+    let by_status = server.connect_with(by_status).await;
+    let projects = |issue: &str| {
+        let runs = server.runs(issue);
+        let mut projects: Vec<_> = runs.into_iter().filter_map(|run| run.project).collect();
+        projects.sort_unstable();
+        projects
+    };
+    let close_all = async |issue: &str| {
+        let runs = server.runs(issue).into_iter();
+        for run in runs.filter(|run| !run.status.is_final()) {
+            server.admin("run.close", json!({"run_id": run.id})).await;
+        }
+    };
+    for (bridge, issue, trigger, before, label, status) in [
+        (
+            &by_label,
+            "PAY-1",
+            ["labels", "app-shop", "app-shop ai-ready"],
+            "app-shop",
+            "ai-ready",
+            "Open",
+        ),
+        (
+            &by_status,
+            "PAY-2",
+            ["Status", "Open", "Ready"],
+            "app-shop",
+            "",
+            "Ready",
+        ),
+    ] {
+        let update = async |labels: &str, status: &str, changes: &[[&str; 3]]| {
+            server
+                .update(bridge, issue, (labels, status), changes)
+                .await
+        };
+        let label_change = ["labels", "", "app-shop"];
+        let answer = update(before, "Open", &[label_change]).await;
+        assert_eq!(answer["ignored"], "no_trigger", "{issue}");
+
+        let mut labels = format!("app-shop {label}");
+        update(&labels, status, &[["priority", "Low", "High"], trigger]).await;
+        assert_eq!(projects(issue), ["shop"], "{issue}");
+        close_all(issue).await;
+        server.now_ms.fetch_add(HOUR_MS, Ordering::Relaxed);
+
+        let edits = [["description", "It is empty", "It is empty on Mondays"]];
+        update(&labels, status, &edits).await;
+        assert_eq!(projects(issue), ["shop"], "{issue}");
+
+        let had = labels.clone();
+        labels.push_str(" app-mobile");
+        update(&labels, status, &[["labels", &had, &labels]]).await;
+        assert_eq!(projects(issue), ["mobile", "shop"], "{issue}");
+        close_all(issue).await;
+    }
+
+    let both = "app-shop app-mobile ai-ready";
+    let trigger = ["labels", "app-shop app-mobile", both];
+    server
+        .update(&by_label, "PAY-3", (both, "Open"), &[trigger])
+        .await;
+    assert_eq!(projects("PAY-3"), ["mobile", "shop"]);
+    close_all("PAY-3").await;
+    // An event that tells no change is the first Yunta hears of the issue.
+    server.update(&by_label, "PAY-4", (both, "Open"), &[]).await;
+    assert_eq!(projects("PAY-4"), ["mobile", "shop"]);
+    by_status.stop().await;
+    server.stop(by_label).await;
 }
 
 /// With a run in each of two projects, a command on the issue goes to the run it names or to the

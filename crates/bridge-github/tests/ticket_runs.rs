@@ -3,6 +3,7 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +46,14 @@ nodes:
     outputs: { summary: text }
 "#;
 
+/// What the config of the daemon adds so that a label sends a ticket to its app.
+const RULES: &str = "server:
+  ingestion:
+    routing:
+      - {match: {labels: [app-shop]}, project_id: shop, workflow: fix, continue: true}
+      - {match: {labels: [app-mobile]}, project_id: mobile, workflow: fix}
+";
+
 /// Opens a pull request and asks a person about it.
 const SHIP_WF: &str = r#"version: 1
 description: Ship a change
@@ -66,6 +75,9 @@ nodes:
     ask: always
     options: [{id: approve, label: Approve}]
 "#;
+
+/// An hour in milliseconds, longer than the daemon keeps the work of a run from starting again.
+const HOUR_MS: i64 = 3_600_000;
 
 /// A GitHub that has the issue or the pull request `number`, which are numbered together. It takes
 /// comments on the numbers it has.
@@ -92,16 +104,26 @@ struct Server {
     forge: Arc<InMemoryForge>,
     hold: OpenHold,
     http: reqwest::Client,
+    /// What the clock of the daemon says.
+    now_ms: Arc<AtomicI64>,
 }
 
 impl Server {
     async fn start() -> Self {
+        Self::with_rules("").await
+    }
+
+    /// Starts with `rules` added to the config that the daemon reads its rules from.
+    async fn with_rules(rules: &str) -> Self {
         let tmp = TempDir::new().unwrap();
         std::fs::create_dir_all(tmp.path().join("person")).unwrap();
         for project in ["shop", "mobile"] {
             let root = tmp.path().join(project);
             std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
-            std::fs::write(root.join(".yunta/config.yaml"), CONFIG).unwrap();
+            // The daemon reads its rules from the project it is opened in.
+            let rules = if project == "shop" { rules } else { "" };
+            let config = format!("{CONFIG}{rules}");
+            std::fs::write(root.join(".yunta/config.yaml"), config).unwrap();
             for (name, workflow) in [("fix", FIX_WF), ("ship", SHIP_WF)] {
                 let path = root.join(format!(".yunta/workflows/{name}.yaml"));
                 std::fs::write(path, workflow).unwrap();
@@ -122,13 +144,17 @@ impl Server {
         }
 
         let forge = forge_with(7);
+        let now_ms = Arc::new(AtomicI64::new(1_760_000_000_000));
         let data = tmp.path().join("data");
         let engine = Engine::open(
             tmp.path().join("shop"),
             tmp.path().join("person"),
             data.clone(),
             forge.clone(),
-            Arc::new(|| Timestamp::from_millis(1_760_000_000_000)),
+            Arc::new({
+                let now_ms = Arc::clone(&now_ms);
+                move || Timestamp::from_millis(now_ms.load(Ordering::Relaxed))
+            }),
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
@@ -178,6 +204,7 @@ impl Server {
             remote,
             forge,
             hold,
+            now_ms,
         };
         for project in ["shop", "mobile"] {
             let path = server._tmp.path().join(project);
@@ -236,6 +263,25 @@ impl Server {
         self.daemon.engine().get_run(&run.id).unwrap().status
     }
 
+    /// Adds `label` to issue #7, which has `labels` then, and gives back the webhook's answer.
+    async fn label(&self, label: &str, labels: &[&str]) -> Value {
+        let named = |name: &&str| json!({"name": name});
+        let payload = json!({
+            "action": "labeled",
+            "repository": {"full_name": "acme/app"},
+            "sender": {"id": 10, "login": "alice", "type": "User"},
+            "label": {"name": label},
+            "issue": {
+                "number": 7, "title": "Fix the cart", "body": "It is empty on Mondays",
+                "author_association": "MEMBER", "labels": labels.iter().map(named).collect::<Vec<_>>(),
+            },
+        });
+        let delivery = format!("label/{label}/{}", labels.len());
+        let (status, answer) = self.send("issues", &delivery, &payload).await;
+        assert_eq!(status, 200, "{label}: {answer}");
+        answer
+    }
+
     /// Sends the comment `id` with `body` on issue #7 as `delivery`, by alice.
     async fn deliver(&self, delivery: &str, id: u64, body: &str) -> (u16, Value) {
         self.deliver_by((10, "alice", "MEMBER"), delivery, id, body)
@@ -264,11 +310,16 @@ impl Server {
                 "id": id, "body": body, "author_association": association, "user": person
             },
         });
-        let payload = serde_json::to_vec(&payload).unwrap();
+        self.send("issue_comment", delivery, &payload).await
+    }
+
+    /// Sends `payload` as GitHub signs it.
+    async fn send(&self, event: &str, delivery: &str, payload: &Value) -> (u16, Value) {
+        let payload = serde_json::to_vec(payload).unwrap();
         let sent = self
             .http
             .post(format!("http://{}/webhook", self.bridge.local_addr()))
-            .header("x-github-event", "issue_comment")
+            .header("x-github-event", event)
             .header("x-github-delivery", delivery)
             .header("x-hub-signature-256", sign_github_webhook(SECRET, &payload))
             .body(payload)
@@ -368,6 +419,49 @@ async fn a_comment_starts_work_in_the_project_it_names() {
     assert_eq!(status, 403, "{answer}");
     assert_eq!(answer["error"]["rule"], "untrusted_destination");
     assert_eq!(server.runs().len(), 2);
+    server.stop().await;
+}
+
+/// The trigger label starts the work of every rule that holds. A label added after it starts the
+/// work it brings and no other, also when the first run is over.
+/// Reached by: `crates/domain/src/ingestion.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_label_added_later_starts_the_work_it_brings() {
+    let server = Server::with_rules(RULES).await;
+    let projects = || -> Vec<_> {
+        let runs = server.runs();
+        runs.iter()
+            .map(|run| run.project.clone().unwrap())
+            .collect()
+    };
+    let ignored = json!({"ok": true, "ignored": "untriggered_issue_action"});
+    assert_eq!(server.label("app-shop", &["app-shop"]).await, ignored);
+    assert_eq!(projects(), [""; 0]);
+
+    server.label("ai-ready", &["app-shop", "ai-ready"]).await;
+    assert_eq!(projects(), ["shop"]);
+    let shop = server.runs().remove(0);
+    server.admin("run.close", json!({"run_id": shop.id})).await;
+    server.now_ms.fetch_add(HOUR_MS, Ordering::Relaxed);
+
+    let later = ["app-shop", "ai-ready", "app-mobile"];
+    server.label("app-mobile", &later).await;
+    assert_eq!(projects(), ["shop", "mobile"]);
+    let answer = server.label("bug", &[&later[..], &["bug"]].concat()).await;
+    assert_eq!(answer["ingested"]["runs"], json!([]), "{answer}");
+    assert_eq!(projects(), ["shop", "mobile"]);
+    server.stop().await;
+
+    let server = Server::with_rules(RULES).await;
+    let both = ["app-shop", "app-mobile", "ai-ready"];
+    server.label("ai-ready", &both).await;
+    let runs = server.runs();
+    let mut projects: Vec<_> = runs
+        .iter()
+        .filter_map(|run| run.project.as_deref())
+        .collect();
+    projects.sort_unstable();
+    assert_eq!(projects, ["mobile", "shop"]);
     server.stop().await;
 }
 

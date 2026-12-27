@@ -195,6 +195,19 @@ pub struct JiraWebhookEvent {
     /// Optional Unix timestamp (milliseconds or seconds) carried by the webhook payload.
     #[serde(default)]
     pub event_timestamp_ms: Option<i64>,
+    /// What the event changed in the issue, in order. Empty when it tells no change.
+    #[serde(default)]
+    pub changes: Vec<JiraChange>,
+}
+
+/// A field that an update of an issue changed, with its values as the changelog shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JiraChange {
+    pub field: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub to: String,
 }
 
 /// Outbound Jira comment, remote link, and transition actions emitted by the bridge.
@@ -525,6 +538,15 @@ pub fn parse_jira_webhook_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, P
     let creator_groups = extract_jira_groups(creator_obj);
 
     let event_timestamp_ms = val.get("timestamp").and_then(Value::as_i64);
+    let changes = val.pointer("/changelog/items").and_then(Value::as_array);
+    let changes = changes.into_iter().flatten().map(|item| {
+        let said = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default();
+        JiraChange {
+            field: said("field").into(),
+            from: said("fromString").into(),
+            to: said("toString").into(),
+        }
+    });
 
     let webhook_event_id = val
         .get("webhook_event_id")
@@ -563,6 +585,7 @@ pub fn parse_jira_webhook_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, P
         run_id: None,
         decision_id: None,
         event_timestamp_ms,
+        changes: changes.collect(),
     })
 }
 
@@ -797,7 +820,7 @@ async fn dispatch_jira_event(
 
     if let Some(mut command) = command {
         if let BridgeCommand::Run(asked) = command.command {
-            let res = submit_jira_envelope(client, config, &ev, Some(asked)).await?;
+            let res = submit_jira_envelope(client, config, &ev, Some(asked), None).await?;
             return Ok(JiraWebhookOutcome::Ingested(res));
         }
         // A relay that signs its own payload can name the decision and the run beside the comment,
@@ -875,16 +898,55 @@ async fn dispatch_jira_event(
         return Ok(JiraWebhookOutcome::IgnoredNoTrigger);
     }
 
-    let res = submit_jira_envelope(client, config, &ev, None).await?;
+    let before = issue_before(config, &ev);
+    let res = submit_jira_envelope(client, config, &ev, None, before).await?;
     Ok(JiraWebhookOutcome::Ingested(res))
 }
 
-/// Submits the issue of `ev`, with what a person `asked` for in a comment when one did.
+/// The issue as `ev` shows it.
+fn issue_now(ev: &JiraWebhookEvent) -> WorkItemPayload {
+    WorkItemPayload {
+        title: ev.summary.clone(),
+        body_markdown: ev.description_markdown.clone(),
+        issue_type: ev.issue_type.clone(),
+        labels: ev.labels.clone(),
+        acceptance_criteria: Vec::new(),
+        artifacts: Vec::new(),
+    }
+}
+
+/// The issue as it was before the changes of `ev`. `None` when it is new to Yunta: `ev` tells no
+/// change, or the change is the trigger that brings the issue in.
+fn issue_before(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> Option<WorkItemPayload> {
+    let is_label = |label: &str| label.eq_ignore_ascii_case(config.trigger_label.trim());
+    let is_status = |status: &str| {
+        let trigger = config.trigger_status.as_deref();
+        trigger.is_some_and(|trigger| status.eq_ignore_ascii_case(trigger))
+    };
+    let mut before = (!ev.changes.is_empty()).then(|| issue_now(ev))?;
+    for JiraChange { field, from, to } in ev.changes.iter().rev() {
+        let brings = |is_trigger: &dyn Fn(&str) -> bool| is_trigger(to) && !is_trigger(from);
+        match field.to_ascii_lowercase().as_str() {
+            "labels" if brings(&|labels| labels.split_whitespace().any(is_label)) => return None,
+            "status" if brings(&is_status) => return None,
+            "labels" => before.labels = from.split_whitespace().map(Into::into).collect(),
+            "summary" => before.title.clone_from(from),
+            "description" => before.body_markdown.clone_from(from),
+            "issuetype" => before.issue_type = Some(from.clone()).filter(|kind| !kind.is_empty()),
+            _ => {}
+        }
+    }
+    Some(before)
+}
+
+/// Submits the issue of `ev`, with what a person `asked` for in a comment when one did, or with what
+/// the issue was `before` when `ev` only changed it.
 async fn submit_jira_envelope(
     client: &HttpClient,
     config: &JiraBridgeConfig,
     ev: &JiraWebhookEvent,
     asked: Option<AskedWork>,
+    before: Option<WorkItemPayload>,
 ) -> Result<IngestionSubmitResult, ProtocolError> {
     let envelope = WorkItemEnvelope {
         source: WorkItemSource::Jira,
@@ -906,16 +968,9 @@ async fn submit_jira_envelope(
             trusted: trust_of_actor(config, ev) == ContentTrust::Internal,
         },
         content_trust: classify_jira_trust(config, ev),
-        payload: WorkItemPayload {
-            title: ev.summary.clone(),
-            body_markdown: ev.description_markdown.clone(),
-            issue_type: ev.issue_type.clone(),
-            labels: ev.labels.clone(),
-            acceptance_criteria: Vec::new(),
-            artifacts: Vec::new(),
-        },
+        payload: issue_now(ev),
         asked,
-        before: None,
+        before,
         callback: Some(WorkItemCallback {
             bridge: config.reader_name.clone(),
             thread_ref: ev.issue_key.clone(),
@@ -1754,6 +1809,7 @@ mod tests {
             decision_id: None,
             has_bridge_property: false,
             event_timestamp_ms: Some(stale_body_ms),
+            changes: Vec::new(),
         };
         let mut headers = HeaderMap::new();
         headers.insert(

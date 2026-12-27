@@ -753,19 +753,16 @@ async fn dispatch_github_event_inner(
                         .await,
                     Ok(true)
                 );
-            let trigger_matched = server_routed_issue
-                || match payload.action.as_str() {
-                    "labeled" => payload
-                        .label
-                        .as_ref()
-                        .is_some_and(|l| l.name.eq_ignore_ascii_case(&state.config.trigger_label)),
-                    "opened" => issue
-                        .labels
-                        .iter()
-                        .any(|l| l.name.eq_ignore_ascii_case(&state.config.trigger_label)),
-                    _ => false,
-                };
-            if !trigger_matched {
+            let is_trigger = |label: &str| label.eq_ignore_ascii_case(&state.config.trigger_label);
+            let added = match (payload.action.as_str(), payload.label) {
+                ("opened", _) => None,
+                ("labeled", Some(label)) => Some(label.name),
+                _ => return Ok(json!({ "ok": true, "ignored": "untriggered_issue_action" })),
+            };
+            let labels: Vec<String> = issue.labels.into_iter().map(|l| l.name).collect();
+            // The trigger brings an issue in, whatever other labels it has. A label added to one
+            // that is already in is news too, because a rule can wait for it.
+            if !server_routed_issue && !labels.iter().chain(&added).any(|label| is_trigger(label)) {
                 return Ok(json!({ "ok": true, "ignored": "untriggered_issue_action" }));
             }
 
@@ -773,10 +770,24 @@ async fn dispatch_github_event_inner(
                 .sender
                 .as_ref()
                 .map_or_else(|| "unknown".to_string(), GhActor::account_id);
-            let labels: Vec<String> = issue.labels.iter().map(|l| l.name.clone()).collect();
             let content_trust = classify_github_trust(&issue.author_association, false);
             let external_id = format!("{owner}/{repo}#{}", issue.number);
             let delivery_suffix = delivery_id.unwrap_or("no-delivery");
+            let payload = WorkItemPayload {
+                title: issue.title,
+                body_markdown: issue_body.to_string(),
+                issue_type: Some("Issue".to_string()),
+                labels,
+                acceptance_criteria: Vec::new(),
+                artifacts: Vec::new(),
+            };
+            let before = (added.filter(|label| !is_trigger(label))).map(|added| {
+                let mut before = payload.clone();
+                before
+                    .labels
+                    .retain(|label| !label.eq_ignore_ascii_case(&added));
+                before
+            });
             let envelope = WorkItemEnvelope {
                 source: WorkItemSource::Github,
                 external_id: external_id.clone(),
@@ -794,16 +805,9 @@ async fn dispatch_github_event_inner(
                     trusted: false,
                 },
                 content_trust,
-                payload: WorkItemPayload {
-                    title: issue.title,
-                    body_markdown: issue_body.to_string(),
-                    issue_type: Some("Issue".to_string()),
-                    labels,
-                    acceptance_criteria: Vec::new(),
-                    artifacts: Vec::new(),
-                },
+                payload,
                 asked: None,
-                before: None,
+                before,
                 callback: Some(WorkItemCallback {
                     bridge: state.config.reader_name.clone(),
                     thread_ref: external_id,

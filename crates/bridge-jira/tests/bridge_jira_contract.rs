@@ -274,6 +274,7 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         run_id: None,
         decision_id: None,
         event_timestamp_ms: None,
+        changes: Vec::new(),
     };
     let bot_raw = serde_json::to_vec(&bot_ev).unwrap();
     let bot_sig = sign_jira_webhook(secret, &bot_raw);
@@ -411,6 +412,7 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         run_id: None,
         decision_id: None,
         event_timestamp_ms: None,
+        changes: Vec::new(),
     };
     let ext_raw = serde_json::to_vec(&ext_ev).unwrap();
     let ext_sig = sign_jira_webhook(secret, &ext_raw);
@@ -1547,6 +1549,7 @@ nodes:
         run_id: Some(run_b.id.clone()),
         decision_id: Some(dec_b.clone()),
         event_timestamp_ms: None,
+        changes: Vec::new(),
     };
     let note_raw = serde_json::to_vec(&note_ev).unwrap();
     let note_sig = sign_jira_webhook(secret, &note_raw);
