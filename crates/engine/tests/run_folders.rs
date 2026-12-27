@@ -12,12 +12,12 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
 use yunta_domain::id::{OptionId, RunId, Timestamp};
-use yunta_domain::naming::NamingContext;
-use yunta_engine::engine::Engine;
+use yunta_domain::naming::{NamingContext, WorkspaceNamingConfig};
+use yunta_engine::engine::{Engine, PruneRunOwner};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    DecisionResolveParams, RunDeleteParams, RunRequest, WorkspacePreviewParams,
+    DecisionResolveParams, RunDeleteParams, RunPruneParams, RunRequest, WorkspacePreviewParams,
 };
 use yunta_protocol::views::RunView;
 use yunta_testkit::agent_double::ProtocolTestProvider;
@@ -264,6 +264,46 @@ async fn deleting_a_run_leaves_the_folder_that_a_later_run_made_in_its_place() {
     shop.delete_run(&delete).await.unwrap();
     second.assert_keeps_its_draft();
     second.assert_finishes(shop).await;
+}
+
+/// Its folder is made once the runs are listed, and nobody works in it yet.
+/// Reached by: `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_prune_leaves_the_folder_of_a_run_that_starts_meanwhile() {
+    let daemon = Daemon::open(FOLDER, BRANCH);
+    let shop = &daemon.shop;
+    let over = draft(shop).await.unwrap();
+    over.assert_finishes(shop).await;
+
+    let mut started = None;
+    let everything = RunPruneParams {
+        include_finished: true,
+        dry_run: false,
+    };
+    let pruned = shop.prune_runs_with_resolver(
+        &everything,
+        None,
+        |_| {
+            started.get_or_insert_with(|| {
+                let context = NamingContext {
+                    project_slug: "shop".into(),
+                    workflow_name: "fix".into(),
+                    run_id: RunId::example().to_string(),
+                    ..NamingContext::default()
+                };
+                let shop = shop.workspace();
+                let base = shop.resolve_base(None).unwrap();
+                shop.claim_run_tree(&WorkspaceNamingConfig::default(), &context, &base)
+                    .unwrap()
+            });
+            Ok(Some(("shop".into(), PruneRunOwner::DefaultRepo)))
+        },
+        None,
+        |_, _| {},
+    );
+    assert_eq!(pruned.unwrap().deleted_runs, [over.run.id]);
+    assert!(!over.folder.exists());
+    assert!(started.unwrap().path.join("README.md").is_file());
 }
 
 /// Reached by: `crates/engine/src/engine.rs`

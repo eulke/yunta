@@ -9,7 +9,7 @@ use yunta_engine::engine::Engine;
 use yunta_engine::side_chat::{Person, Reader};
 use yunta_engine::thread::RunReader;
 use yunta_protocol::methods::{Method, Role};
-use yunta_protocol::views::{DecisionView, SubscriptionEvent};
+use yunta_protocol::views::{DecisionView, RunView, SubscriptionEvent};
 
 impl Catalog {
     pub fn restricted(&self, auth: &AuthContext) -> bool {
@@ -255,6 +255,33 @@ impl Dispatcher {
     /// Every name the log may hold what whoever calls did under.
     fn names_of(&self, auth: &AuthContext) -> BTreeSet<String> {
         [auth.actor_id.clone(), self.canonical_actor_key(auth)].into()
+    }
+
+    /// The runs of `runs` that whoever calls may read, of `project` alone when there is one. Fails
+    /// when the store does not say whose a run is, because a list that misses a run reads as if the
+    /// run were gone.
+    pub(super) fn readable_runs(
+        &self,
+        c: &Catalog,
+        auth: &AuthContext,
+        project: Option<&str>,
+        runs: Vec<RunView>,
+    ) -> Result<Vec<RunView>, ProtocolError> {
+        let restricted = c.restricted(auth);
+        if !restricted && project.is_none() {
+            return Ok(runs);
+        }
+        let mut readable = Vec::with_capacity(runs.len());
+        for run in runs {
+            let Some(of) = self.project_of_run(&run.id)? else {
+                continue;
+            };
+            let may_read = !restricted || c.accessible(auth, &of, Access::Read);
+            if may_read && project.is_none_or(|project| project == of) {
+                readable.push(run);
+            }
+        }
+        Ok(readable)
     }
 
     pub(super) fn run_visible(&self, c: &Catalog, auth: &AuthContext, id: &RunId) -> bool {

@@ -1,6 +1,7 @@
 //! Core event-sourced workflow engine managing runs, decisions, notes, tasks,
 //! confined execution, forge sync, workflows, and packs.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -11934,6 +11935,11 @@ impl Engine {
         }
 
         let _gc_guard = self.gc_backup_lock.lock().map_err(|_| lock_err())?;
+        // Orphans have no owner that a project-scoped caller can verify.
+        let trees = match scope {
+            None => self.workspace.list_trees().map_err(ws_err)?,
+            Some(_) => Vec::new(),
+        };
         let summaries = self.store.list_runs().map_err(store_err)?;
         let mut candidates = Vec::new();
         let mut projects = BTreeMap::new();
@@ -12038,16 +12044,13 @@ impl Engine {
         }
 
         candidates.sort();
-        // Orphans have no owner that a project-scoped caller can verify.
-        if scope.is_none() {
-            let orphan_scan = self.workspace.gc(&keep_runs, true).map_err(ws_err)?;
-            if let Some(self_plan) = repo_plans.get_mut(&self_root_key) {
-                for tree in orphan_scan.removed_trees {
-                    if let Some(canon) = self.workspace.confine_existing_run_tree(&tree) {
-                        let owner = self.workspace.run_of_tree(&canon);
-                        if owners.insert(canon.clone(), owner).is_none() {
-                            self_plan.target_trees.insert(canon);
-                        }
+        let orphans = self.workspace.gc(trees, &keep_runs, true).map_err(ws_err)?;
+        if let Some(self_plan) = repo_plans.get_mut(&self_root_key) {
+            for tree in orphans {
+                if let Some(canon) = self.workspace.confine_existing_run_tree(&tree.path) {
+                    if let Entry::Vacant(owner) = owners.entry(canon.clone()) {
+                        owner.insert(tree.run);
+                        self_plan.target_trees.insert(canon);
                     }
                 }
             }
@@ -12447,13 +12450,19 @@ impl Engine {
         ))
     }
 
-    /// Lists all runs in the store as [`RunView`] snapshots.
+    /// Lists the runs in the store as [`RunView`] snapshots, without those whose own log does not
+    /// read. Fails when the store does not answer, because a list that misses a run reads as if the
+    /// run were gone.
     pub fn list_runs(&self) -> Result<Vec<RunView>, ProtocolError> {
         let summaries = self.store.list_runs().map_err(store_err)?;
         let mut out = Vec::with_capacity(summaries.len());
         for s in summaries {
-            if let Ok(v) = self.get_run(&s.run) {
-                out.push(v);
+            match self.get_run(&s.run) {
+                Ok(view) => out.push(view),
+                // Deleted since the store named it.
+                Err(error) if error.code == ErrorCode::NotFound => {}
+                Err(error) if error.rule.as_deref() == Some(UNREADABLE_RECORD) => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(out)
@@ -12671,13 +12680,14 @@ impl Engine {
                 }
             }
         }
-        let runs = self.list_runs()?;
+        let trees = self.workspace.list_trees().map_err(ws_err)?;
+        let runs = self.store.list_runs().map_err(store_err)?;
         let keep: BTreeSet<String> = runs
             .into_iter()
             .filter(|r| !r.status.is_final())
-            .map(|r| r.id.to_string())
+            .map(|r| r.run.to_string())
             .collect();
-        let ws_report = self.workspace.gc(&keep, dry_run).map_err(ws_err)?;
+        let removed_trees = self.workspace.gc(trees, &keep, dry_run).map_err(ws_err)?;
 
         let stored = self.blobs.list().map_err(store_err)?;
         let referenced: BTreeSet<Digest> = {
@@ -12725,7 +12735,7 @@ impl Engine {
             }
         }
         Ok(GcReport {
-            removed_trees: ws_report.removed_trees,
+            removed_trees: removed_trees.into_iter().map(|tree| tree.path).collect(),
             removed_blobs,
         })
     }
@@ -20527,6 +20537,10 @@ pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], ProtocolError> {
     Ok(bytes)
 }
 
+/// The rule of a record that stays as it is however often it is read. Not a store that fails to
+/// answer, which can answer the next time.
+const UNREADABLE_RECORD: &str = "unreadable_record";
+
 /// Converts a [`yunta_store::traits::StoreError`] into an actionable [`ProtocolError`],
 /// logging raw storage details via `tracing::error!` rather than exposing SQLite or
 /// PostgreSQL internals directly on the wire.
@@ -20613,12 +20627,15 @@ pub fn store_error_to_protocol(err: yunta_store::traits::StoreError) -> Protocol
             Some("digest_mismatch"),
             format!("stored object `{digest}` failed integrity check"),
         ),
+        StoreError::Serde(_) | StoreError::Id(_) => ProtocolError::new(
+            ErrorCode::Internal,
+            Some(UNREADABLE_RECORD),
+            "a stored record does not read; inspect daemon logs or run `yunta doctor`",
+        ),
         StoreError::Sqlite(_)
         | StoreError::Postgres(_)
         | StoreError::S3(_)
-        | StoreError::Serde(_)
-        | StoreError::Io(_)
-        | StoreError::Id(_) => ProtocolError::new(
+        | StoreError::Io(_) => ProtocolError::new(
             ErrorCode::Internal,
             Some("store"),
             "storage operation failed; inspect daemon logs or run `yunta doctor`",

@@ -39,11 +39,12 @@ pub struct JudgmentTree {
     _lease: Option<TreeLease>,
 }
 
-/// Summary returned by [`WorktreeManager::gc`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GcReport {
-    pub removed_trees: Vec<PathBuf>,
-    pub dry_run: bool,
+/// A checkout under the root of the folders of runs, as [`WorktreeManager::list_trees`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedTree {
+    pub path: PathBuf,
+    /// The run that made it, when it says.
+    pub run: Option<String>,
 }
 
 /// Maximum `packed-refs` file size compared byte-for-byte before falling back to metadata validation.
@@ -958,26 +959,37 @@ impl WorktreeManager {
         self.git.reset_hard(run_tree, commit)
     }
 
-    /// Prunes clean, inactive worktrees under `worktrees_root`, preserving active
-    /// `run-<id>`, nested `r/<short_id>`, and named template worktrees as well as any
-    /// worktree containing uncommitted changes.
-    pub fn gc(
-        &self,
-        keep_runs: &BTreeSet<String>,
-        dry_run: bool,
-    ) -> Result<GcReport, WorkspaceError> {
-        let mut report = GcReport {
-            removed_trees: Vec::new(),
-            dry_run,
-        };
+    /// Every checkout under the root of the folders of runs.
+    pub fn list_trees(&self) -> Result<Vec<ListedTree>, WorkspaceError> {
         if !self.worktrees_root.is_dir() {
-            return Ok(report);
+            return Ok(Vec::new());
         }
         let mut leaves = Vec::new();
         collect_worktree_leaves(&self.worktrees_root, &mut leaves)?;
         leaves.sort();
+        let listed = |path: PathBuf| ListedTree {
+            run: run_of(&path),
+            path,
+        };
+        Ok(leaves.into_iter().map(listed).collect())
+    }
 
-        for path in leaves {
+    /// Prunes the clean, inactive worktrees of `trees`, preserving active
+    /// `run-<id>`, nested `r/<short_id>`, and named template worktrees as well as any
+    /// worktree containing uncommitted changes. Returns the ones it removed, or would with
+    /// `dry_run`.
+    ///
+    /// Whoever calls lists `trees` first and reads `keep_runs` after. In the other order the folder
+    /// of a run that starts in between reads as one that a gone run left.
+    pub fn gc(
+        &self,
+        trees: Vec<ListedTree>,
+        keep_runs: &BTreeSet<String>,
+        dry_run: bool,
+    ) -> Result<Vec<ListedTree>, WorkspaceError> {
+        let mut removed = Vec::new();
+        for tree in trees {
+            let ListedTree { path, run } = &tree;
             let leaf_name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -990,12 +1002,11 @@ impl WorktreeManager {
 
             // Never delete a worktree currently protected by an active read or write lease
             // (including live `judge-*` worktrees and running session trees).
-            if self.leases.active_count(&path) > 0 {
+            if self.leases.active_count(path) > 0 {
                 continue;
             }
             // The name of a folder does not have to say whose it is.
-            let owner = run_of(&path);
-            if owner.as_ref().is_some_and(|run| keep_runs.contains(run)) {
+            if run.as_ref().is_some_and(|run| keep_runs.contains(run)) {
                 continue;
             }
             let judge_tokens: Vec<String> = if let Some(rest) = leaf_name.strip_prefix("judge-") {
@@ -1050,14 +1061,14 @@ impl WorktreeManager {
                 continue;
             }
             // Fail closed: never delete a dirty worktree or one whose git status cannot be verified.
-            if self.git.is_dirty(&path).unwrap_or(true) {
+            if self.git.is_dirty(path).unwrap_or(true) {
                 continue;
             }
-            if dry_run || self.remove_run_tree(&path, owner.as_deref())? {
-                report.removed_trees.push(path);
+            if dry_run || self.remove_run_tree(path, run.as_deref())? {
+                removed.push(tree);
             }
         }
-        Ok(report)
+        Ok(removed)
     }
 }
 
@@ -1451,6 +1462,17 @@ pub(crate) mod tests {
     use crate::run_tree::tests::claim;
     use tempfile::TempDir;
 
+    /// The folders `gc` removes of all there are, or would.
+    pub(crate) fn collect(
+        wm: &WorktreeManager,
+        keep_runs: &BTreeSet<String>,
+        dry_run: bool,
+    ) -> Vec<PathBuf> {
+        let trees = wm.list_trees().unwrap();
+        let removed = wm.gc(trees, keep_runs, dry_run).unwrap();
+        removed.into_iter().map(|tree| tree.path).collect()
+    }
+
     pub(crate) fn init_temp_repo() -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
         let repo = dir.path().join("repo");
@@ -1693,11 +1715,11 @@ pub(crate) mod tests {
         assert!(!run_tree.join("AGENTS.md").exists());
 
         // GC removes everything when keep_runs is empty.
-        let dry = wm.gc(&BTreeSet::new(), true).unwrap();
-        assert!(!dry.removed_trees.is_empty());
+        let dry = collect(&wm, &BTreeSet::new(), true);
+        assert!(!dry.is_empty());
         assert!(run_tree.exists());
-        let real = wm.gc(&BTreeSet::new(), false).unwrap();
-        assert_eq!(real.removed_trees.len(), dry.removed_trees.len());
+        let real = collect(&wm, &BTreeSet::new(), false);
+        assert_eq!(real, dry);
         assert!(!run_tree.exists());
     }
 
@@ -1723,7 +1745,7 @@ pub(crate) mod tests {
         let mut keep = BTreeSet::new();
         keep.insert(active_id.to_string());
 
-        let report = wm.gc(&keep, false).unwrap();
+        let removed = collect(&wm, &keep, false);
         assert!(
             active_tree.exists(),
             "active r/<short_id> must be preserved"
@@ -1736,14 +1758,14 @@ pub(crate) mod tests {
             !stale_tree.exists(),
             "clean stale r/<short_id> must be removed"
         );
-        assert_eq!(report.removed_trees, vec![stale_tree]);
+        assert_eq!(removed, [stale_tree]);
 
         // Clean up dirty file, verify second gc removes dirty_tree while keeping active_tree.
         let _ = std::fs::remove_file(dirty_tree.join("uncommitted.txt"));
-        let report2 = wm.gc(&keep, false).unwrap();
+        let removed_later = collect(&wm, &keep, false);
         assert!(active_tree.exists());
         assert!(!dirty_tree.exists());
-        assert_eq!(report2.removed_trees.len(), 1);
+        assert_eq!(removed_later, [dirty_tree]);
     }
 
     /// Reached by: `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/judge.rs`
@@ -2207,7 +2229,7 @@ pub(crate) mod tests {
         .unwrap();
 
         let keep: BTreeSet<String> = ["01KEEP99".to_string()].into_iter().collect();
-        let report = wm.gc(&keep, false).unwrap();
+        let removed = collect(&wm, &keep, false);
         assert!(live_path.exists(), "leased JudgmentTree must survive GC");
         assert!(
             keep_path.exists(),
@@ -2221,12 +2243,12 @@ pub(crate) mod tests {
             !stale_path.exists(),
             "unleased inactive judge-* worktree should be garbage collected"
         );
-        assert_eq!(report.removed_trees, vec![stale_path]);
+        assert_eq!(removed, [stale_path]);
 
         drop(live_jt);
-        let report2 = wm.gc(&keep, false).unwrap();
+        let removed_later = collect(&wm, &keep, false);
         assert!(!live_path.exists());
-        assert_eq!(report2.removed_trees, vec![live_path]);
+        assert_eq!(removed_later, [live_path]);
     }
 
     #[test]

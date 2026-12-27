@@ -68,7 +68,8 @@ All notable product releases of Yunta are documented here.
 - A comment about a run says its project and its workflow. Jira moves a ticket to Done once the last of its runs is over. Before, the first run that finished moved it.
 - An issue goes on hearing from a run that opens its pull request in another repository. Before, the GitHub bridge said nothing more on it. You can run one bridge for each repository on the same machine, each with its own `--reader`.
 - Each run works in a folder and on a branch that no other run has, also when the project names them after the ticket. Before, the second run of a ticket could take the folder of the first one, with the work it had not committed.
-- When the server cannot take a ticket for the moment, or has no place for another run, the bridges answer `503`, so Jira sends it again.
+- `yunta gc` and `yunta prune` leave the folder of a run that is not over. Before, they could remove it when the run started at that moment or when its log failed to read.
+- When the server cannot take a ticket for the moment, or has no place for another run, the bridges answer `503`, so Jira sends it again. The Jira bridge takes it for as long as Jira tries. Before, it turned away whatever was more than five minutes old.
 - A `#` in a command is part of your words. Before, the bridges dropped everything after it.
 
 ### Choosing models

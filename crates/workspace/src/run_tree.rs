@@ -8,9 +8,9 @@
 //!
 //! A name is free again once its folder is gone, so the log of a run can name a folder that a later
 //! run works in, or one above the folders of several. The id of the run that made a folder stands
-//! inside git's own directory for that checkout, and goes away with it. Until it is there, the folder
-//! is one of the [`BusyFolders`](crate::busy_folders::BusyFolders) of the daemon. Whoever opens a
-//! folder because a log names it asks [`WorktreeManager::is_tree_of`] first.
+//! inside git's own directory for that checkout, and goes away with it. Until it is there, the daemon
+//! holds the folder in its `BusyFolders`. Whoever opens a folder because a log names it asks
+//! [`WorktreeManager::is_tree_of`] first.
 
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -149,12 +149,6 @@ impl WorktreeManager {
         run_of(tree).map_or(!busy, |owner| owner == run)
     }
 
-    /// The run that made the checkout `tree`, when it says.
-    #[must_use]
-    pub fn run_of_tree(&self, tree: &Path) -> Option<String> {
-        run_of(tree)
-    }
-
     /// Makes the empty folder `path`, busy until the answer is dropped, or returns `None` when that
     /// name is taken.
     fn make_folder(&self, path: &Path) -> Result<Option<BusyFolder>, WorkspaceError> {
@@ -247,7 +241,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::lease::LeaseKind;
-    use crate::manager::tests::init_temp_repo;
+    use crate::manager::tests::{collect, init_temp_repo};
 
     /// The manager of a project whose folders stand under the `trees` of `daemon`.
     fn manager(daemon: &TempDir, repo: PathBuf) -> WorktreeManager {
@@ -436,8 +430,8 @@ pub(crate) mod tests {
         let lease = leases.acquire(tree.path.clone(), id, "run00001", at_work);
         let lease = lease.unwrap();
         // The first run is newer than the list of those to keep.
-        let report = mobile.gc(&BTreeSet::new(), false).unwrap();
-        assert!(report.removed_trees.is_empty(), "{report:?}");
+        let removed = collect(&mobile, &BTreeSet::new(), false);
+        assert!(removed.is_empty(), "{removed:?}");
 
         std::fs::remove_dir_all(&tree.path).unwrap();
         let other = claim(&mobile, "run00002", "PAY-42", "PAY-42");
@@ -668,12 +662,11 @@ exit $code
         let over = claim(&shop, "run00002", "tickets/PAY-43", "PAY-43");
 
         let keep = BTreeSet::from(["run00001".to_string()]);
-        let report = shop.gc(&keep, false).unwrap();
-        assert_eq!(report.removed_trees, [over.path]);
+        assert_eq!(collect(&shop, &keep, false), [over.path]);
         assert!(live.path.join("hello.txt").is_file());
 
         // Once the run is over another one makes that folder again, which is not the first one's.
-        shop.gc(&BTreeSet::new(), false).unwrap();
+        assert_eq!(collect(&shop, &BTreeSet::new(), false), [&*live.path]);
         let later = claim(&mobile, "run00003", "tickets/PAY-42", "PAY-42-again");
         assert_eq!(later.path, live.path);
         assert!(!mobile.is_tree_of(&later.path, "run00001"));
@@ -683,5 +676,26 @@ exit $code
             assert!(!mobile.remove_orphaned_run_tree(&later.path, older).unwrap());
         }
         assert!(later.path.join("hello.txt").is_file());
+    }
+
+    /// One run makes a folder of its own and another one the folder that a run left, and neither is
+    /// in the list of runs to keep.
+    /// Reached by: `crates/engine/src/engine.rs`
+    #[test]
+    fn gc_leaves_what_runs_made_since_the_folders_were_listed() {
+        let (daemon, repo) = init_temp_repo();
+        let wm = manager(&daemon, repo);
+        let over = claim(&wm, "run00001", "PAY-42", "one");
+        let trees = wm.list_trees().unwrap();
+        assert!(wm.remove_run_tree(&over.path, Some("run00001")).unwrap());
+        let again = claim(&wm, "run00002", "PAY-42", "two");
+        assert_eq!(again.path, over.path, "the name is free again");
+        let new = claim(&wm, "run00003", "PAY-43", "three");
+
+        let removed = wm.gc(trees, &BTreeSet::new(), false).unwrap();
+        assert!(removed.is_empty(), "{removed:?}");
+        for tree in [again, new] {
+            assert!(tree.path.join("hello.txt").is_file(), "{tree:?}");
+        }
     }
 }

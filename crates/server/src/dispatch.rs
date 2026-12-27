@@ -2773,15 +2773,12 @@ impl Dispatcher {
                     let person = p.delegated_actor.as_ref();
                     self.prepare_delegated_bridge_actor(auth, actor, person)?;
                 }
-                let mut runs = match &p.ticket {
+                let runs = match &p.ticket {
                     Some(ticket) => self.engine.runs_of_ticket(ticket)?,
                     None => self.engine.list_runs()?,
                 };
-                runs.retain(|r| self.run_visible(&catalog, auth, &r.id));
                 let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
-                if let Some(scoped) = project_filter {
-                    runs.retain(|r| self.run_belongs_to_project(&r.id, scoped));
-                }
+                let mut runs = self.readable_runs(&catalog, auth, project_filter, runs)?;
                 if !p.all {
                     runs.retain(|r| !r.status.is_final());
                 }
@@ -3182,13 +3179,8 @@ impl Dispatcher {
                     )?;
                     vec![eng.get_run(&id)?]
                 } else {
-                    let mut all_runs = self.engine.list_runs()?;
-                    all_runs.retain(|r| self.run_visible(&catalog, auth, &r.id));
                     let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
-                    if let Some(scoped) = project_filter {
-                        all_runs.retain(|r| self.run_belongs_to_project(&r.id, scoped));
-                    }
-                    all_runs
+                    self.readable_runs(&catalog, auth, project_filter, self.engine.list_runs()?)?
                 };
                 let mut items = Vec::new();
                 for mut r in runs {
@@ -5555,9 +5547,6 @@ impl Dispatcher {
                 }
                 to_val(target_engine.sync_knowledge(&p)?)
             }
-            "ingestion.submit" => {
-                Box::pin(self.submit_ingestion(params, surface, auth, local_ctx)).await
-            }
             "adoption.status" => {
                 let mut p: AdoptionStatusParams = parse_params(params)?;
                 let (_, target_engine) = self.resolve_optional_project_target(
@@ -6925,19 +6914,22 @@ impl Dispatcher {
         Ok(from_log)
     }
 
+    /// [`Self::project_of_run`], with a run the store does not answer about taken for one that
+    /// nobody knows.
+    fn resolve_run_spend_project(&self, run_id: &RunId) -> Option<String> {
+        self.project_of_run(run_id).ok()?
+    }
+
     /// Resolves the persisted spend-accounting project key for `run_id` from `run_starters`,
     /// falling back to `RunCreated.spend_project` and then `RunCreated.project` when non-placeholder.
-    fn resolve_run_spend_project(&self, run_id: &RunId) -> Option<String> {
-        if let Some(proj) = self
-            .engine
-            .store_arc()
-            .get_run_project(run_id.as_str())
-            .ok()?
-        {
-            return Some(yunta_domain::cluster::worker_project(Some(&proj)).to_owned());
+    fn project_of_run(&self, run_id: &RunId) -> Result<Option<String>, ProtocolError> {
+        let started = self.engine.store_arc().get_run_project(run_id.as_str());
+        if let Some(proj) = started.map_err(store_err)? {
+            let project = yunta_domain::cluster::worker_project(Some(&proj));
+            return Ok(Some(project.to_owned()));
         }
-        let events = self.engine.events_for_run(run_id).ok()?;
-        events.into_iter().find_map(|ev| match ev.body {
+        let events = self.engine.events_for_run(run_id)?;
+        Ok(events.into_iter().find_map(|ev| match ev.body {
             EventBody::RunCreated {
                 project,
                 spend_project,
@@ -6953,7 +6945,7 @@ impl Dispatcher {
                 Some(yunta_domain::cluster::worker_project(Some(project.as_str())).to_owned())
             }
             _ => None,
-        })
+        }))
     }
 
     /// Inspects project (when `include_project` is true) and person (when `allow_person` is true)
