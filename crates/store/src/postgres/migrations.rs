@@ -1056,7 +1056,7 @@ mod tests {
             ),
             (
                 10u32,
-                "208d4972758592f5e7124d673c321cf3f52e3935a0152d155f390325eb000fce",
+                "cf41ad86e19c554378ca460f5e7c8e8ce6e3391f96f8f29a6f1067d3f5783267",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

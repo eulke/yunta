@@ -423,6 +423,13 @@ impl WorkItemEnvelope {
         ContentTrust::Internal
     }
 
+    /// What names this request, the same each time it is sent again. `None` when its sender gives it
+    /// no key, and then nothing says that two envelopes are one request.
+    #[must_use]
+    pub fn request_key(&self) -> Option<&str> {
+        named(&self.idempotency_key)
+    }
+
     /// What the run works from beside the title: the words of the person who asked for it, or the
     /// ticket's body when they wrote none.
     #[must_use]

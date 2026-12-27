@@ -419,6 +419,7 @@ fn postgres_real_migrations_events_concurrency_gc_and_p95() {
                         let id = RunId::from_parts(1_700_000_501_000, batch * 2 + idx as u128);
                         PreparedIngestItem::prepare(
                             work(key),
+                            None,
                             1_700_000_501_000,
                             Cooldown::AsGiven,
                             run_created_event(&id),
@@ -622,7 +623,7 @@ fn ticket(key: &str, run: &RunId, at_once: &[(Actor, EventBody)]) -> PreparedIng
         config.limits.parallel_runs = 1;
     }
     let now = created.at.as_millis();
-    PreparedIngestItem::prepare(work(key), now, Cooldown::AsGiven, created, at_once).unwrap()
+    PreparedIngestItem::prepare(work(key), None, now, Cooldown::AsGiven, created, at_once).unwrap()
 }
 
 /// What the ticket `fingerprint` asks for when only the default project has work in it.
@@ -649,13 +650,27 @@ fn ask_after(
     key: &IncidentKey,
     run: &RunId,
 ) -> IncidentCheck {
+    request(store, None, after_ms, cooldown, key, run)
+}
+
+/// Like [`ask_after`], in the request `named`.
+fn request(
+    store: &ControlStore,
+    named: Option<&str>,
+    after_ms: i64,
+    cooldown: Cooldown,
+    key: &IncidentKey,
+    run: &RunId,
+) -> IncidentCheck {
     let mut created = run_created_event(run);
     created.at = Timestamp::from_millis(created.at.as_millis() + after_ms);
     if let EventBody::RunCreated { config, .. } = &mut created.body {
         config.limits.parallel_runs = 100;
     }
     let now = created.at.as_millis();
-    let item = PreparedIngestItem::prepare(key.clone(), now, cooldown, created, &[]).unwrap();
+    let named = named.map(str::to_owned);
+    let item =
+        PreparedIngestItem::prepare(key.clone(), named, now, cooldown, created, &[]).unwrap();
     let mut answers = store
         .ingest_incident_and_create_run_batch(vec![item])
         .unwrap();
@@ -886,6 +901,67 @@ fn postgres_a_ticket_finds_its_runs() {
     on_postgres("lookup", check_runs_of_a_ticket);
 }
 
+/// The request that started a run gets that run whenever it is sent again, and is no other event of
+/// its work. A request with another key is, and so is each one without a key.
+fn check_the_same_request(store: &ControlStore) {
+    let run = |nth| RunId::from_parts(1_700_000_370_000, nth);
+    let ticket = work("github:acme/shop#6");
+    let sends = |named, minute: i64, cooldown, nth| {
+        let after_ms = minute * 60_000;
+        request(store, named, after_ms, cooldown, &ticket, &run(nth))
+    };
+    let close = |nth| {
+        let at = Timestamp::from_millis(1_700_000_370_000);
+        let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+        store.append_next_batch(&run(nth), at, closed).unwrap();
+    };
+    let repeated = |nth, occurrence_count| IncidentCheck::Repeated {
+        active_run_id: run(nth),
+        occurrence_count,
+    };
+    let known = Cooldown::Skipped;
+
+    assert_eq!(sends(Some("a"), 0, known, 1), IncidentCheck::Accepted);
+    assert_eq!(sends(Some("a"), 1, known, 2), repeated(1, 1));
+    let joined = IncidentCheck::Deduplicated {
+        active_run_id: run(1),
+        occurrence_count: 2,
+    };
+    assert_eq!(sends(Some("b"), 1, known, 2), joined);
+    close(1);
+    for cooldown in [Cooldown::AsGiven, known, Cooldown::Named(0)] {
+        assert_eq!(sends(Some("a"), 60, cooldown, 2), repeated(1, 2));
+    }
+
+    assert_eq!(sends(Some("b"), 60, known, 2), IncidentCheck::Accepted);
+    let again = sends(Some("b"), 61, known, 3);
+    assert!(
+        matches!(&again, IncidentCheck::Repeated { active_run_id, .. } if *active_run_id == run(2)),
+        "{again:?}"
+    );
+    close(2);
+    assert_eq!(sends(None, 62, known, 3), IncidentCheck::Accepted);
+    for named in [None, Some("b")] {
+        let other = sends(named, 63, known, 4);
+        assert!(
+            matches!(&other, IncidentCheck::Deduplicated { active_run_id, .. } if *active_run_id == run(3)),
+            "{named:?}: {other:?}"
+        );
+    }
+    close(3);
+    assert_eq!(sends(None, 64, known, 4), IncidentCheck::Accepted);
+}
+
+#[test]
+fn sqlite_the_same_request_gets_the_run_it_started() {
+    on_sqlite(check_the_same_request);
+}
+
+#[test]
+fn postgres_the_same_request_gets_the_run_it_started() {
+    on_postgres("request", check_the_same_request);
+}
+
 /// Events that ask for one work at the same moment give one run, which the others join.
 fn check_one_work_asked_for_at_once(store: &ControlStore) {
     let runs = [1, 2, 3, 4].map(|nth| RunId::from_parts(1_700_000_340_000, nth));
@@ -1026,9 +1102,18 @@ fn check_tickets_kept_by_project(
     assert_eq!(
         ask(&store, &of_the_team, &run(10)),
         IncidentCheck::Deduplicated {
-            active_run_id: of_a_team,
+            active_run_id: of_a_team.clone(),
             occurrence_count: 5,
         }
+    );
+    let cooldown = Cooldown::AsGiven;
+    assert_eq!(
+        request(&store, Some("7"), 0, cooldown, &of_the_team, &run(10)),
+        IncidentCheck::Deduplicated {
+            active_run_id: of_a_team,
+            occurrence_count: 6,
+        },
+        "nothing says which request started it"
     );
     assert_eq!(
         ask(&store, &work("jira:acme:SHOP-7"), &run(11)),

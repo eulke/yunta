@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -255,18 +255,26 @@ fn places(answer: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Issue 7 with `labels`, for the connector's own `fix` in the default project.
+/// `envelope` as another event of its ticket. The same envelope twice is one request, sent again.
+fn another(envelope: &Value) -> Value {
+    static EVENTS: AtomicUsize = AtomicUsize::new(0);
+    let mut other = envelope.clone();
+    let event = EVENTS.fetch_add(1, Ordering::Relaxed);
+    other["idempotency_key"] = json!(format!("event-{event}"));
+    other
+}
+
+/// An event of issue 7 with `labels`, for the connector's own `fix` in the default project.
 fn ticket(labels: &[&str]) -> Value {
-    json!({
+    another(&json!({
         "source": "github",
         "external_id": "acme/app#7",
         "fingerprint": "github:acme/app#7",
-        "idempotency_key": "7",
         "target": { "project_id": "default", "workflow": "fix" },
         "trigger_actor": { "external_account_id": "ana-gh" },
         "content_trust": "internal",
         "payload": payload(labels),
-    })
+    }))
 }
 
 fn payload(labels: &[&str]) -> Value {
@@ -320,7 +328,7 @@ async fn a_ticket_with_work_in_two_apps_gets_a_run_in_each() {
         assert_eq!(run["target"]["project_id"], app);
     }
 
-    let again = server.sends(&both).await.unwrap();
+    let again = server.sends(&another(&both)).await.unwrap();
     assert_eq!(places(&again), ["shop fix joined", "mobile fix joined"]);
     for place in 0..2 {
         assert_eq!(
@@ -459,9 +467,9 @@ async fn work_that_was_just_done_starts_again_when_somebody_known_asks() {
     let label = ticket(&["yunta"]);
     server.closes(&server.sends(&label).await.unwrap()).await;
     server.now.fetch_add(60_000, Ordering::SeqCst);
-    let by = |trusted| commanded(label.clone(), json!({ "workflow": "fix" }), trusted);
+    let by = |trusted| commanded(another(&label), json!({ "workflow": "fix" }), trusted);
 
-    assert_eq!(server.goes(&label).await, ["default fix joined"]);
+    assert_eq!(server.goes(&another(&label)).await, ["default fix joined"]);
     assert_eq!(server.goes(&by(false)).await, ["default fix joined"]);
     let asked = server.sends(&by(true)).await.unwrap();
     assert_eq!(places(&asked), ["default fix started"]);
@@ -480,7 +488,7 @@ async fn work_that_was_just_done_starts_again_when_somebody_known_asks() {
         ["default fix joined"],
         "what the request names wins"
     );
-    let free = sends(within(label.clone(), 0)).await.unwrap();
+    let free = sends(within(another(&label), 0)).await.unwrap();
     assert_eq!(places(&free), ["default fix started"]);
 }
 
@@ -525,6 +533,80 @@ async fn a_label_added_later_starts_only_the_work_it_brings() {
     assert!(plain.goes(&target_only).await.is_empty());
 }
 
+/// A connector sends an envelope again when it cannot tell what came of it. That starts nothing
+/// that is already done, and drives nothing twice.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/sqlite.rs`
+#[tokio::test]
+async fn the_same_request_gets_the_run_it_started() {
+    let server = Server::plain(BOTH_APPS).await;
+    let label = ticket(&["shop"]);
+    let command = commanded(ticket(&["shop"]), json!({ "words": "Now" }), true);
+    for request in [label, command] {
+        let first = server.sends(&request).await.unwrap();
+        assert_eq!(places(&first), ["shop fix started"]);
+        let run = json!({ "run_id": first["runs"][0]["run_id"] });
+        let at_work = server.admin("run.events", run.clone()).await;
+        assert_eq!(server.sends(&request).await.unwrap(), first);
+        assert_eq!(server.admin("run.events", run.clone()).await, at_work);
+
+        server.closes(&first).await;
+        let over = server.admin("run.events", run.clone()).await;
+        server.now.fetch_add(24 * 3_600_000, Ordering::SeqCst);
+        assert_eq!(server.sends(&request).await.unwrap(), first);
+        assert_eq!(server.admin("run.events", run).await, over);
+
+        let other = server.sends(&another(&request)).await.unwrap();
+        assert_eq!(places(&other), ["shop fix started"]);
+        assert_ne!(other["runs"][0]["run_id"], first["runs"][0]["run_id"]);
+    }
+
+    let mut without_key = ticket(&["mobile"]);
+    without_key["idempotency_key"] = json!("");
+    assert_eq!(server.goes(&without_key).await, ["mobile fix started"]);
+    assert_eq!(
+        server.goes(&without_key).await,
+        ["mobile fix joined"],
+        "nothing says that these two are one request"
+    );
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/sqlite.rs`
+#[tokio::test]
+async fn a_request_sent_again_starts_only_what_was_missing() {
+    let server = Server::plain(BOTH_APPS).await;
+    let missing = server.tmp.path().join("mobile/.yunta/workflows/fix.yaml");
+    std::fs::remove_file(&missing).unwrap();
+    let both = commanded(ticket(&["shop", "mobile"]), json!({}), true);
+    let first = server.sends(&both).await.unwrap();
+    assert_eq!(places(&first), ["shop fix started", "mobile fix not_found"]);
+    server.closes(&first).await;
+
+    std::fs::write(&missing, WAITS).unwrap();
+    let rest = server.sends(&both).await.unwrap();
+    assert_eq!(places(&rest), ["shop fix started", "mobile fix started"]);
+    assert_eq!(rest["runs"][0], first["runs"][0]);
+    assert_eq!(server.sends(&both).await.unwrap(), rest);
+    assert_eq!(server.runs().await, 2);
+}
+
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/work.rs`
+#[tokio::test]
+async fn the_same_request_keeps_the_work_of_its_runs() {
+    let server = Server::with_two_teams_in_shop().await;
+    let command = commanded(for_the_teams(ticket(&["bug"])), json!({}), true);
+    let first = server.sends(&command).await.unwrap();
+    assert_eq!(places(&first), ["shop fix started", "shop fix started"]);
+    server.closes(&first).await;
+
+    let ana = AuthContext::remote_principal("ana".into(), Role::Runner, None);
+    let work = server.call(&ana, "work.list", json!({})).await.unwrap();
+    assert_eq!(server.sends(&command).await.unwrap(), first);
+    let after = server.call(&ana, "work.list", json!({})).await.unwrap();
+    assert_eq!(after, work);
+    assert_eq!(after["items"].as_array().unwrap().len(), 2);
+}
+
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn an_app_that_cannot_start_neither_holds_nor_hides_the_other() {
@@ -561,8 +643,8 @@ async fn an_app_that_cannot_start_neither_holds_nor_hides_the_other() {
 
     std::fs::write(config("mobile"), "version: 1\n").unwrap();
     let rest = server.sends(&both).await.unwrap();
-    assert_eq!(places(&rest), ["shop fix joined", "mobile fix started"]);
-    assert_eq!(rest["runs"][0]["run_id"], one["runs"][0]["run_id"]);
+    assert_eq!(places(&rest), ["shop fix started", "mobile fix started"]);
+    assert_eq!(rest["runs"][0], one["runs"][0], "the run it started then");
 }
 
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/work.rs`
@@ -595,7 +677,7 @@ async fn two_teams_that_share_an_app_each_get_their_run_of_a_ticket() {
         ["allowed: checkout shop fix", "allowed: growth shop fix"]
     );
     assert_eq!(
-        server.goes(&sent).await,
+        server.goes(&another(&sent)).await,
         ["shop fix joined", "shop fix joined"]
     );
 
@@ -686,7 +768,7 @@ async fn every_workflow_the_rules_of_an_app_name_gets_a_run_or_a_reason() {
 
     let in_shop = json!({ "project": "shop" });
     let in_shop = commanded(for_the_teams(ticket(&["bug"])), in_shop, true);
-    let answer = server.sends(&in_shop).await.unwrap();
+    let answer = server.sends(&another(&in_shop)).await.unwrap();
     assert_eq!(places(&answer), ["shop fix started", "shop review started"]);
     server.closes(&answer).await;
 

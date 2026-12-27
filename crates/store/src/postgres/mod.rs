@@ -48,7 +48,6 @@ use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
     DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
-use yunta_domain::ingestion::{Cooldown, IncidentKey};
 use yunta_domain::ticket::Ticket;
 
 use crate::migrations::PROJECTION_VERSION;
@@ -3160,11 +3159,9 @@ async fn apply_prepared_ingest_pg(
     tx: &deadpool_postgres::Transaction<'_>,
     item: PreparedIngestItem,
 ) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
-    let check =
-        check_or_record_incident_pg(tx, &item.key, &item.created.run, item.now_ms, item.cooldown)
-            .await?;
+    let check = check_or_record_incident_pg(tx, &item).await?;
     let audit_row = item.audit_row;
-    if matches!(check, IncidentCheck::Deduplicated { .. }) {
+    if check != IncidentCheck::Accepted {
         if let Some((at_ms, actor_id, method, detail_json)) = audit_row {
             let audit_stmt = tx
                 .prepare_cached(
@@ -3232,48 +3229,46 @@ async fn lock_incident_fingerprints(
 
 async fn check_or_record_incident_pg(
     tx: &deadpool_postgres::Transaction<'_>,
-    key: &IncidentKey,
-    candidate_run_id: &RunId,
-    now_ms: i64,
-    cooldown: Cooldown,
+    item: &PreparedIngestItem,
 ) -> Result<IncidentCheck, StoreError> {
-    let [fingerprint, project, workspace, workflow, words] = incident_columns(key);
-    let joined = tx
+    let [fingerprint, project, workspace, workflow, words] = incident_columns(&item.key);
+    // No key is `NULL`, which equals nothing.
+    let found = tx
         .query_opt(
-            "UPDATE incidents SET occurrence_count = occurrence_count + 1
+            "UPDATE incidents
+             SET occurrence_count = occurrence_count + CASE WHEN request_key = $8 THEN 0 ELSE 1 END
              WHERE fingerprint = $1 AND project_id = $2 AND workspace = $3 AND workflow = $4
                AND words = $5
                AND EXISTS (
                    SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
                      AND (r.status IN ('running', 'waiting', 'stopped')
+                          OR incidents.request_key = $8
                           OR CASE WHEN $7::bigint IS NULL THEN incidents.cooldown_until_ms > $6
                                   ELSE r.created_at_ms > $7 END))
-             RETURNING active_run_id, occurrence_count",
+             RETURNING active_run_id, occurrence_count, COALESCE(request_key = $8, FALSE)",
             &[
                 &fingerprint,
                 &project,
                 &workspace,
                 &workflow,
                 &words,
-                &now_ms,
-                &cooldown.held_if_started_after_ms(now_ms),
+                &item.now_ms,
+                &item.cooldown.held_if_started_after_ms(item.now_ms),
+                &item.request_key,
             ],
         )
         .await
         .map_err(pg_err)?;
-    if let Some(row) = joined {
-        let count: i64 = row.get(1);
-        return Ok(IncidentCheck::Deduplicated {
-            active_run_id: RunId::parse(row.get::<_, &str>(0))?,
-            occurrence_count: u64::try_from(count).unwrap_or(1),
-        });
+    if let Some(row) = found {
+        return IncidentCheck::of_known_work(row.get(0), row.get(1), row.get(2));
     }
     tx.execute(
         "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,
-                                active_run_id, cooldown_until_ms)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+                                active_run_id, request_key, cooldown_until_ms)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (fingerprint, project_id, workspace, workflow, words) DO UPDATE
          SET active_run_id = excluded.active_run_id,
+             request_key = excluded.request_key,
              occurrence_count = incidents.occurrence_count + 1,
              cooldown_until_ms = excluded.cooldown_until_ms",
         &[
@@ -3282,8 +3277,9 @@ async fn check_or_record_incident_pg(
             &workspace,
             &workflow,
             &words,
-            &candidate_run_id.as_str(),
-            &now_ms.saturating_add(cooldown.given_ms()),
+            &item.created.run.as_str(),
+            &item.request_key,
+            &item.now_ms.saturating_add(item.cooldown.given_ms()),
         ],
     )
     .await

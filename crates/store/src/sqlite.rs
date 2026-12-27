@@ -89,11 +89,39 @@ pub enum IncidentCheck {
     /// Nothing was doing that work, or what did is over and its cooldown passed: the event's own run
     /// does it.
     Accepted,
+    /// The event is the request that started `active_run_id`, sent again. It asks for nothing more,
+    /// so it gets that run, over or not, and does not count.
+    Repeated {
+        active_run_id: RunId,
+        occurrence_count: u64,
+    },
     /// `active_run_id` does that work, or did it a moment ago.
     Deduplicated {
         active_run_id: RunId,
         occurrence_count: u64,
     },
+}
+
+impl IncidentCheck {
+    /// What an event gets whose work `run` does already, as the row of that work says it.
+    pub(crate) fn of_known_work(
+        run: &str,
+        occurrence_count: i64,
+        same_request: bool,
+    ) -> Result<Self, StoreError> {
+        let active_run_id = RunId::parse(run)?;
+        let occurrence_count = u64::try_from(occurrence_count).unwrap_or(1);
+        Ok(match same_request {
+            true => Self::Repeated {
+                active_run_id,
+                occurrence_count,
+            },
+            false => Self::Deduplicated {
+                active_run_id,
+                occurrence_count,
+            },
+        })
+    }
 }
 
 /// Outcome for one item committed inside [`SqliteStore::ingest_incident_and_create_run_batch`].
@@ -115,6 +143,7 @@ pub(crate) fn incident_columns(key: &IncidentKey) -> [&str; 5] {
 /// [`SqliteStore::ingest_incident_and_create_run_batch`] transaction.
 pub struct PreparedIngestItem {
     pub(crate) key: IncidentKey,
+    pub(crate) request_key: Option<String>,
     pub(crate) now_ms: i64,
     pub(crate) cooldown: Cooldown,
     pub(crate) created: Event,
@@ -126,9 +155,12 @@ pub struct PreparedIngestItem {
 
 impl PreparedIngestItem {
     /// Validates follow-up event ordering and pre-serializes event JSON outside the
-    /// SQLite connection lock.
+    /// SQLite connection lock. `request_key` is [`WorkItemEnvelope::request_key`].
+    ///
+    /// [`WorkItemEnvelope::request_key`]: yunta_domain::ingestion::WorkItemEnvelope::request_key
     pub fn prepare(
         key: IncidentKey,
+        request_key: Option<String>,
         now_ms: i64,
         cooldown: Cooldown,
         mut created: Event,
@@ -168,6 +200,7 @@ impl PreparedIngestItem {
         }
         Ok(Self {
             key,
+            request_key,
             now_ms,
             cooldown,
             created,
@@ -4268,13 +4301,7 @@ fn apply_prepared_ingest_in_tx(
     tx: &Connection,
     item: PreparedIngestItem,
 ) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
-    let res = check_or_record_incident_in_tx(
-        tx,
-        &item.key,
-        &item.created.run,
-        item.now_ms,
-        item.cooldown,
-    )?;
+    let res = check_or_record_incident_in_tx(tx, &item)?;
     if res == IncidentCheck::Accepted {
         append_preserialized_checked_in_tx(tx, &item.created, &item.created_ser)?;
         for (ev, ser) in item.follow_events.iter().zip(item.follow_ser.iter()) {
@@ -4305,23 +4332,23 @@ fn apply_prepared_ingest_in_tx(
 
 fn check_or_record_incident_in_tx(
     tx: &Connection,
-    key: &IncidentKey,
-    candidate_run_id: &RunId,
-    now_ms: i64,
-    cooldown: Cooldown,
+    item: &PreparedIngestItem,
 ) -> Result<IncidentCheck, StoreError> {
-    let [fingerprint, project, workspace, workflow, words] = incident_columns(key);
-    let joined: Option<(String, i64)> = tx
+    let [fingerprint, project, workspace, workflow, words] = incident_columns(&item.key);
+    // No key is `NULL`, which equals nothing.
+    let found: Option<(String, i64, bool)> = tx
         .prepare_cached(
-            "UPDATE incidents SET occurrence_count = occurrence_count + 1
+            "UPDATE incidents
+             SET occurrence_count = occurrence_count + CASE WHEN request_key = ?8 THEN 0 ELSE 1 END
              WHERE fingerprint = ?1 AND project_id = ?2 AND workspace = ?3 AND workflow = ?4
                AND words = ?5
                AND EXISTS (
                    SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
                      AND (r.status IN ('running', 'waiting', 'stopped')
+                          OR incidents.request_key = ?8
                           OR CASE WHEN ?7 IS NULL THEN incidents.cooldown_until_ms > ?6
                                   ELSE r.created_at_ms > ?7 END))
-             RETURNING active_run_id, occurrence_count",
+             RETURNING active_run_id, occurrence_count, COALESCE(request_key = ?8, FALSE)",
         )?
         .query_row(
             params![
@@ -4330,24 +4357,23 @@ fn check_or_record_incident_in_tx(
                 workspace,
                 workflow,
                 words,
-                now_ms,
-                cooldown.held_if_started_after_ms(now_ms)
+                item.now_ms,
+                item.cooldown.held_if_started_after_ms(item.now_ms),
+                item.request_key
             ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some((run, count)) = joined {
-        return Ok(IncidentCheck::Deduplicated {
-            active_run_id: RunId::parse(run)?,
-            occurrence_count: u64::try_from(count).unwrap_or(1),
-        });
+    if let Some((run, count, same_request)) = found {
+        return IncidentCheck::of_known_work(&run, count, same_request);
     }
     tx.prepare_cached(
         "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,
-                                active_run_id, cooldown_until_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                                active_run_id, request_key, cooldown_until_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (fingerprint, project_id, workspace, workflow, words) DO UPDATE
          SET active_run_id = excluded.active_run_id,
+             request_key = excluded.request_key,
              occurrence_count = incidents.occurrence_count + 1,
              cooldown_until_ms = excluded.cooldown_until_ms",
     )?
@@ -4357,8 +4383,9 @@ fn check_or_record_incident_in_tx(
         workspace,
         workflow,
         words,
-        candidate_run_id.as_str(),
-        now_ms.saturating_add(cooldown.given_ms()),
+        item.created.run.as_str(),
+        item.request_key,
+        item.now_ms.saturating_add(item.cooldown.given_ms()),
     ])?;
     Ok(IncidentCheck::Accepted)
 }
@@ -5306,6 +5333,7 @@ mod tests {
         let items = vec![
             PreparedIngestItem::prepare(
                 work("fp-shared"),
+                None,
                 1_700_000_000_000,
                 Cooldown::AsGiven,
                 make_created(&r1, 1),
@@ -5314,6 +5342,7 @@ mod tests {
             .unwrap(),
             PreparedIngestItem::prepare(
                 work("fp-shared"),
+                None,
                 1_700_000_000_000,
                 Cooldown::AsGiven,
                 make_created(&r2, 1),
@@ -5322,6 +5351,7 @@ mod tests {
             .unwrap(),
             PreparedIngestItem::prepare(
                 work("fp-bad-seq"),
+                None,
                 1_700_000_000_000,
                 Cooldown::AsGiven,
                 make_created(&r3, 2),
@@ -5368,6 +5398,7 @@ mod tests {
         assert!(store.events_for_run(&r3).unwrap().is_empty());
         let again = PreparedIngestItem::prepare(
             work("fp-bad-seq"),
+            None,
             1_700_000_000_000,
             Cooldown::AsGiven,
             make_created(&r3, 1),

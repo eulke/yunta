@@ -608,7 +608,8 @@ CREATE INDEX IF NOT EXISTS idx_side_chat_spending_day
 /// Keeps a ticket by the work it asks for, where a row said only its project. Each row takes the
 /// team and the workflow of its run. The key says `default` for a run whose starter names no
 /// project. A row that names no run, or another project than its run's, says nothing about any work
-/// and is left behind.
+/// and is left behind. No row says which request started its run, so `request_key` stays `NULL` in
+/// all of them.
 pub(crate) const INCIDENTS_BY_WORK_SQL: &str = "CREATE TABLE incidents_moving AS
 SELECT
     substr(i.fingerprint, length('proj:' || s.project_id || ':') + 1) AS fingerprint,
@@ -639,6 +640,7 @@ CREATE TABLE incidents (
     workflow TEXT NOT NULL,
     words TEXT NOT NULL DEFAULT '',
     active_run_id TEXT NOT NULL,
+    request_key TEXT,
     occurrence_count BIGINT NOT NULL DEFAULT 1,
     cooldown_until_ms BIGINT NOT NULL,
     PRIMARY KEY (fingerprint, project_id, workspace, workflow, words)
@@ -2148,7 +2150,7 @@ mod tests {
             "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
             "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
             "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
-            "7674d383341188388d522e251d3c48da8e8b316b527cc9f06b053b948283fc93",
+            "27200ca1be846fc4ad146883d36f05497a35897844edd0abd6b7f780c1b30789",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

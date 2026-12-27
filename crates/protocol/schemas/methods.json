@@ -48054,7 +48054,7 @@
                 "$ref": "#/$defs/RunId"
               },
               "started": {
-                "description": "`false` when a run was already doing this work and the request joined it.",
+                "description": "Whether this request started the run, also when it is sent again. `false` when a run was\nalready doing this work and the request joined it.",
                 "type": "boolean"
               },
               "workflow": {

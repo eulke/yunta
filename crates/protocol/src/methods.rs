@@ -2750,7 +2750,8 @@ pub struct IngestedRun {
     pub workspace: Option<String>,
     pub project: String,
     pub workflow: String,
-    /// `false` when a run was already doing this work and the request joined it.
+    /// Whether this request started the run, also when it is sent again. `false` when a run was
+    /// already doing this work and the request joined it.
     pub started: bool,
     /// How many events have asked for the work of this run, `1` for the one that starts it.
     pub occurrence_count: u64,

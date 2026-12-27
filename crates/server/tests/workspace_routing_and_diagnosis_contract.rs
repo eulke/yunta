@@ -640,7 +640,9 @@ async fn automation_rules_validate_centrally_and_route_github_jira_with_traceabi
         ]
     );
 
-    let joined = rpc(&d, &relay, "ingestion.submit", for_both).await.unwrap();
+    let mut another = for_both;
+    another["envelope"]["idempotency_key"] = json!("gh-45-2");
+    let joined = rpc(&d, &relay, "ingestion.submit", another).await.unwrap();
     for app in 0..2 {
         assert_eq!(joined["runs"][app]["started"], false);
         assert_eq!(

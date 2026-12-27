@@ -841,8 +841,9 @@ impl WorkToAdmit {
 pub struct AdmittedWorkItem {
     /// The run that does the work, as the one who sent the item is told.
     pub run: IngestedRun,
-    /// The run the item started, for the caller to drive. `None` when the item joined a run
-    /// already there, or its run waits for a person before it runs anything.
+    /// The run to drive, which this call recorded. `None` when the item joined a run already there
+    /// or is the request that started it, sent again, and when its run waits for a person before
+    /// it runs anything.
     pub to_drive: Option<RunId>,
 }
 
@@ -4551,12 +4552,16 @@ impl Engine {
             workspace: work.destination.workspace.clone(),
             project: work.destination.project_id.clone(),
             workflow: work.destination.workflow.clone(),
-            started: true,
+            started: !matches!(dedup, IncidentCheck::Deduplicated { .. }),
             occurrence_count: 1,
             gated_untrusted: prep.gated_untrusted,
             effective_level: prep.effective_level,
         };
-        if let IncidentCheck::Deduplicated {
+        if let IncidentCheck::Repeated {
+            active_run_id,
+            occurrence_count,
+        }
+        | IncidentCheck::Deduplicated {
             active_run_id,
             occurrence_count,
         } = dedup
@@ -4572,7 +4577,6 @@ impl Engine {
             }
             return Ok(AdmittedWorkItem {
                 run: IngestedRun {
-                    started: false,
                     occurrence_count,
                     run_id: active_run_id,
                     ..run
@@ -5510,8 +5514,10 @@ impl Engine {
             workflow: wf_name_raw.to_owned(),
             words,
         };
-        let prepared = PreparedIngestItem::prepare(key, now_ms, cooldown, created, &follow_up)
-            .map_err(store_err)?;
+        let request_key = env.request_key().map(str::to_owned);
+        let prepared =
+            PreparedIngestItem::prepare(key, request_key, now_ms, cooldown, created, &follow_up)
+                .map_err(store_err)?;
 
         Ok(PreparedIngestion {
             candidate_run_id,
