@@ -98,7 +98,7 @@ Optional variables marked with `?` (for example `feature/${work_item.key?}-${slu
 
 ## Collision handling and branch rebinding
 
-Each run works in a folder and on a branch of its own, also when your templates name both after a ticket and several runs work on it. A run leaves every name in use alone. It can belong to a run of any project of the daemon, live or over, or be a folder or a branch you made yourself.
+Each run works in a folder and on a branch of its own, also when your templates name both after a ticket and several runs work on it. A run leaves every name in use alone. It can belong to a run of any project of the daemon, live or over, or be a folder or a branch you made yourself. A branch that only a remote has is in use too, because a pull request can still stand on it.
 
 Every resolved branch passes through a seven-step Git reference sanitizer enforcing `git check-ref-format`, protected-branch exclusions, and reference-hierarchy collision checks (`feature/a` vs `feature/a/b`):
 

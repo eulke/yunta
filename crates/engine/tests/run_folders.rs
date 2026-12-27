@@ -252,6 +252,30 @@ async fn deleting_a_run_leaves_the_folder_that_a_later_run_made_in_its_place() {
     second.assert_finishes(shop).await;
 }
 
+/// Reached by: `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_run_that_goes_away_frees_a_branch_that_another_project_has_too() {
+    let daemon = Daemon::open(FOLDER, BRANCH);
+    let shop = &daemon.shop;
+    let mobile = daemon.project("mobile", FOLDER, BRANCH);
+    let of_mobile = draft(&mobile).await.unwrap();
+    let closed = draft(shop).await.unwrap();
+    assert_eq!(closed.branch, of_mobile.branch);
+    shop.close_run(&closed.run.id, alice()).await.unwrap();
+
+    let deleted = draft(shop).await.unwrap();
+    assert_eq!(deleted.branch, closed.branch, "the name is free again");
+    deleted.assert_finishes(shop).await;
+    let delete = RunDeleteParams {
+        run_id: deleted.run.id.clone(),
+        force: false,
+    };
+    let gone = shop.delete_run(&delete).await.unwrap();
+    assert_eq!(gone.removed_branch.as_ref(), Some(&deleted.branch));
+
+    of_mobile.assert_finishes(&mobile).await;
+}
+
 /// Somebody deletes the folder of a run by hand, and a run of another project makes it again.
 /// Reached by: `crates/engine/src/engine.rs`
 #[tokio::test]
@@ -274,8 +298,11 @@ async fn a_run_that_lost_its_folder_goes_on_in_another_one() {
 
 #[tokio::test]
 async fn a_preview_says_the_names_the_next_run_gets() {
-    let daemon = Daemon::open("${project.slug}/${work_item.key}", BRANCH);
+    let folder = "${project.slug}/${work_item.key}";
+    let daemon = Daemon::open(folder, BRANCH);
     let shop = &daemon.shop;
+    let mobile = daemon.project("mobile", folder, BRANCH);
+    let of_mobile = draft(&mobile).await.unwrap();
     let preview = || {
         let names = shop.preview_workspace(&WorkspacePreviewParams {
             context: NamingContext {
@@ -293,6 +320,10 @@ async fn a_preview_says_the_names_the_next_run_gets() {
     let first = draft(shop).await.unwrap();
     assert!(first.folder.ends_with(&names.worktree_rel_path));
     assert_eq!(first.branch, names.branch_name);
+    assert_eq!(
+        first.branch, of_mobile.branch,
+        "each repository has its own"
+    );
 
     let next = preview();
     assert_ne!(names.worktree_rel_path, next.worktree_rel_path);

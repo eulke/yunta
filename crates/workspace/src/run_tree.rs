@@ -61,7 +61,7 @@ impl WorktreeManager {
         commit: &str,
     ) -> Result<RunTree, ClaimError> {
         let run = context.run_id.as_str();
-        let mut branches: BTreeSet<String> = self.local_branches()?.into_iter().collect();
+        let mut branches = self.taken_branches()?;
         let mut folders = BTreeSet::new();
         let mut refused = None;
         loop {
@@ -111,6 +111,24 @@ impl WorktreeManager {
             }
             return Ok(RunTree { path, branch });
         }
+    }
+
+    /// The branch names no run can take: those of this repository and those its remotes have. A
+    /// pull request keeps its branch there after its run goes away with the one here, and git
+    /// refuses what another run pushes over it.
+    pub fn taken_branches(&self) -> Result<BTreeSet<String>, WorkspaceError> {
+        let list = [
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ];
+        let refs = self.git().run(self.repo_root(), &list)?.stdout;
+        let name = |full: &str| match full.strip_prefix("refs/remotes/") {
+            Some(of_remote) => Some(of_remote.split_once('/')?.1.to_string()),
+            None => full.strip_prefix("refs/heads/").map(String::from),
+        };
+        Ok(refs.lines().filter_map(name).collect())
     }
 
     /// Whether a run can still make a folder at `rel_path`, relative to the root of all of them.
@@ -337,6 +355,31 @@ pub(crate) mod tests {
         let notes = std::fs::read_to_string(by_hand.join("notes.txt"));
         assert_eq!(notes.unwrap(), "mine");
         assert_eq!(wm.git().rev_parse(&repo, "pay-42").unwrap(), base);
+    }
+
+    /// Closing a finished run deletes its branch here, and its pull request keeps the one it pushed.
+    #[test]
+    fn a_run_takes_no_branch_that_a_remote_still_has() {
+        let (daemon, repo) = init_temp_repo();
+        let wm = manager(&daemon, repo.clone());
+        let origin = daemon.path().join("origin.git");
+        std::fs::create_dir(&origin).unwrap();
+        wm.git().run(&origin, &["init", "--bare"]).unwrap();
+        let add = ["remote", "add", "origin", origin.to_str().unwrap()];
+        wm.git().run(&repo, &add).unwrap();
+
+        let deliver = |run: &str| {
+            let tree = claim(&wm, run, run, "PAY-42");
+            std::fs::write(tree.path.join("hello.txt"), run).unwrap();
+            wm.git().commit_all(&tree.path, "Fix the cart").unwrap();
+            let pushed = wm.git().push_branch(&tree.path, "origin", &tree.branch);
+            pushed.unwrap();
+            assert!(wm.remove_run_tree(&tree.path).unwrap());
+            assert!(wm.delete_local_branch(&tree.branch).unwrap());
+            tree.branch
+        };
+        assert_eq!(deliver("run00001"), "PAY-42");
+        assert_eq!(deliver("run00002"), "run00002-fix");
     }
 
     /// The templates of two projects can put the folder of one run inside that of another, which

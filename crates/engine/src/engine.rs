@@ -4143,16 +4143,8 @@ impl Engine {
         &self,
         params: &WorkspacePreviewParams,
     ) -> Result<ResolvedWorkspaceNames, ProtocolError> {
-        let mut existing_branches: BTreeSet<String> = self
-            .workspace
-            .local_branches()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let mut existing_branches = self.workspace.taken_branches().unwrap_or_default();
         existing_branches.extend(params.existing_branches.iter().cloned());
-        if let Ok(active) = self.store.active_branches() {
-            existing_branches.extend(active.into_iter().map(|(b, _)| b));
-        }
         let mut existing_worktrees: BTreeSet<String> =
             params.existing_worktrees.iter().cloned().collect();
         let mut ctx = params.context.clone();
@@ -10207,21 +10199,20 @@ impl Engine {
         let _ = yunta_blocking::run(|| std::fs::remove_dir_all(&short_dir));
     }
 
-    fn kept_branches_excluding(
+    /// The branches of the other runs in the repository of `run` that are not closed. Those of
+    /// another repository can have the same names.
+    fn branches_of_other_runs(
         &self,
+        run: &RunId,
         summaries: &[yunta_store::traits::RunSummary],
-        excluded: &BTreeSet<&RunId>,
     ) -> BTreeSet<String> {
-        let mut kept = BTreeSet::new();
-        for s in summaries {
-            if excluded.contains(&s.run) || s.status == RunStatus::Closed {
-                continue;
-            }
-            if let Some(branch) = self.run_branch_name(&s.run) {
-                kept.insert(branch);
-            }
-        }
-        kept
+        let repository = summaries.iter().find(|s| s.run == *run).map(|s| &s.project);
+        summaries
+            .iter()
+            .filter(|s| s.run != *run && s.status != RunStatus::Closed)
+            .filter(|s| repository.is_none_or(|of_run| s.project == *of_run))
+            .filter_map(|s| self.run_branch_name(&s.run))
+            .collect()
     }
 
     fn evict_run_in_memory_state(&self, run_id: &RunId) {
@@ -11738,8 +11729,7 @@ impl Engine {
         if repo_available {
             if let Some(branch) = bound_branch {
                 let summaries = self.store.list_runs().unwrap_or_default();
-                let excluded = BTreeSet::from([run_id]);
-                let kept_branches = self.kept_branches_excluding(&summaries, &excluded);
+                let kept_branches = self.branches_of_other_runs(run_id, &summaries);
                 if !kept_branches.contains(&branch) {
                     // best-effort: remove local branch belonging exclusively to the closed run.
                     let _ = self.workspace.delete_local_branch(&branch);
@@ -11791,8 +11781,7 @@ impl Engine {
             .or_else(|| self.run_branch_name(run_id));
         let owned_digests = self.store.list_run_object_refs(run_id).map_err(store_err)?;
         let summaries = self.store.list_runs().map_err(store_err)?;
-        let excluded_for_branches = BTreeSet::from([run_id]);
-        let kept_branches = self.kept_branches_excluding(&summaries, &excluded_for_branches);
+        let kept_branches = self.branches_of_other_runs(run_id, &summaries);
 
         let (deleted, _) = self
             .store
