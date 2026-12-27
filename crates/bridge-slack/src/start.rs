@@ -186,8 +186,7 @@ async fn introduce(
             .await
             .ok();
         if posted.is_none() {
-            let mut correlations = state.correlations.lock().await;
-            correlations.set_introduced(run_id, false);
+            state.record_not_introduced(run_id).await;
         }
     }
     if thread.is_none() {

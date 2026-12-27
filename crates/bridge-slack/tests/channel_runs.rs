@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -120,6 +121,7 @@ struct Server {
     _tmp: TempDir,
     daemon: Arc<Dispatcher>,
     remote: RemoteServer,
+    connection: Connection,
     bridge: SlackBridgeServer,
     way: Arc<Way>,
     messages: Messages,
@@ -129,6 +131,37 @@ struct Server {
     modals: Messages,
     _hold: OpenHold,
     http: reqwest::Client,
+}
+
+/// What the connector needs each time it starts.
+struct Connection {
+    /// The address it reaches the daemon at, and its token.
+    daemon_at: (String, String),
+    slack: SlackApiClient,
+    threads: PathBuf,
+}
+
+impl Connection {
+    async fn open(&self) -> SlackBridgeServer {
+        let (address, token) = &self.daemon_at;
+        let client = HttpClient::connect(address, token, "slack-runs", "0.1.0", Surface::Bridge);
+        let config = SlackBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            signing_secret: SECRET.into(),
+            default_workflow: "fix".into(),
+            allowed_users: BTreeSet::from(["U_ALICE".to_owned()]),
+            poll_interval: Duration::from_millis(25),
+            thread_store_path: Some(self.threads.clone()),
+            ..SlackBridgeConfig::default()
+        };
+        let bridge = SlackBridgeServer::bind_with_clock(
+            config,
+            client.await.unwrap(),
+            Some(self.slack.clone()),
+            Arc::new(|| NOW_SECS * 1_000),
+        );
+        bridge.await.unwrap()
+    }
 }
 
 impl Server {
@@ -221,24 +254,14 @@ impl Server {
 
         let way = Arc::<Way>::default();
         let address = way_to(remote.local_addr(), Arc::clone(&way)).await;
-        let address = address.to_string();
-        let client = HttpClient::connect(&address, &relay, "slack-runs", "0.1.0", Surface::Bridge);
-        let config = SlackBridgeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            signing_secret: SECRET.into(),
-            default_workflow: "fix".into(),
-            allowed_users: BTreeSet::from(["U_ALICE".to_owned()]),
-            poll_interval: Duration::from_millis(25),
-            ..SlackBridgeConfig::default()
+        let connection = Connection {
+            daemon_at: (address.to_string(), relay),
+            slack: api,
+            threads: tmp.path().join("threads.json"),
         };
-        let bridge = SlackBridgeServer::bind_with_clock(
-            config,
-            client.await.unwrap(),
-            Some(api),
-            Arc::new(|| NOW_SECS * 1_000),
-        );
         let server = Self {
-            bridge: bridge.await.unwrap(),
+            bridge: connection.open().await,
+            connection,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             _tmp: tmp,
             daemon,
@@ -256,6 +279,12 @@ impl Server {
                 .await;
         }
         server
+    }
+
+    /// Stops the connector and starts it again.
+    async fn restart_connector(&mut self) {
+        let again = self.connection.open().await;
+        std::mem::replace(&mut self.bridge, again).stop().await;
     }
 
     async fn admin(&self, method: &str, params: Value) -> Value {
@@ -419,11 +448,12 @@ async fn each_project_gets_a_run_with_a_thread_of_its_own() {
 }
 
 /// A command that comes again does not introduce its run again, also when an event of the run came
-/// before the answer to the command. A message that did not get through goes out the next time.
+/// before the answer to the command and when the connector started again since. A message that did
+/// not get through goes out the next time.
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn a_run_is_introduced_once() {
-    let server = Server::start().await;
+    let mut server = Server::start().await;
     let of_mobile = "run fix --project mobile";
     let answers = server.way.answers.lock().await;
     let event_first = async {
@@ -433,16 +463,19 @@ async fn a_run_is_introduced_once() {
     let (first, ()) = tokio::join!(server.command("one", of_mobile), event_first);
     let mobile = server.run_of("mobile");
     assert_eq!(first["run_ids"], json!([mobile.id]));
-    assert_eq!(server.introductions(&mobile).len(), 1);
-    assert_eq!(server.command("one", of_mobile).await, first);
-    assert_eq!(server.introductions(&mobile).len(), 1);
+    for _ in 0..2 {
+        assert_eq!(server.command("one", of_mobile).await, first);
+        assert_eq!(server.introductions(&mobile).len(), 1);
+        server.restart_connector().await;
+    }
 
-    let of_shop = "run fix --project shop";
+    let (thread, of_shop) = ("1700000001.000000", "run fix --project shop");
     for (down, introductions) in [(true, 0), (false, 1), (false, 1)] {
         server.slack_down.store(down, Ordering::Relaxed);
-        server.command("two", of_shop).await;
+        server.command_in(thread, "two", of_shop).await;
         let shop = server.run_of("shop");
         assert_eq!(server.introductions(&shop).len(), introductions);
+        server.restart_connector().await;
     }
     server.stop().await;
 }

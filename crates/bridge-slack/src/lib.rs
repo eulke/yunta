@@ -224,6 +224,8 @@ struct PersistedSlackRunRecord {
     /// finished runs even if startup recovery fails before reconciling.
     #[serde(default)]
     live: bool,
+    #[serde(default)]
+    introduced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,7 +245,7 @@ struct SlackRunRecord {
     /// pre-snapshot restored `live` flags from post-snapshot concurrent submissions.
     updated_seq: u64,
     /// Whether the message that introduces the run is posted or on its way. Not whether the run has a
-    /// record, which an event of the run makes too. Only for as long as the bridge is up.
+    /// record, which an event of the run makes too.
     introduced: bool,
 }
 
@@ -663,6 +665,7 @@ impl SlackCorrelationTable {
                     run_id: run_id.clone(),
                     slack_origin: rec.slack_origin,
                     live: rec.live,
+                    introduced: rec.introduced,
                 })
             })
             .collect()
@@ -696,6 +699,7 @@ impl SlackCorrelationTable {
                 &empty_terminal,
             );
             if let Some(stored) = self.runs.get_mut(&rec.run_id) {
+                stored.introduced |= rec.introduced;
                 if stored.channel == merged.channel {
                     for extra in rec.extra_thread_ts {
                         if !extra.trim().is_empty()
@@ -1283,15 +1287,26 @@ impl SlackServerState {
                 recorded
             };
             if recorded_thread {
-                persist_slack_thread_store(
-                    self.config.thread_store_path.as_deref(),
-                    &self.thread_store_flush_lock,
-                    &self.correlations,
-                )
-                .await;
+                self.save_threads().await;
             }
         }
         to_introduce
+    }
+
+    /// Records that the message that introduces `run_id` did not get through, so that the next
+    /// command that gives this run sends it.
+    async fn record_not_introduced(&self, run_id: &RunId) {
+        self.correlations.lock().await.set_introduced(run_id, false);
+        self.save_threads().await;
+    }
+
+    async fn save_threads(&self) {
+        persist_slack_thread_store(
+            self.config.thread_store_path.as_deref(),
+            &self.thread_store_flush_lock,
+            &self.correlations,
+        )
+        .await;
     }
 
     /// Attaches a Slack message root returned by `chat.postMessage` after slash-command
@@ -1318,12 +1333,7 @@ impl SlackServerState {
                 recorded
             };
             if recorded_thread {
-                persist_slack_thread_store(
-                    self.config.thread_store_path.as_deref(),
-                    &self.thread_store_flush_lock,
-                    &self.correlations,
-                )
-                .await;
+                self.save_threads().await;
             }
         }
     }
@@ -4419,6 +4429,7 @@ mod tests {
             run_id: first_live.clone(),
             slack_origin: true,
             live: true,
+            introduced: false,
         });
         for idx in 1..MAX_SLACK_CACHE_ENTRIES {
             let d2 = CROCKFORD[(idx >> 10) & 31] as char;
@@ -4432,6 +4443,7 @@ mod tests {
                 run_id: rid,
                 slack_origin: true,
                 live: true,
+                introduced: false,
             });
         }
         let trailing_finished = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G8ZZZ").unwrap();
@@ -4442,6 +4454,7 @@ mod tests {
             run_id: trailing_finished.clone(),
             slack_origin: true,
             live: false,
+            introduced: false,
         });
         let mut restored = SlackCorrelationTable::default();
         restored.restore_persisted_records(oversized);
