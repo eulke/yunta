@@ -16,8 +16,9 @@ use yunta_protocol::views::{Page, RunView};
 
 use super::{parse_slack_fingerprint, MAX_SLACK_NONTERMINAL_SNAPSHOT};
 
-/// The run of `channel` that `command` of `person` goes to, or any run when the command names it.
-/// `None` when the channel has no run that is not over.
+/// The run of `channel` that `command` of `person` goes to, or any run when the command names it. A
+/// name that fits no run, or several, is one for the runs of the channel to tell. `None` when the
+/// channel has no run that is not over.
 pub(super) async fn choose_run(
     client: &HttpClient,
     channel: &str,
@@ -25,8 +26,12 @@ pub(super) async fn choose_run(
     person: DelegatedActor,
 ) -> Result<Option<RunChoice>, ProtocolError> {
     if let Some(named) = command.run.as_deref().filter(|named| !named.is_empty()) {
-        let run: RunView = client.call("run.get", &json!({ "run_id": named })).await?;
-        return Ok(Some(RunChoice::Run(run.id)));
+        let named = json!({ "run_id": named });
+        match client.call::<_, RunView>("run.get", &named).await {
+            Ok(run) => return Ok(Some(RunChoice::Run(run.id))),
+            Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::Invalid) => {}
+            Err(error) => return Err(error),
+        }
     }
     let mut runs = runs_not_over(client, Some(person)).await?;
     runs.retain(|run| {

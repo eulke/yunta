@@ -554,11 +554,16 @@ async fn a_command_in_a_channel_with_two_runs_never_picks_one_by_itself() {
     until("both runs at work", || states() == [RunStatus::Running; 2]).await;
     let posted = server.messages.lock().unwrap().len();
 
+    let several = "2 runs can take this command, so nothing was sent. ";
+    let unknown = "The `--run` of this command names none of the runs here, so nothing was sent. ";
     let say = "say Keep the old API, as in #42";
-    for (trigger, command) in [("three", say), ("four", "stop")] {
-        let answer = server.command(trigger, command).await;
+    for (trigger, flag, command, opening) in [
+        ("three", "", say, several),
+        ("four", "", "stop", several),
+        ("mistyped", "--run ZZZZZZ ", "stop", unknown),
+    ] {
+        let answer = server.command(trigger, &format!("{flag}{command}")).await;
         assert_eq!(answer["response_type"], "ephemeral");
-        let opening = "2 runs can take this command, so nothing was sent. ";
         assert!(
             answer["text"].as_str().unwrap().starts_with(opening),
             "{answer}"
