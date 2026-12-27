@@ -48042,7 +48042,7 @@
                 "type": "boolean"
               },
               "occurrence_count": {
-                "description": "How many events have asked for the work of this run, `1` for the one that starts it.",
+                "description": "Which of the events that asked for the work of this run this one is, `1` for the one that\nstarted it.",
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"

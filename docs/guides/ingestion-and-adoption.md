@@ -54,7 +54,7 @@ The answer lists `runs`, one for each place the ticket needs work in. `started` 
 
 Every submission checks the `incidents` table atomically inside a transaction, under the ticket, the project, the workspace, the workflow and the words. A repeat increments `occurrence_count` and joins the run while that run is not over, and for 30 minutes after its start. Each run counts its own events, so a new one starts at `1`. The command of a known person does not wait for those 30 minutes, so it starts the work again as soon as the run is over. `cooldown_ms` in the request sets another time.
 
-Give each event an `idempotency_key` of its own. The same envelope sent again with its key gets the runs it started, with `started: true`, also when they are over. It counts once, and it starts only the places that were refused before.
+Give each event an `idempotency_key` of its own. The same envelope sent again with its key gets the same runs and the same answer, also when those runs are over and others did the work since. It counts once, and it starts only the places that were refused before.
 
 Submit an envelope directly from CLI or MCP:
 

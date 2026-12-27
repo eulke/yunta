@@ -2755,7 +2755,8 @@ pub struct IngestedRun {
     /// Whether this request started the run, also when it is sent again. `false` when a run was
     /// already doing this work and the request joined it.
     pub started: bool,
-    /// How many events have asked for the work of this run, `1` for the one that starts it.
+    /// Which of the events that asked for the work of this run this one is, `1` for the one that
+    /// started it.
     pub occurrence_count: u64,
     /// Whether the run waits for a person before any agent reads what came from outside.
     pub gated_untrusted: bool,

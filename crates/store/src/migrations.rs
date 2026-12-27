@@ -608,8 +608,7 @@ CREATE INDEX IF NOT EXISTS idx_side_chat_spending_day
 /// Keeps a ticket by the work it asks for, where a row said only its project. Each row takes the
 /// team and the workflow of its run. The key says `default` for a run whose starter names no
 /// project. A row that names no run, or another project than its run's, says nothing about any work
-/// and is left behind. No row says which request started its run, so `request_key` stays `NULL` in
-/// all of them.
+/// and is left behind.
 pub(crate) const INCIDENTS_BY_WORK_SQL: &str = "CREATE TABLE incidents_moving AS
 SELECT
     substr(i.fingerprint, length('proj:' || s.project_id || ':') + 1) AS fingerprint,
@@ -640,7 +639,6 @@ CREATE TABLE incidents (
     workflow TEXT NOT NULL,
     words TEXT NOT NULL DEFAULT '',
     active_run_id TEXT NOT NULL,
-    request_key TEXT,
     occurrence_count BIGINT NOT NULL DEFAULT 1,
     cooldown_until_ms BIGINT NOT NULL,
     PRIMARY KEY (fingerprint, project_id, workspace, workflow, words)
@@ -663,6 +661,24 @@ const UNREADABLE_INCIDENTS_SQL: &str = "DELETE FROM incidents WHERE EXISTS (
     SELECT 1 FROM events e
     WHERE e.run_id = incidents.active_run_id AND e.seq = 1 AND NOT json_valid(e.body_json)
 );";
+
+/// Keeps the run each request got for each work it asked for, so that the same request gets it again
+/// when others did that work since. `nth` says which of the events that asked for the work of that
+/// run it was. The index is for a run that is deleted.
+pub(crate) const INCIDENT_REQUESTS_SQL: &str = "CREATE TABLE IF NOT EXISTS incident_requests (
+    request_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    workflow TEXT NOT NULL,
+    words TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    nth BIGINT NOT NULL,
+    PRIMARY KEY (request_key, fingerprint, project_id, workspace, workflow, words)
+);
+
+CREATE INDEX IF NOT EXISTS idx_incident_requests_run_id
+    ON incident_requests(run_id);";
 
 /// Keeps each ticket with each of its runs, so that finding them reads no log. The index is for a
 /// run that is deleted.
@@ -711,6 +727,8 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         "\n",
         INCIDENTS_BY_WORK_SQL,
         "\n",
+        INCIDENT_REQUESTS_SQL,
+        "\n",
         RUN_TICKETS_SQL,
         "\n",
         DROP_ACTIVE_BRANCHES_SQL,
@@ -758,6 +776,7 @@ fn find_work_by_ticket(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::Ho
         tx.execute_batch(UNREADABLE_INCIDENTS_SQL)?;
         tx.execute_batch(INCIDENTS_BY_WORK_SQL)?;
     }
+    tx.execute_batch(INCIDENT_REQUESTS_SQL)?;
     tx.execute_batch(RUN_TICKETS_SQL)?;
     tx.execute_batch(DROP_ACTIVE_BRANCHES_SQL)?;
     Ok(())
@@ -2150,7 +2169,7 @@ mod tests {
             "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
             "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
             "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
-            "27200ca1be846fc4ad146883d36f05497a35897844edd0abd6b7f780c1b30789",
+            "024bd950d0f30cdac5ed1905cfd5b1e6b746378a1c9d744e85e022bdaa18d7dd",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

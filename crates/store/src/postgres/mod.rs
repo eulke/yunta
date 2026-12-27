@@ -96,6 +96,7 @@ const DELETED_WITH_RUN: &[&str] = &[
     "decision_runs",
     "run_starters",
     "run_tickets",
+    "incident_requests",
     "worker_leases",
     "worker_queue",
     "active_worktrees",
@@ -686,6 +687,10 @@ impl PostgresStore {
                     continue;
                 };
                 crate::traits::check_deletable(run_id, row.get(0), allow_stopped)?;
+                // An event that joins the run holds this row until it has written its own.
+                tx.execute("SELECT 1 FROM incidents WHERE active_run_id = $1 ORDER BY fingerprint FOR UPDATE", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
                 tx.execute(
                     "DELETE FROM gateway_run_usage
                      WHERE run_id IN (SELECT ledger FROM side_chat WHERE run_id = $1)",
@@ -708,9 +713,6 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
-                tx.execute("SELECT 1 FROM incidents WHERE active_run_id = $1 ORDER BY fingerprint FOR UPDATE", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
                 tx.execute("DELETE FROM incidents WHERE active_run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?;
@@ -3233,21 +3235,40 @@ async fn check_or_record_incident_pg(
 ) -> Result<IncidentCheck, StoreError> {
     let [fingerprint, project, workspace, workflow, words] = incident_columns(&item.key);
     // No key is `NULL`, which equals nothing.
+    let before = tx
+        .query_opt(
+            "SELECT q.run_id, r.workflow, q.nth
+             FROM incident_requests q JOIN runs r ON r.run_id = q.run_id
+             WHERE q.request_key = $1 AND q.fingerprint = $2 AND q.project_id = $3
+               AND q.workspace = $4 AND q.workflow = $5 AND q.words = $6",
+            &[
+                &item.request_key,
+                &fingerprint,
+                &project,
+                &workspace,
+                &workflow,
+                &words,
+            ],
+        )
+        .await
+        .map_err(pg_err)?;
+    if let Some(row) = before {
+        return IncidentCheck::nth_of(row.get(0), row.get(1), row.get(2));
+    }
     let found = tx
         .query_opt(
             "UPDATE incidents
-             SET occurrence_count = occurrence_count + CASE WHEN request_key = $8 THEN 0 ELSE 1 END
+             SET occurrence_count = occurrence_count + 1
              WHERE fingerprint = $1 AND project_id = $2 AND workspace = $3 AND workflow = $4
                AND words = $5
                AND EXISTS (
                    SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
                      AND (r.status IN ('running', 'waiting', 'stopped')
-                          OR incidents.request_key = $8
                           OR CASE WHEN $7::bigint IS NULL THEN incidents.cooldown_until_ms > $6
                                   ELSE r.created_at_ms > $7 END))
              RETURNING active_run_id,
                        (SELECT r.workflow FROM runs r WHERE r.run_id = incidents.active_run_id),
-                       occurrence_count, COALESCE(request_key = $8, FALSE)",
+                       occurrence_count",
             &[
                 &fingerprint,
                 &project,
@@ -3256,37 +3277,59 @@ async fn check_or_record_incident_pg(
                 &words,
                 &item.now_ms,
                 &item.cooldown.held_if_started_after_ms(item.now_ms),
-                &item.request_key,
             ],
         )
         .await
         .map_err(pg_err)?;
-    if let Some(row) = found {
-        return IncidentCheck::of_known_work(row.get(0), row.get(1), row.get(2), row.get(3));
+    if found.is_none() {
+        tx.execute(
+            "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,
+                                    active_run_id, cooldown_until_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (fingerprint, project_id, workspace, workflow, words) DO UPDATE
+             SET active_run_id = excluded.active_run_id,
+                 occurrence_count = 1,
+                 cooldown_until_ms = excluded.cooldown_until_ms",
+            &[
+                &fingerprint,
+                &project,
+                &workspace,
+                &workflow,
+                &words,
+                &item.created.run.as_str(),
+                &item.now_ms.saturating_add(item.cooldown.given_ms()),
+            ],
+        )
+        .await
+        .map_err(pg_err)?;
     }
-    tx.execute(
-        "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,
-                                active_run_id, request_key, cooldown_until_ms)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (fingerprint, project_id, workspace, workflow, words) DO UPDATE
-         SET active_run_id = excluded.active_run_id,
-             request_key = excluded.request_key,
-             occurrence_count = 1,
-             cooldown_until_ms = excluded.cooldown_until_ms",
-        &[
-            &fingerprint,
-            &project,
-            &workspace,
-            &workflow,
-            &words,
-            &item.created.run.as_str(),
-            &item.request_key,
-            &item.now_ms.saturating_add(item.cooldown.given_ms()),
-        ],
-    )
-    .await
-    .map_err(pg_err)?;
-    Ok(IncidentCheck::Accepted)
+    if let Some(request) = &item.request_key {
+        let (run, nth): (&str, i64) = match &found {
+            Some(row) => (row.get(0), row.get(2)),
+            None => (item.created.run.as_str(), 1),
+        };
+        tx.execute(
+            "INSERT INTO incident_requests (request_key, fingerprint, project_id, workspace,
+                                            workflow, words, run_id, nth)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            &[
+                request,
+                &fingerprint,
+                &project,
+                &workspace,
+                &workflow,
+                &words,
+                &run,
+                &nth,
+            ],
+        )
+        .await
+        .map_err(pg_err)?;
+    }
+    match found {
+        Some(row) => IncidentCheck::nth_of(row.get(0), row.get(1), row.get(2)),
+        None => Ok(IncidentCheck::Accepted),
+    }
 }
 
 async fn count_live_and_waiting_on_client(client: &Client) -> Result<(usize, usize), StoreError> {

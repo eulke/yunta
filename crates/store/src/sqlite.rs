@@ -46,6 +46,7 @@ const DELETED_WITH_RUN: &[&str] = &[
     "run_open_findings",
     "run_starters",
     "run_tickets",
+    "incident_requests",
     "worker_leases",
     "worker_queue",
     "active_worktrees",
@@ -83,49 +84,31 @@ pub(crate) fn add_worker_slots(
     *slots = slots.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
 }
 
-/// What became of an event that asked for the work of an [`IncidentKey`]. `workflow` is what the run
-/// does, which the key does not always say.
+/// What became of an event that asked for the work of an [`IncidentKey`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncidentCheck {
     /// Nothing was doing that work, or what did is over and its cooldown passed: the event's own run
     /// does it.
     Accepted,
-    /// The event is the request that started `active_run_id`, sent again. It asks for nothing more,
-    /// so it gets that run, over or not, and does not count.
-    Repeated {
-        active_run_id: RunId,
-        workflow: String,
-        occurrence_count: u64,
-    },
-    /// `active_run_id` does that work, or did it a moment ago.
+    /// `active_run_id` does that work, or did it a moment ago, or is what the same request got when
+    /// it came before.
     Deduplicated {
         active_run_id: RunId,
+        /// What the run does, which the key does not always say.
         workflow: String,
+        /// Which of the events that asked for the work of that run this one is. The first one
+        /// started it.
         occurrence_count: u64,
     },
 }
 
 impl IncidentCheck {
-    /// What an event gets whose work `run` does already, as the row of that work says it.
-    pub(crate) fn of_known_work(
-        run: &str,
-        workflow: String,
-        occurrence_count: i64,
-        same_request: bool,
-    ) -> Result<Self, StoreError> {
-        let active_run_id = RunId::parse(run)?;
-        let occurrence_count = u64::try_from(occurrence_count).unwrap_or(1);
-        Ok(match same_request {
-            true => Self::Repeated {
-                active_run_id,
-                workflow,
-                occurrence_count,
-            },
-            false => Self::Deduplicated {
-                active_run_id,
-                workflow,
-                occurrence_count,
-            },
+    /// The answer to the event that is the `nth` to ask for the work of `run`.
+    pub(crate) fn nth_of(run: &str, workflow: String, nth: i64) -> Result<Self, StoreError> {
+        Ok(Self::Deduplicated {
+            active_run_id: RunId::parse(run)?,
+            workflow,
+            occurrence_count: u64::try_from(nth).unwrap_or(1),
         })
     }
 }
@@ -4341,22 +4324,46 @@ fn check_or_record_incident_in_tx(
     item: &PreparedIngestItem,
 ) -> Result<IncidentCheck, StoreError> {
     let [fingerprint, project, workspace, workflow, words] = incident_columns(&item.key);
+    let known = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, i64)> {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    };
     // No key is `NULL`, which equals nothing.
-    let found: Option<(String, String, i64, bool)> = tx
+    let before = tx
+        .prepare_cached(
+            "SELECT q.run_id, r.workflow, q.nth
+             FROM incident_requests q JOIN runs r ON r.run_id = q.run_id
+             WHERE q.request_key = ?1 AND q.fingerprint = ?2 AND q.project_id = ?3
+               AND q.workspace = ?4 AND q.workflow = ?5 AND q.words = ?6",
+        )?
+        .query_row(
+            params![
+                item.request_key,
+                fingerprint,
+                project,
+                workspace,
+                workflow,
+                words
+            ],
+            known,
+        )
+        .optional()?;
+    if let Some((run, workflow, nth)) = before {
+        return IncidentCheck::nth_of(&run, workflow, nth);
+    }
+    let found = tx
         .prepare_cached(
             "UPDATE incidents
-             SET occurrence_count = occurrence_count + CASE WHEN request_key = ?8 THEN 0 ELSE 1 END
+             SET occurrence_count = occurrence_count + 1
              WHERE fingerprint = ?1 AND project_id = ?2 AND workspace = ?3 AND workflow = ?4
                AND words = ?5
                AND EXISTS (
                    SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
                      AND (r.status IN ('running', 'waiting', 'stopped')
-                          OR incidents.request_key = ?8
                           OR CASE WHEN ?7 IS NULL THEN incidents.cooldown_until_ms > ?6
                                   ELSE r.created_at_ms > ?7 END))
              RETURNING active_run_id,
                        (SELECT r.workflow FROM runs r WHERE r.run_id = incidents.active_run_id),
-                       occurrence_count, COALESCE(request_key = ?8, FALSE)",
+                       occurrence_count",
         )?
         .query_row(
             params![
@@ -4367,35 +4374,53 @@ fn check_or_record_incident_in_tx(
                 words,
                 item.now_ms,
                 item.cooldown.held_if_started_after_ms(item.now_ms),
-                item.request_key
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            known,
         )
         .optional()?;
-    if let Some((run, workflow, count, same_request)) = found {
-        return IncidentCheck::of_known_work(&run, workflow, count, same_request);
+    if found.is_none() {
+        tx.prepare_cached(
+            "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,
+                                    active_run_id, cooldown_until_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (fingerprint, project_id, workspace, workflow, words) DO UPDATE
+             SET active_run_id = excluded.active_run_id,
+                 occurrence_count = 1,
+                 cooldown_until_ms = excluded.cooldown_until_ms",
+        )?
+        .execute(params![
+            fingerprint,
+            project,
+            workspace,
+            workflow,
+            words,
+            item.created.run.as_str(),
+            item.now_ms.saturating_add(item.cooldown.given_ms()),
+        ])?;
     }
-    tx.prepare_cached(
-        "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,
-                                active_run_id, request_key, cooldown_until_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT (fingerprint, project_id, workspace, workflow, words) DO UPDATE
-         SET active_run_id = excluded.active_run_id,
-             request_key = excluded.request_key,
-             occurrence_count = 1,
-             cooldown_until_ms = excluded.cooldown_until_ms",
-    )?
-    .execute(params![
-        fingerprint,
-        project,
-        workspace,
-        workflow,
-        words,
-        item.created.run.as_str(),
-        item.request_key,
-        item.now_ms.saturating_add(item.cooldown.given_ms()),
-    ])?;
-    Ok(IncidentCheck::Accepted)
+    if let Some(request) = &item.request_key {
+        let its_own = (item.created.run.as_str(), 1);
+        let (run, nth) = found.as_ref().map_or(its_own, |(run, _, nth)| (run, *nth));
+        tx.prepare_cached(
+            "INSERT INTO incident_requests (request_key, fingerprint, project_id, workspace,
+                                            workflow, words, run_id, nth)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?
+        .execute(params![
+            request,
+            fingerprint,
+            project,
+            workspace,
+            workflow,
+            words,
+            run,
+            nth
+        ])?;
+    }
+    match found {
+        Some((run, workflow, nth)) => IncidentCheck::nth_of(&run, workflow, nth),
+        None => Ok(IncidentCheck::Accepted),
+    }
 }
 
 pub(crate) struct SerializedEvent {

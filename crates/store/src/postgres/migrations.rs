@@ -4,8 +4,9 @@
 use tokio_postgres::Client;
 
 use crate::migrations::{
-    migration_checksum_parts, DROP_ACTIVE_BRANCHES_SQL, INCIDENTS_BY_WORK_SQL, PROJECTION_VERSION,
-    RUN_TICKETS_SQL, RUN_VOICE_SQL, SIDE_CHAT_SQL, WORKSPACE_EVENTS_SQL,
+    migration_checksum_parts, DROP_ACTIVE_BRANCHES_SQL, INCIDENTS_BY_WORK_SQL,
+    INCIDENT_REQUESTS_SQL, PROJECTION_VERSION, RUN_TICKETS_SQL, RUN_VOICE_SQL, SIDE_CHAT_SQL,
+    WORKSPACE_EVENTS_SQL,
 };
 use crate::traits::StoreError;
 
@@ -604,6 +605,7 @@ const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
             UNLESS_INCIDENTS_ARE_KEPT_BY_WORK_SQL,
             INCIDENTS_BY_WORK_SQL,
             "\nEND IF; END $$;",
+            INCIDENT_REQUESTS_SQL,
             RUN_TICKETS_SQL,
             DROP_ACTIVE_BRANCHES_SQL,
         ],
@@ -1056,7 +1058,7 @@ mod tests {
             ),
             (
                 10u32,
-                "cf41ad86e19c554378ca460f5e7c8e8ce6e3391f96f8f29a6f1067d3f5783267",
+                "7374a4703e7b54fb54cf9bf62df3cddc046e4684ed31c643d76f62ec12c9b315",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

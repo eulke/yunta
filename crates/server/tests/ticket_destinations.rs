@@ -665,13 +665,17 @@ async fn a_request_sent_again_starts_only_what_was_missing() {
     let first = server.sends(&both).await.unwrap();
     assert_eq!(places(&first), ["shop fix started", "mobile fix not_found"]);
     server.closes(&first).await;
+    let shop_again = another(&commanded(ticket(&["shop"]), json!({}), true));
+    let other = server.sends(&shop_again).await.unwrap();
+    assert_eq!(places(&other), ["shop fix started"]);
+    server.closes(&other).await;
 
     std::fs::write(&missing, WAITS).unwrap();
     let rest = server.sends(&both).await.unwrap();
     assert_eq!(places(&rest), ["shop fix started", "mobile fix started"]);
     assert_eq!(rest["runs"][0], first["runs"][0]);
     assert_eq!(server.sends(&both).await.unwrap(), rest);
-    assert_eq!(server.runs().await, 2);
+    assert_eq!(server.runs().await, 3);
 }
 
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/work.rs`

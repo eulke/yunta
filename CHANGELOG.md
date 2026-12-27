@@ -57,7 +57,7 @@ All notable product releases of Yunta are documented here.
 ### One ticket, several apps
 - One ticket can need work in several projects, and each project gets a run of its own. Comment `/yunta run yunta/fix --project shop` and then `/yunta run yunta/fix --project mobile`, on GitHub, Jira or Slack. Before, on a server without workspaces, GitHub and Jira took the flag for a part of the prompt and started the run in the default project, and Slack turned the command away.
 - Every workspace automation that matches a GitHub or Jira ticket starts its own run. Before, a ticket that matched two rules was refused, and two workspaces that sent one ticket shared the run of the first. On a server without workspaces, `continue: true` in a rule of `server.ingestion.routing` lets the rules after it match too.
-- A ticket event that is sent again gets the runs it already started, also when they are over, and starts only what was missing. Before, it could start finished work again.
+- A ticket event that is sent again gets the same runs, also when they are over, and starts only what was missing. Before, it could start finished work again.
 - A run counts the events that asked for its own work. Before, it took over the count of the run before it.
 - A change to a ticket starts only the work it brings, so the label of a second app starts that app alone. Before, any later change could start work that was already finished.
 - A change to a ticket that no automation matches starts nothing and is no error. Before, a server with workspaces refused it and left a denied row in the audit for every edit.

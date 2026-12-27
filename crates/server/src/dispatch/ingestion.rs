@@ -12,8 +12,8 @@
 //!
 //! The destinations do not share a transaction. One project that cannot start would take back the
 //! runs of the others, and there is nothing to undo: the same envelope sent again gets the runs it
-//! started, over or not, and tries the rest, because the work of each destination has a key of its
-//! own and keeps the key of the request that started its run.
+//! got before, over or not, and tries the rest, because the store keeps the run each request got in
+//! each of its destinations.
 //!
 //! Every destination leaves its record in the audit. The one of a run goes in the transaction that
 //! writes the run, so the two are never apart and the start pays for one commit.

@@ -4553,17 +4553,12 @@ impl Engine {
             workspace: work.destination.workspace.clone(),
             project: work.destination.project_id.clone(),
             workflow: work.destination.workflow.clone(),
-            started: !matches!(dedup, IncidentCheck::Deduplicated { .. }),
+            started: true,
             occurrence_count: 1,
             gated_untrusted: prep.gated_untrusted,
             effective_level: prep.effective_level,
         };
-        if let IncidentCheck::Repeated {
-            active_run_id,
-            workflow,
-            occurrence_count,
-        }
-        | IncidentCheck::Deduplicated {
+        if let IncidentCheck::Deduplicated {
             active_run_id,
             workflow,
             occurrence_count,
@@ -4580,6 +4575,7 @@ impl Engine {
             }
             return Ok(AdmittedWorkItem {
                 run: IngestedRun {
+                    started: occurrence_count == 1,
                     occurrence_count,
                     run_id: active_run_id,
                     workflow,

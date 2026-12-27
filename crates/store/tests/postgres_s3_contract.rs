@@ -912,8 +912,9 @@ fn postgres_a_ticket_finds_its_runs() {
     on_postgres("lookup", check_runs_of_a_ticket);
 }
 
-/// The request that started a run gets that run whenever it is sent again, and is no other event of
-/// its work. A request with another key is, and so is each one without a key.
+/// A request gets the run it got the first time whenever it is sent again, also when that run is over
+/// and another one did the work since, and counts once. A request with another key is another event,
+/// and so is each one without a key.
 fn check_the_same_request(store: &ControlStore) {
     let run = |nth| RunId::from_parts(1_700_000_370_000, nth);
     let ticket = work("github:acme/shop#6");
@@ -926,38 +927,42 @@ fn check_the_same_request(store: &ControlStore) {
         let closed = vec![(Actor::engine(), EventBody::RunClosed)];
         store.append_next_batch(&run(nth), at, closed).unwrap();
     };
-    let repeated = |nth, occurrence_count| IncidentCheck::Repeated {
-        active_run_id: run(nth),
-        workflow: WorkflowName::example().as_str().to_owned(),
-        occurrence_count,
-    };
     let known = Cooldown::Skipped;
 
     assert_eq!(sends(Some("a"), 0, known, 1), IncidentCheck::Accepted);
-    assert_eq!(sends(Some("a"), 1, known, 2), repeated(1, 1));
-    assert_eq!(sends(Some("b"), 1, known, 2), joined(&run(1), 2));
+    for _ in 0..2 {
+        assert_eq!(sends(Some("a"), 1, known, 2), joined(&run(1), 1));
+        assert_eq!(sends(Some("b"), 1, known, 2), joined(&run(1), 2));
+    }
+    let mobile = IncidentKey {
+        project_id: "mobile".to_owned(),
+        ..ticket.clone()
+    };
+    let there = request(store, Some("a"), 60_000, known, &mobile, &run(9));
+    assert_eq!(there, IncidentCheck::Accepted, "it had no run there");
+
     close(1);
+    assert_eq!(sends(Some("c"), 60, known, 2), IncidentCheck::Accepted);
+    close(2);
     for cooldown in [Cooldown::AsGiven, known, Cooldown::Named(0)] {
-        assert_eq!(sends(Some("a"), 60, cooldown, 2), repeated(1, 2));
+        assert_eq!(sends(Some("a"), 120, cooldown, 3), joined(&run(1), 1));
+        assert_eq!(sends(Some("b"), 120, cooldown, 3), joined(&run(1), 2));
+        assert_eq!(sends(Some("c"), 120, cooldown, 3), joined(&run(2), 1));
     }
 
-    assert_eq!(sends(Some("b"), 60, known, 2), IncidentCheck::Accepted);
-    let again = sends(Some("b"), 61, known, 3);
-    assert!(
-        matches!(&again, IncidentCheck::Repeated { active_run_id, .. } if *active_run_id == run(2)),
-        "{again:?}"
-    );
-    close(2);
-    assert_eq!(sends(None, 62, known, 3), IncidentCheck::Accepted);
-    for named in [None, Some("b")] {
-        let other = sends(named, 63, known, 4);
-        assert!(
-            matches!(&other, IncidentCheck::Deduplicated { active_run_id, .. } if *active_run_id == run(3)),
-            "{named:?}: {other:?}"
-        );
-    }
+    assert_eq!(sends(None, 121, known, 3), IncidentCheck::Accepted);
+    assert_eq!(sends(None, 122, known, 4), joined(&run(3), 2));
     close(3);
-    assert_eq!(sends(None, 64, known, 4), IncidentCheck::Accepted);
+    assert_eq!(sends(None, 123, known, 4), IncidentCheck::Accepted);
+
+    store
+        .delete_runs_records_with_public_event(&[run(1)], false, None)
+        .unwrap();
+    assert_eq!(
+        sends(Some("a"), 124, known, 5),
+        joined(&run(4), 2),
+        "the run it had is deleted, so it asks again"
+    );
 }
 
 #[test]
@@ -982,14 +987,8 @@ fn check_a_run_counts_its_own_events(store: &ControlStore) {
     let closed = vec![(Actor::engine(), EventBody::RunClosed)];
     store.append_next_batch(&run(1), at, closed).unwrap();
 
-    assert_eq!(sends(Some("a"), 2), IncidentCheck::Accepted);
-    let its_first = IncidentCheck::Repeated {
-        active_run_id: run(2),
-        workflow: WorkflowName::example().as_str().to_owned(),
-        occurrence_count: 1,
-    };
-    assert_eq!(sends(Some("a"), 3), its_first);
-    assert_eq!(sends(Some("b"), 3), joined(&run(2), 2));
+    assert_eq!(sends(None, 2), IncidentCheck::Accepted);
+    assert_eq!(sends(None, 3), joined(&run(2), 2));
 }
 
 #[test]
