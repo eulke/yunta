@@ -2,24 +2,60 @@
 //!
 //! They follow the quotes and backslashes of a shell. `#` does not start a comment as it does
 //! there: it is how people name a ticket, and the rest of what they wrote would be lost in silence.
-//! That is why `shlex` does not read them. It still writes them, because it quotes a `#` and what it
-//! writes reads back here as the same words.
 //!
-//! `/yunta run` takes a request in a person's own words, and its flags stand anywhere among them.
-//! [`arguments`] says which is which before any parser sees the line, so a request means the same
-//! on every connector. A parser that decides by itself takes a flag after the first word for a word,
-//! or refuses a request that names some other flag.
+//! A person writes the flags of a command anywhere among their own words, and here is where one is
+//! told from the other, before any parser sees the line. A parser that decides by itself takes a
+//! flag after the first word for a word. The command is still a good one then, so an approval goes
+//! to a run or a decision the person did not mean, and work starts in a project they did not name.
 
-/// The flags `/yunta run` takes wherever they stand.
-const RUN_FLAGS: [&str; 2] = ["--project", "--workspace"];
+use std::iter::Peekable;
+use std::ops::Range;
+use std::vec::IntoIter;
 
-/// The flags `/yunta run` takes only before the request begins. Inside one they are words, as in
-/// `add --prompt to the help`.
-const LEADING_RUN_FLAGS: [&str; 2] = ["--prompt", "--run"];
+/// The flag that names the run a command goes to.
+const RUN_FLAG: &str = "--run";
 
-/// A word and how much of its start was written plainly, with no quote or backslash.
+/// The one flag that takes no value.
+const INTERRUPT_FLAG: &str = "--interrupt";
+
+/// What a command takes beside the person's own words. In quotes, or after a `--`, everything is a
+/// word.
+struct Grammar {
+    /// The flags that count wherever they stand.
+    anywhere: &'static [&'static str],
+    /// The flags that count only before the person's words. Inside them they are words, as in
+    /// `run fix Add --prompt to the help`.
+    leading: &'static [&'static str],
+    /// How many words come before the person's own, such as the option of `decide`.
+    fixed: usize,
+}
+
+impl Grammar {
+    /// `None` for a command of one connector alone, whose parser reads it as it is.
+    fn of(verb: &str) -> Option<Self> {
+        let (anywhere, leading, fixed): (&[_], &[_], _) = match verb {
+            "run" => (&["--project", "--workspace"], &["--prompt", RUN_FLAG], 1),
+            "say" => (&[RUN_FLAG, "--session"], &[INTERRUPT_FLAG], 0),
+            "decide" => (&[RUN_FLAG, "--decision", "--model"], &[], 1),
+            "note" => (&[RUN_FLAG, "--decision"], &[], 1),
+            "resume" => (&[RUN_FLAG, "--runner", "--model"], &[], 0),
+            "grant" => (&[RUN_FLAG, "--cap", "--node"], &[], 1),
+            "stop" | "close" => (&[RUN_FLAG], &[], 0),
+            _ => return None,
+        };
+        Some(Self {
+            anywhere,
+            leading,
+            fixed,
+        })
+    }
+}
+
+/// A word, where it stands in the line, and how much of its start was written plainly, with no quote
+/// or backslash.
 struct Word {
     text: String,
+    place: Range<usize>,
     plain: usize,
 }
 
@@ -37,94 +73,151 @@ impl Word {
     }
 }
 
-/// The words of `line`, or `None` when a quote is not closed.
-#[must_use]
-pub fn split(line: &str) -> Option<Vec<String>> {
-    Some(texts(read(line)?))
+/// A flag with its value, `--name=value`, and where both stand in the line.
+struct Flag {
+    text: String,
+    place: Range<usize>,
 }
 
-/// The words of `line` in the order a parser takes them, or `None` when a quote is not closed.
+impl Flag {
+    /// Makes a flag of `word` and of the value that follows it in `rest`. Without one it stays by
+    /// itself for the parser to refuse it, except the one that names a run: naming none is answered
+    /// with the runs there are, like a name that fits none.
+    fn take(word: Word, rest: &mut Peekable<IntoIter<Word>>) -> Self {
+        let Word { text, place, .. } = word;
+        if text.contains('=') || text == INTERRUPT_FLAG {
+            return Self { text, place };
+        }
+        match rest.next_if(|next| !next.looks_like_a_flag()) {
+            Some(value) => Self {
+                text: format!("{text}={}", value.text),
+                place: place.start..value.place.end,
+            },
+            None if text == RUN_FLAG => Self {
+                text: format!("{text}="),
+                place,
+            },
+            None => Self { text, place },
+        }
+    }
+
+    fn names_a_run(&self) -> bool {
+        self.text.starts_with("--run=")
+    }
+}
+
+/// A line with its flags told from its words.
+struct Command {
+    /// `None` for an empty line.
+    verb: Option<String>,
+    flags: Vec<Flag>,
+    words: Vec<String>,
+    /// Whether [`Grammar`] knows the command. The words of another one still hold its flags.
+    is_known: bool,
+}
+
+/// What `line` says in the order a parser takes it: the flag that names a run, the command, its other
+/// flags, and its words after a `--`. `None` when a quote is not closed.
 ///
-/// Those of `/yunta run` come as its flags, each with its value, then `--`, the workflow and the
-/// request. `more_run_flags` are the ones that only the connector that calls takes, wherever they
-/// stand. A flag without its value is left without one, for the parser to refuse it.
+/// `more_run_flags` are flags of `run` that only the connector that calls takes.
 #[must_use]
 pub fn arguments(line: &str, more_run_flags: &[&str]) -> Option<Vec<String>> {
-    let mut words = read(line)?;
-    let mut verb = 0;
-    while let Some(flag) = words.get(verb).filter(|word| word.is_flag("--run")) {
-        verb += if flag.text.contains('=') { 1 } else { 2 };
+    let Command {
+        verb,
+        flags,
+        words,
+        is_known,
+    } = sort(line, more_run_flags)?;
+    let (run, flags): (Vec<_>, Vec<_>) = flags.into_iter().partition(Flag::names_a_run);
+    let mut arguments: Vec<_> = run.into_iter().map(|flag| flag.text).collect();
+    arguments.extend(verb);
+    arguments.extend(flags.into_iter().map(|flag| flag.text));
+    if is_known && !words.is_empty() {
+        arguments.push("--".into());
     }
-    if words.get(verb).is_none_or(|word| word.text != "run") {
-        return Some(texts(words));
-    }
-    let mut rest = words.split_off(verb + 1).into_iter();
-    let mut arguments = texts(words);
-    let mut without_value = Vec::new();
-    // The workflow, and then the request.
-    let mut said: Vec<String> = Vec::new();
-    while let Some(word) = rest.next() {
-        let request_began = said.len() > 1;
-        if word.plain >= 2 && word.text == "--" {
-            // Before the request it only ends the flags. Inside one it is also a dash somebody wrote.
-            said.extend(request_began.then_some(word.text));
-            said.extend(rest.map(|word| word.text));
-            break;
-        }
-        let is_one = |name: &&str| word.is_flag(name);
-        let is_flag = RUN_FLAGS.iter().any(is_one)
-            || more_run_flags.iter().any(is_one)
-            || (!request_began && LEADING_RUN_FLAGS.iter().any(is_one));
-        if !is_flag {
-            said.push(word.text);
-        } else if word.text.contains('=') {
-            arguments.push(word.text);
-        } else if let Some(value) = rest
-            .as_slice()
-            .first()
-            .filter(|next| !next.looks_like_a_flag())
-        {
-            arguments.push(format!("{}={}", word.text, value.text));
-            rest.next();
-        } else {
-            without_value.push(word.text);
-        }
-    }
-    arguments.append(&mut without_value);
-    arguments.push("--".into());
-    arguments.append(&mut said);
+    arguments.extend(words);
     Some(arguments)
 }
 
-fn texts(words: Vec<Word>) -> Vec<String> {
-    words.into_iter().map(|word| word.text).collect()
+/// `line` as it was written, without the flag that names a run.
+#[must_use]
+pub fn without_run(line: &str) -> String {
+    let flags = sort(line, &[]).map(|command| command.flags);
+    let mut rest = line.to_owned();
+    for flag in flags.iter().flatten().rev() {
+        if flag.names_a_run() {
+            let after = rest.split_off(flag.place.end);
+            rest.truncate(flag.place.start);
+            rest.push_str(after.trim_start());
+        }
+    }
+    rest.trim().to_owned()
+}
+
+fn sort(line: &str, more_run_flags: &[&str]) -> Option<Command> {
+    let mut rest = read(line)?.into_iter().peekable();
+    let mut flags = Vec::new();
+    // Before the command itself only a run is named.
+    while let Some(word) = rest.next_if(|word| word.is_flag(RUN_FLAG)) {
+        flags.push(Flag::take(word, &mut rest));
+    }
+    let verb = rest.next().map(|word| word.text);
+    let grammar = verb.as_deref().and_then(Grammar::of);
+    let is_known = grammar.is_some();
+    let more = (verb.as_deref() == Some("run")).then_some(more_run_flags);
+    let mut words = Vec::new();
+    if let Some(grammar) = grammar {
+        while let Some(word) = rest.next() {
+            let own_words_began = words.len() > grammar.fixed;
+            if word.looks_like_a_flag() && word.text == "--" {
+                // Before the person's words it only ends the flags. Among them it is also a dash.
+                words.extend(own_words_began.then_some(word.text));
+                break;
+            }
+            let mut of_the_command = (grammar.anywhere.iter())
+                .chain(more.into_iter().flatten())
+                .chain(grammar.leading.iter().filter(|_| !own_words_began));
+            if of_the_command.any(|name| word.is_flag(name)) {
+                flags.push(Flag::take(word, &mut rest));
+            } else {
+                words.push(word.text);
+            }
+        }
+    }
+    words.extend(rest.map(|word| word.text));
+    Some(Command {
+        verb,
+        flags,
+        words,
+        is_known,
+    })
 }
 
 fn read(line: &str) -> Option<Vec<Word>> {
     let mut words = Vec::new();
-    let mut rest = line.chars().peekable();
+    let mut rest = line.char_indices().peekable();
     loop {
-        while rest.next_if(|c| is_space(*c)).is_some() {}
-        if rest.peek().is_none() {
+        while rest.next_if(|(_, c)| is_space(*c)).is_some() {}
+        let Some((start, _)) = rest.peek().copied() else {
             return Some(words);
-        }
+        };
         let mut text = String::new();
         let mut plain = None;
-        while let Some(c) = rest.next_if(|c| !is_space(*c)) {
+        while let Some((_, c)) = rest.next_if(|(_, c)| !is_space(*c)) {
             if matches!(c, '\'' | '"' | '\\') {
                 plain.get_or_insert(text.len());
             }
             match c {
                 '\'' => loop {
-                    match rest.next()? {
+                    match rest.next()?.1 {
                         '\'' => break,
                         quoted => text.push(quoted),
                     }
                 },
                 '"' => loop {
-                    match rest.next()? {
+                    match rest.next()?.1 {
                         '"' => break,
-                        '\\' => match rest.next()? {
+                        '\\' => match rest.next()?.1 {
                             '\n' => {}
                             escaped @ ('$' | '`' | '"' | '\\') => text.push(escaped),
                             other => text.extend(['\\', other]),
@@ -133,14 +226,18 @@ fn read(line: &str) -> Option<Vec<Word>> {
                     }
                 },
                 '\\' => match rest.next() {
-                    Some('\n') => {}
-                    escaped => text.push(escaped.unwrap_or('\\')),
+                    Some((_, '\n')) => {}
+                    escaped => text.push(escaped.map_or('\\', |(_, c)| c)),
                 },
                 other => text.push(other),
             }
         }
-        let plain = plain.unwrap_or(text.len());
-        words.push(Word { text, plain });
+        let end = rest.peek().map_or(line.len(), |(end, _)| *end);
+        words.push(Word {
+            plain: plain.unwrap_or(text.len()),
+            text,
+            place: start..end,
+        });
     }
 }
 
@@ -153,42 +250,32 @@ const fn is_space(c: char) -> bool {
 mod tests {
     use super::*;
 
-    /// What a question repeats is written by `shlex`, so both agree on every word it can hold.
-    /// Reached by: `crates/client/src/ticket_command.rs`
     #[test]
-    fn what_shlex_writes_reads_back_as_the_same_words() {
-        let words = [
-            "plain",
-            "",
-            "#42",
-            "a#b",
-            "it's",
-            "two words",
-            "say \"hi\"",
-            "$HOME",
-            "`ls`",
-            "\\",
-            "\\n",
-            "a\nb",
-            "a\tb",
-            "!",
-            "*",
-            "~",
-            "é ñ",
-            "'\"'",
-            "--run",
-            "-",
-            "--",
-            "\u{a0}",
-        ];
-        for word in words {
-            let line = shlex::try_join([word, "and", word]).unwrap();
-            assert_eq!(split(&line).unwrap(), [word, "and", word], "{line}");
+    fn words_follow_the_quotes_and_backslashes_of_a_shell() {
+        for (line, words) in [
+            ("  \t ", &[][..]),
+            ("a  b\tc\nd", &["a", "b", "c", "d"]),
+            ("#42 a#b '#43'", &["#42", "a#b", "#43"]),
+            (
+                "'two words' it\\'s \"it's\"",
+                &["two words", "it's", "it's"],
+            ),
+            ("'' \"\"", &["", ""]),
+            ("a'b'\"c\"d", &["abcd"]),
+            (
+                r#""\$HOME \`ls\` \"hi\" \\ \n""#,
+                &[r#"$HOME `ls` "hi" \ \n"#],
+            ),
+            (r"'\n' \n C:\", &[r"\n", "n", r"C:\"]),
+            ("a\\\nb \"c\\\nd\"", &["ab", "cd"]),
+            ("é ñ\u{a0}o", &["é", "ñ\u{a0}o"]),
+        ] {
+            let read = read(line).unwrap();
+            let read: Vec<_> = read.iter().map(|word| word.text.as_str()).collect();
+            assert_eq!(read, words, "{line}");
         }
-        assert_eq!(split("  \t ").unwrap(), [""; 0]);
-        assert_eq!(split("C:\\").unwrap(), ["C:\\"]);
         for line in ["it's", "say \"no", "a 'b", "\"\\"] {
-            assert_eq!(split(line), None, "{line}");
+            assert!(read(line).is_none(), "{line}");
         }
     }
 }

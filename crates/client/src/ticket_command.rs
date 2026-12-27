@@ -54,39 +54,22 @@ pub struct RunQuestion {
 
 impl TicketCommand {
     /// Reads the first command line of a comment, outside its code blocks. `None` when it has none.
-    ///
-    /// `--run` is read before the words of a command begin and also at the end of the line, where a
-    /// person tends to add it. In the middle of the words it is one of them.
     pub fn read(comment: &str) -> Result<Option<Self>, ProtocolError> {
         let Some(line) = command_line(comment)? else {
             return Ok(None);
         };
-        let (named, command) = parse_bridge_command_args_with_run(line)?;
-        let starts_a_run = matches!(command, BridgeCommand::Run(_));
-        if named.is_some() && starts_a_run {
+        let (run, command) = parse_bridge_command_args_with_run(line)?;
+        if run.is_some() && matches!(command, BridgeCommand::Run(_)) {
             return Err(ProtocolError::invalid(
                 "unsupported_run_flag",
                 "`/yunta run` starts a run of its own, so it takes no `--run`",
             ));
         }
-        let mut words = command_words::split(line).unwrap_or_default();
-        let place = match named {
-            Some(_) => words.iter().position(|word| is_run_flag(word)),
-            None if starts_a_run => None,
-            None => run_flag_at_the_end(&words),
-        };
-        let Some(place) = place else {
-            return Ok(Some(Self {
-                command,
-                run: None,
-                line: line.trim().to_owned(),
-            }));
-        };
-        let run = take_run_flag(&mut words, place);
-        let line = shlex::try_join(words.iter().map(String::as_str))
-            .map_err(|error| ProtocolError::invalid("invalid_bridge_command", error.to_string()))?;
-        let (_, command) = parse_bridge_command_args_with_run(&line)?;
-        Ok(Some(Self { command, run, line }))
+        Ok(Some(Self {
+            command,
+            run,
+            line: command_words::without_run(line),
+        }))
     }
 
     /// Chooses among `runs`, the runs of the ticket in any order. `None` when it has none.
@@ -187,36 +170,6 @@ pub fn run_name(run: &RunView) -> String {
         project.unwrap_or_default(),
         run.workflow
     )
-}
-
-fn is_run_flag(word: &str) -> bool {
-    word == RUN_FLAG || is_whole_run_flag(word)
-}
-
-fn is_whole_run_flag(word: &str) -> bool {
-    word.strip_prefix(RUN_FLAG)
-        .is_some_and(|rest| rest.starts_with('='))
-}
-
-/// The place of a `--run` that ends the line and names what can be a run.
-fn run_flag_at_the_end(words: &[String]) -> Option<usize> {
-    let last = words.len().checked_sub(1)?;
-    let place = if is_whole_run_flag(words.get(last)?) {
-        last
-    } else {
-        last.checked_sub(1)
-            .filter(|place| words.get(*place).is_some_and(|word| word == RUN_FLAG))?
-    };
-    let named = take_run_flag(&mut words.to_vec(), place)?;
-    RunRef::parse(named).is_ok().then_some(place)
-}
-
-fn take_run_flag(words: &mut Vec<String>, place: usize) -> Option<String> {
-    let flag = words.remove(place);
-    match flag.split_once('=') {
-        Some((_, named)) => Some(named.to_owned()),
-        None => (place < words.len()).then(|| words.remove(place)),
-    }
 }
 
 /// `text` as inline code, inside more backticks than it holds together.
@@ -374,6 +327,26 @@ mod tests {
                 "{named}"
             );
         }
+        // Wherever it stands, a flag that finds no run leaves the command to none, also when one run
+        // alone fits it.
+        let waiting = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+        let one_waits = runs(&[
+            ("shop", RunStatus::Running, &[]),
+            ("mobile", RunStatus::Waiting, &[(&waiting, true)]),
+        ]);
+        for line in [
+            "/yunta decide approve looks good --run QAO001",
+            "/yunta decide approve looks --run=QAO001 good",
+            "/yunta decide approve looks good --run",
+            "/yunta --run '' decide approve looks good",
+        ] {
+            let choice = read(line).choose_run(&one_waits);
+            assert_eq!(
+                offered(&choice, "unknown_run"),
+                ["/yunta --run QA0001 decide approve looks good"],
+                "{line}"
+            );
+        }
         // With no run the command fits, the question shows the runs there are.
         let choice = read("/yunta resume --run VWXY01").choose_run(&of_ticket);
         assert_eq!(offered(&choice, "unknown_run").len(), 3);
@@ -431,7 +404,7 @@ mod tests {
             "say hold on",
             "say --interrupt",
             "say --interrupt --session build it\\'s \"not ready\"",
-            "say use --strict and --run to pick one",
+            "say use --strict and '--run' to pick one",
             "say -- --session is a word here",
             "say run `cargo test` and ``this``",
             "say $HOME * ~ ! ; | & (x) \\\\ \"a  b\"",
@@ -461,10 +434,10 @@ mod tests {
         }
     }
 
-    /// Where a person can write `--run`: before the words, or after them at the end of the line.
-    /// Reached by: `crates/client/src/bridge.rs`
+    /// `--run` is a flag wherever it stands. Quotes, or a `--` before it, make it a word.
+    /// Reached by: `crates/client/src/command_words.rs`, `crates/client/src/bridge.rs`
     #[test]
-    fn a_run_is_named_before_the_words_or_at_the_end() {
+    fn a_run_is_named_wherever_the_flag_stands() {
         let said = |line: &str| {
             let read = read(line);
             let BridgeCommand::Say { message, .. } = read.command else {
@@ -477,30 +450,36 @@ mod tests {
             "/yunta --run 4F2K9Q say hold on",
             "/yunta say --run 4F2K9Q hold on",
             "/yunta say --run=4F2K9Q hold on",
+            "/yunta say hold --run '4F2K9Q' on",
             "/yunta say hold on --run 4F2K9Q",
             "/yunta say hold on --run=4F2K9Q",
         ] {
             assert_eq!(said(line), (named.clone(), "hold on".into()), "{line}");
         }
         for (line, words) in [
+            ("/yunta say 'explain --run 4F2K9Q'", "explain --run 4F2K9Q"),
             (
-                "/yunta say add --run 4F2K9Q to the help",
+                "/yunta say add '--run' 4F2K9Q to the help",
                 "add --run 4F2K9Q to the help",
             ),
-            ("/yunta say explain --run", "explain --run"),
             (
-                "/yunta say as in #42 --run please",
-                "as in #42 --run please",
+                "/yunta say explain '--run' '4F2K9Q'",
+                "explain --run 4F2K9Q",
             ),
-            ("/yunta say explain --run please", "explain --run please"),
-            ("/yunta say 'explain --run 4F2K9Q'", "explain --run 4F2K9Q"),
+            ("/yunta say -- --run 4F2K9Q", "--run 4F2K9Q"),
+            ("/yunta say -- explain --run 4F2K9Q", "explain --run 4F2K9Q"),
+            (
+                "/yunta say as in #42 -- --run please",
+                "as in #42 -- --run please",
+            ),
+            ("/yunta say add --runs 2", "add --runs 2"),
         ] {
             assert_eq!(said(line), (None, words.into()), "{line}");
         }
         for line in [
             "/yunta decide approve --run 4F2K9Q looks good",
             "/yunta decide approve looks good --run 4F2K9Q",
-            "/yunta note plan Keep it small --run 4F2K9Q",
+            "/yunta note plan Keep it --run 4F2K9Q small",
             "/yunta stop --run 4F2K9Q",
             "/yunta grant 50000 --run 4F2K9Q --node build",
         ] {
@@ -509,7 +488,17 @@ mod tests {
 
         let refused = TicketCommand::read("/yunta run --run 4F2K9Q yunta/fix").unwrap_err();
         assert_eq!(refused.rule.as_deref(), Some("unsupported_run_flag"));
-        assert!(TicketCommand::read("/yunta --run '' stop").is_err());
+        // The session it names is missing, and what follows is not taken for it.
+        for line in [
+            "/yunta stop --run 4F2K9Q --run 4F2K9R",
+            "/yunta say --session --run --run 4F2K9Q hello",
+        ] {
+            assert!(TicketCommand::read(line).is_err(), "{line}");
+        }
+        let named = read("/yunta say --session '--run' --run 4F2K9Q hello");
+        assert_eq!(named.run.as_deref(), Some("4F2K9Q"));
+        let session = Some("--run".to_owned());
+        assert!(matches!(named.command, BridgeCommand::Say { session: of, .. } if of == session));
         assert_eq!(TicketCommand::read("Looks good to me").unwrap(), None);
     }
 }

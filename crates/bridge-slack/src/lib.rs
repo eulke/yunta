@@ -2182,7 +2182,7 @@ async fn resolve_slack_target_run(
     channel_id: &str,
     thread_ts: Option<&str>,
 ) -> Result<Option<RunId>, ProtocolError> {
-    if let Some(raw_ref) = explicit_run.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_ref) = explicit_run {
         if let Ok(full) = RunId::parse(raw_ref) {
             return Ok(Some(full));
         }

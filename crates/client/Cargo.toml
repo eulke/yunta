@@ -29,7 +29,6 @@ https = [
     "dep:serde",
     "dep:serde_json",
     "dep:sha2",
-    "dep:shlex",
     "dep:subtle",
     "dep:tempfile",
     "dep:tokio",
@@ -59,7 +58,6 @@ rustls-platform-verifier = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-shlex = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

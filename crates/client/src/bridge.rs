@@ -148,8 +148,6 @@ pub fn verify_prefixed_hmac_sha256(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeCommand {
     /// `/yunta run [workflow] [--project <name>] [--workspace <id>] [--prompt <text>] [words...]`
-    ///
-    /// `--project` and `--workspace` stand anywhere, also after the words.
     Run(AskedWork),
     /// `/yunta say [--interrupt] [--session <node_or_id>] <message...>`
     Say {
@@ -192,6 +190,7 @@ pub enum BridgeCommand {
     },
 }
 
+/// What [`command_words::arguments`] gives, which puts the flags of a command before its words.
 #[derive(Debug, Parser)]
 #[command(
     no_binary_name = true,
@@ -208,7 +207,6 @@ struct RawBridgeCli {
 
 #[derive(Debug, Subcommand)]
 enum RawBridgeSubcommand {
-    // [`command_words::arguments`] puts these flags before the words, which may begin with a dash.
     Run {
         #[arg(long)]
         workspace: Option<String>,
@@ -224,7 +222,6 @@ enum RawBridgeSubcommand {
         interrupt: bool,
         #[arg(long)]
         session: Option<String>,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         message: Vec<String>,
     },
     Decide {
@@ -233,14 +230,12 @@ enum RawBridgeSubcommand {
         #[arg(long)]
         model: Option<String>,
         option: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         text: Vec<String>,
     },
     Note {
         #[arg(long)]
         decision: Option<String>,
         address: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         text: Vec<String>,
     },
     Stop,
@@ -351,31 +346,13 @@ pub fn parse_bridge_command_args_with_run(
             "unclosed quote in `/yunta` command arguments",
         )
     })?;
-    if tokens.is_empty() {
-        return Err(ProtocolError::invalid(
-            "invalid_bridge_command",
-            "missing subcommand after `/yunta`",
-        ));
-    }
     let parsed = RawBridgeCli::try_parse_from(tokens).map_err(|err| {
         ProtocolError::invalid(
             "invalid_bridge_command",
             err.render().to_string().trim().to_string(),
         )
     })?;
-    let explicit_run = match parsed.run {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(ProtocolError::invalid(
-                    "invalid_run_ref",
-                    "`--run` requires a non-empty run reference",
-                ));
-            }
-            Some(trimmed.to_string())
-        }
-        None => None,
-    };
+    let explicit_run = parsed.run.map(|named| named.trim().to_owned());
 
     let cmd = match parsed.cmd {
         RawBridgeSubcommand::Run {
@@ -1259,6 +1236,7 @@ mod tests {
         for written in [
             "/yunta decide retry --model codex/gpt-6.3-astra:high the quota is out",
             "/yunta decide --model codex/gpt-6.3-astra:high retry the quota is out",
+            "/yunta decide retry the quota is out --model codex/gpt-6.3-astra:high",
         ] {
             assert_eq!(
                 parse_bridge_command(written).unwrap(),
@@ -1399,6 +1377,71 @@ mod tests {
                 }),
                 "{line}"
             );
+        }
+    }
+
+    /// A flag that says where the words go is read wherever it stands. As a word it would leave the
+    /// command a good one, for the decision or the agent that happens to be there.
+    /// Reached by: `crates/client/src/command_words.rs`
+    #[test]
+    fn a_decision_and_a_session_are_named_anywhere() {
+        let first = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let named = Some(DecisionId::parse(first).unwrap());
+        for line in [
+            format!("/yunta decide --decision {first} approve ship it"),
+            format!("/yunta decide approve ship --decision={first} it"),
+            format!("/yunta decide approve ship it --decision {first}"),
+        ] {
+            let decide = BridgeCommand::Decide {
+                option: OptionId::parse("approve").unwrap(),
+                text: Some("ship it".into()),
+                decision: named.clone(),
+                model: None,
+            };
+            assert_eq!(parse_bridge_command(&line).unwrap(), Some(decide), "{line}");
+        }
+        for line in [
+            format!("/yunta note --decision {first} plan Keep it small"),
+            format!("/yunta note plan Keep it small --decision {first}"),
+        ] {
+            let note = BridgeCommand::Note {
+                part: Part::Plan,
+                passage: None,
+                text: "Keep it small".into(),
+                decision: named.clone(),
+            };
+            assert_eq!(parse_bridge_command(&line).unwrap(), Some(note), "{line}");
+        }
+        let say = |line: &str| match parse_bridge_command(line) {
+            Ok(Some(BridgeCommand::Say {
+                message, session, ..
+            })) => (message.unwrap(), session),
+            other => panic!("not a message: {line}: {other:?}"),
+        };
+        let build = Some("build".to_owned());
+        assert_eq!(
+            say("/yunta say hold on --session build"),
+            ("hold on".into(), build)
+        );
+        for (line, words) in [
+            (
+                "/yunta say explain '--session' to me",
+                "explain --session to me",
+            ),
+            ("/yunta say -- --session is a word", "--session is a word"),
+            (
+                "/yunta say add --interrupt to the help",
+                "add --interrupt to the help",
+            ),
+        ] {
+            assert_eq!(say(line), (words.into(), None), "{line}");
+        }
+        for line in [
+            "/yunta decide approve ship it --decision",
+            "/yunta decide approve ship it --decision O1ARZ3",
+            "/yunta say hold on --session",
+        ] {
+            assert!(parse_bridge_command(line).is_err(), "{line}");
         }
     }
 
