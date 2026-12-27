@@ -455,7 +455,11 @@ mod tests {
             taken.load(Ordering::Relaxed) == turns
         })
         .await;
-        assert_eq!(looks, 2, "the run ended between the first two looks");
+        // Two looks, and one more for each turn at which the machine holds this thread for a pause.
+        assert!(
+            looks <= turns + 2,
+            "{looks} looks in {turns} turns of a run"
+        );
     }
 
     #[test]

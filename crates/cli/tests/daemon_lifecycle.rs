@@ -1495,6 +1495,7 @@ async fn whoever_waits_over_the_network_hears_from_a_daemon_that_stops() {
     let mut daemon = Command::new(yunta_bin())
         .current_dir(&repo)
         .env("HOME", &home)
+        .env_remove("YUNTA_HOME")
         .env("YUNTA_LOG", "info")
         .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
         .args(["--listen", "127.0.0.1:0"])

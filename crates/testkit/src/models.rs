@@ -6,6 +6,7 @@
 //! [`plant_cli`]. Both answers carry the account a real one does, [`ACCOUNT`], so a test can say
 //! it goes nowhere.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
@@ -237,7 +238,9 @@ pub fn break_cli(path: &Path, error: &str) {
 
 /// Writes at `path` a shell program that counts each start and does `body`, and starts it once
 /// uncounted: macOS assesses a new program on its first start, and under load that alone takes
-/// longer than a CLI has to list its models.
+/// longer than a CLI has to list its models. Linux refuses a program that somebody can still
+/// write, and what another thread is starting holds a copy of this file until its exec, so the
+/// first start waits for it.
 fn plant_and_start(path: &Path, body: &str) {
     // Counting fails in a box that cannot write there, and the answer matters more.
     let count = counter(path);
@@ -246,7 +249,12 @@ fn plant_and_start(path: &Path, body: &str) {
         "#!/bin/sh\n[ \"$1\" = {PLANTED} ] && exit 0\n(echo start >>'{count}') 2>/dev/null\n{body}"
     );
     plant_program(path, &text);
-    let started = Command::new(path).arg(PLANTED).status();
+    let started = loop {
+        match Command::new(path).arg(PLANTED).status() {
+            Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => std::thread::yield_now(),
+            started => break started,
+        }
+    };
     assert!(
         started.as_ref().is_ok_and(ExitStatus::success),
         "cannot start `{}`: {started:?}",
@@ -262,4 +270,34 @@ pub fn starts(path: &Path) -> usize {
 
 fn counter(path: &Path) -> PathBuf {
     path.with_extension("starts")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// Tests plant their CLIs beside others that start programs of their own.
+    ///
+    /// Reached by: `crates/testkit/src/host.rs`
+    #[test]
+    fn a_planted_cli_starts_while_other_threads_start_programs() {
+        let dir = tempfile::tempdir().expect("a folder");
+        std::thread::scope(|scope| {
+            let plants = Arc::new(scope.spawn(|| {
+                for _ in 0..200 {
+                    plant_cli(dir.path(), KnownCli::Claude, &[]);
+                }
+            }));
+            for _ in 0..4 {
+                let plants = Arc::clone(&plants);
+                scope.spawn(move || {
+                    while !plants.is_finished() {
+                        Command::new("true").status().expect("start a program");
+                    }
+                });
+            }
+        });
+    }
 }
