@@ -15,10 +15,12 @@
 //! - [`adf`]: Markdown to Atlassian Document Format conversion.
 //! - [`api`]: Jira REST API client for comments, transitions, and PR remote links.
 //! - [`auth`]: HMAC-SHA256 webhook signature and Atlassian Connect HS256 JWT / `qsh` verification.
+//! - `done`: When an issue that can have several runs is done.
 
 pub mod adf;
 pub mod api;
 pub mod auth;
+mod done;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
@@ -59,6 +61,8 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::views::{DecisionView, RunView};
 use yunta_render::views::{checks_failed, failure_summary, stop_reason_label};
+
+use done::RestOfIssue;
 
 pub use adf::markdown_to_adf;
 pub use api::{
@@ -1022,10 +1026,9 @@ fn issue_of<'a>(run: &'a RunView, site_id: &str) -> Option<&'a str> {
 
 /// What an event of a run changes in the issue that started it, or `None` when it changes nothing.
 ///
-/// Done says that the whole issue is done, and the issue can have a run in each of several projects.
-/// So every event that can be the last one asks for the other runs: Done waits while one is not over,
-/// and the event of the last one to end applies it. Several events can be read long after they
-/// happened, so what a run that is over did before its end no longer moves the issue.
+/// An event that can be the last one of the issue moves it to Done, when [`done`] says so. An event
+/// can be read long after it happened, so what a run that is over did before its end no longer moves
+/// the issue.
 async fn build_jira_outbound_action(
     client: &HttpClient,
     config: &JiraBridgeConfig,
@@ -1051,18 +1054,12 @@ async fn build_jira_outbound_action(
     let Some(issue_key) = issue_of(&run, &config.site_id) else {
         return Ok(None);
     };
-    let mut others = Vec::new();
-    if can_be_done {
-        let fingerprint = WorkItemEnvelope::jira_fingerprint(&config.site_id, issue_key);
-        others = runs_of_ticket(client, fingerprint, None).await?;
-        others.retain(|other| other.id != run.id);
-    }
-    let one_finished = others
-        .iter()
-        .any(|other| other.status == RunStatus::Finished);
-    others.retain(|other| !other.status.is_final());
+    let was_closed = ev.kind == "run_closed";
+    let mut rest = RestOfIssue::default();
     let moves = if can_be_done {
-        others.is_empty()
+        let issue = (config.site_id.as_str(), issue_key);
+        rest = RestOfIssue::after(&run, was_closed, client, issue).await?;
+        rest.is_done
     } else {
         !run.status.is_final()
     };
@@ -1074,9 +1071,9 @@ async fn build_jira_outbound_action(
         transition_id: transition_id.filter(|_| moves),
         pr_url: None,
     };
-    if ev.kind == "run_closed" {
+    if was_closed {
         // Who closed the run knows it, so the issue moves without a comment.
-        return Ok((one_finished && action.transition_id.is_some()).then_some(action));
+        return Ok(action.transition_id.is_some().then_some(action));
     }
     let link = |receipt| {
         config
@@ -1120,7 +1117,7 @@ async fn build_jira_outbound_action(
         }
         "run_finished" if run.status == RunStatus::Finished => {
             let mut message = format!("Run {} finished.", run_name(&run));
-            message.push_str(&still_going(&others));
+            message.push_str(&still_going(&rest.open));
             match client.call::<_, Receipt>("run.receipt", &params).await {
                 Ok(receipt) => {
                     message.push_str("\n\n");
@@ -1155,7 +1152,7 @@ async fn build_jira_outbound_action(
             let Some(mut message) = jira_status(&run, &ev.kind) else {
                 return Ok(None);
             };
-            message.push_str(&still_going(&others));
+            message.push_str(&still_going(&rest.open));
             linked_jira_update(&message, "Inspect run in Yunta", link(false).as_deref())
         }
     };

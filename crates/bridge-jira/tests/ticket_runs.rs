@@ -919,3 +919,42 @@ async fn what_a_run_did_before_its_end_does_not_take_its_issue_back_from_done() 
     assert_eq!(issue.links.len(), 1);
     assert_eq!(issue.moves, [DONE]);
 }
+
+/// Somebody opens a done issue again, starts a run and closes it. The run that finished before does
+/// not make the issue done, and one that finishes while another works does.
+/// Reached by: `crates/domain/src/id.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn an_issue_opened_again_stays_open_when_its_new_run_is_closed() {
+    let server = Server::start().await;
+    let bridge = server.connect().await;
+    let first = server.run_for("PAY-1", "shop").await;
+    server.finish(&first).await;
+    until("the issue being done", || server.is_done("PAY-1")).await;
+
+    let open_again = |issue: &mut Issue| issue.moves.push("11".into());
+    open_again(server.issues.lock().unwrap().get_mut("PAY-1").unwrap());
+    server.now_ms.fetch_add(HOUR_MS, Ordering::Relaxed);
+    let second = server.run_for("PAY-1", "mobile").await;
+    let close = async |run: &RunView| {
+        server.admin("run.close", json!({"run_id": run.id})).await;
+    };
+    close(&second).await;
+
+    // The connector reads events in order, so this one comes after the end of the closed run.
+    server.run_for("PAY-2", "shop").await;
+    until("an event after the closed run", || {
+        server.comments_that_say("PAY-2", "gate waiting").len() == 1
+    })
+    .await;
+    assert!(!server.is_done("PAY-1"));
+
+    // A run that started before the closed one and finished after its start is work of its time.
+    let shop = server.run_for("PAY-3", "shop").await;
+    server.now_ms.fetch_add(HOUR_MS, Ordering::Relaxed);
+    let mobile = server.run_for("PAY-3", "mobile").await;
+    server.now_ms.fetch_add(HOUR_MS, Ordering::Relaxed);
+    server.finish(&shop).await;
+    close(&mobile).await;
+    until("the issue being done", || server.is_done("PAY-3")).await;
+    server.stop(bridge).await;
+}
