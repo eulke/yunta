@@ -545,6 +545,12 @@ async fn work_that_was_just_done_starts_again_when_somebody_known_asks() {
     );
     let free = sends(within(another(&label), 0)).await.unwrap();
     assert_eq!(places(&free), ["default fix started"]);
+    let joined = server.sends(&another(&label)).await.unwrap();
+    assert_eq!(joined["runs"][0]["run_id"], free["runs"][0]["run_id"]);
+    assert_eq!(
+        joined["runs"][0]["occurrence_count"], 2,
+        "the runs before it had events of their own"
+    );
 }
 
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/domain/src/ingestion.rs`

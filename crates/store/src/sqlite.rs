@@ -4382,7 +4382,7 @@ fn check_or_record_incident_in_tx(
          ON CONFLICT (fingerprint, project_id, workspace, workflow, words) DO UPDATE
          SET active_run_id = excluded.active_run_id,
              request_key = excluded.request_key,
-             occurrence_count = incidents.occurrence_count + 1,
+             occurrence_count = 1,
              cooldown_until_ms = excluded.cooldown_until_ms",
     )?
     .execute(params![

@@ -970,6 +970,38 @@ fn postgres_the_same_request_gets_the_run_it_started() {
     on_postgres("request", check_the_same_request);
 }
 
+/// A run counts the events that asked for its own work, and none of the run that did it before.
+fn check_a_run_counts_its_own_events(store: &ControlStore) {
+    let run = |nth| RunId::from_parts(1_700_000_380_000, nth);
+    let ticket = work("github:acme/shop#8");
+    let sends = |named, nth| request(store, named, 0, Cooldown::Skipped, &ticket, &run(nth));
+    assert_eq!(sends(None, 1), IncidentCheck::Accepted);
+    assert_eq!(sends(None, 2), joined(&run(1), 2));
+    assert_eq!(sends(None, 2), joined(&run(1), 3));
+    let at = Timestamp::from_millis(1_700_000_380_000);
+    let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+    store.append_next_batch(&run(1), at, closed).unwrap();
+
+    assert_eq!(sends(Some("a"), 2), IncidentCheck::Accepted);
+    let its_first = IncidentCheck::Repeated {
+        active_run_id: run(2),
+        workflow: WorkflowName::example().as_str().to_owned(),
+        occurrence_count: 1,
+    };
+    assert_eq!(sends(Some("a"), 3), its_first);
+    assert_eq!(sends(Some("b"), 3), joined(&run(2), 2));
+}
+
+#[test]
+fn sqlite_a_run_counts_its_own_events() {
+    on_sqlite(check_a_run_counts_its_own_events);
+}
+
+#[test]
+fn postgres_a_run_counts_its_own_events() {
+    on_postgres("counts", check_a_run_counts_its_own_events);
+}
+
 /// Events that ask for one work at the same moment give one run, which the others join.
 fn check_one_work_asked_for_at_once(store: &ControlStore) {
     let runs = [1, 2, 3, 4].map(|nth| RunId::from_parts(1_700_000_340_000, nth));

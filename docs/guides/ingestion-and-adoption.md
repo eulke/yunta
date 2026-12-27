@@ -52,7 +52,7 @@ External bridges submit normalized `WorkItemEnvelope` payloads carrying:
 
 The answer lists `runs`, one for each place the ticket needs work in. `started` is `false` for a run that was already doing the work, and `workflow` says what the run does. `refused` lists the places that could not start, each with its error. The call fails only when no place has a run, and both lists are empty when the event brought no new work.
 
-Every submission checks the `incidents` table atomically inside a transaction, under the ticket, the project, the workspace, the workflow and the words. A repeat increments `occurrence_count` and joins the run while that run is not over, and for 30 minutes after its start. The command of a known person does not wait for those 30 minutes, so it starts the work again as soon as the run is over. `cooldown_ms` in the request sets another time.
+Every submission checks the `incidents` table atomically inside a transaction, under the ticket, the project, the workspace, the workflow and the words. A repeat increments `occurrence_count` and joins the run while that run is not over, and for 30 minutes after its start. Each run counts its own events, so a new one starts at `1`. The command of a known person does not wait for those 30 minutes, so it starts the work again as soon as the run is over. `cooldown_ms` in the request sets another time.
 
 Give each event an `idempotency_key` of its own. The same envelope sent again with its key gets the runs it started, with `started: true`, also when they are over. It counts once, and it starts only the places that were refused before.
 
