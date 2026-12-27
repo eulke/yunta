@@ -202,7 +202,7 @@ pub fn render_knowledge_sync(res: &KnowledgeSyncResult) -> Document {
 }
 
 /// A project with the workspace the work is for, when there is one.
-fn place(project: &str, workspace: Option<&str>) -> String {
+pub(super) fn place(project: &str, workspace: Option<&str>) -> String {
     match workspace {
         Some(workspace) => format!("{project} ({workspace})"),
         None => project.to_owned(),
