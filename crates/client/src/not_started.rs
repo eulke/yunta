@@ -107,8 +107,15 @@ impl Refusal {
     }
 
     /// Whether the same request can start it later, with nothing changed by a person.
-    const fn passes(&self) -> bool {
-        matches!(self.code, ErrorCode::Unavailable | ErrorCode::Internal)
+    fn passes(&self) -> bool {
+        match self.code {
+            ErrorCode::Unavailable | ErrorCode::Internal => true,
+            // Too many runs are at work or started just now, and that ends by itself.
+            ErrorCode::Refused => {
+                matches!(self.rule.as_deref(), Some("parallel_runs" | "rate_limited"))
+            }
+            _ => false,
+        }
     }
 
     fn text(&self) -> String {
@@ -122,17 +129,17 @@ impl Refusal {
             (None, Some(project)) => format!("Nothing started in project {}.", code(project)),
             (None, None) => "Nothing started.".to_owned(),
         };
+        let later = "Yunta cannot take it now. If nothing starts in a few minutes, send your command again.";
         let reason = match self.code {
             ErrorCode::Invalid => "The command or the setup of the project is not valid.",
             ErrorCode::NotFound => "There is no such project or workflow.",
             ErrorCode::Conflict => "Something changed at the same time. Send your command again.",
+            ErrorCode::Refused if self.passes() => later,
             ErrorCode::Refused => "The project or the organization does not allow it.",
             ErrorCode::Forbidden => "You or this connector cannot start work there.",
             ErrorCode::Unauthenticated => "Yunta does not know this connector.",
             ErrorCode::Incompatible => "Yunta and this connector do not understand each other.",
-            ErrorCode::Unavailable | ErrorCode::Internal => {
-                "Yunta cannot take it now. If nothing starts in a few minutes, send your command again."
-            }
+            ErrorCode::Unavailable | ErrorCode::Internal => later,
         };
         let rule = self.rule.as_deref();
         let rule = rule.map_or_else(String::new, |rule| format!(" Rule: {}.", code(rule)));
@@ -298,6 +305,16 @@ mod tests {
         let again = both.to_send_again().unwrap();
         assert_eq!(again.code, ErrorCode::Unavailable);
         assert_eq!(again.rule.as_deref(), Some("draining"));
+
+        for (rule, comes_again) in [
+            ("parallel_runs", true),
+            ("rate_limited", true),
+            ("policy_denied", false),
+        ] {
+            let one = refused("shop", ErrorCode::Refused, rule);
+            let one = NotStarted::of(None, &all(&[&one])).unwrap();
+            assert_eq!(one.to_send_again().is_some(), comes_again, "{rule}");
+        }
 
         assert_eq!(
             NotStarted::of(None, &Ok(IngestionSubmitResult::default())),

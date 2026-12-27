@@ -555,6 +555,39 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_it_comes_again() {
     server.stop().await;
 }
 
+/// Four runs at a time have a place. Work that finds none starts when its delivery comes again and
+/// one of them is over.
+/// Reached by: `crates/client/src/not_started.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn work_that_finds_no_place_counts_when_its_delivery_comes_again() {
+    let server = Server::start().await;
+    let mut at_work = Vec::new();
+    for (issue, project) in [(8, "shop"), (8, "mobile"), (9, "shop"), (9, "mobile")] {
+        let run = server.run_for(issue, project).await;
+        server.decide(&run, "approve-run").await;
+        until("the run at work", || {
+            server.status(&run) == RunStatus::Running
+        })
+        .await;
+        at_work.push(run);
+    }
+    let run = "/yunta run fix --project shop";
+    let (status, answer) = server.deliver("delivery-1", 1, run).await;
+    assert_eq!(status, 503, "{answer}");
+    let told = "Workflow `fix` did not start in project `shop`. Yunta cannot take it now. \
+                If nothing starts in a few minutes, send your command again. Rule: `parallel_runs`.";
+    assert_eq!(server.answers(), [told]);
+    assert_eq!(server.runs().len(), 0);
+
+    server
+        .admin("run.close", json!({"run_id": at_work[0].id}))
+        .await;
+    let (status, answer) = server.deliver("delivery-1", 1, run).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(server.runs().len(), 1);
+    server.stop().await;
+}
+
 /// The trigger label starts the work of every rule that holds. A label added after it starts the
 /// work it brings and no other, also when the first run is over.
 /// Reached by: `crates/domain/src/ingestion.rs`, `crates/server/src/dispatch/ingestion.rs`
