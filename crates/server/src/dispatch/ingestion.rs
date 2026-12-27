@@ -460,9 +460,10 @@ fn no_run_anywhere(mut refused: Vec<RefusedDestination>) -> ProtocolError {
 /// the command has to name it too: whoever wrote it can answer. Nobody can for a label, so a
 /// project that several teams share is no reason to refuse one that their rules know.
 ///
-/// When the envelope says how the ticket was `before`, a rule that already held gives nothing. When
-/// no rule holds, the work goes where the envelope says if it says all of it, and is `denied`
-/// otherwise.
+/// When the envelope says how the ticket was `before`, a rule that already held gives nothing, and
+/// neither does an event of a ticket that no rule knows: a team hears of every edit in its tracker,
+/// and most are not for Yunta. For any other envelope that no rule holds for, the work goes where it
+/// says if it says all of it, and is `denied` otherwise.
 fn managed_destinations(
     catalog: &Catalog,
     person: &AuthContext,
@@ -563,6 +564,9 @@ fn managed_destinations(
         }
     }
     if !any_holds {
+        if envelope.before.is_some() && envelope.asked.is_none() {
+            return Ok(Vec::new());
+        }
         let restricted = catalog.restricted(person);
         let (Some(project_id), Some(workflow)) = (project, workflow) else {
             return Err(denied());
@@ -570,22 +574,20 @@ fn managed_destinations(
         if teams.is_empty() && restricted {
             return Err(denied());
         }
-        if envelope.before.is_none() {
-            let team = match teams.as_slice() {
-                [only] => Some(only.id.clone()),
-                _ if restricted => Some(catalog.single_workspace(person, &project_id)?),
-                // Somebody whose role runs the project without a team.
-                _ => None,
-            };
-            let to = Destination {
-                workspace: team,
-                project_id,
-                workflow,
-                workflow_chosen: false,
-                inputs: IngestionInputBindings::Literals(BTreeMap::new()),
-            };
-            found.push((to, Vec::new()));
-        }
+        let team = match teams.as_slice() {
+            [only] => Some(only.id.clone()),
+            _ if restricted => Some(catalog.single_workspace(person, &project_id)?),
+            // Somebody whose role runs the project without a team.
+            _ => None,
+        };
+        let to = Destination {
+            workspace: team,
+            project_id,
+            workflow,
+            workflow_chosen: false,
+            inputs: IngestionInputBindings::Literals(BTreeMap::new()),
+        };
+        found.push((to, Vec::new()));
     }
     Ok(found
         .into_iter()

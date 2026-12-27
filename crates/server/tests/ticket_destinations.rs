@@ -587,11 +587,34 @@ async fn a_label_added_later_starts_only_the_work_it_brings() {
             .contains(&"allowed: - - -".to_owned()));
     }
 
-    let unknown = changed(for_the_teams(ticket(&["docs"])), &[]);
-    let denied = managed.sends(&unknown).await.unwrap_err();
-    assert_eq!(denied.rule.as_deref(), Some("workspace_access"));
     let target_only = changed(ticket(&["docs"]), &[]);
     assert!(plain.goes(&target_only).await.is_empty());
+}
+
+/// Teams watch a tracker whose tickets are mostly not theirs, and every edit of one arrives.
+///
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn an_edit_of_a_ticket_no_rule_knows_brings_nothing() {
+    let rules = json!([automation("web", "shop", "shop", "fix")]);
+    let server = Server::managed(&[("checkout", &["shop"], rules)]).await;
+    let nothing = json!({ "runs": [], "refused": [] });
+    let docs = |actor: &str| {
+        let mut ticket = for_the_teams(ticket(&["docs"]));
+        ticket["trigger_actor"]["external_account_id"] = json!(actor);
+        ticket
+    };
+    for actor in ["ana-gh", "somebody-else"] {
+        let edited = server.sends(&changed(docs(actor), &[])).await.unwrap();
+        assert_eq!(edited, nothing, "{actor}");
+    }
+    assert_eq!(server.audited().await, ["allowed: - - -"; 2]);
+
+    let new_here = server.sends(&docs("ana-gh")).await.unwrap_err();
+    assert_eq!(new_here.rule.as_deref(), Some("workspace_access"));
+    let command = commanded(docs("ana-gh"), json!({}), true);
+    let command = server.sends(&command).await.unwrap_err();
+    assert_eq!(command.rule.as_deref(), Some("workspace_access"));
 }
 
 /// A connector sends an envelope again when it cannot tell what came of it. That starts nothing

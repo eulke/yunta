@@ -60,6 +60,7 @@ All notable product releases of Yunta are documented here.
 - A ticket event that is sent again gets the runs it already started, also when they are over, and starts only what was missing. Before, it could start finished work again.
 - A run counts the events that asked for its own work. Before, it took over the count of the run before it.
 - A change to a ticket starts only the work it brings, so the label of a second app starts that app alone. Before, any later change could start work that was already finished.
+- A change to a ticket that no automation matches starts nothing and is no error. Before, a server with workspaces refused it and left a denied row in the audit for every edit.
 - The project and the workflow that a person the bridge knows writes in a command win over the rules. Before, a rule replaced the workflow, and it still does for anybody else.
 - People from outside open one run on a ticket besides the configured one, whatever workflows they name.
 - Another workflow, another workspace, or other words of a person the bridge knows ask for work of their own. Before, such a request joined the run at work without a word. A command that joins a run now gets an answer that says which run does the work and how to start over.
