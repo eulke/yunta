@@ -43,6 +43,7 @@ pub(super) async fn start_work(
         let workflow = asked.workflow.as_ref().unwrap_or(&config.default_workflow);
         format!("Slack run ({workflow})")
     });
+    let words = asked.words.clone();
     let envelope = envelope_of(state, form, channel, thread, &title, asked);
     let work = envelope.fingerprint.clone();
     let answer = submit(&state.client, envelope).await?;
@@ -55,7 +56,8 @@ pub(super) async fn start_work(
     }
     let refused =
         |command: &str, why: &ProtocolError| lines_after_command(command, Err(why)).join("\n");
-    let rest = note(&state.client, commander, &work, &answer, refused).await;
+    let words = words.as_deref();
+    let rest = note(&state.client, commander, &work, words, &answer, refused).await;
     let rest = rest.unwrap_or_else(|error| {
         tracing::warn!(error = %error, "failed to read what a command leaves without a new run");
         Some("Some of this work has no new run, and Yunta cannot say more now.".into())

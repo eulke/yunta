@@ -17,12 +17,12 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
-    asks_for_a_run, code_items, execute_bridge_command, has_workspaces, http_status_for_error,
-    refusal_to_tell, run_event_poller, runs_of_ticket, written_command, BridgeCommand, Commander,
-    MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+    asks_for_a_run, choose_run_of_ticket, code_items, execute_bridge_command, has_workspaces,
+    http_status_for_error, refusal_to_tell, run_event_poller, runs_of_ticket, written_command,
+    BridgeCommand, Commander, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
-use yunta_client::not_started::{submit_command, submit_event};
+use yunta_client::not_started::{refusal_in_words, submit_command, submit_event};
 use yunta_client::written_command::{RunChoice, RunQuestion, WrittenCommand};
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
@@ -236,11 +236,6 @@ impl BridgeState {
             .await
             .finish_commit(delivery.to_string());
         Ok(())
-    }
-
-    async fn has_posted(&self, identity: &str) -> bool {
-        let key = format!("comment/{identity}");
-        self.seen_deliveries.lock().await.set.contains(&key)
     }
 
     async fn post_once(
@@ -693,8 +688,6 @@ struct CommentCommand<'a> {
 enum Relayed {
     /// `/yunta run` asked for runs.
     Submitted(IngestionSubmitResult),
-    /// Another delivery brought the comment before, and it has its answer.
-    AlreadyAnswered,
     /// It does not say which of several runs it is for, so it went to none.
     Asked(RunQuestion),
     /// A note goes on after its line, so nothing was added: the rest would be lost.
@@ -723,15 +716,14 @@ impl CommentCommand<'_> {
         state.post_once(self.answer_id(), number, comment).await
     }
 
-    /// Answers the comment with what became of its command. The webhook does not wait for it:
+    /// Answers the comment with `text`, when it says something. The webhook does not wait for it:
     /// GitHub gives a webhook ten seconds, and a rate limit can hold a comment for a minute. The
     /// command is settled by then, so a comment GitHub does not take is only logged.
-    fn answer_outcome(&self, state: &Arc<BridgeState>, outcome: Result<&Applied, &ProtocolError>) {
-        let text = outcome_text(self.written, outcome);
+    fn tell(&self, state: &Arc<BridgeState>, text: &str) {
         if text.is_empty() {
             return;
         }
-        let comment = crate::decorate_github_comment(&text, None, crate::GITHUB_COMMENT_LIMIT);
+        let comment = crate::decorate_github_comment(text, None, crate::GITHUB_COMMENT_LIMIT);
         let (identity, number) = (self.answer_id(), self.issue.number);
         let state = Arc::clone(state);
         tokio::spawn(async move {
@@ -751,14 +743,9 @@ async fn relay_command(
         let submitted = submit_run(state, command, asked).await?;
         return Ok(Relayed::Submitted(submitted));
     }
-    // An answer is the last word about its comment. Sent again when fewer runs are left, a command
-    // that got a question would fit one of them, which its writer did not choose.
-    if state.has_posted(&command.answer_id()).await {
-        return Ok(Relayed::AlreadyAnswered);
-    }
-    let person = Some(command.commander.person.clone());
-    let runs = runs_of_ticket(&state.client, command.ticket(), person.clone()).await?;
-    let choice = written.choose_run(&runs).ok_or_else(|| {
+    let (client, person) = (&state.client, &command.commander.person);
+    let choice = choose_run_of_ticket(client, command.ticket(), &written, person).await?;
+    let choice = choice.ok_or_else(|| {
         let (owner, repo, number) = (command.owner, command.repo, command.issue.number);
         ProtocolError::new(
             ErrorCode::NotFound,
@@ -774,8 +761,8 @@ async fn relay_command(
         RunChoice::Run(run_id) => run_id,
         RunChoice::Ask(question) => return Ok(Relayed::Asked(question)),
     };
-    let applied =
-        execute_bridge_command(&state.client, &run_id, written.command, person, None).await?;
+    let person = Some(person.clone());
+    let applied = execute_bridge_command(client, &run_id, written.command, person, None).await?;
     Ok(Relayed::Ran { run_id, applied })
 }
 
@@ -1030,9 +1017,12 @@ async fn dispatch_github_event_inner(
                 .as_ref()
                 .or(payload.sender.as_ref())
                 .map_or_else(|| "unknown".to_string(), GhActor::account_id);
-            let event_id = delivery_id
-                .map(|d| format!("github:{d}"))
-                .or_else(|| comment.id.map(|id| format!("github:comment-{id}")))
+            // A repository and its organization can each have a webhook, and both bring the comment.
+            // So it is the comment, and not its delivery, that says which event this is.
+            let event_id = comment
+                .id
+                .map(|id| format!("github:{owner}/{repo}:comment-{id}"))
+                .or_else(|| delivery_id.map(|d| format!("github:{d}")))
                 .ok_or_else(|| {
                     ProtocolError::invalid(
                         "missing_delivery_id",
@@ -1062,33 +1052,23 @@ async fn dispatch_github_event_inner(
             let not_relayed = |reason| json!({ "ok": true, "relayed": false, "reason": reason });
             match relay_command(state, &command).await {
                 Ok(Relayed::Submitted(res)) => Ok(json!({ "ok": true, "ingested": res })),
-                Ok(Relayed::AlreadyAnswered) => Ok(not_relayed("already_answered")),
                 Ok(Relayed::Asked(question)) => {
-                    command.answer(state, &question.text).await?;
+                    command.tell(state, &question.text);
                     Ok(not_relayed(question.reason))
                 }
                 Ok(Relayed::NoteOfSeveralLines) => {
-                    let hint = crate::decorate_github_comment(
-                        "**Note not added.** Your full comment stays here. Copy the text into **Add note** in the linked review, or post a new comment with `/yunta note <anchor> <text>` on one line.",
-                        None,
-                        crate::GITHUB_COMMENT_LIMIT,
-                    );
-                    state
-                        .post_once(
-                            format!("note/{}/{source}", issue.number),
-                            issue.number,
-                            hint,
-                        )
-                        .await?;
+                    let hint = "**Note not added.** Your full comment stays here. Copy the text into **Add note** in the linked review, or post a new comment with `/yunta note <anchor> <text>` on one line.";
+                    command.answer(state, hint).await?;
                     Ok(not_relayed("multiline_note"))
                 }
                 Ok(Relayed::Ran { run_id, applied }) => {
-                    command.answer_outcome(state, Ok(&applied));
+                    command.tell(state, &outcome_text(written, Ok(&applied)));
                     Ok(json!({ "ok": true, "relayed": true, "run_id": run_id }))
                 }
                 Err(refused) => {
                     let refused = refusal_to_tell(&state.client, &commander, refused).await?;
-                    command.answer_outcome(state, Err(&refused));
+                    let why = |command: &str, why: &ProtocolError| outcome_text(command, Err(why));
+                    command.tell(state, &refusal_in_words(written, &refused, why));
                     Ok(json!({ "ok": true, "relayed": false, "refused": refused }))
                 }
             }

@@ -422,15 +422,17 @@ fn in_scope(scope: &str, project: &str) -> Result<(), ProtocolError> {
 
 /// The error of a call that leaves every one of its destinations without a run. Whoever sent the
 /// event reads in its code and rule whether to send it again, so a reason that passes by itself
-/// goes first. It is the error of one destination as it is, and with `names_them` its message
-/// tells each of several.
+/// goes first. That somebody may not start work there goes last: a connector tells that to nobody,
+/// and the other reasons with it. It is the error of one destination as it is, and with
+/// `names_them` its message tells each of several.
 fn no_run_anywhere(refused: Vec<RefusedDestination>, names_them: bool) -> ProtocolError {
-    let passes = |one: &&RefusedDestination| match one.error.code {
+    let place = |one: &&RefusedDestination| match one.error.code {
         ErrorCode::Unavailable | ErrorCode::Internal => 0,
         _ if finds_no_place_yet(&one.error) => 1,
+        ErrorCode::Forbidden => 3,
         _ => 2,
     };
-    let first = refused.iter().min_by_key(passes);
+    let first = refused.iter().min_by_key(place);
     let first = first.map(|one| one.error.clone());
     let first = first.unwrap_or_else(|| ProtocolError::internal("no destination to refuse"));
     if refused.len() == 1 || !names_them {

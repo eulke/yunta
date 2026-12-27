@@ -4,8 +4,9 @@
 //! A run that starts speaks for itself: it writes to where it was asked for. Work that did not start
 //! says nothing, so the person who sent the command waits for something that does not come. It has two
 //! reasons: a run already has that work, or its place refused it while another place took its own. A
-//! command that every place refused is an error, told like the refusal of any other command, with
-//! [`refusal_to_tell`](crate::bridge::refusal_to_tell).
+//! command that every place refused is an error, like the refusal of any other command:
+//! [`refusal_to_tell`](crate::bridge::refusal_to_tell) says whether it is told, and
+//! [`refusal_in_words`] says it.
 //!
 //! Only somebody who can act on a run is told, or somebody the connector vouches for, because a
 //! ticket can be public and its runs belong to projects a stranger does not know.
@@ -18,7 +19,8 @@ use yunta_protocol::methods::{IngestionSubmitParams, IngestionSubmitResult, Refu
 use yunta_protocol::views::RunView;
 
 use crate::bridge::{
-    has_workspaces, is_about_the_command, or_unavailable, runs_of_ticket, Commander,
+    has_workspaces, is_about_the_command, or_unavailable, parse_written_command, runs_of_ticket,
+    BridgeCommand, Commander,
 };
 use crate::command_words::quoted;
 use crate::http::HttpClient;
@@ -58,8 +60,13 @@ where
     Posted: Future<Output = Result<(), ProtocolError>>,
 {
     let ticket = envelope.fingerprint.clone();
+    let words = envelope
+        .asked
+        .as_ref()
+        .and_then(|asked| asked.words.clone());
     let answer = submit(client, envelope).await?;
-    let note = note(client, commander, &ticket, &answer, refused).await;
+    let words = words.as_deref();
+    let note = note(client, commander, &ticket, words, &answer, refused).await;
     let is_told = matches!(note, Ok(Some(_)));
     let posted = match note {
         Ok(Some(note)) => post(note).await,
@@ -89,13 +96,14 @@ pub async fn submit(
 }
 
 /// What `commander` is told of the work of `ticket`, a fingerprint, that `answer` leaves without a
-/// new run, in Markdown and in the words of `refused` for each place that refused it. `None` when
-/// all of it started, when they are not somebody to tell, or when the server has workspaces, whose
-/// runs belong to teams.
+/// new run, in Markdown and in the words of `refused` for each place that refused it. `asked` is what
+/// they wrote for the run to work from. `None` when all of it started, when they are not somebody to
+/// tell, or when the server has workspaces, whose runs belong to teams.
 pub async fn note(
     client: &HttpClient,
     commander: &Commander,
     ticket: &str,
+    asked: Option<&str>,
     answer: &IngestionSubmitResult,
     refused: impl Fn(&str, &ProtocolError) -> String,
 ) -> Result<Option<String>, ProtocolError> {
@@ -115,15 +123,57 @@ pub async fn note(
         }
         Err(error) => return Err(error),
     };
-    Ok(Some(rest_of(answer, &runs, can_act, refused)).filter(|note| !note.is_empty()))
+    Ok(Some(rest_of(answer, &runs, can_act, asked, refused)).filter(|note| !note.is_empty()))
 }
 
-/// A paragraph for each of the `runs` that had the work already, and then the places that refused it,
-/// one after the other.
+/// What the person who wrote `command` reads of its `refusal`, in the words of `refused`, which
+/// writes a command and why it is refused. A `/yunta run` that several places refused has a reason in
+/// each.
+#[must_use]
+pub fn refusal_in_words(
+    command: &str,
+    refusal: &ProtocolError,
+    refused: impl Fn(&str, &ProtocolError) -> String,
+) -> String {
+    let places = RefusedDestination::of_refusal(refusal);
+    if places.is_empty() {
+        return refused(command, refusal);
+    }
+    let asked = match parse_written_command(command) {
+        Ok(BridgeCommand::Run(asked)) => asked.words,
+        _ => None,
+    };
+    in_each_place(&places, asked.as_deref(), refused)
+}
+
+/// Why each of `places` refused its work, one after the other in the words of `refused`, with the
+/// command that asks for the same work there and nowhere else.
+fn in_each_place(
+    places: &[RefusedDestination],
+    asked: Option<&str>,
+    refused: impl Fn(&str, &ProtocolError) -> String,
+) -> String {
+    let of_place = |place: &RefusedDestination| {
+        let (workflow, project) = (quoted(&place.workflow), quoted(&place.project));
+        let mut command = format!("/yunta run {workflow} --project {project}");
+        if let Some(asked) = asked {
+            command.push(' ');
+            command.push_str(&quoted(asked));
+        }
+        refused(&command, &for_a_person(&place.error))
+    };
+    let mut told: Vec<_> = places.iter().map(of_place).collect();
+    // Places read the same when the command and the reason are kept from who reads.
+    told.dedup();
+    told.join("\n")
+}
+
+/// A paragraph for each of the `runs` that had the work already, and then the places that refused it.
 fn rest_of(
     answer: &IngestionSubmitResult,
     runs: &[RunView],
     can_act: bool,
+    asked: Option<&str>,
     refused: impl Fn(&str, &ProtocolError) -> String,
 ) -> String {
     let had_it = |run: &&RunView| {
@@ -132,19 +182,14 @@ fn rest_of(
     };
     let joined = runs.iter().filter(had_it);
     let joined = joined.map(|run| already_there(run, can_act));
-    let of_place = |place: &RefusedDestination| {
-        let (workflow, project) = (quoted(&place.workflow), quoted(&place.project));
-        let command = format!("/yunta run {workflow} --project {project}");
-        refused(&command, &for_a_person(&place.error))
-    };
-    let refused: Vec<_> = answer.refused.iter().map(of_place).collect();
-    let refused = Some(refused.join("\n")).filter(|refused| !refused.is_empty());
+    let refused = in_each_place(&answer.refused, asked, refused);
+    let refused = Some(refused).filter(|refused| !refused.is_empty());
     let paragraphs: Vec<_> = joined.chain(refused).collect();
     paragraphs.join("\n\n")
 }
 
-/// `refused` as a person reads it beside the work that did start. What is not about the command
-/// has a sentence of its own, because its message is for whoever runs Yunta.
+/// `refused` as a person reads it beside what became of the work in other places. What is not about
+/// the command has a sentence of its own, because its message is for whoever runs Yunta.
 fn for_a_person(refused: &ProtocolError) -> ProtocolError {
     if is_about_the_command(refused) {
         return refused.clone();
@@ -215,8 +260,9 @@ mod tests {
     }
 
     /// Each place that has no new run is told apart: a run that had its work with what to do about
-    /// it, and a place that refused it with the command for that place alone. What a daemon says of
-    /// itself stays with it.
+    /// it, and a place that refused it with the command for that place alone, which asks for the same
+    /// work. What a daemon says of itself stays with it. A refusal of all the places says the same of
+    /// each, and one that hides them says it once.
     /// Reached by: `crates/server/src/dispatch/ingestion.rs`
     #[test]
     fn every_place_without_a_new_run_is_told_with_its_reason() {
@@ -247,15 +293,31 @@ mod tests {
                 error.fix
             )
         };
+        let places = "/yunta run yunta/fix --project mobile 'It'\\''s #42': not_found verify `workflow` \
+             identifier `yunta/fix` exists\n\
+             /yunta run yunta/fix --project 'My site' 'It'\\''s #42': draining Yunta cannot take it \
+             now. If nothing starts in a few minutes, send this command.";
         assert_eq!(
-            rest_of(&answer, &of_ticket, true, refused),
-            "Run `QA0001` (`api`, `yunta/fix`) already has this work and is running, so nothing new \
-             started. To start again, close that run with `/yunta --run QA0001 close` and send your \
-             command again.\n\n\
-             /yunta run yunta/fix --project mobile: not_found verify `workflow` identifier `yunta/fix` \
-             exists\n\
-             /yunta run yunta/fix --project 'My site': draining Yunta cannot take it now. If nothing \
-             starts in a few minutes, send this command."
+            rest_of(&answer, &of_ticket, true, Some("It's #42"), refused),
+            format!(
+                "Run `QA0001` (`api`, `yunta/fix`) already has this work and is running, so nothing \
+                 new started. To start again, close that run with `/yunta --run QA0001 close` and \
+                 send your command again.\n\n{places}"
+            )
+        );
+
+        let everywhere = ProtocolError::not_found("workflow", "yunta/fix")
+            .with_data(json!({"refused": answer.refused}));
+        let command = r"/yunta run yunta/fix It\'s #42";
+        assert_eq!(refusal_in_words(command, &everywhere, refused), places);
+        let hidden = |_: &str, _: &ProtocolError| "a command: refused".to_owned();
+        let told = refusal_in_words(command, &everywhere, hidden);
+        assert_eq!(told, "a command: refused");
+        let nowhere = ProtocolError::not_found("run", "QA0001");
+        let told = refusal_in_words("/yunta stop", &nowhere, refused);
+        assert_eq!(
+            told,
+            "/yunta stop: not_found verify `run` identifier `QA0001` exists"
         );
     }
 

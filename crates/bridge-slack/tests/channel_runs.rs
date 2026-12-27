@@ -50,6 +50,20 @@ nodes:
     outputs: { summary: text }
 "#;
 
+/// The config of each project.
+const CONFIG: &str = "version: 1
+runners:
+  builder: {provider: claude, model: sonnet}
+";
+
+/// What the config of the daemon adds so that a command goes to both apps.
+const BOTH_APPS: &str = "server:
+  ingestion:
+    routing:
+      - {project_id: shop, workflow: fix, continue: true}
+      - {project_id: mobile, workflow: fix}
+";
+
 /// A workflow that only waits for a person.
 const CHECK_WF: &str = r#"version: 1
 description: Ask a person
@@ -166,16 +180,20 @@ impl Connection {
 
 impl Server {
     async fn start() -> Self {
+        Self::with_rules("").await
+    }
+
+    /// Starts with `rules` added to the config that the daemon reads its rules from.
+    async fn with_rules(rules: &str) -> Self {
         let tmp = TempDir::new().unwrap();
         std::fs::create_dir_all(tmp.path().join("person")).unwrap();
         for project in ["shop", "mobile"] {
             let root = tmp.path().join(project);
             std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
-            std::fs::write(
-                root.join(".yunta/config.yaml"),
-                "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
-            )
-            .unwrap();
+            // The daemon reads its rules from the project it is opened in.
+            let rules = if project == "shop" { rules } else { "" };
+            let config = format!("{CONFIG}{rules}");
+            std::fs::write(root.join(".yunta/config.yaml"), config).unwrap();
             for (name, workflow) in [("fix", FIX_WF), ("check", CHECK_WF)] {
                 let path = root.join(format!(".yunta/workflows/{name}.yaml"));
                 std::fs::write(path, workflow).unwrap();
@@ -536,8 +554,35 @@ async fn a_command_that_starts_nothing_is_answered_in_private() {
     server.stop().await;
 }
 
+/// A command goes to two apps. The reason of one that cannot start comes with the command for that
+/// app alone, which asks for the same work.
+/// Reached by: `crates/client/src/not_started.rs`, `crates/client/src/command_words.rs`
+#[tokio::test]
+async fn the_app_that_does_not_start_is_told_with_its_own_command() {
+    let server = Server::with_rules(BOTH_APPS).await;
+    let without_fix = |project: &str| {
+        let fix = format!("{project}/.yunta/workflows/fix.yaml");
+        std::fs::remove_file(server._tmp.path().join(fix)).unwrap();
+        format!(
+            "not found [not_found]: /yunta run fix --project {project} 'Fix the cart, as in #42'\n\
+             fix: verify `workflow` identifier `fix` exists"
+        )
+    };
+    let mobile = without_fix("mobile");
+    let run = "run fix Fix the cart, as in #42";
+    let answer = server.command("one", run).await;
+    let started = format!("Run submitted ({}).", server.run_of("shop").id);
+    assert_eq!(answer["text"], format!("{started}\n\n{mobile}"));
+
+    let shop = without_fix("shop");
+    let answer = server.command("two", run).await;
+    assert_eq!(answer["text"], format!("{shop}\n{mobile}"));
+    server.stop().await;
+}
+
 /// A command typed in a channel that has the runs of two projects goes to the one its state fits.
-/// When both fit it goes to none, and the person alone gets the command for each.
+/// When both fit it goes to none, and the person alone gets the command for each. One that names
+/// both is refused.
 /// Reached by: `crates/client/src/written_command.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_command_in_a_channel_with_two_runs_never_picks_one_by_itself() {
@@ -572,6 +617,14 @@ async fn a_command_in_a_channel_with_two_runs_never_picks_one_by_itself() {
             assert_eq!(Server::offered(&answer, run), named);
         }
     }
+    let (one, other) = (mobile.id.short_id(), shop.id.short_id());
+    let both = format!("stop --run {one} --run {other}");
+    let answer = server.command("both", &both).await;
+    let refused = format!("invalid [invalid_bridge_command]: /yunta {both}\nfix: ");
+    assert!(
+        answer["text"].as_str().unwrap().starts_with(&refused),
+        "{answer}"
+    );
     assert_eq!(states(), [RunStatus::Running; 2]);
     assert_eq!(server.messages.lock().unwrap().len(), posted);
 

@@ -2831,6 +2831,16 @@ pub struct RefusedDestination {
     pub error: ProtocolError,
 }
 
+impl RefusedDestination {
+    /// The destinations that `error` leaves without a run, when it is the refusal of several.
+    #[must_use]
+    pub fn of_refusal(error: &ProtocolError) -> Vec<Self> {
+        let refused = error.data.get("refused").cloned();
+        let refused = refused.and_then(|refused| serde_json::from_value(refused).ok());
+        refused.unwrap_or_default()
+    }
+}
+
 /// Parameters for `adoption.status`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AdoptionStatusParams {

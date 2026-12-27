@@ -149,6 +149,8 @@ const NEEDS_HUMAN: &str = "21";
 #[derive(Default)]
 struct Issue {
     comments: Vec<Value>,
+    /// Whether Jira answers that it gets too many requests to who reads the comments.
+    too_many_reads: bool,
     links: Vec<Value>,
     /// Every transition it took, in order.
     moves: Vec<String>,
@@ -163,10 +165,17 @@ impl Issue {
 
 type Issues = Arc<Mutex<BTreeMap<String, Issue>>>;
 
-async fn read_comments(State(issues): State<Issues>, Path(key): Path<String>) -> Json<Value> {
+async fn read_comments(
+    State(issues): State<Issues>,
+    Path(key): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
     let mut issues = issues.lock().unwrap();
-    let comments = &issues.entry(key).or_default().comments;
-    Json(json!({"comments": comments, "total": comments.len()}))
+    let issue = issues.entry(key).or_default();
+    if issue.too_many_reads {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let comments = &issue.comments;
+    Ok(Json(json!({"comments": comments, "total": comments.len()})))
 }
 
 async fn add_comment(
@@ -359,6 +368,17 @@ impl Server {
     }
 
     async fn connect_with(&self, config: JiraBridgeConfig) -> JiraBridgeServer {
+        let api = JiraApiConfig {
+            base_url: self.jira.clone(),
+            email: None,
+            api_token: "token".into(),
+        };
+        let api = JiraApiClient::new(api, &ClientCaBundle::default()).unwrap();
+        self.open(config, Some(api)).await
+    }
+
+    /// Starts a connector that reaches Jira through `api`, or that only hears from it.
+    async fn open(&self, config: JiraBridgeConfig, api: Option<JiraApiClient>) -> JiraBridgeServer {
         let way = serve(Arc::clone(&self.way), self.remote.local_addr());
         let address = way.await.to_string();
         let client = HttpClient::connect(
@@ -368,12 +388,6 @@ impl Server {
             "0.1.0",
             Surface::Bridge,
         );
-        let api = JiraApiConfig {
-            base_url: self.jira.clone(),
-            email: None,
-            api_token: "token".into(),
-        };
-        let api = JiraApiClient::new(api, &ClientCaBundle::default()).unwrap();
         let config = JiraBridgeConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             webhook_secret: SECRET.into(),
@@ -383,7 +397,7 @@ impl Server {
         let now_ms = Arc::clone(&self.now_ms);
         let clock = Arc::new(move || now_ms.load(Ordering::Relaxed));
         let client = client.await.unwrap();
-        let bridge = JiraBridgeServer::bind_with_clock(config, client, Some(api), clock);
+        let bridge = JiraBridgeServer::bind_with_clock(config, client, api, clock);
         bridge.await.unwrap()
     }
 
@@ -551,6 +565,16 @@ impl Server {
         comments
     }
 
+    /// The `count` answers on `issue` to commands that went to no run, once they are there: the
+    /// webhook does not wait for them.
+    async fn questions(&self, issue: &str, count: usize) -> Vec<String> {
+        let asked = || self.comments_that_say(issue, "nothing was sent");
+        until("the questions on the issue", || asked().len() >= count).await;
+        let questions = asked();
+        assert_eq!(questions.len(), count, "{questions:?}");
+        questions
+    }
+
     fn is_done(&self, issue: &str) -> bool {
         let issues = self.issues.lock().unwrap();
         issues.get(issue).is_some_and(Issue::is_done)
@@ -705,6 +729,57 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_jira_sends_it_again()
     server.stop(bridge).await;
 }
 
+/// A connector with no access to Jira's API can tell nobody that there is no room for a run. So Jira
+/// has to send the comment again, and the run starts then.
+/// Reached by: `crates/client/src/not_started.rs`
+#[tokio::test]
+async fn a_request_that_nobody_is_told_about_comes_again() {
+    let server = Server::start().await;
+    let bridge = server.open(JiraBridgeConfig::default(), None).await;
+    let alice = ("acct-alice", "atlassian");
+    let run = "/yunta run fix --project shop";
+    let mut payload = comment_created(alice, "PAY-1", 1, run);
+    // Work of the organization's own starts at once, so it needs room.
+    payload["issue"]["fields"]["reporter"] = json!({"accountType": "atlassian"});
+    for (room, answered, runs) in [(0, 503, 0), (1, 200, 1)] {
+        let config = format!("{CONFIG}limits: {{parallel_runs: {room}}}\n");
+        let shop = server._tmp.path().join("shop/.yunta/config.yaml");
+        std::fs::write(shop, config).unwrap();
+        let (status, answer) = server.send(&bridge, &payload).await;
+        assert_eq!(status, answered, "{answer}");
+        assert_eq!(server.runs("PAY-1").len(), runs);
+    }
+    server.stop(bridge).await;
+}
+
+/// Jira can refuse to say which comments an issue has. The answer goes on it all the same, because
+/// two are better than none.
+/// Reached by: `crates/client/src/not_started.rs`
+#[tokio::test]
+async fn an_answer_goes_on_an_issue_whose_comments_jira_does_not_tell() {
+    let server = Server::start().await;
+    let bridge = server.connect().await;
+    let issue = Issue {
+        too_many_reads: true,
+        ..Issue::default()
+    };
+    server.issues.lock().unwrap().insert("PAY-1".into(), issue);
+    server.run_for("PAY-1", "shop").await;
+    for (id, workflow, says) in [
+        (1, "nothing", "'workflow' identifier 'nothing'"),
+        (2, "fix", "already has this work"),
+    ] {
+        let run = format!("/yunta run {workflow} --project shop");
+        let (status, answer) = server.comment(&bridge, "PAY-1", id, &run).await;
+        assert_eq!(status, 200, "{answer}");
+        until("the answer on the issue", || {
+            server.comments_that_say("PAY-1", says).len() == 1
+        })
+        .await;
+    }
+    server.stop(bridge).await;
+}
+
 /// A connector without a trigger asks the daemon whether it sends issues to teams. With no answer
 /// it cannot leave the issue out, so Jira has to send it again.
 /// Reached by: `crates/client/src/bridge.rs`
@@ -843,7 +918,7 @@ async fn an_update_starts_the_work_it_brings() {
 /// With a run in each of two projects, a command on the issue goes to the run it names or to the
 /// only one whose state it fits. Otherwise it goes to none, and the issue gets one answer with the
 /// command for each run.
-/// Reached by: `crates/client/src/written_command.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+/// Reached by: `crates/client/src/written_command.rs`, `crates/client/src/bridge.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     let server = Server::start().await;
@@ -852,10 +927,9 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     let mobile = server.run_for("PAY-7", "mobile").await;
     let of_another_issue = server.run_for("PAY-8", "shop").await;
     let say = async |id: u64, body: &str| server.comment(&bridge, "PAY-7", id, body).await;
-    let questions = || server.comments_that_say("PAY-7", "nothing was sent");
 
     assert_eq!(say(1, "/yunta stop").await, not_sent("several_runs"));
-    let question = questions().remove(0);
+    let question = server.questions("PAY-7", 1).await.remove(0);
     let stop_shop = command_for(&question, &shop);
     assert_eq!(
         [stop_shop.as_str(), &command_for(&question, &mobile)],
@@ -870,16 +944,17 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     // The same delivery again leaves one answer, also when the connector has forgotten the first.
     assert_eq!(say(1, "/yunta stop").await.0, 409);
     let restarted = server.connect().await;
-    let again = server.comment(&restarted, "PAY-7", 1, "/yunta stop").await;
-    assert_eq!(again, not_sent("already_answered"));
+    let (status, answer) = server.comment(&restarted, "PAY-7", 1, "/yunta stop").await;
+    assert_eq!(status, 409, "{answer}");
     restarted.stop().await;
-    assert_eq!(questions(), [question]);
 
     // A run of another issue is not one of this one's, whatever names it.
     let named = format!("/yunta stop --run {}", of_another_issue.id);
     assert_eq!(say(2, &named).await, not_sent("unknown_run"));
-    let answer = questions().remove(1);
-    assert_eq!(command_for(&answer, &shop), stop_shop);
+    let answers = server.questions("PAY-7", 2).await;
+    assert_eq!(answers[0], question);
+    let answer = &answers[1];
+    assert_eq!(command_for(answer, &shop), stop_shop);
     assert!(!answer.contains(of_another_issue.id.short_id()), "{answer}");
     assert_eq!(server.status(&of_another_issue), RunStatus::Waiting);
 
@@ -906,11 +981,11 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     assert_eq!(say(6, words).await, not_sent("several_runs"));
 
     // Somebody the daemon would not let act is told nothing of the runs.
-    let told = questions().len();
+    server.questions("PAY-7", 4).await;
     let stranger = ("acct-mallory", "atlassian");
     let stranger = server.comment_by(stranger, &bridge, "PAY-7", 8, "/yunta stop");
     assert_eq!(stranger.await.0, 403);
-    assert_eq!(questions().len(), told);
+    server.questions("PAY-7", 4).await;
 
     // The command of the first answer goes to its run alone.
     assert_eq!(say(7, &stop_shop).await, sent("stop"));
@@ -922,7 +997,7 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
 /// A comment that got a question comes again when one of the runs is over, from a connector that has
 /// forgotten it. Its command would fit the other run now, and still goes to none: its writer did not
 /// choose that run.
-/// Reached by: `crates/client/src/written_command.rs`
+/// Reached by: `crates/client/src/bridge.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_question_is_the_last_word_about_its_comment() {
     let server = Server::start().await;
@@ -942,13 +1017,10 @@ async fn a_question_is_the_last_word_about_its_comment() {
     bridge.stop().await;
     let bridge = server.connect().await;
     for (id, body, _) in commands {
-        let again = server.comment(&bridge, "PAY-1", id, body).await;
-        assert_eq!(again, not_sent("already_answered"), "{body}");
+        let (status, answer) = server.comment(&bridge, "PAY-1", id, body).await;
+        assert_eq!(status, 409, "{body}: {answer}");
     }
-    assert_eq!(
-        server.comments_that_say("PAY-1", "nothing was sent").len(),
-        commands.len()
-    );
+    server.questions("PAY-1", commands.len()).await;
     assert_eq!(server.status(&mobile), RunStatus::Waiting);
     let close = server.comment(&bridge, "PAY-1", 4, commands[0].1).await;
     assert_eq!(close, sent("close"));
@@ -1216,8 +1288,8 @@ async fn a_restricted_comment_is_not_repeated_on_its_issue() {
         let is_open = id == 3;
         let asked = send(id, "/yunta say The key leaks in cart.rs").await;
         assert_eq!(asked, not_sent("several_runs"));
-        let question = server.comments_that_say("PAY-1", "nothing was sent").pop();
-        let question = question.unwrap();
+        let count = usize::try_from(id).unwrap();
+        let question = server.questions("PAY-1", count).await.pop().unwrap();
         assert_eq!(question.contains("cart.rs"), is_open, "{mark}: {question}");
         for run in &runs {
             let flag = format!("--run {}", run.id.short_id());
@@ -1227,7 +1299,6 @@ async fn a_restricted_comment_is_not_repeated_on_its_issue() {
         let (status, answer) = send(10 + id, "/yunta run leak --project acquired").await;
         assert_eq!(status, 200, "{mark}: {answer}");
         let answers = || server.comments_that_say("PAY-1", "fix: ");
-        let count = usize::try_from(id).unwrap();
         until("the answer on the issue", || answers().len() == count).await;
         let refused = if is_open {
             "not found [not_found]: /yunta run leak --project acquired\n\
@@ -1237,6 +1308,22 @@ async fn a_restricted_comment_is_not_repeated_on_its_issue() {
              fix: give it in Yunta to read why, because the reason can repeat it"
         };
         assert_eq!(answers().pop().unwrap(), refused, "{mark}");
+
+        let grant = format!("/yunta grant {id} --cap visits --run {}", runs[0].id);
+        assert_eq!(send(20 + id, &grant).await, sent("grant"), "{mark}");
+        let applied = if is_open {
+            format!("Granted the run {id} more visits")
+        } else {
+            "Applied a command that not everybody here can read\n\
+             Open the run in Yunta to read what it changed"
+                .into()
+        };
+        let said = || server.comments_that_say("PAY-1", &applied);
+        let expected = if is_open { 1 } else { count };
+        until("what it applied on the issue", || said().len() == expected).await;
+        assert_eq!(said().pop().unwrap(), applied, "{mark}");
     }
+    let granted = server.comments_that_say("PAY-1", "Granted");
+    assert_eq!(granted.len(), 1, "{granted:?}");
     server.stop(bridge).await;
 }

@@ -36,7 +36,8 @@ const WORKSPACE_RUN_FLAGS: [&str; 2] = ["--operation", "--input"];
     disable_help_subcommand = true
 )]
 struct SlashCommand {
-    #[arg(long, global = true)]
+    // A second `--run` is no error here: the parser of the live commands refuses it, and says why.
+    #[arg(long, global = true, overrides_with = "run")]
     run: Option<String>,
     #[command(subcommand)]
     command: Command,

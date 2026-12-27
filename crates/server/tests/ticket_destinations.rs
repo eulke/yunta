@@ -764,8 +764,9 @@ async fn a_connector_is_told_no_folder_of_the_server() {
     assert!(told.contains(root.to_str().unwrap()), "{told}");
 }
 
-/// Whoever sent an event reads in the first reason whether to send it again. A lack of room passes
-/// by itself and a wrong configuration does not, whatever rule comes first.
+/// Whoever sent an event reads in the first reason whether to send it again, and whoever asked for
+/// the work what is wrong with it. A lack of room passes by itself and a wrong configuration does
+/// not. That somebody may not start work in one app says nothing of the others.
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn a_reason_that_passes_goes_first_when_no_app_starts() {
@@ -791,6 +792,15 @@ nodes:
     );
     let place = |app: &str| neither.fix.find(&format!("`fix` in `{app}`")).unwrap();
     assert!(place("shop") < place("mobile"), "{}", neither.fix);
+
+    write("mobile/.yunta/config.yaml", BOTH_APPS).unwrap();
+    std::fs::remove_file(server.tmp.path().join("mobile/.yunta/workflows/fix.yaml")).unwrap();
+    let of_mobile = connector(Some("mobile"));
+    let both = ticket(&["shop", "mobile"]);
+    let neither = server.sends_as(&of_mobile, &both).await.unwrap_err();
+    let rules = [0, 1].map(|place| &neither.data["refused"][place]["error"]["rule"]);
+    assert_eq!(rules, ["project_scope_denied", "not_found"]);
+    assert_eq!(neither.rule.as_deref(), Some("not_found"));
 }
 
 /// A ticket can be read by people who do not know the projects of a team, so a connector gets one

@@ -41,13 +41,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
-    asks_for_a_run, build_decision_link, build_run_link, code_items, execute_bridge_command,
-    has_workspaces, http_status_for_error, primary_decision_anchor, refusal_to_tell,
-    run_event_poller, runs_of_ticket, written_command, BridgeCommand, Commander,
+    asks_for_a_run, build_decision_link, build_run_link, choose_run_of_ticket, code_items,
+    execute_bridge_command, has_workspaces, http_status_for_error, primary_decision_anchor,
+    refusal_to_tell, run_event_poller, written_command, BridgeCommand, Commander,
     MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
-use yunta_client::not_started::{submit_command, submit_event};
+use yunta_client::not_started::{refusal_in_words, submit_command, submit_event};
 use yunta_client::written_command::{run_name, RunChoice, RunQuestion, WrittenCommand};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
@@ -822,40 +822,37 @@ pub fn classify_jira_trust(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> 
 const RESTRICTED_COMMAND: &str = "a command that not everybody here can read";
 
 /// What became of `command`, or of a part of it, as a comment on the issue of `ev` tells it: each
-/// line as code. Empty when there is nothing to tell.
+/// line as code. Empty when there is nothing to tell. What a command changed and why it is refused
+/// can repeat words of it, so a restricted one keeps them out too.
 fn outcome_text(
     ev: &JiraWebhookEvent,
     command: &str,
     outcome: Result<&Applied, &ProtocolError>,
 ) -> String {
     let lines = match outcome {
-        // The reason can repeat words of the command, so it stays out too.
         Err(refused) if ev.comment_is_restricted => {
             let why = "give it in Yunta to read why, because the reason can repeat it";
             let refused = ProtocolError::new(refused.code, refused.rule.as_deref(), why);
             lines_after_command(RESTRICTED_COMMAND, Err(&refused))
         }
+        Ok(applied) if ev.comment_is_restricted && *applied != Applied::default() => vec![
+            format!("Applied {RESTRICTED_COMMAND}"),
+            "Open the run in Yunta to read what it changed".into(),
+        ],
         outcome => lines_after_command(command, outcome),
     };
     code_items(&lines).trim_end().to_owned()
 }
 
-/// Comments what became of the `command` of `ev`, once, on the issue the person wrote it on. The
+/// Comments `text`, when it says something, on the issue of `ev` as the answer to its `command`. The
 /// webhook does not wait for it, because a rate limit can hold a comment for a minute. The command
 /// is settled by then, so a comment Jira does not take is only logged.
-fn comment_outcome(
-    api: &JiraApiClient,
-    ev: &JiraWebhookEvent,
-    command: &str,
-    outcome: Result<&Applied, &ProtocolError>,
-) {
-    let text = outcome_text(ev, command, outcome);
-    if text.is_empty() {
+fn tell_on_issue(state: &JiraServerState, ev: &JiraWebhookEvent, command: &str, text: String) {
+    let Some(api) = state.api.clone().filter(|_| !text.is_empty()) else {
         return;
-    }
+    };
     // Somebody Yunta does not know can ask for a run, and nothing spends their delivery.
     let can_come_again = asks_for_a_run(command);
-    let api = api.clone();
     let issue_key = ev.issue_key.clone();
     let delivery = ev.webhook_event_id.clone();
     tokio::spawn(async move {
@@ -899,20 +896,18 @@ impl<'a> Answer<'a> {
         }
     }
 
-    async fn is_posted(self) -> Result<bool, ProtocolError> {
-        let Self { api, issue_key, .. } = self;
-        api.has_delivery_comment(issue_key, self.cause()).await
-    }
-
     async fn post(self, markdown: &str) -> Result<(), ProtocolError> {
         let Self { api, issue_key, .. } = self;
         let comment = markdown_to_adf(markdown);
         api.post_comment(issue_key, &comment, self.cause()).await
     }
 
-    /// Posts it unless another delivery of the command did.
+    /// Posts it unless another delivery of the command did. When Jira cannot say, it posts it: two
+    /// answers are better than none.
     async fn post_once(self, markdown: &str) -> Result<(), ProtocolError> {
-        if self.is_posted().await? {
+        let Self { api, issue_key, .. } = self;
+        let is_posted = api.has_delivery_comment(issue_key, self.cause()).await;
+        if is_posted.unwrap_or(false) {
             return Ok(());
         }
         self.post(markdown).await
@@ -923,8 +918,6 @@ impl<'a> Answer<'a> {
 enum Relayed {
     /// `/yunta run` asked for runs.
     Submitted(IngestionSubmitResult),
-    /// Another delivery brought the command before, and it has its answer.
-    AlreadyAnswered,
     /// It does not say which of several runs it is for, so it went to none.
     Asked(RunQuestion),
     Ran {
@@ -939,19 +932,20 @@ async fn relay_command(
     command: &str,
     commander: &Commander,
 ) -> Result<Relayed, ProtocolError> {
-    let (client, config, answer) = (&*state.client, &state.config, Answer::to(state, ev));
+    let (client, config) = (&*state.client, &state.config);
     let mut written = WrittenCommand::read(command)?;
     if let BridgeCommand::Run(asked) = written.command {
         let envelope = work_item_of(config, ev, Some(asked), None);
-        let refused = |command: &str, why: &ProtocolError| outcome_text(ev, command, Err(why));
-        let post = |text: String| async move {
-            match answer {
-                Some(answer) => answer.post_once(&text).await,
-                None => Ok(()),
-            }
-        };
         let _waits = state.requests.begin(&ev.issue_key);
-        let submitted = submit_command(client, envelope, commander, refused, post).await?;
+        let submitted = match Answer::to(state, ev) {
+            Some(answer) => {
+                let why = |command: &str, why: &ProtocolError| outcome_text(ev, command, Err(why));
+                let post = |text: String| async move { answer.post_once(&text).await };
+                submit_command(client, envelope, commander, why, post).await?
+            }
+            // Nobody is told, so what cannot start now has to come again by itself.
+            None => submit_event(client, envelope).await?,
+        };
         return Ok(Relayed::Submitted(submitted));
     }
     // A relay that signs its own payload can name the decision and the run beside the comment,
@@ -966,20 +960,13 @@ async fn relay_command(
     if ev.comment_is_restricted {
         written = written.in_private();
     }
-    let person = Some(commander.person.clone());
+    let person = &commander.person;
     let run_id = match ev.run_id.clone().filter(|_| written.run.is_none()) {
         Some(named) => named,
         None => {
-            // An answer is the last word about its comment. Sent again when fewer runs are left, a
-            // command that got a question would fit one of them, which its writer did not choose.
-            if let Some(answer) = answer {
-                if answer.is_posted().await? {
-                    return Ok(Relayed::AlreadyAnswered);
-                }
-            }
             let fingerprint = WorkItemEnvelope::jira_fingerprint(&config.site_id, &ev.issue_key);
-            let runs = runs_of_ticket(client, fingerprint, person.clone()).await?;
-            let choice = written.choose_run(&runs).ok_or_else(|| {
+            let choice = choose_run_of_ticket(client, fingerprint, &written, person).await?;
+            let choice = choice.ok_or_else(|| {
                 ProtocolError::invalid(
                     "missing_run_id",
                     format!("no Yunta run associated with Jira issue `{}`", ev.issue_key),
@@ -992,6 +979,7 @@ async fn relay_command(
         }
     };
     let verb = bridge_command_verb(&written.command).to_string();
+    let person = Some(person.clone());
     let applied = execute_bridge_command(client, &run_id, written.command, person, None).await?;
     Ok(Relayed::Ran { verb, applied })
 }
@@ -1020,31 +1008,23 @@ async fn dispatch_jira_event(
             person: person_of(&ev),
             vouched: asks_for_a_run(command) && is_of_the_organization,
         };
-        let tell = |outcome| {
-            if let Some(api) = &state.api {
-                comment_outcome(api, &ev, command, outcome);
-            }
-        };
+        let tell = |text| tell_on_issue(state, &ev, command, text);
         return match relay_command(state, &ev, command, &commander).await {
             Ok(Relayed::Submitted(res)) => Ok(JiraWebhookOutcome::Ingested(res)),
-            Ok(Relayed::AlreadyAnswered) => Ok(JiraWebhookOutcome::NotRelayed {
-                reason: "already_answered",
-            }),
             Ok(Relayed::Asked(question)) => {
-                if let Some(answer) = Answer::to(state, &ev) {
-                    answer.post(&question.text).await?;
-                }
+                tell(question.text);
                 Ok(JiraWebhookOutcome::NotRelayed {
                     reason: question.reason,
                 })
             }
             Ok(Relayed::Ran { verb, applied }) => {
-                tell(Ok(&applied));
+                tell(outcome_text(&ev, command, Ok(&applied)));
                 Ok(JiraWebhookOutcome::CommandRelayed { verb })
             }
             Err(refused) => {
                 let refused = refusal_to_tell(client, &commander, refused).await?;
-                tell(Err(&refused));
+                let why = |command: &str, why: &ProtocolError| outcome_text(&ev, command, Err(why));
+                tell(refusal_in_words(command, &refused, why));
                 Ok(JiraWebhookOutcome::CommandRefused { refused })
             }
         };

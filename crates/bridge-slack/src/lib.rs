@@ -52,6 +52,7 @@ use yunta_client::bridge::{
     MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
+use yunta_client::not_started::refusal_in_words;
 use yunta_client::written_command::{RunChoice, WrittenCommand};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::RunStatus;
@@ -2529,7 +2530,9 @@ async fn handle_slack_commands(
     match refusal_to_tell(&state.client, &commander, refused).await {
         Ok(refused) => {
             let command = format!("/yunta {}", form.text.trim());
-            ephemeral_reply(&slack_lines(command.trim_end(), Err(&refused)))
+            let why =
+                |command: &str, why: &ProtocolError| slack_lines(command, Err(why)).join("\n");
+            ephemeral_reply(&[refusal_in_words(command.trim_end(), &refused, why)])
         }
         // Whoever may not start work there learns that much, and not whether the place is there.
         Err(err) if starts && err.code == ErrorCode::Forbidden => workspaces::unavailable(),

@@ -196,18 +196,9 @@ impl Server {
             Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap();
         let daemon = Arc::new(daemon);
         daemon.attach_self(&daemon);
-        let policy = OrgPolicy {
-            trusted_identity_mapping: true,
-            ..OrgPolicy::default()
-        };
-        // The daemon compares the age of a policy with the system's clock.
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let now = i64::try_from(now.as_millis()).unwrap();
-        let saved = daemon.policy().save_policy(policy, now, None, false);
-        saved.unwrap();
-        let engine = daemon.engine();
-        engine.set_active_policy(daemon.policy().active_policy());
-        engine
+        allow_requests(&daemon, None);
+        daemon
+            .engine()
             .set_identity_mapping("github", "alice", "alice")
             .unwrap();
 
@@ -380,11 +371,18 @@ impl Server {
         answer
     }
 
-    /// What the connector answered on the issue to commands that went to no run.
-    fn questions(&self) -> Vec<String> {
-        let mut comments = self.forge.comments_for(7);
-        comments.retain(|comment| comment.contains("nothing was sent"));
-        comments
+    /// The `count` answers on the issue to commands that went to no run, once they are there: the
+    /// webhook does not wait for them.
+    async fn questions(&self, count: usize) -> Vec<String> {
+        let asked = || {
+            let mut comments = self.forge.comments_for(7);
+            comments.retain(|comment| comment.contains("nothing was sent"));
+            comments
+        };
+        until("the questions on the issue", || asked().len() >= count).await;
+        let questions = asked();
+        assert_eq!(questions.len(), count, "{questions:?}");
+        questions
     }
 
     /// Answers the one decision `run` waits for.
@@ -422,6 +420,22 @@ impl Server {
         self.bridge.stop().await;
         self.remote.stop().await;
     }
+}
+
+/// Lets each token make so many requests a minute, or any number.
+fn allow_requests(daemon: &Dispatcher, per_minute: Option<u32>) {
+    let policy = OrgPolicy {
+        trusted_identity_mapping: true,
+        rate_limit_per_minute: per_minute,
+        ..OrgPolicy::default()
+    };
+    // The daemon compares the age of a policy with the system's clock.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = i64::try_from(now.as_millis()).unwrap();
+    let saved = daemon.policy().save_policy(policy, now, None, false);
+    saved.unwrap();
+    let engine = daemon.engine();
+    engine.set_active_policy(daemon.policy().active_policy());
 }
 
 /// The event of `label` on issue #7, which has `labels` then.
@@ -566,23 +580,30 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
     server.stop().await;
 }
 
-/// Two rules send the issue to two apps, and one of them cannot start. Its reason comes with the
-/// command for that app alone, because the comment sent again would ask for the other one too.
+/// Two rules send the issue to two apps. The reason of one that cannot start comes with the command
+/// for that app alone, because the comment sent again would ask for the other one too.
 /// Reached by: `crates/client/src/not_started.rs`, `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn the_app_that_does_not_start_is_told_with_its_own_command() {
     let server = Server::with_rules(RULES).await;
-    let mobile = server._tmp.path().join("mobile/.yunta/workflows/fix.yaml");
-    std::fs::remove_file(mobile).unwrap();
+    let without_fix = |project: &str| {
+        let fix = format!("{project}/.yunta/workflows/fix.yaml");
+        std::fs::remove_file(server._tmp.path().join(fix)).unwrap();
+        format!(
+            "- `not found [not_found]: /yunta run fix --project {project}`\n\
+             - `fix: verify 'workflow' identifier 'fix' exists`"
+        )
+    };
+    let mobile = without_fix("mobile");
     server.comment(1, "/yunta run").await;
     let runs = server.runs();
     let started: Vec<_> = runs.iter().map(|run| run.project.as_deref()).collect();
     assert_eq!(started, [Some("shop")]);
-    assert_eq!(
-        server.answer(1).await,
-        "- `not found [not_found]: /yunta run fix --project mobile`\n\
-         - `fix: verify 'workflow' identifier 'fix' exists`"
-    );
+    assert_eq!(server.answer(1).await, mobile);
+
+    let shop = without_fix("shop");
+    server.comment(2, "/yunta run").await;
+    assert_eq!(server.answer(2).await, format!("{shop}\n{mobile}"));
     server.stop().await;
 }
 
@@ -646,9 +667,14 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_it_comes_again() {
         let (status, answer) = server.deliver("delivery-1", 1, run).await;
         assert_eq!(status, 503, "{answer}");
     }
+    server.refuse(None);
+    allow_requests(&server.daemon, Some(0));
+    let (status, answer) = server.deliver("delivery-1", 1, run).await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(answer["error"]["rule"], "rate_limited", "{answer}");
     assert_eq!(server.runs().len(), 0);
 
-    server.refuse(None);
+    allow_requests(&server.daemon, None);
     let (status, answer) = server.deliver("delivery-1", 1, run).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(server.runs().len(), 1);
@@ -789,7 +815,7 @@ async fn a_label_added_later_starts_the_work_it_brings() {
 /// With a run in each of two projects, a command on the issue goes to the run it names or to the
 /// only one whose state it fits. Otherwise it goes to none, and the issue gets one answer with the
 /// command for each run.
-/// Reached by: `crates/client/src/written_command.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+/// Reached by: `crates/client/src/written_command.rs`, `crates/client/src/bridge.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     let server = Server::start().await;
@@ -801,7 +827,7 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
         server.comment(1, "/yunta stop").await,
         not_sent("several_runs")
     );
-    let question = server.questions().remove(0);
+    let question = server.questions(1).await.remove(0);
     let stop_shop = command_for(&question, &shop);
     assert_eq!(
         [stop_shop.as_str(), &command_for(&question, &mobile)],
@@ -814,17 +840,18 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     assert_eq!(server.status(&mobile), RunStatus::Waiting);
 
     // The same delivery again, and the same comment in another delivery, leave one answer.
-    let (status, _) = server.deliver("delivery-1", 1, "/yunta stop").await;
-    assert_eq!(status, 409);
-    let (status, answer) = server.deliver("delivery-1-again", 1, "/yunta stop").await;
-    assert_eq!((status, answer), (200, not_sent("already_answered")));
-    assert_eq!(server.questions(), [question]);
+    for delivery in ["delivery-1", "delivery-1-again"] {
+        let (status, answer) = server.deliver(delivery, 1, "/yunta stop").await;
+        assert_eq!(status, 409, "{answer}");
+    }
 
     // A run of another issue is not one of this one's, whatever names it.
     let named = format!("/yunta stop --run {}", of_another_issue.id);
     assert_eq!(server.comment(2, &named).await, not_sent("unknown_run"));
-    let answer = server.questions().remove(1);
-    assert_eq!(command_for(&answer, &shop), stop_shop);
+    let answers = server.questions(2).await;
+    assert_eq!(answers[0], question);
+    let answer = &answers[1];
+    assert_eq!(command_for(answer, &shop), stop_shop);
     assert!(!answer.contains(of_another_issue.id.short_id()), "{answer}");
     assert_eq!(server.status(&of_another_issue), RunStatus::Waiting);
 
@@ -868,7 +895,7 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
 
 /// A comment that got a question is delivered again when one of the runs is over. Its command would
 /// fit the other one now, and still goes to none: its writer did not choose that run.
-/// Reached by: `crates/client/src/written_command.rs`
+/// Reached by: `crates/client/src/bridge.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_question_is_the_last_word_about_its_comment() {
     let server = Server::start().await;
@@ -885,12 +912,30 @@ async fn a_question_is_the_last_word_about_its_comment() {
     server.admin("run.close", json!({"run_id": shop.id})).await;
     for (id, body, _) in commands {
         let delivery = format!("delivery-{id}-again");
-        let again = server.deliver(&delivery, id, body).await;
-        assert_eq!(again, (200, not_sent("already_answered")), "{body}");
+        let (status, answer) = server.deliver(&delivery, id, body).await;
+        assert_eq!(status, 409, "{body}: {answer}");
     }
-    assert_eq!(server.questions().len(), commands.len());
+    server.questions(commands.len()).await;
     assert_eq!(server.status(&mobile), RunStatus::Waiting);
     assert_eq!(server.comment(4, commands[0].1).await, sent_to(&mobile));
+    server.stop().await;
+}
+
+/// A repository and its organization can each have a webhook, and both bring the comment. Its command
+/// counts once, also when it would fit another run by the time the second delivery comes.
+/// Reached by: `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_comment_that_two_webhooks_bring_counts_once() {
+    let server = Server::start().await;
+    let shop = server.run_for(7, "shop").await;
+    let stop = "/yunta stop";
+    let first = server.deliver("of-the-repository", 1, stop).await;
+    assert_eq!(first, (200, sent_to(&shop)));
+    let mobile = server.run_for(7, "mobile").await;
+    let (status, answer) = server.deliver("of-the-organization", 1, stop).await;
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(server.status(&mobile), RunStatus::Waiting);
+    assert_eq!(server.comment(2, stop).await, sent_to(&mobile));
     server.stop().await;
 }
 
@@ -912,14 +957,14 @@ async fn only_somebody_who_can_act_on_a_run_is_told_which_runs_an_issue_has() {
         let (status, answer) = server.deliver_by(stranger, &delivery, id, body).await;
         assert_eq!(status, 403, "{body}: {answer}");
     }
-    assert_eq!(server.questions(), [""; 0]);
+    server.questions(0).await;
     let notes = server.forge.comments_for(7);
     assert!(!notes.iter().any(|note| note.contains("Note not added")));
 
     let private_member = (10, "alice", "NONE");
     let asked = server.deliver_by(private_member, "delivery-4", 4, "/yunta stop");
     assert_eq!(asked.await, (200, not_sent("several_runs")));
-    assert_eq!(server.questions().len(), 1);
+    server.questions(1).await;
     for run in [&shop, &mobile] {
         assert_eq!(server.status(run), RunStatus::Waiting);
     }

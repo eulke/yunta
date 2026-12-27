@@ -44,7 +44,7 @@ One ticket can need work in several projects. Each project gets a run of its own
 
 `--project` and `--workspace` can stand anywhere in the command. Put them in quotes, or write `--` before them, when they are part of your words.
 
-A request that repeats the ticket, the project, the workspace, the workflow and the words of a run that is not over joins that run. On a server without workspaces, an answer then says which run does the work and how to close it if you want to start again. It also says when a project you asked for could not start. On GitHub and Jira the answer is a comment, and in Slack only you see it.
+A request that repeats the ticket, the project, the workspace, the workflow and the words of a run that is not over joins that run. On a server without workspaces, an answer then says which run does the work and how to close it if you want to start again. It also gives the reason of each project that could not start, with the command that asks for the same work in that project alone. When the reason is Yunta itself, send that command if nothing starts in a few minutes. On GitHub and Jira the answer is a comment, and in Slack only you see it.
 
 On a server without workspaces, only people the bridge or the server knows can name a project. Nothing starts when somebody else does, and the ticket says nothing about it.
 
@@ -165,7 +165,7 @@ An accepted command that changes none of that, such as a note, gets no message.
 
 A folder of the server reads `[REDACTED]` in the answer, because people from outside can see a ticket.
 
-The bridge answers a refused command once, also when the service delivers it again. To try again, write the command again. A person Yunta does not know, or who may not give that command, gets no answer. For `/yunta run` on a server without workspaces, it is enough that [the bridge knows them](#ask-for-work-in-several-apps). A command that Yunta fails to handle gets no answer either: the webhook gets an error status, so the service can deliver it again.
+The bridge answers a command once, also when the service delivers it again. To try again, write the command again. A person Yunta does not know, or who may not give that command, gets no answer. For `/yunta run` on a server without workspaces, it is enough that [the bridge knows them](#ask-for-work-in-several-apps). In Slack, whoever may not start work in a project reads **This request is unavailable here**, which does not say whether that project exists. A command that Yunta fails to handle gets no answer either: the webhook gets an error status, so the service can deliver it again.
 
 ## Connect a bridge to a team server
 
@@ -185,7 +185,7 @@ The relay identifies the service. Human actions also need a verified mapping to 
 
 ## Connect GitHub
 
-Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. Enable the issue label trigger if you want to start from a label. A label added later starts only the work it asks for, not the work the ticket asked for before. Pull request reviews can request a forge sync.
+Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. A command counts once when the webhook of the repository and the one of its organization both bring its comment. Enable the issue label trigger if you want to start from a label. A label added later starts only the work it asks for, not the work the ticket asked for before. Pull request reviews can request a forge sync.
 
 A bridge speaks in the repository you give it with `--repo`. When the run of an issue opens its pull request in another repository, the issue gets the link and goes on hearing from the run. To hear from it on the pull request too, start a bridge for that repository, with a `--reader` name of its own.
 
@@ -213,7 +213,7 @@ For a direct run, the ticket shows the review separately from the transition. Re
 
 A change to a ticket starts only the work it brings, such as that of a label you add. A ticket with several runs moves to Done when the last one is over, as long as one of them finished. Until then, the comment of a finished run says which ones are still going. If you open a ticket again, start a run and close it, the ticket stays open.
 
-When only some people can read a comment, the answer of the bridge leaves out what the comment said, because everybody who sees the issue can read that answer. If its command is refused, the answer leaves out why as well. Give the command in Yunta to read it.
+When only some people can read a comment, the answer of the bridge leaves out what the comment said, because everybody who sees the issue can read that answer. It also leaves out why the command is refused and what it changed, since both can repeat its words. Give the command in Yunta to read why, or open the run to read what changed.
 
 If Jira receives a run update, follow the issue comment to the open decision, stopped run, or final receipt. If Jira denies a transition, the comment stays on the issue. Check the bridge log for the issue key and transition ID, confirm which transitions the service account can perform from the current status and move the issue manually if needed. Replaying a recorded comment leaves the issue status alone.
 

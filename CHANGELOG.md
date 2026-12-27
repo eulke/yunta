@@ -70,8 +70,9 @@ All notable product releases of Yunta are documented here.
 - An issue goes on hearing from a run that opens its pull request in another repository. Before, the GitHub bridge said nothing more on it. You can run one bridge for each repository on the same machine, each with its own `--reader`.
 - Each run works in a folder and on a branch that no other run has, also when the project names them after the ticket. Before, the second run of a ticket could take the folder of the first one, with the work it had not committed.
 - `yunta gc` and `yunta prune` leave the folder of a run that is not over. Before, they could remove it when the run started at that moment or when its log failed to read.
-- When the server cannot take a change of a ticket for the moment, or has no place for the run it brings, the bridges answer `503`, so Jira sends it again. The Jira bridge takes it for as long as Jira tries. Before, it turned away whatever was more than five minutes old. Whoever wrote a command reads on the ticket why no run started, also when only one of several projects could not start.
-- No folder of the server is named on a ticket. It reads `[REDACTED]` in the answer to a command.
+- When the server cannot take a change of a ticket for the moment, or has no place for the run it brings, the bridges answer `503`, so Jira sends it again. The Jira bridge takes it for as long as Jira tries. Before, it turned away whatever was more than five minutes old. Whoever wrote a command reads on the ticket why no run started. When several projects were asked, each one that could not start has its reason, with the command that asks for the same work in that project alone.
+- A comment that the webhook of a repository and the one of its organization both bring to the GitHub bridge counts once. Before, its command could run twice.
+- What a bridge answers to a command names no folder of the server, because people from outside can read a ticket. The folder reads `[REDACTED]`.
 - A `#` in a command is part of your words. Before, the bridges dropped everything after it.
 
 ### Choosing models

@@ -33,6 +33,7 @@ use yunta_protocol::views::{DecisionView, Page, RunView};
 
 use crate::command_words;
 use crate::http::HttpClient;
+use crate::written_command::{RunChoice, WrittenCommand};
 
 /// Expected byte length of a SHA-256 HMAC digest.
 const SHA256_DIGEST_BYTES: usize = 32;
@@ -305,7 +306,7 @@ pub fn parse_written_command(written: &str) -> Result<BridgeCommand, ProtocolErr
 
 /// Parses the argument string following `/yunta` in a Slack thread, which belongs to one run, and
 /// refuses `--run <ref>` there so a command cannot silently hit another one. A ticket can have
-/// several runs, so its commands are read by [`WrittenCommand`](crate::written_command::WrittenCommand).
+/// several runs, so its commands are read by [`WrittenCommand`].
 pub fn parse_bridge_command_args(args_str: &str) -> Result<BridgeCommand, ProtocolError> {
     let (explicit_run, cmd) = parse_bridge_command_args_with_run(args_str)?;
     if explicit_run.is_some() {
@@ -527,6 +528,25 @@ pub async fn runs_of_ticket(
     };
     let runs: Page<RunView> = client.call("run.list", &of_ticket).await?;
     Ok(runs.items)
+}
+
+/// Where `command` of `person` goes among the runs of the ticket named by `fingerprint`. `None` when
+/// it has none.
+///
+/// A question is the last word about its command, so it spends the delivery. Sent again when fewer
+/// runs are left, the command would fit one of them, which its writer did not choose.
+pub async fn choose_run_of_ticket(
+    client: &HttpClient,
+    fingerprint: String,
+    command: &WrittenCommand,
+    person: &DelegatedActor,
+) -> Result<Option<RunChoice>, ProtocolError> {
+    let runs = runs_of_ticket(client, fingerprint, Some(person.clone())).await?;
+    let choice = command.choose_run(&runs);
+    if matches!(choice, Some(RunChoice::Ask(_))) {
+        claim_delivery(client, person).await?;
+    }
+    Ok(choice)
 }
 
 /// Resolves the target open decision on `run_id`, refusing with a clear listing
@@ -853,20 +873,25 @@ pub async fn refusal_to_tell(
     if !is_about_the_command(&refused) {
         return Err(refused);
     }
-    match client
-        .call::<_, AckResult>("delegation.claim", &commander.person)
-        .await
-    {
-        Ok(_) => Ok(refused),
+    let is_told = match claim_delivery(client, &commander.person).await {
+        Ok(()) => true,
         Err(unknown) if unknown.code == ErrorCode::Forbidden => {
-            if commander.vouched && !has_workspaces(client).await? {
-                Ok(refused)
-            } else {
-                Err(or_unavailable(refused))
-            }
+            commander.vouched && !has_workspaces(client).await.map_err(or_unavailable)?
         }
-        Err(unclaimed) => Err(unclaimed),
+        Err(unclaimed) => return Err(unclaimed),
+    };
+    if is_told {
+        Ok(refused)
+    } else {
+        Err(or_unavailable(refused))
     }
+}
+
+/// Spends the delivery that brought a command of `person`, who is about to get an answer in its
+/// place. The server refuses one it has seen, and runs no command from it later.
+async fn claim_delivery(client: &HttpClient, person: &DelegatedActor) -> Result<(), ProtocolError> {
+    let claimed = client.call::<_, AckResult>("delegation.claim", person);
+    claimed.await.map(drop).map_err(or_unavailable)
 }
 
 /// Whether the server sends work to teams, whose runs a ticket does not tell of.
