@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -89,36 +89,42 @@ const RULES: &str = "server:
 /// What the clocks say first, in Unix milliseconds. Comments are written then.
 const NOW_MS: i64 = 1_760_000_000_000;
 
-/// An hour in milliseconds, longer than the daemon keeps the work of a run from starting again
-/// and than the age at which the connector turns a body away.
+/// An hour in milliseconds, longer than the daemon keeps the work of a run from starting again.
 const HOUR_MS: i64 = 3_600_000;
 
-/// The way of new work to the daemon.
+/// A minute in milliseconds.
+const MINUTE_MS: i64 = 60_000;
+
+/// The method that takes new work.
+const NEW_WORK: &str = "ingestion.submit";
+
+/// The way to the daemon.
 #[derive(Default)]
 struct Way {
-    /// Whether it is refused.
-    closed: AtomicBool,
-    /// Whether it is kept from the daemon until this says no.
+    /// The method that gets no answer now.
+    refused: Mutex<Option<&'static str>>,
+    /// Whether new work is kept from the daemon until this says no.
     held: watch::Sender<bool>,
     /// How many requests were kept.
     kept: AtomicU64,
 }
 
-/// Serves `way` to the daemon at `daemon`, open for everything that is not new work.
+/// Serves `way` to the daemon at `daemon`.
 async fn serve(way: Arc<Way>, daemon: SocketAddr) -> SocketAddr {
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let pass = move |headers: HeaderMap, call: String| {
         let (http, way) = (http.clone(), Arc::clone(&way));
         async move {
-            if call.contains("ingestion.submit") {
+            if call.contains(NEW_WORK) {
                 let mut held = way.held.subscribe();
                 if *held.borrow() {
                     way.kept.fetch_add(1, Ordering::Relaxed);
                 }
                 held.wait_for(|held| !held).await.unwrap();
-                if way.closed.load(Ordering::Relaxed) {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                }
+            }
+            let refused = *way.refused.lock().unwrap();
+            if refused.is_some_and(|method| call.contains(method)) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             let sent = http.post(format!("http://{daemon}/rpc")).headers(headers);
             let answer = sent.body(call).send().await.unwrap();
@@ -378,6 +384,11 @@ impl Server {
         bridge.await.unwrap()
     }
 
+    /// Has the daemon give no answer to `method`, or answer everything.
+    fn refuse(&self, method: Option<&'static str>) {
+        *self.way.refused.lock().unwrap() = method;
+    }
+
     async fn admin(&self, method: &str, params: Value) -> Value {
         let request = RpcRequest::new(RpcId::Number(1), method, params);
         let admin = AuthContext::local_admin("admin".into());
@@ -477,15 +488,23 @@ impl Server {
         self.send(bridge, &payload).await
     }
 
-    /// Updates `issue`, which has `labels` and `status` then. `changes` are its field, what it said
-    /// before and what it says now.
+    /// Updates `issue` as [`Self::updated`] says, and gives back what the connector made of it.
     async fn update(
         &self,
         bridge: &JiraBridgeServer,
         issue: &str,
-        (labels, status): (&str, &str),
+        now: (&str, &str),
         changes: &[[&str; 3]],
     ) -> Value {
+        let updated = self.updated(issue, now, changes);
+        let (status, answer) = self.send(bridge, &updated).await;
+        assert_eq!(status, 200, "{changes:?}: {answer}");
+        answer
+    }
+
+    /// The event of an update of `issue`, which has `labels` and `status` then. `changes` are its
+    /// field, what it said before and what it says now.
+    fn updated(&self, issue: &str, (labels, status): (&str, &str), changes: &[[&str; 3]]) -> Value {
         let item = |[field, from, to]: &[&str; 3]| json!({"field": field, "fromString": from, "toString": to});
         let person = json!({"accountId": "acct-alice", "accountType": "atlassian"});
         let updates = self.updates.fetch_add(1, Ordering::Relaxed);
@@ -503,9 +522,7 @@ impl Server {
             let items: Vec<_> = changes.iter().map(item).collect();
             payload["changelog"] = json!({"items": items});
         }
-        let (status, answer) = self.send(bridge, &payload).await;
-        assert_eq!(status, 200, "{changes:?}: {answer}");
-        answer
+        payload
     }
 
     /// Sends `payload` as Jira signs it.
@@ -639,34 +656,86 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
     server.stop(bridge).await;
 }
 
-/// Jira sends again what the daemon could not take, minutes later, when a signed body is old. That
-/// delivery counts, and any other old one is turned away.
+/// Jira stamps and signs a delivery once, and sends it again for as long as 90 minutes, also to a
+/// connector that started again since. It counts once the daemon takes it. One that is a lot older
+/// or stamped ahead of the clock is turned away.
 /// Reached by: `crates/client/src/not_started.rs`, `crates/client/src/bridge.rs`
 #[tokio::test]
 async fn a_delivery_the_daemon_cannot_take_now_counts_when_jira_sends_it_again() {
     let server = Server::start().await;
     let bridge = server.connect().await;
-    let send = async |id| {
-        let run = "/yunta run fix --project shop";
-        server.comment(&bridge, "PAY-1", id, run).await
-    };
-    server.way.closed.store(true, Ordering::Relaxed);
+    let run = "/yunta run fix --project shop";
+    server.refuse(Some(NEW_WORK));
     for _ in 0..2 {
-        let (status, answer) = send(1).await;
+        let (status, answer) = server.comment(&bridge, "PAY-1", 1, run).await;
         assert_eq!(status, 503, "{answer}");
     }
     let told = "Workflow fix did not start in project shop. Yunta cannot take it now. \
                 If nothing starts in a few minutes, send your command again. Rule: http_status.";
     assert_eq!(server.comments_that_say("PAY-1", "did not start"), [told]);
 
-    server.way.closed.store(false, Ordering::Relaxed);
-    server.now_ms.fetch_add(HOUR_MS, Ordering::Relaxed);
-    assert_eq!(send(2).await.0, 401);
-    let (status, answer) = send(1).await;
-    assert_eq!(status, 200, "{answer}");
+    server.refuse(None);
+    bridge.stop().await;
+    let bridge = server.connect().await;
+    for (minutes, id, answered) in [(-6, 2, 401), (101, 2, 401), (90, 1, 200), (90, 1, 409)] {
+        let now = NOW_MS + minutes * MINUTE_MS;
+        server.now_ms.store(now, Ordering::Relaxed);
+        let (status, answer) = server.comment(&bridge, "PAY-1", id, run).await;
+        assert_eq!(status, answered, "{minutes} minutes later: {answer}");
+    }
     assert_eq!(server.runs("PAY-1").len(), 1);
     assert_eq!(server.comments_that_say("PAY-1", "did not start"), [told]);
-    assert_eq!(send(1).await.0, 401);
+    server.stop(bridge).await;
+}
+
+/// A connector without a trigger asks the daemon whether it sends issues to teams. With no answer
+/// it cannot leave the issue out, so Jira has to send it again.
+/// Reached by: `crates/client/src/bridge.rs`
+#[tokio::test]
+async fn an_issue_is_not_left_out_while_the_daemon_does_not_answer() {
+    let server = Server::start().await;
+    let no_trigger = JiraBridgeConfig {
+        trigger_label: String::new(),
+        ..JiraBridgeConfig::default()
+    };
+    let bridge = server.connect_with(no_trigger).await;
+    let updated = server.updated("PAY-1", ("app-shop", "Open"), &[]);
+    server.refuse(Some("workspace.enabled"));
+    let (status, answer) = server.send(&bridge, &updated).await;
+    assert_eq!(status, 503, "{answer}");
+    server.refuse(None);
+    let (status, answer) = server.send(&bridge, &updated).await;
+    assert_eq!((status, &answer["ignored"]), (200, &json!("no_trigger")));
+    server.stop(bridge).await;
+}
+
+/// Either trigger of a connector that has two brings an issue in. The other one brings nothing to an
+/// issue that is in already, also when its run is over.
+/// Reached by: `crates/domain/src/ingestion.rs`
+#[tokio::test]
+async fn the_second_trigger_of_an_issue_starts_nothing() {
+    let server = Server::with_rules(RULES).await;
+    let two_triggers = JiraBridgeConfig {
+        trigger_status: Some("Ready".into()),
+        ..JiraBridgeConfig::default()
+    };
+    let bridge = server.connect_with(two_triggers).await;
+    let label = ["labels", "app-shop", "app-shop ai-ready"];
+    let status = ["status", "Open", "Ready"];
+    let both = ("app-shop ai-ready", "Ready");
+    for (issue, first, [trigger, other]) in [
+        ("PAY-1", ("app-shop ai-ready", "Open"), [label, status]),
+        ("PAY-2", ("app-shop", "Ready"), [status, label]),
+    ] {
+        server.update(&bridge, issue, first, &[trigger]).await;
+        let started = server.runs(issue);
+        assert_eq!(started.len(), 1, "{issue}");
+        let close = json!({"run_id": started[0].id});
+        server.admin("run.close", close).await;
+        server.now_ms.fetch_add(HOUR_MS, Ordering::Relaxed);
+        server.update(&bridge, issue, both, &[other]).await;
+        assert_eq!(server.runs(issue).len(), 1, "{issue}");
+    }
     server.stop(bridge).await;
 }
 
@@ -843,24 +912,28 @@ async fn a_question_is_the_last_word_about_its_comment() {
     let bridge = server.connect().await;
     let shop = server.run_for("PAY-1", "shop").await;
     let mobile = server.run_for("PAY-1", "mobile").await;
-    let commands = [(1, "/yunta close"), (2, "/yunta decide approve-run")];
-    for (id, body) in commands {
+    let commands = [
+        (1, "/yunta close", "several_runs"),
+        (2, "/yunta decide approve-run", "several_runs"),
+        (3, "/yunta close --run ZZZZ", "unknown_run"),
+    ];
+    for (id, body, reason) in commands {
         let asked = server.comment(&bridge, "PAY-1", id, body).await;
-        assert_eq!(asked, not_sent("several_runs"), "{body}");
+        assert_eq!(asked, not_sent(reason), "{body}");
     }
     server.admin("run.close", json!({"run_id": shop.id})).await;
     bridge.stop().await;
     let bridge = server.connect().await;
-    for (id, body) in commands {
+    for (id, body, _) in commands {
         let again = server.comment(&bridge, "PAY-1", id, body).await;
         assert_eq!(again, not_sent("already_answered"), "{body}");
     }
     assert_eq!(
         server.comments_that_say("PAY-1", "nothing was sent").len(),
-        2
+        commands.len()
     );
     assert_eq!(server.status(&mobile), RunStatus::Waiting);
-    let close = server.comment(&bridge, "PAY-1", 3, commands[0].1).await;
+    let close = server.comment(&bridge, "PAY-1", 4, commands[0].1).await;
     assert_eq!(close, sent("close"));
     server.stop(bridge).await;
 }
@@ -1047,7 +1120,7 @@ async fn an_issue_is_not_done_while_a_request_of_it_waits_for_an_answer() {
             })
             .await;
             assert!(!server.is_done(issue));
-            server.way.closed.store(refused, Ordering::Relaxed);
+            server.refuse(refused.then_some(NEW_WORK));
             server.way.held.send_replace(false);
         };
         let ((status, answer), ()) = tokio::join!(request, meanwhile);

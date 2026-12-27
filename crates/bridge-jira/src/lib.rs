@@ -85,8 +85,15 @@ const DEFAULT_POLL_INTERVAL_SECS: u64 = 2;
 /// Default webhook request path used when direct callers omit an HTTP URI.
 pub const DEFAULT_JIRA_WEBHOOK_URI: &str = "/webhook";
 
-/// Maximum permitted timestamp skew (`300` seconds = ±5 minutes) on HMAC-signed Jira webhooks.
-pub const JIRA_HMAC_MAX_SKEW_SECS: u64 = 300;
+/// How far ahead of the clock here a signed webhook may be stamped (`300` seconds), for a clock that
+/// runs late.
+const JIRA_MAX_AHEAD_SECS: i64 = 300;
+
+/// How old a signed webhook may be (`6_000` seconds, 100 minutes). Jira stamps it once, can take 15
+/// minutes to send it, and sends one that failed up to five times more, each up to 15 minutes after
+/// the one before. The other 10 are for slow answers and clocks that differ. What was handled is
+/// refused by its id, whatever its age.
+const JIRA_MAX_AGE_SECS: i64 = 6_000;
 
 /// Milliseconds per second used to normalize Jira webhook timestamps (`1000`).
 const MILLIS_PER_SECOND: i64 = 1_000;
@@ -207,14 +214,12 @@ pub struct JiraWebhookEvent {
     pub changes: Vec<JiraChange>,
 }
 
-/// A field that an update of an issue changed, with its values as the changelog shows them.
+/// A field that an update of an issue changed, with what it said before as the changelog shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JiraChange {
     pub field: String,
     #[serde(default)]
     pub from: String,
-    #[serde(default)]
-    pub to: String,
 }
 
 /// Outbound Jira comment, remote link, and transition actions emitted by the bridge.
@@ -560,7 +565,6 @@ pub fn parse_jira_webhook_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, P
         JiraChange {
             field: said("field").into(),
             from: said("fromString").into(),
-            to: said("toString").into(),
         }
     });
 
@@ -722,12 +726,12 @@ fn validate_jira_timestamp_value(raw_ts: i64, now_ms: i64) -> Result<(), Protoco
     } else {
         raw_ts
     };
-    let now_secs = now_ms / MILLIS_PER_SECOND;
-    if now_secs.abs_diff(ts_secs) > JIRA_HMAC_MAX_SKEW_SECS {
+    let age_secs = (now_ms / MILLIS_PER_SECOND).saturating_sub(ts_secs);
+    if !(-JIRA_MAX_AHEAD_SECS..=JIRA_MAX_AGE_SECS).contains(&age_secs) {
         return Err(ProtocolError::new(
             ErrorCode::Unauthenticated,
             Some("stale_jira_timestamp"),
-            "Jira webhook timestamp outside +/-5 minute replay window",
+            "Jira webhook stamped over 100 minutes ago or over 5 minutes ahead",
         ));
     }
     Ok(())
@@ -856,7 +860,7 @@ async fn dispatch_jira_event(
             Some(named) => RunChoice::Run(named),
             // An answer is the last word about its comment. Sent again when fewer runs are left, the
             // same command would fit one of them, which its writer did not choose.
-            None if command.run.is_none() && has_answer(api, &ev).await? => {
+            None if has_answer(api, &ev).await? => {
                 return Ok(JiraWebhookOutcome::NotRelayed {
                     reason: "already_answered",
                 });
@@ -892,25 +896,11 @@ async fn dispatch_jira_event(
         return Ok(JiraWebhookOutcome::IgnoredNoTrigger);
     }
 
-    let server_routed_issue = config.trigger_label.trim().is_empty()
-        && config.trigger_status.is_none()
-        && matches!(
-            client
-                .call::<_, bool>("workspace.enabled", &json!({}))
-                .await,
-            Ok(true)
-        );
-    let has_label = !config.trigger_label.trim().is_empty()
-        && ev
-            .labels
-            .iter()
-            .any(|l| l.eq_ignore_ascii_case(&config.trigger_label));
-    let has_status = config.trigger_status.as_deref().is_some_and(|want| {
-        ev.status_name
-            .as_deref()
-            .is_some_and(|got| got.eq_ignore_ascii_case(want))
-    });
-    if !server_routed_issue && !has_label && !has_status {
+    let is_in = match is_triggered(config, &ev.labels, ev.status_name.as_deref()) {
+        Some(triggered) => triggered,
+        None => client.call("workspace.enabled", &json!({})).await?,
+    };
+    if !is_in {
         return Ok(JiraWebhookOutcome::IgnoredNoTrigger);
     }
 
@@ -931,28 +921,38 @@ fn issue_now(ev: &JiraWebhookEvent) -> WorkItemPayload {
     }
 }
 
+/// Whether a trigger of `config` holds for an issue with these `labels` and this `status`. `None`
+/// when it has no trigger, and the daemon says which issues it takes.
+fn is_triggered(
+    config: &JiraBridgeConfig,
+    labels: &[String],
+    status: Option<&str>,
+) -> Option<bool> {
+    let label = Some(config.trigger_label.trim()).filter(|label| !label.is_empty());
+    let has_label = label.map(|label| labels.iter().any(|has| has.eq_ignore_ascii_case(label)));
+    let wanted = config.trigger_status.as_deref();
+    let has_status = wanted.map(|wanted| status.is_some_and(|is| is.eq_ignore_ascii_case(wanted)));
+    let holds = [has_label, has_status].into_iter().flatten();
+    holds.reduce(|one, other| one || other)
+}
+
 /// The issue as it was before the changes of `ev`. `None` when it is new to Yunta: `ev` tells no
-/// change, or the change is the trigger that brings the issue in.
+/// change, or no trigger held before them.
 fn issue_before(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> Option<WorkItemPayload> {
-    let is_label = |label: &str| label.eq_ignore_ascii_case(config.trigger_label.trim());
-    let is_status = |status: &str| {
-        let trigger = config.trigger_status.as_deref();
-        trigger.is_some_and(|trigger| status.eq_ignore_ascii_case(trigger))
-    };
     let mut before = (!ev.changes.is_empty()).then(|| issue_now(ev))?;
-    for JiraChange { field, from, to } in ev.changes.iter().rev() {
-        let brings = |is_trigger: &dyn Fn(&str) -> bool| is_trigger(to) && !is_trigger(from);
+    let mut status = ev.status_name.as_deref();
+    for JiraChange { field, from } in ev.changes.iter().rev() {
         match field.to_ascii_lowercase().as_str() {
-            "labels" if brings(&|labels| labels.split_whitespace().any(is_label)) => return None,
-            "status" if brings(&is_status) => return None,
             "labels" => before.labels = from.split_whitespace().map(Into::into).collect(),
+            "status" => status = Some(from),
             "summary" => before.title.clone_from(from),
             "description" => before.body_markdown.clone_from(from),
             "issuetype" => before.issue_type = Some(from.clone()).filter(|kind| !kind.is_empty()),
             _ => {}
         }
     }
-    Some(before)
+    let was_in = is_triggered(config, &before.labels, status) != Some(false);
+    was_in.then_some(before)
 }
 
 /// Who did what `ev` says, for the daemon to decide by.
@@ -1355,16 +1355,7 @@ struct JiraReplayCache {
     order: VecDeque<String>,
     set: BTreeSet<String>,
     in_flight: BTreeSet<String>,
-    /// Deliveries that got an answer Jira sends them again for. It does that five minutes later or
-    /// more, when a signed body is old, so these are not turned away for their age. Lost with the
-    /// process, as the wait of a delivery on its way is.
-    to_come_again: VecDeque<String>,
     store_path: Option<PathBuf>,
-}
-
-/// Whether Jira sends a webhook again when it gets `status`.
-fn is_sent_again(status: StatusCode) -> bool {
-    status.is_server_error() || status == StatusCode::CONFLICT
 }
 
 impl JiraReplayCache {
@@ -1380,7 +1371,6 @@ impl JiraReplayCache {
             order: VecDeque::new(),
             set: BTreeSet::new(),
             in_flight: BTreeSet::new(),
-            to_come_again: VecDeque::new(),
             store_path,
         };
         if let Some(raw) = raw {
@@ -1411,20 +1401,6 @@ impl JiraReplayCache {
         self.in_flight.remove(delivery);
     }
 
-    fn expect_again(&mut self, delivery: &str) {
-        self.to_come_again.retain(|expected| expected != delivery);
-        self.to_come_again.push_back(delivery.to_string());
-        if self.to_come_again.len() > MAX_JIRA_CACHE_ENTRIES {
-            self.to_come_again.pop_front();
-        }
-    }
-
-    fn is_expected_again(&self, delivery: &str) -> bool {
-        self.to_come_again
-            .iter()
-            .any(|expected| expected == delivery)
-    }
-
     fn stage_commit(&self, delivery: &str) -> Option<(Option<PathBuf>, Vec<String>)> {
         if self.set.contains(delivery) {
             return None;
@@ -1440,7 +1416,6 @@ impl JiraReplayCache {
 
     fn finish_commit(&mut self, delivery: String) {
         self.in_flight.remove(&delivery);
-        self.to_come_again.retain(|expected| *expected != delivery);
         if self.set.insert(delivery.clone()) {
             self.order.push_back(delivery);
             while self.order.len() > MAX_JIRA_CACHE_ENTRIES {
@@ -1821,14 +1796,7 @@ async fn handle_jira_http_webhook(
     }
 
     let replay_key = jira_replay_key(&ev, &body);
-    let is_hmac = matches!(auth, JiraAuth::Hmac);
-    if is_hmac
-        && !state
-            .seen_deliveries
-            .lock()
-            .await
-            .is_expected_again(&replay_key)
-    {
+    if matches!(auth, JiraAuth::Hmac) {
         if let Err(err) = validate_jira_hmac_timestamp(&ev, &headers, (state.now_ms)()) {
             return (
                 http_status_for_error(err.code),
@@ -1882,13 +1850,12 @@ async fn handle_jira_http_webhook(
                 .into_response(),
         },
         Err(err) => {
-            let status = http_status_for_error(err.code);
-            let mut deliveries = state.seen_deliveries.lock().await;
-            deliveries.abort(&replay_key);
-            if is_sent_again(status) {
-                deliveries.expect_again(&replay_key);
-            }
-            (status, Json(json!({ "error": err }))).into_response()
+            state.seen_deliveries.lock().await.abort(&replay_key);
+            (
+                http_status_for_error(err.code),
+                Json(json!({ "error": err })),
+            )
+                .into_response()
         }
     }
 }
@@ -1936,7 +1903,7 @@ mod tests {
     #[test]
     fn unsigned_timestamp_header_cannot_bypass_stale_signed_body_timestamp() {
         let now_ms = 1_700_001_000_000i64;
-        let stale_body_ms = now_ms - 600_000; // 10 minutes stale
+        let stale_body_ms = now_ms - 7_200_000; // Two hours stale
         let mut ev = JiraWebhookEvent {
             webhook_event_id: "evt-stale-1".into(),
             issue_key: "PAY-7".into(),

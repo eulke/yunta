@@ -233,7 +233,7 @@ On a server without workspaces, a failure card shows the step and its last avail
 
 Use a test issue on a connected project, inspect the run ID and wait for a decision. If it never appears, check webhook delivery and signatures, then inspect routing and trust. If a comment fails to resolve a decision, check the actor mapping, decision ID and allowed choices. A repeated delivery gets the same run, also when that run is over.
 
-When the server cannot take a ticket for the moment, for example because as many runs as it allows are at work, the bridge answers `503` and does not count the delivery as seen. Work that did start is not started twice when the delivery comes again. Jira sends it again by itself. On GitHub, open the webhook's recent deliveries and choose **Redeliver**.
+When the server cannot take a ticket for the moment, for example because as many runs as it allows are at work, the bridge answers `503` and does not count the delivery as seen. Work that did start is not started twice when the delivery comes again. Jira sends it again by itself, up to five times in about an hour and a half. On GitHub, open the webhook's recent deliveries and choose **Redeliver**.
 
 For a custom consumer, read public events with a named cursor. Acknowledge only the last position your consumer processes successfully. Replace `42` with that position.
 

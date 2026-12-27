@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, StatusCode};
@@ -97,13 +97,16 @@ fn forge_with(number: u64) -> Arc<InMemoryForge> {
     Arc::new(forge)
 }
 
-/// A way to the daemon at `daemon` that takes no new work while it is `closed`.
-async fn way_to(daemon: SocketAddr, closed: Arc<AtomicBool>) -> SocketAddr {
+/// The method of the daemon that gets no answer now.
+type Refused = Arc<Mutex<Option<&'static str>>>;
+
+/// A way to the daemon at `daemon` for everything but what is `refused`.
+async fn way_to(daemon: SocketAddr, refused: Refused) -> SocketAddr {
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let pass = move |headers: HeaderMap, call: String| {
-        let (http, closed) = (http.clone(), Arc::clone(&closed));
+        let (http, refused) = (http.clone(), *refused.lock().unwrap());
         async move {
-            if closed.load(Ordering::Relaxed) && call.contains("ingestion.submit") {
+            if refused.is_some_and(|method| call.contains(method)) {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             let sent = http.post(format!("http://{daemon}/rpc")).headers(headers);
@@ -133,7 +136,7 @@ struct Server {
     /// What the clock of the daemon says.
     now_ms: Arc<AtomicI64>,
     /// Whether the daemon refuses new work.
-    closed: Arc<AtomicBool>,
+    refused: Refused,
 }
 
 impl Server {
@@ -222,11 +225,11 @@ impl Server {
         let relay = token("gh-relay", Role::BridgeRelay);
         let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&daemon));
         let remote = remote.await.unwrap();
-        let closed = Arc::new(AtomicBool::new(false));
-        let address = way_to(remote.local_addr(), Arc::clone(&closed)).await;
+        let refused = Refused::default();
+        let address = way_to(remote.local_addr(), Arc::clone(&refused)).await;
         let daemon_at = (address.to_string(), relay);
         let server = Self {
-            bridge: connect(&daemon_at, "issues", None, &forge).await,
+            bridge: connect(&daemon_at, GitHubBridgeConfig::default(), &forge).await,
             daemon_at,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             _tmp: tmp,
@@ -235,7 +238,7 @@ impl Server {
             forge,
             hold,
             now_ms,
-            closed,
+            refused,
         };
         for project in ["shop", "mobile"] {
             let path = server._tmp.path().join(project);
@@ -244,6 +247,11 @@ impl Server {
                 .await;
         }
         server
+    }
+
+    /// Has the daemon give no answer to `method`, or answer everything.
+    fn refuse(&self, method: Option<&'static str>) {
+        *self.refused.lock().unwrap() = method;
     }
 
     async fn admin(&self, method: &str, params: Value) -> Value {
@@ -302,18 +310,10 @@ impl Server {
 
     /// Adds `label` with an event that comes as `delivery`, which is empty when GitHub names none.
     async fn label_in(&self, delivery: &str, label: &str, labels: &[&str]) -> Value {
-        let named = |name: &&str| json!({"name": name});
-        let payload = json!({
-            "action": "labeled",
-            "repository": {"full_name": "acme/app"},
-            "sender": {"id": 10, "login": "alice", "type": "User"},
-            "label": {"name": label},
-            "issue": {
-                "number": 7, "title": "Fix the cart", "body": "It is empty on Mondays",
-                "author_association": "MEMBER", "labels": labels.iter().map(named).collect::<Vec<_>>(),
-            },
-        });
-        let (status, answer) = self.send("issues", delivery, &payload).await;
+        let labeled = labeled(label, labels);
+        let (status, answer) = self
+            .send_to(&self.bridge, "issues", delivery, &labeled)
+            .await;
         assert_eq!(status, 200, "{label}: {answer}");
         answer
     }
@@ -346,15 +346,22 @@ impl Server {
                 "id": id, "body": body, "author_association": association, "user": person
             },
         });
-        self.send("issue_comment", delivery, &payload).await
+        self.send_to(&self.bridge, "issue_comment", delivery, &payload)
+            .await
     }
 
-    /// Sends `payload` as GitHub signs it.
-    async fn send(&self, event: &str, delivery: &str, payload: &Value) -> (u16, Value) {
+    /// Sends `payload` to `bridge` as GitHub signs it.
+    async fn send_to(
+        &self,
+        bridge: &GitHubBridgeServer,
+        event: &str,
+        delivery: &str,
+        payload: &Value,
+    ) -> (u16, Value) {
         let payload = serde_json::to_vec(payload).unwrap();
         let sent = self
             .http
-            .post(format!("http://{}/webhook", self.bridge.local_addr()))
+            .post(format!("http://{}/webhook", bridge.local_addr()))
             .header("x-github-event", event)
             .header("x-github-delivery", delivery)
             .header("x-hub-signature-256", sign_github_webhook(SECRET, &payload))
@@ -407,23 +414,37 @@ impl Server {
     }
 }
 
-/// A connector that reads events as `reader` and speaks in `forge`, which is `repository`.
+/// The event of `label` on issue #7, which has `labels` then.
+fn labeled(label: &str, labels: &[&str]) -> Value {
+    let named = |name: &&str| json!({"name": name});
+    json!({
+        "action": "labeled",
+        "repository": {"full_name": "acme/app"},
+        "sender": {"id": 10, "login": "alice", "type": "User"},
+        "label": {"name": label},
+        "issue": {
+            "number": 7, "title": "Fix the cart", "body": "It is empty on Mondays",
+            "author_association": "MEMBER", "labels": labels.iter().map(named).collect::<Vec<_>>(),
+        },
+    })
+}
+
+/// A connector that is set up as `config` says and speaks in `forge`.
 async fn connect(
     (address, token): &(String, String),
-    reader: &str,
-    repository: Option<&str>,
+    config: GitHubBridgeConfig,
     forge: &Arc<InMemoryForge>,
 ) -> GitHubBridgeServer {
+    let reader = &config.reader_name;
     let client = HttpClient::connect(address, token, reader, "0.1.0", Surface::Bridge);
+    let client = client.await.unwrap();
     let config = GitHubBridgeConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         webhook_secret: SECRET.into(),
-        reader_name: reader.into(),
-        configured_repo: repository.map(Into::into),
         poll_interval: Duration::from_millis(25),
-        ..GitHubBridgeConfig::default()
+        ..config
     };
-    let bridge = GitHubBridgeServer::bind(config, client.await.unwrap(), forge.clone());
+    let bridge = GitHubBridgeServer::bind(config, client, forge.clone());
     bridge.await.unwrap()
 }
 
@@ -536,7 +557,7 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
 async fn a_delivery_the_daemon_cannot_take_now_counts_when_it_comes_again() {
     let server = Server::start().await;
     let run = "/yunta run fix --project shop";
-    server.closed.store(true, Ordering::Relaxed);
+    server.refuse(Some("ingestion.submit"));
     for _ in 0..2 {
         let (status, answer) = server.deliver("delivery-1", 1, run).await;
         assert_eq!(status, 503, "{answer}");
@@ -546,12 +567,41 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_it_comes_again() {
     assert_eq!(server.answers(), [told]);
     assert_eq!(server.runs().len(), 0);
 
-    server.closed.store(false, Ordering::Relaxed);
+    server.refuse(None);
     let (status, answer) = server.deliver("delivery-1", 1, run).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(server.runs().len(), 1);
     assert_eq!(server.deliver("delivery-1", 1, run).await.0, 409);
     assert_eq!(server.answers(), [told]);
+    server.stop().await;
+}
+
+/// A connector without a trigger asks the daemon whether it sends issues to teams. With no answer
+/// it cannot leave the issue out, so the delivery has to come again.
+/// Reached by: `crates/client/src/bridge.rs`
+#[tokio::test]
+async fn an_issue_is_not_left_out_while_the_daemon_does_not_answer() {
+    let server = Server::start().await;
+    let no_trigger = GitHubBridgeConfig {
+        reader_name: "no-trigger".into(),
+        trigger_label: String::new(),
+        ..GitHubBridgeConfig::default()
+    };
+    let bridge = connect(&server.daemon_at, no_trigger, &server.forge).await;
+    let labeled = labeled("app-shop", &["app-shop"]);
+    let send = async || {
+        server
+            .send_to(&bridge, "issues", "delivery-1", &labeled)
+            .await
+    };
+    server.refuse(Some("workspace.enabled"));
+    let (status, answer) = send().await;
+    assert_eq!(status, 503, "{answer}");
+    server.refuse(None);
+    let (status, answer) = send().await;
+    let left_out = &json!("untriggered_issue_action");
+    assert_eq!((status, &answer["ignored"]), (200, left_out));
+    bridge.stop().await;
     server.stop().await;
 }
 
@@ -729,19 +779,23 @@ async fn a_question_is_the_last_word_about_its_comment() {
     let server = Server::start().await;
     let shop = server.run_for(7, "shop").await;
     let mobile = server.run_for(7, "mobile").await;
-    let commands = [(1, "/yunta close"), (2, "/yunta decide approve-run")];
-    for (id, body) in commands {
-        assert_eq!(server.comment(id, body).await, not_sent("several_runs"));
+    let commands = [
+        (1, "/yunta close", "several_runs"),
+        (2, "/yunta decide approve-run", "several_runs"),
+        (3, "/yunta close --run ZZZZ", "unknown_run"),
+    ];
+    for (id, body, reason) in commands {
+        assert_eq!(server.comment(id, body).await, not_sent(reason));
     }
     server.admin("run.close", json!({"run_id": shop.id})).await;
-    for (id, body) in commands {
+    for (id, body, _) in commands {
         let delivery = format!("delivery-{id}-again");
         let again = server.deliver(&delivery, id, body).await;
         assert_eq!(again, (200, not_sent("already_answered")), "{body}");
     }
-    assert_eq!(server.questions().len(), 2);
+    assert_eq!(server.questions().len(), commands.len());
     assert_eq!(server.status(&mobile), RunStatus::Waiting);
-    assert_eq!(server.comment(3, commands[0].1).await, sent_to(&mobile));
+    assert_eq!(server.comment(4, commands[0].1).await, sent_to(&mobile));
     server.stop().await;
 }
 
@@ -826,7 +880,12 @@ async fn a_run_is_told_on_its_issue_and_on_its_pull_request_in_another_repositor
         ("other", Some("acme/other")),
     ] {
         let forge = forge_with(8);
-        let bridge = connect(&server.daemon_at, reader, repository, &forge).await;
+        let config = GitHubBridgeConfig {
+            reader_name: reader.into(),
+            configured_repo: repository.map(Into::into),
+            ..GitHubBridgeConfig::default()
+        };
+        let bridge = connect(&server.daemon_at, config, &forge).await;
         connectors.push((reader, forge, bridge));
     }
     let told = |words: &str| {

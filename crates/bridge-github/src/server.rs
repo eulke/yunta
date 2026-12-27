@@ -748,25 +748,22 @@ async fn dispatch_github_event_inner(
             if issue_body.contains(GITHUB_BRIDGE_MARKER) {
                 return Ok(json!({ "ok": true, "ignored": "bridge_marker" }));
             }
-            let server_routed_issue = state.config.trigger_label.trim().is_empty()
-                && matches!(payload.action.as_str(), "opened" | "labeled")
-                && matches!(
-                    state
-                        .client
-                        .call::<_, bool>("workspace.enabled", &json!({}))
-                        .await,
-                    Ok(true)
-                );
-            let is_trigger = |label: &str| label.eq_ignore_ascii_case(&state.config.trigger_label);
             let added = match (payload.action.as_str(), payload.label) {
                 ("opened", _) => None,
                 ("labeled", Some(label)) => Some(label.name),
                 _ => return Ok(json!({ "ok": true, "ignored": "untriggered_issue_action" })),
             };
             let labels: Vec<String> = issue.labels.into_iter().map(|l| l.name).collect();
+            let trigger = state.config.trigger_label.trim();
+            let is_trigger = |label: &str| label.eq_ignore_ascii_case(trigger);
             // The trigger brings an issue in, whatever other labels it has. A label added to one
             // that is already in is news too, because a rule can wait for it.
-            if !server_routed_issue && !labels.iter().chain(&added).any(|label| is_trigger(label)) {
+            let is_in = if trigger.is_empty() {
+                state.client.call("workspace.enabled", &json!({})).await?
+            } else {
+                labels.iter().chain(&added).any(|label| is_trigger(label))
+            };
+            if !is_in {
                 return Ok(json!({ "ok": true, "ignored": "untriggered_issue_action" }));
             }
 
@@ -941,7 +938,7 @@ async fn dispatch_github_event_inner(
             // A question is the last word about its comment. Sent again when fewer runs are left, the
             // same command would fit one of them, which its writer did not choose.
             let question = format!("which-run/{}/{source}", issue.number);
-            if command.run.is_none() && state.has_posted(&question).await {
+            if state.has_posted(&question).await {
                 return Ok(json!({ "ok": true, "relayed": false, "reason": "already_answered" }));
             }
             let fingerprint = WorkItemEnvelope::github_fingerprint(owner, repo, issue.number);
