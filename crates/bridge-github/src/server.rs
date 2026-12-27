@@ -22,7 +22,7 @@ use yunta_client::bridge::{
 };
 use yunta_client::http::HttpClient;
 use yunta_client::not_started::{submit_from_ticket, Commander};
-use yunta_client::written_command::{RunChoice, WrittenCommand};
+use yunta_client::written_command::{RunChoice, RunQuestion, WrittenCommand};
 use yunta_domain::event::RunStatus;
 use yunta_domain::ingestion::{
     ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
@@ -233,6 +233,11 @@ impl BridgeState {
             .await
             .finish_commit(delivery.to_string());
         Ok(())
+    }
+
+    async fn has_posted(&self, identity: &str) -> bool {
+        let key = format!("comment/{identity}");
+        self.seen_deliveries.lock().await.set.contains(&key)
     }
 
     async fn post_once(
@@ -932,6 +937,12 @@ async fn dispatch_github_event_inner(
                 return Ok(json!({ "ok": true, "ingested": submitted }));
             }
 
+            // A question is the last word about its comment. Sent again when fewer runs are left, the
+            // same command would fit one of them, which its writer did not choose.
+            let question = format!("which-run/{}/{source}", issue.number);
+            if command.run.is_none() && state.has_posted(&question).await {
+                return Ok(json!({ "ok": true, "relayed": false, "reason": "already_answered" }));
+            }
             let fingerprint = WorkItemEnvelope::github_fingerprint(owner, repo, issue.number);
             let runs = runs_of_ticket(&state.client, fingerprint, Some(delegated.clone())).await?;
             let Some(choice) = command.choose_run(&runs) else {
@@ -958,19 +969,11 @@ async fn dispatch_github_event_inner(
             }
             let run_id = match choice {
                 RunChoice::Run(run_id) => run_id,
-                RunChoice::Ask(question) => {
-                    state
-                        .post_once(
-                            format!("which-run/{}/{source}", issue.number),
-                            issue.number,
-                            crate::decorate_github_comment(
-                                &question.text,
-                                None,
-                                crate::GITHUB_COMMENT_LIMIT,
-                            ),
-                        )
-                        .await?;
-                    return Ok(json!({ "ok": true, "relayed": false, "reason": question.reason }));
+                RunChoice::Ask(RunQuestion { reason, text }) => {
+                    let text =
+                        crate::decorate_github_comment(&text, None, crate::GITHUB_COMMENT_LIMIT);
+                    state.post_once(question, issue.number, text).await?;
+                    return Ok(json!({ "ok": true, "relayed": false, "reason": reason }));
                 }
             };
             execute_bridge_command(

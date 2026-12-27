@@ -841,6 +841,13 @@ async fn dispatch_jira_event(
         let delegated = person_of(&ev);
         let choice = match ev.run_id.clone().filter(|_| command.run.is_none()) {
             Some(named) => RunChoice::Run(named),
+            // An answer is the last word about its comment. Sent again when fewer runs are left, the
+            // same command would fit one of them, which its writer did not choose.
+            None if command.run.is_none() && has_answer(api, &ev).await? => {
+                return Ok(JiraWebhookOutcome::NotRelayed {
+                    reason: "already_answered",
+                });
+            }
             None => {
                 let fingerprint =
                     WorkItemEnvelope::jira_fingerprint(&config.site_id, &ev.issue_key);
@@ -944,15 +951,29 @@ fn person_of(ev: &JiraWebhookEvent) -> DelegatedActor {
     }
 }
 
+/// Whether the comment of `ev` has an answer of the connector on its issue.
+async fn has_answer(
+    api: Option<&JiraApiClient>,
+    ev: &JiraWebhookEvent,
+) -> Result<bool, ProtocolError> {
+    let about = CommentSubject::Comment(&ev.webhook_event_id);
+    match api {
+        Some(api) => api.has_comment(&ev.issue_key, about).await,
+        None => Ok(false),
+    }
+}
+
 /// Answers the comment of `ev` on its issue, unless it has an answer already.
 async fn answer_comment(
     api: Option<&JiraApiClient>,
     ev: &JiraWebhookEvent,
     markdown: &str,
 ) -> Result<(), ProtocolError> {
+    if has_answer(api, ev).await? {
+        return Ok(());
+    }
     let about = CommentSubject::Comment(&ev.webhook_event_id);
-    let Some(api) = api else { return Ok(()) };
-    if !api.has_comment(&ev.issue_key, about).await? {
+    if let Some(api) = api {
         let body = markdown_to_adf(markdown);
         api.post_comment(&ev.issue_key, &body, about).await?;
     }

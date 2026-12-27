@@ -639,7 +639,7 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     let (status, _) = server.deliver("delivery-1", 1, "/yunta stop").await;
     assert_eq!(status, 409);
     let (status, answer) = server.deliver("delivery-1-again", 1, "/yunta stop").await;
-    assert_eq!((status, answer), (200, not_sent("several_runs")));
+    assert_eq!((status, answer), (200, not_sent("already_answered")));
     assert_eq!(server.questions(), [question]);
 
     // A run of another issue is not one of this one's, whatever names it.
@@ -685,6 +685,30 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     assert_eq!(server.status(&mobile), RunStatus::Running);
     assert_eq!(server.comment(8, "/yunta stop").await, sent_to(&mobile));
     assert_eq!(server.status(&mobile), RunStatus::Stopped);
+    server.stop().await;
+}
+
+/// A comment that got a question is delivered again when one of the runs is over. Its command would
+/// fit the other one now, and still goes to none: its writer did not choose that run.
+/// Reached by: `crates/client/src/written_command.rs`
+#[tokio::test]
+async fn a_question_is_the_last_word_about_its_comment() {
+    let server = Server::start().await;
+    let shop = server.run_for(7, "shop").await;
+    let mobile = server.run_for(7, "mobile").await;
+    let commands = [(1, "/yunta close"), (2, "/yunta decide approve-run")];
+    for (id, body) in commands {
+        assert_eq!(server.comment(id, body).await, not_sent("several_runs"));
+    }
+    server.admin("run.close", json!({"run_id": shop.id})).await;
+    for (id, body) in commands {
+        let delivery = format!("delivery-{id}-again");
+        let again = server.deliver(&delivery, id, body).await;
+        assert_eq!(again, (200, not_sent("already_answered")), "{body}");
+    }
+    assert_eq!(server.questions().len(), 2);
+    assert_eq!(server.status(&mobile), RunStatus::Waiting);
+    assert_eq!(server.comment(3, commands[0].1).await, sent_to(&mobile));
     server.stop().await;
 }
 

@@ -780,7 +780,7 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     assert_eq!(say(1, "/yunta stop").await.0, 409);
     let restarted = server.connect().await;
     let again = server.comment(&restarted, "PAY-7", 1, "/yunta stop").await;
-    assert_eq!(again, not_sent("several_runs"));
+    assert_eq!(again, not_sent("already_answered"));
     restarted.stop().await;
     assert_eq!(questions(), [question]);
 
@@ -825,6 +825,38 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     assert_eq!(say(7, &stop_shop).await, sent("stop"));
     assert_eq!(server.status(&shop), RunStatus::Stopped);
     assert_eq!(server.status(&mobile), RunStatus::Running);
+    server.stop(bridge).await;
+}
+
+/// A comment that got a question comes again when one of the runs is over, from a connector that has
+/// forgotten it. Its command would fit the other run now, and still goes to none: its writer did not
+/// choose that run.
+/// Reached by: `crates/client/src/written_command.rs`
+#[tokio::test]
+async fn a_question_is_the_last_word_about_its_comment() {
+    let server = Server::start().await;
+    let bridge = server.connect().await;
+    let shop = server.run_for("PAY-1", "shop").await;
+    let mobile = server.run_for("PAY-1", "mobile").await;
+    let commands = [(1, "/yunta close"), (2, "/yunta decide approve-run")];
+    for (id, body) in commands {
+        let asked = server.comment(&bridge, "PAY-1", id, body).await;
+        assert_eq!(asked, not_sent("several_runs"), "{body}");
+    }
+    server.admin("run.close", json!({"run_id": shop.id})).await;
+    bridge.stop().await;
+    let bridge = server.connect().await;
+    for (id, body) in commands {
+        let again = server.comment(&bridge, "PAY-1", id, body).await;
+        assert_eq!(again, not_sent("already_answered"), "{body}");
+    }
+    assert_eq!(
+        server.comments_that_say("PAY-1", "nothing was sent").len(),
+        2
+    );
+    assert_eq!(server.status(&mobile), RunStatus::Waiting);
+    let close = server.comment(&bridge, "PAY-1", 3, commands[0].1).await;
+    assert_eq!(close, sent("close"));
     server.stop(bridge).await;
 }
 
