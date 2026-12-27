@@ -1,4 +1,4 @@
-//! Shared bridge runtime primitives: `/yunta` command parser (`shlex` + `clap`),
+//! Shared bridge runtime primitives: `/yunta` command parser (`clap`),
 //! canonical `Passage::parse_address` wrapper, fail-closed HMAC-SHA256 verification
 //! (`hmac` + `sha2` + `subtle` + `const-hex`), single-use `gate_link` minting,
 //! multi-decision/session command dispatch, and idempotent `events.since`/`events.ack`
@@ -30,6 +30,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::views::{DecisionView, Page, RunView};
 
+use crate::command_words;
 use crate::http::HttpClient;
 
 /// Expected byte length of a SHA-256 HMAC digest.
@@ -256,7 +257,7 @@ enum RawBridgeSubcommand {
 }
 
 /// Scans `body` for the first non-fenced `/yunta` command line and parses it
-/// via `shlex` + `clap` (`no_binary_name = true`).
+/// via `clap` (`no_binary_name = true`).
 ///
 /// Returns `Ok(None)` when no `/yunta` command line is present.
 pub fn parse_bridge_command(body: &str) -> Result<Option<BridgeCommand>, ProtocolError> {
@@ -324,7 +325,7 @@ pub fn parse_bridge_command_args_with_run(
             "missing subcommand after `/yunta` (expected run, say, decide, note, stop, resume, close, or grant)",
         ));
     }
-    let tokens = shlex::split(trimmed).ok_or_else(|| {
+    let tokens = command_words::split(trimmed).ok_or_else(|| {
         ProtocolError::invalid(
             "invalid_bridge_command",
             "unclosed quote in `/yunta` command arguments",
@@ -1376,6 +1377,27 @@ mod tests {
                 decision: None,
             })
         );
+    }
+
+    /// People name a ticket with `#`, so it is a character of a command like any other.
+    /// Reached by: `crates/client/src/command_words.rs`, `crates/client/src/ticket_command.rs`
+    #[test]
+    fn a_ticket_named_with_a_hash_stays_in_the_words() {
+        for (line, message) in [
+            ("/yunta say look at #42 first", "look at #42 first"),
+            ("/yunta say #42", "#42"),
+            ("/yunta say '#42' and \"#43\"", "#42 and #43"),
+        ] {
+            assert_eq!(
+                parse_bridge_command(line).unwrap(),
+                Some(BridgeCommand::Say {
+                    message: Some(message.into()),
+                    interrupt: false,
+                    session: None,
+                }),
+                "{line}"
+            );
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::RunView;
 
 use crate::bridge::{command_line, parse_bridge_command_args_with_run, BridgeCommand};
+use crate::command_words;
 
 /// The flag that names a run on a ticket.
 const RUN_FLAG: &str = "--run";
@@ -68,7 +69,7 @@ impl TicketCommand {
                 "`/yunta run` starts a run of its own, so it takes no `--run`",
             ));
         }
-        let mut words = shlex::split(line).unwrap_or_default();
+        let mut words = command_words::split(line).unwrap_or_default();
         let place = match named {
             Some(_) => words.iter().position(|word| is_run_flag(word)),
             None if starts_a_run => None,
@@ -435,6 +436,8 @@ mod tests {
             "say run `cargo test` and ``this``",
             "say $HOME * ~ ! ; | & (x) \\\\ \"a  b\"",
             "say '#42' is the one",
+            "say look at #42 first",
+            "say --session build \"it is\" #42, 'not #43'",
         ] {
             for line in [
                 format!("/yunta {written}"),
@@ -485,6 +488,10 @@ mod tests {
                 "add --run 4F2K9Q to the help",
             ),
             ("/yunta say explain --run", "explain --run"),
+            (
+                "/yunta say as in #42 --run please",
+                "as in #42 --run please",
+            ),
             ("/yunta say explain --run please", "explain --run please"),
             ("/yunta say 'explain --run 4F2K9Q'", "explain --run 4F2K9Q"),
         ] {

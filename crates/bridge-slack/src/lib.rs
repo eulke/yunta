@@ -5,7 +5,7 @@
 //! ±5 minute `X-Slack-Request-Timestamp` replay guard, parses form-encoded slash
 //! commands and Block Kit interactions via `serde_urlencoded`, renders validated
 //! Block Kit messages with `slack-blocks` + `surco-markdown::chat`,
-//! parses `/yunta` commands through the shared `shlex` + `clap` parser, ignores
+//! parses `/yunta` commands through the shared parser of `yunta-client`, ignores
 //! bot-authored events for zero loops, and relays human-triggered mutations with
 //! `delegated_actor`.
 //!

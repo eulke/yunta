@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use clap::{ArgAction, Parser, Subcommand};
 use serde_json::json;
+use yunta_client::command_words;
 use yunta_client::http::HttpClient;
 use yunta_domain::id::InputName;
 use yunta_domain::routing::{
@@ -296,7 +297,7 @@ pub(super) async fn handle_command(
     state: &SlackServerState,
     form: &SlackSlashForm,
 ) -> Option<Response> {
-    let Some(tokens) = shlex::split(&form.text) else {
+    let Some(tokens) = command_words::split(&form.text) else {
         return Some(private("Close the quotation marks in your command."));
     };
     let Ok(args) = SlashCommand::try_parse_from(&tokens) else {
@@ -548,7 +549,7 @@ mod tests {
         ];
 
         for (raw_command, expected_op, expected_pairs) in cases {
-            let tokens = shlex::split(raw_command).expect("valid shell tokens");
+            let tokens = command_words::split(raw_command).expect("valid shell tokens");
             let parsed = SlashCommand::try_parse_from(&tokens).expect("valid slash command");
             let (op, raw_inputs) = match parsed.command {
                 Command::Request {

@@ -7084,7 +7084,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "shlex",
  "slack-blocks",
  "surco-markdown",
  "tempfile",
