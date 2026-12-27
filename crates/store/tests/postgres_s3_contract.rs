@@ -1153,10 +1153,7 @@ fn check_tickets_kept_by_project(
     for (said, active) in no_project {
         assert_eq!(
             ask(&store, &work(&format!("jira:acme:{active}")), &run(12)),
-            IncidentCheck::Deduplicated {
-                active_run_id: active,
-                occurrence_count: 2,
-            },
+            joined(&active, 2),
             "{said:?}"
         );
     }
@@ -1178,11 +1175,7 @@ fn check_tickets_kept_by_project(
     for (nth, version) in older.into_iter().enumerate() {
         sql(&go_back(version));
         let answer = ask(&open(), &of_the_team, &run(30));
-        let again = IncidentCheck::Deduplicated {
-            active_run_id: run(1),
-            occurrence_count: 6 + nth as u64,
-        };
-        assert_eq!(answer, again, "from {version}");
+        assert_eq!(answer, joined(&run(1), 7 + nth as u64), "from {version}");
     }
 }
 
