@@ -117,18 +117,7 @@ pub struct Marks<'a> {
     pub facts: &'a Facts,
 }
 
-static NO_FACTS: Facts = Facts::new();
-
 impl Marks<'_> {
-    /// The marks of words nobody marked.
-    #[must_use]
-    pub fn none() -> Marks<'static> {
-        Marks {
-            labels: &[],
-            facts: &NO_FACTS,
-        }
-    }
-
     /// Whether every one of `wanted` is here, in any case. What a rule wants of a fact can hold `*`
     /// for any text and `?` for any character.
     #[must_use]
@@ -284,7 +273,8 @@ pub struct AskedWork {
     pub words: Option<String>,
 }
 
-/// Untrusted external actor identifier resolved server-side against `identity_mappings`.
+/// The account of the bridge's tool that asked for an item. The server finds the person it is linked
+/// to, and nothing a bridge says here gives that person more than their own access.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkItemTriggerActor {
     pub external_account_id: String,

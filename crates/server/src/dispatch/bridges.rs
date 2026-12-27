@@ -59,12 +59,15 @@ pub(super) fn bridge_of(auth: &AuthContext) -> Result<BridgeName, ProtocolError>
     bridge_named(&auth.actor_id)
 }
 
+/// The bridge that calls for itself, and `None` for anybody else.
+pub(super) fn calling_bridge(auth: &AuthContext) -> Result<Option<BridgeName>, ProtocolError> {
+    let is_bridge = auth.role == Role::BridgeRelay;
+    is_bridge.then(|| bridge_of(auth)).transpose()
+}
+
 /// The named readers of public events that belong to whoever calls.
 pub(super) fn readers_of(auth: &AuthContext) -> Result<Readers, ProtocolError> {
-    let bridge = match auth.role {
-        Role::BridgeRelay => Some(bridge_of(auth)?),
-        _ => None,
-    };
+    let bridge = calling_bridge(auth)?;
     Ok(Readers::of(bridge.as_ref(), auth.project.as_deref()))
 }
 
@@ -167,7 +170,7 @@ impl Dispatcher {
                 ))
             }
             (None, Some(BridgeUse::ForAPerson | BridgeUse::OncePerDelivery)) => {
-                return Err(forbidden(
+                return Err(ProtocolError::invalid(
                     "on_behalf_of_required",
                     format!(
                         "a bridge calls `{}` for a person: say whose account it is in `on_behalf_of`",
@@ -247,7 +250,7 @@ impl Dispatcher {
             "delivery.claim" => {
                 let _: EmptyParams = parse_params(params)?;
                 if auth.relayed.is_none() {
-                    return Err(forbidden(
+                    return Err(ProtocolError::invalid(
                         "on_behalf_of_required",
                         "a delivery is claimed for whoever a bridge speaks for",
                     ));

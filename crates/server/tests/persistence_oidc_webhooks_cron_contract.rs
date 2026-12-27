@@ -2783,7 +2783,10 @@ async fn a_bridge_speaks_for_the_people_of_its_tool_and_each_delivery_counts_onc
     let request = json!({ "workflow": "gate-flow" });
     let run: RunView = rpc_ok(&disp, &alice, "run.start", request).await;
     let decision = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
-    let note = |text: &str| json!({ "run_id": run.id, "decision_id": decision, "part": "plan", "text": text });
+    let note = |text: &str| {
+        let part = json!({ "kind": "plan" });
+        json!({ "run_id": run.id, "decision_id": decision, "part": part, "text": text })
+    };
     let approval = json!({ "run_id": run.id, "decision_id": decision, "option": "go" });
 
     // Alice started the run, so her approval in the name of somebody else would be her own.
@@ -2799,21 +2802,19 @@ async fn a_bridge_speaks_for_the_people_of_its_tool_and_each_delivery_counts_onc
         assert_eq!(unknown.code, ErrorCode::Forbidden);
         assert_eq!(unknown.rule.as_deref(), Some("account_not_linked"));
         assert_eq!(
-            unknown.data,
+            *unknown.data,
             json!({ "bridge": "tracker", "account": account })
         );
     }
+    let mut from_no_event = note("from no event");
+    from_no_event["on_behalf_of"] = json!({ "account": "B-7" });
     for (method, params, rule) in [
         (
             "decision.note",
             note("from nobody"),
             "on_behalf_of_required",
         ),
-        (
-            "decision.note",
-            json!({ "on_behalf_of": { "account": "B-7" }, "run_id": run.id, "decision_id": decision, "part": "plan", "text": "from no event" }),
-            "delivery_required",
-        ),
+        ("decision.note", from_no_event, "delivery_required"),
         (
             "workspace.enabled",
             for_account("B-7", "event-42", json!({})),
@@ -2893,9 +2894,9 @@ async fn a_delivery_is_claimed_once_for_a_person_the_server_knows() {
     let answer = for_account("B-7", "delivery-1", answer);
 
     let forged = rpc_err(&disp, &approver, "delivery.claim", claim("B-7")).await;
-    assert_eq!(forged.code, ErrorCode::Forbidden);
+    assert_eq!(forged.rule.as_deref(), Some("on_behalf_of_bridge_only"));
     let itself = rpc_err(&disp, &approver, "delivery.claim", json!({})).await;
-    assert_eq!(itself.code, ErrorCode::Forbidden);
+    assert_eq!(itself.rule.as_deref(), Some("on_behalf_of_required"));
     let stranger = rpc_err(&disp, &tracker, "delivery.claim", claim("A-1")).await;
     assert_eq!(stranger.rule.as_deref(), Some("account_not_linked"));
 

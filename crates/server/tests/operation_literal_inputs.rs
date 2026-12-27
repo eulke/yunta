@@ -9,9 +9,9 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use yunta_domain::event::{EventBody, Surface};
-use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::id::{FactName, RunId, Timestamp};
 use yunta_domain::ingestion::{
-    ContentTrust, Destination, IngestionInputBindings, WorkItemEnvelope, WorkItemPayload,
+    ContentTrust, Destination, Facts, IngestionInputBindings, WorkItemEnvelope, WorkItemPayload,
     WorkItemPriority, WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
 };
 use yunta_engine::engine::{Engine, WorkToAdmit};
@@ -166,7 +166,7 @@ async fn direct_operation_preserves_reserved_expression_strings_as_literal_input
         ("ord-plain", "ORD-42"),
         ("ord-title", "payload.title"),
         ("ord-body", "payload.body_markdown"),
-        ("ord-issue-type", "payload.issue_type"),
+        ("ord-fact", "payload.facts.type"),
         ("ord-external-id", "external_id"),
         ("ord-fingerprint", "fingerprint"),
     ];
@@ -288,13 +288,13 @@ server:
   ingestion:
     routing:
       - match:
-          source: github
+          source: tracker
         project_id: default
         workflow: map-check
         input_map:
           mapped-title: payload.title
           mapped-body: payload.body_markdown
-          mapped-type: payload.issue_type
+          mapped-type: payload.facts.type
           mapped-ext: external_id
           mapped-fp: fingerprint
           mapped-const: static-tag
@@ -345,7 +345,7 @@ nodes:
                 title: "Fix checkout totals".into(),
                 body_markdown: "Totals drift by one cent".into(),
                 labels: vec!["billing".into()],
-                facts: Default::default(),
+                facts: [("type".parse().unwrap(), "Bug".to_owned())].into(),
                 artifacts: Vec::new(),
             },
             asked: None,
@@ -387,7 +387,7 @@ nodes:
     );
     assert_eq!(
         inputs.get("mapped-fp").map(String::as_str),
-        Some("github:acme/shop#77")
+        Some("tracker:acme/shop#77")
     );
     assert_eq!(
         inputs.get("mapped-const").map(String::as_str),
@@ -433,12 +433,13 @@ nodes:
     let raw_bindings: std::collections::BTreeMap<String, String> = [
         ("a-title".into(), "payload.title".into()),
         ("b-body".into(), "payload.body_markdown".into()),
-        ("c-type".into(), "payload.issue_type".into()),
+        ("c-type".into(), "payload.facts.type".into()),
         ("d-ext".into(), "external_id".into()),
         ("e-fp".into(), "fingerprint".into()),
     ]
     .into();
 
+    let facts = Facts::from([(FactName::parse("type").unwrap(), "Order".into())]);
     let work = |suffix: &str, inputs: IngestionInputBindings| {
         let envelope = WorkItemEnvelope {
             source: WorkItemSource::Workspace,
@@ -458,7 +459,7 @@ nodes:
                 title: "Check this order".into(),
                 body_markdown: "Order body".into(),
                 labels: Vec::new(),
-                facts: Default::default(),
+                facts: facts.clone(),
                 artifacts: Vec::new(),
             },
             asked: None,
@@ -499,7 +500,7 @@ nodes:
     );
     assert_eq!(
         literal_inputs.get("c-type").map(String::as_str),
-        Some("payload.issue_type")
+        Some("payload.facts.type")
     );
     assert_eq!(
         literal_inputs.get("d-ext").map(String::as_str),

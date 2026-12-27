@@ -55,14 +55,7 @@ fn local_admin() -> AuthContext {
 }
 
 fn remote_auth(actor_id: &str, role: Role) -> AuthContext {
-    AuthContext {
-        actor_id: actor_id.to_string(),
-        role,
-        project: None,
-        remote: true,
-        groups: Vec::new(),
-        oidc_token: None,
-    }
+    AuthContext::remote_principal(actor_id.to_string(), role, None)
 }
 
 fn remote_admin() -> AuthContext {

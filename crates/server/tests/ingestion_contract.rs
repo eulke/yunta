@@ -22,8 +22,7 @@ use yunta_domain::event::{EventBody, Surface};
 use yunta_domain::id::{PackRef, Timestamp};
 use yunta_domain::ingestion::{
     AdoptionLevel, ContentTrust, Destination, IngestionInputBindings, UntrustedMode,
-    WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource, WorkItemTarget,
-    WorkItemTriggerActor,
+    WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemTarget, WorkItemTriggerActor,
 };
 use yunta_domain::policy::{OrgPolicy, PolicyKeyPair};
 use yunta_engine::engine::{Clock, Engine, WorkToAdmit};
@@ -709,7 +708,7 @@ async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceili
             _ => None,
         })
         .expect("run_created");
-    assert_eq!(created.0.as_deref(), Some("github:acme/app#999"));
+    assert_eq!(created.0.as_deref(), Some("tracker:acme/app#999"));
     assert_eq!(created.1, Some(1));
     assert_eq!(created.2.as_deref(), Some("default"));
     assert_eq!(

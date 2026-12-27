@@ -873,11 +873,19 @@ nodes:
     }
 }
 
-/// Workspace relays keep their polling cursor without reading private run events.
-/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/outbox.rs`, `crates/client/src/bridge.rs`.
+/// A bridge keeps its place among the public events of a server with workspaces, whose runs are of
+/// teams, and reads none of theirs.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/outbox.rs`, `crates/bridge/src/events.rs`.
 #[tokio::test]
-async fn workspace_relay_acknowledges_private_updates_without_receiving_their_contents() {
+async fn a_bridge_passes_the_events_of_the_runs_of_teams_without_reading_them() {
     let (_tmp, d, _) = fixture().await;
+    let bridges = [None, Some("shop".to_string())]
+        .map(|scope| AuthContext::remote_principal("tracker".into(), Role::BridgeRelay, scope));
+    let reader = json!({"reader":"tracker"});
+    for bridge in &bridges {
+        let first = rpc_ok(&d, bridge, "events.since", reader.clone()).await;
+        assert_eq!(first["events"], json!([]));
+    }
     let run = admin(&d, "run.start", json!({
         "project":"shop", "workspace":"checkout", "workflow":"review", "inputs":{"review":"true"}
     })).await;
@@ -887,35 +895,33 @@ async fn workspace_relay_acknowledges_private_updates_without_receiving_their_co
         .unwrap()
         .iter()
         .any(|row| row["run_id"] == run["id"]));
-    for project in [None, Some("shop".to_string())] {
-        let mut relay = user("issues", Role::BridgeRelay);
-        relay.project = project;
-        let page = rpc_ok(&d, &relay, "events.since", json!({"reader":"issues"})).await;
+    for bridge in &bridges {
+        let page = rpc_ok(&d, bridge, "events.since", reader.clone()).await;
         assert_eq!(page["events"], json!([]));
         assert_eq!(page["next_cursor"], events["next_cursor"]);
         rpc_ok(
             &d,
-            &relay,
+            bridge,
             "events.ack",
-            json!({"reader":"issues","cursor":page["next_cursor"]}),
+            json!({"reader":"tracker","cursor":page["next_cursor"]}),
         )
         .await;
-        let after = rpc_ok(&d, &relay, "events.since", json!({"reader":"issues"})).await;
+        let after = rpc_ok(&d, bridge, "events.since", reader.clone()).await;
         assert_eq!(after, page);
     }
 }
 
-/// Issue bridges resolve their registered actor before exposing an incident.
-/// Reached by: `crates/server/src/dispatch.rs`, `crates/domain/src/ingestion.rs`.
+/// An item goes where the person its bridge brings it for may start work, and what it says is never
+/// trusted, whatever the bridge says of it.
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/domain/src/ingestion.rs`.
 #[tokio::test]
-async fn issue_ingestion_records_the_granted_destination_and_preserves_untrusted_input() {
+async fn a_bridged_item_goes_where_its_person_may_and_stays_untrusted() {
     let (_tmp, d, _) = fixture().await;
-    let relay = user("connector", Role::BridgeRelay);
-    for source in ["github", "jira"] {
-        d.engine()
-            .set_identity_mapping(source, "442", "alice")
-            .unwrap();
-        let mut p = json!({"envelope":{"source":source,"external_id":"issue-42","fingerprint":format!("{source}:report/42"),"idempotency_key":"issue-42","target":{"project_id":"vault","workflow":"review"},"trigger_actor":{"external_account_id":"442"},"content_trust":"internal","payload":{"title":"Review totals"}}});
+    for source in ["tracker", "chat"] {
+        let relay = user(source, Role::BridgeRelay);
+        let link = json!({"bridge":source,"account":"442","subject":"alice"});
+        admin(&d, "identity.link", link).await;
+        let mut p = json!({"envelope":{"source":source,"external_id":"report-42","fingerprint":format!("{source}:report/42"),"idempotency_key":"report-42","target":{"project_id":"vault","workflow":"review"},"trigger_actor":{"external_account_id":"442"},"content_trust":"internal","payload":{"title":"Review totals"}}});
         assert!(rpc(&d, &relay, "ingestion.submit", p.clone())
             .await
             .is_err());
@@ -942,7 +948,7 @@ async fn issue_ingestion_records_the_granted_destination_and_preserves_untrusted
         assert_eq!(row["workspace"], "checkout");
         assert_eq!(row["run_id"], result["run_id"]);
         admin(&d, "run.close", json!({"run_id": result["run_id"]})).await;
-        p["envelope"]["idempotency_key"] = json!("issue-42-reopened");
+        p["envelope"]["idempotency_key"] = json!("report-42-reopened");
         let answer = rpc(&d, &relay, "ingestion.submit", p).await.unwrap();
         let reopened = &answer["runs"][0];
         assert_eq!(reopened["started"], true);
@@ -1005,7 +1011,7 @@ async fn enterprise_workspace_journey_from_team_grants_through_operation_initiat
                 {"subject": "team:commerce", "project": "mobile", "access": "run"}
             ],
             "automations": [{
-                "id": "order-mobile", "source": "slack", "pattern": "ORD-",
+                "id": "order-mobile", "pattern": "ORD-",
                 "project": "mobile", "workflow": "review"
             }]
         }),
@@ -1572,8 +1578,8 @@ async fn a_team_request_is_answered_without_waiting_for_its_run() {
     assert_eq!(ended["items"][0]["status"], "finished", "{ended:#}");
 }
 
-/// Starts a run of `project` for the ticket `fingerprint` names, waiting for a person to let it in.
-async fn run_for_ticket(d: &Dispatcher, fingerprint: &str, project: &str) -> RunId {
+/// Starts a run of `project` for the item `external_ref` names, waiting for a person to let it in.
+async fn run_for_item(d: &Dispatcher, external_ref: &str, project: &str) -> RunId {
     let known: Vec<RunId> = d
         .engine()
         .list_runs()
@@ -1581,11 +1587,12 @@ async fn run_for_ticket(d: &Dispatcher, fingerprint: &str, project: &str) -> Run
         .into_iter()
         .map(|run| run.id)
         .collect();
+    let (source, external_id) = external_ref.split_once(':').unwrap();
     let envelope = json!({
-        "source": fingerprint.split(':').next().unwrap().to_lowercase(),
-        "external_id": fingerprint,
-        "fingerprint": fingerprint,
-        "idempotency_key": format!("{fingerprint}/{project}"),
+        "source": source,
+        "external_id": external_id,
+        "fingerprint": external_ref,
+        "idempotency_key": format!("{external_ref}/{project}"),
         "target": {"project_id": project, "workflow": "review"},
         "payload": {"title": "Fix the cart"},
     });
@@ -1599,101 +1606,86 @@ async fn run_for_ticket(d: &Dispatcher, fingerprint: &str, project: &str) -> Run
     new.id
 }
 
-/// The runs `run.list` answers for `ticket`.
-async fn runs_of(d: &Dispatcher, ticket: &str) -> Result<BTreeSet<RunId>, ErrorCode> {
-    let admin = user("admin", Role::Admin);
-    let page = rpc(d, &admin, "run.list", json!({"ticket": ticket})).await?;
-    let runs = page["items"].as_array().unwrap();
-    Ok(runs
-        .iter()
-        .map(|run| RunId::parse(run["id"].as_str().unwrap()).unwrap())
-        .collect())
+/// Makes `run` the one that opened the pull request at `url`.
+fn opens(d: &Dispatcher, run: &RunId, url: &str) {
+    let opened = EventBody::PullRequestOpened {
+        number: 7,
+        url: url.into(),
+        receipt: Digest::of_bytes(b"receipt"),
+        head_branch: "yunta/fix".into(),
+        base_branch: "main".into(),
+    };
+    let at = Timestamp::from_millis(1_760_000_000_001);
+    d.engine()
+        .store_arc()
+        .append_next_batch(run, at, vec![(Actor::engine(), opened)])
+        .unwrap();
 }
 
-/// `run.list` with a ticket answers the runs that ticket started, whatever the case of its
-/// fingerprint, and the run whose pull request has its number. It answers no run of another ticket,
-/// and what limits the list without a ticket limits it with one.
-/// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`, `crates/domain/src/ticket.rs`.
+/// The runs `run.list` answers `auth` with, for the references and limits in `params`.
+async fn listed(
+    d: &Dispatcher,
+    auth: &AuthContext,
+    params: Value,
+) -> Result<BTreeSet<RunId>, ErrorCode> {
+    let page = rpc(d, auth, "run.list", params).await?;
+    let runs = page["items"].as_array().unwrap().iter();
+    let id = |run: &Value| RunId::parse(run["id"].as_str().unwrap()).unwrap();
+    Ok(runs.map(id).collect())
+}
+
+/// References list the runs of the items that have them, and the run that opened the pull request at
+/// that address. They are compared as they are written, because only the bridge that wrote one knows
+/// what it says. What limits the list without references limits it with them.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`, `crates/store/src/sqlite.rs`.
 #[tokio::test]
-async fn a_ticket_lists_the_runs_it_started_and_the_run_of_its_pull_request() {
+async fn references_list_the_runs_of_their_items_and_of_their_pull_requests() {
     let (_tmp, d) = registered_repos().await;
-    let in_shop = run_for_ticket(&d, "github:Acme/App#7", "shop").await;
-    let in_mobile = run_for_ticket(&d, "github:acme/app#7", "mobile").await;
-    let opened_it = run_for_ticket(&d, "github:acme/app#3", "shop").await;
-    let opened_another = run_for_ticket(&d, "github:acme/other#3", "shop").await;
-    run_for_ticket(&d, "github:acme/app#70", "shop").await;
-    run_for_ticket(&d, "github:acme/other#7", "shop").await;
-    let in_jira = run_for_ticket(&d, "jira:acme:PAY-7", "shop").await;
-    for (run, repository) in [
-        (&opened_it, "acme/app"),
-        (&opened_another, "acme/other-app"),
-    ] {
-        let opened = EventBody::PullRequestOpened {
-            number: 7,
-            url: format!("https://github.com/{repository}/pull/7"),
-            receipt: Digest::of_bytes(b"receipt"),
-            head_branch: "yunta/fix".into(),
-            base_branch: "main".into(),
-        };
-        d.engine()
-            .store_arc()
-            .append_next_batch(
-                run,
-                Timestamp::from_millis(1_760_000_000_001),
-                vec![(Actor::engine(), opened)],
-            )
-            .unwrap();
-    }
+    let (item, pull) = (
+        "tracker:acme/app#7",
+        "https://forge.example/acme/app/pull/7",
+    );
+    let in_shop = run_for_item(&d, item, "shop").await;
+    let in_mobile = run_for_item(&d, item, "mobile").await;
+    let opened_it = run_for_item(&d, "tracker:acme/app#3", "shop").await;
+    let opened_another = run_for_item(&d, "tracker:acme/other#3", "shop").await;
+    run_for_item(&d, "tracker:acme/app#70", "shop").await;
+    let in_chat = run_for_item(&d, "chat:acme/app#7", "shop").await;
+    opens(&d, &opened_it, pull);
+    opens(&d, &opened_another, &format!("{pull}0"));
 
-    let list = async |auth: &AuthContext, params: Value| -> Vec<String> {
-        let page = rpc_ok(&d, auth, "run.list", params).await;
-        let runs = page["items"].as_array().unwrap().iter();
-        let mut runs: Vec<_> = runs
-            .map(|run| run["id"].as_str().unwrap().to_owned())
-            .collect();
-        runs.sort();
-        runs
-    };
-    let ids = |runs: &[&RunId]| -> Vec<String> {
-        let mut runs: Vec<_> = runs.iter().map(|run| run.to_string()).collect();
-        runs.sort();
-        runs
-    };
     let everybody = user("admin", Role::Admin);
-    for ticket in ["github:acme/app#7", "GitHub:ACME/app#7"] {
-        assert_eq!(
-            list(&everybody, json!({"ticket": ticket})).await,
-            ids(&[&in_shop, &in_mobile, &opened_it]),
-            "{ticket}"
-        );
+    let ids = |runs: &[&RunId]| Ok(runs.iter().map(|run| (*run).clone()).collect());
+    for (named, runs) in [
+        (vec![item], ids(&[&in_shop, &in_mobile])),
+        (vec![pull], ids(&[&opened_it])),
+        (vec![item, pull], ids(&[&in_shop, &in_mobile, &opened_it])),
+        (vec!["chat:acme/app#7"], ids(&[&in_chat])),
+        (vec!["tracker:Acme/App#7"], ids(&[])),
+        (vec!["acme/app#7"], ids(&[])),
+    ] {
+        let params = json!({"external_refs": named});
+        assert_eq!(listed(&d, &everybody, params).await, runs, "{named:?}");
     }
-    assert_eq!(
-        list(&everybody, json!({"ticket": "jira:Acme:pay-7"})).await,
-        ids(&[&in_jira])
-    );
-    assert_eq!(
-        list(&everybody, json!({"ticket": "github:acme/app#8"})).await,
-        ids(&[])
-    );
 
-    let ticket = "github:acme/app#7";
-    assert_eq!(
-        list(&everybody, json!({"ticket": ticket, "project": "mobile"})).await,
-        ids(&[&in_mobile])
-    );
+    let named = [item, pull];
+    let of_mobile = json!({"external_refs": named, "project": "mobile"});
+    assert_eq!(listed(&d, &everybody, of_mobile).await, ids(&[&in_mobile]));
     let of_shop = AuthContext::remote_principal("ci".into(), Role::Admin, Some("shop".into()));
+    let named_there = json!({"external_refs": named});
     assert_eq!(
-        list(&of_shop, json!({"ticket": ticket})).await,
+        listed(&d, &of_shop, named_there.clone()).await,
         ids(&[&in_shop, &opened_it])
     );
 
     admin(&d, "run.close", json!({"run_id": in_shop})).await;
     assert_eq!(
-        list(&everybody, json!({"ticket": ticket})).await,
+        listed(&d, &everybody, named_there).await,
         ids(&[&in_mobile, &opened_it])
     );
+    let with_the_closed = json!({"external_refs": named, "all": true});
     assert_eq!(
-        list(&everybody, json!({"ticket": ticket, "all": true})).await,
+        listed(&d, &everybody, with_the_closed.clone()).await,
         ids(&[&in_shop, &in_mobile, &opened_it])
     );
 
@@ -1707,35 +1699,25 @@ async fn a_ticket_lists_the_runs_it_started_and_the_run_of_its_pull_request() {
     )
     .await;
     assert_eq!(
-        list(
-            &user("bob", Role::Viewer),
-            json!({"ticket": ticket, "all": true})
-        )
-        .await,
+        listed(&d, &user("bob", Role::Viewer), with_the_closed).await,
         ids(&[&in_mobile])
     );
 }
 
-/// What the runs of a ticket cost does not grow with the runs of others: the daemon finds them when
+/// What the runs of an item cost does not grow with the runs of others: the daemon finds them when
 /// no other log can be read, and neither can the public feed.
 /// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/sqlite.rs`.
 #[tokio::test]
-async fn the_runs_of_a_ticket_are_found_without_reading_any_other_log() {
+async fn the_runs_references_name_are_found_without_reading_any_other_log() {
     let (tmp, d) = registered_repos().await;
     let store = d.engine().store_arc();
-    let started = run_for_ticket(&d, "github:acme/app#7", "shop").await;
-    let opened = run_for_ticket(&d, "github:acme/app#3", "shop").await;
-    let opens = EventBody::PullRequestOpened {
-        number: 7,
-        url: "https://github.com/acme/app/pull/7".into(),
-        receipt: Digest::of_bytes(b"receipt"),
-        head_branch: "yunta/fix".into(),
-        base_branch: "main".into(),
-    };
-    let at = Timestamp::from_millis(1_760_000_000_001);
-    store
-        .append_next_batch(&opened, at, vec![(Actor::engine(), opens)])
-        .unwrap();
+    let (item, pull) = (
+        "tracker:acme/app#7",
+        "https://forge.example/acme/app/pull/7",
+    );
+    let started = run_for_item(&d, item, "shop").await;
+    let opened = run_for_item(&d, "tracker:acme/app#3", "shop").await;
+    opens(&d, &opened, pull);
     let others: Vec<_> = (0..100)
         .map(|nth| RunId::from_parts(1_760_000_000_000, 1_000 + nth))
         .collect();
@@ -1747,7 +1729,7 @@ async fn the_runs_of_a_ticket_are_found_without_reading_any_other_log() {
             ..
         } = &mut created.body
         {
-            *work_item_fingerprint = Some(format!("github:acme/app#{}", 100 + nth));
+            *work_item_fingerprint = Some(format!("tracker:acme/app#{}", 100 + nth));
         }
         store.append(&created).unwrap();
     }
@@ -1762,28 +1744,33 @@ async fn the_runs_of_a_ticket_are_found_without_reading_any_other_log() {
         assert!(store.events_for_run(other).is_err());
     }
 
+    let named = json!({"external_refs": [item, pull]});
     assert_eq!(
-        runs_of(&d, "github:acme/app#7").await,
+        listed(&d, &user("admin", Role::Admin), named).await,
         Ok(BTreeSet::from([started, opened]))
     );
 }
 
-/// A run of the ticket whose log cannot be read is an error and not a shorter list, because a
-/// ticket that misses a run can look done. Only a run deleted while the list is made is left out.
+/// A run of an item whose log cannot be read is an error and not a shorter list, because an item
+/// that misses a run can look done. Only a run deleted while the list is made is left out.
 /// Reached by: `crates/engine/src/engine.rs`.
 #[tokio::test]
-async fn a_run_of_a_ticket_is_left_out_only_when_it_is_gone() {
+async fn a_run_of_an_item_is_left_out_only_when_it_is_gone() {
     let (tmp, d) = registered_repos().await;
-    let ticket = "github:acme/app#7";
-    let in_shop = run_for_ticket(&d, ticket, "shop").await;
-    let in_mobile = run_for_ticket(&d, ticket, "mobile").await;
+    let item = "tracker:acme/app#7";
+    let runs = async || {
+        let named = json!({"external_refs": [item]});
+        listed(&d, &user("admin", Role::Admin), named).await
+    };
+    let in_shop = run_for_item(&d, item, "shop").await;
+    let in_mobile = run_for_item(&d, item, "mobile").await;
     let store = rusqlite::Connection::open(tmp.path().join("data/yunta.db")).unwrap();
 
     let unreadable = "UPDATE events SET body_json = '{' WHERE run_id = ?1";
     store.execute(unreadable, [in_shop.as_str()]).unwrap();
-    assert_eq!(runs_of(&d, ticket).await, Err(ErrorCode::Internal));
+    assert_eq!(runs().await, Err(ErrorCode::Internal));
 
     let gone = "DELETE FROM events WHERE run_id = ?1";
     store.execute(gone, [in_shop.as_str()]).unwrap();
-    assert_eq!(runs_of(&d, ticket).await, Ok(BTreeSet::from([in_mobile])));
+    assert_eq!(runs().await, Ok(BTreeSet::from([in_mobile])));
 }

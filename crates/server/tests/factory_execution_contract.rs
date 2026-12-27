@@ -33,7 +33,7 @@ use yunta_domain::event::{Actor, ActorKind, Event, EventBody, RunOutcome, RunSta
 use yunta_domain::id::{Digest, PackRef, ProjectId, RunId, Seq, StepId, Timestamp, WorkflowName};
 use yunta_domain::ingestion::{
     plain_destinations, AdoptionLevel, ContentTrust, Destination, UntrustedMode, WorkItemEnvelope,
-    WorkItemPayload, WorkItemPriority, WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
+    WorkItemPayload, WorkItemPriority, WorkItemTarget, WorkItemTriggerActor,
 };
 use yunta_domain::knowledge::{KnowledgeSourceKind, KnowledgeSourceSpec};
 use yunta_domain::learning::{
@@ -1205,7 +1205,7 @@ server:
   ingestion:
     routing:
       - match:
-          source: github
+          source: tracker
           labels: ["bug"]
         project_id: "default"
         workflow: "routed-wf"

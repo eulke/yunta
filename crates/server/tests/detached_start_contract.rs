@@ -1722,9 +1722,9 @@ async fn a_work_item_is_accepted_without_waiting_for_its_run() {
     let fx = fixture();
     let submits = |delivery: &str| {
         let envelope = json!({
-            "source": "github",
+            "source": "tracker",
             "external_id": "acme/app#7",
-            "fingerprint": "github:acme/app#7",
+            "fingerprint": "tracker:acme/app#7",
             "idempotency_key": delivery,
             "target": {"project_id": "default", "workflow": "held"},
             "trigger_actor": {"external_account_id": "octocat"},

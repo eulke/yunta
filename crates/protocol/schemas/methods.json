@@ -44226,7 +44226,7 @@
               },
               "trusted_identity_mapping": {
                 "default": false,
-                "description": "Opt-in flag allowing `bridge_relay` actors to resolve decisions via `identity_mappings`.",
+                "description": "Whether a person linked to an account of a bridge can approve from there, and not only start\nand steer runs.",
                 "type": "boolean"
               },
               "untrusted_allowed_workflows": {
@@ -44623,7 +44623,7 @@
               },
               "trusted_identity_mapping": {
                 "default": false,
-                "description": "Opt-in flag allowing `bridge_relay` actors to resolve decisions via `identity_mappings`.",
+                "description": "Whether a person linked to an account of a bridge can approve from there, and not only start\nand steer runs.",
                 "type": "boolean"
               },
               "untrusted_allowed_workflows": {
@@ -44937,7 +44937,7 @@
               },
               "trusted_identity_mapping": {
                 "default": false,
-                "description": "Opt-in flag allowing `bridge_relay` actors to resolve decisions via `identity_mappings`.",
+                "description": "Whether a person linked to an account of a bridge can approve from there, and not only start\nand steer runs.",
                 "type": "boolean"
               },
               "untrusted_allowed_workflows": {
@@ -49879,7 +49879,7 @@
             "type": "object"
           },
           "WorkItemTriggerActor": {
-            "description": "Untrusted external actor identifier resolved server-side against `identity_mappings`.",
+            "description": "The account of the bridge's tool that asked for an item. The server finds the person it is linked\nto, and nothing a bridge says here gives that person more than their own access.",
             "properties": {
               "external_account_id": {
                 "type": "string"

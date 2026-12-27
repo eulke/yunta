@@ -1,6 +1,6 @@
-//! One ticket can need work in several apps: each gets its own run, and none refuses, holds or
-//! hides another. Every test sends what a connector sends through `ingestion.submit`, on a server
-//! without workspaces and on one with them.
+//! One item can need work in several apps: each gets its own run, and none refuses, holds or hides
+//! another. Every test sends what a bridge sends through `ingestion.submit`, on a server without
+//! workspaces and on one with them.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -114,7 +114,7 @@ impl Server {
         server
     }
 
-    /// With the teams of `workspaces`, where ana may run everything and the connector knows them.
+    /// With the teams of `workspaces`, where ana may run everything, linked to their account.
     async fn managed(workspaces: &[(&str, &[&str], Value)]) -> Self {
         let server = Self::plain("version: 1\n").await;
         for (id, projects, automations) in workspaces {
@@ -129,11 +129,13 @@ impl Server {
                 .admin("workspace.save", json!({ "workspace": workspace }))
                 .await;
         }
-        let engine = server.dispatcher.engine();
-        engine
-            .set_identity_mapping("github", "ana-gh", "ana")
-            .unwrap();
+        server.links_ana().await;
         server
+    }
+
+    async fn links_ana(&self) {
+        let link = json!({ "bridge": "tracker", "account": "ana-t", "subject": "ana" });
+        self.admin("identity.link", link).await;
     }
 
     /// With two teams that share `shop`, each with a rule of its own for the label `bug`.
@@ -168,9 +170,9 @@ impl Server {
         self.call(&admin, method, params).await.unwrap()
     }
 
-    /// What the connector is answered for `envelope`.
+    /// What the bridge is answered for `envelope`.
     async fn sends(&self, envelope: &Value) -> Result<Value, ProtocolError> {
-        self.sends_as(&connector(None), envelope).await
+        self.sends_as(&bridge(None), envelope).await
     }
 
     async fn sends_as(&self, auth: &AuthContext, envelope: &Value) -> Result<Value, ProtocolError> {
@@ -228,12 +230,9 @@ impl Server {
     }
 }
 
-fn connector(project: Option<&str>) -> AuthContext {
-    AuthContext::remote_principal(
-        "connector".into(),
-        Role::BridgeRelay,
-        project.map(Into::into),
-    )
+fn bridge(project: Option<&str>) -> AuthContext {
+    let project = project.map(Into::into);
+    AuthContext::remote_principal("tracker".into(), Role::BridgeRelay, project)
 }
 
 /// `project workflow outcome` for each run of `answer`, then for each destination without one.
@@ -255,7 +254,7 @@ fn places(answer: &Value) -> Vec<String> {
         .collect()
 }
 
-/// `envelope` as another event of its ticket. The same envelope twice is one request, sent again.
+/// `envelope` as another event of its item. The same envelope twice is one request, sent again.
 fn another(envelope: &Value) -> Value {
     static EVENTS: AtomicUsize = AtomicUsize::new(0);
     let mut other = envelope.clone();
@@ -264,14 +263,14 @@ fn another(envelope: &Value) -> Value {
     other
 }
 
-/// An event of issue 7 with `labels`, for the connector's own `fix` in the default project.
-fn ticket(labels: &[&str]) -> Value {
+/// An event of item 7 with `labels`, for the bridge's own `fix` in the default project.
+fn item(labels: &[&str]) -> Value {
     another(&json!({
-        "source": "github",
+        "source": "tracker",
         "external_id": "acme/app#7",
-        "fingerprint": "github:acme/app#7",
+        "fingerprint": "tracker:acme/app#7",
         "target": { "project_id": "default", "workflow": "fix" },
-        "trigger_actor": { "external_account_id": "ana-gh" },
+        "trigger_actor": { "external_account_id": "ana-t" },
         "content_trust": "internal",
         "payload": payload(labels),
     }))
@@ -281,29 +280,29 @@ fn payload(labels: &[&str]) -> Value {
     json!({ "title": "The cart is empty", "body_markdown": "It was not.", "labels": labels })
 }
 
-/// `ticket` after an event that changed the labels it had `before`.
-fn changed(mut ticket: Value, before: &[&str]) -> Value {
-    ticket["before"] = payload(before);
-    ticket
+/// `item` after an event that changed the labels it had `before`.
+fn changed(mut item: Value, before: &[&str]) -> Value {
+    item["before"] = payload(before);
+    item
 }
 
-/// `ticket` with a command on it, by somebody the connector knows or not.
-fn commanded(mut ticket: Value, asked: Value, trusted: bool) -> Value {
-    ticket["asked"] = asked;
-    ticket["trigger_actor"]["trusted"] = json!(trusted);
-    ticket
+/// `item` with a command on it, by somebody the bridge knows or not.
+fn commanded(mut item: Value, asked: Value, trusted: bool) -> Value {
+    item["asked"] = asked;
+    item["trigger_actor"]["trusted"] = json!(trusted);
+    item
 }
 
-/// `ticket` for the rules of the teams, which a target of the connector's own would win over.
-fn for_the_teams(mut ticket: Value) -> Value {
-    ticket["target"] = json!({ "project_id": "", "workflow": "" });
-    ticket
+/// `item` for the rules of the teams, which a target of the bridge's own would win over.
+fn for_the_teams(mut item: Value) -> Value {
+    item["target"] = json!({ "project_id": "", "workflow": "" });
+    item
 }
 
-/// A rule of a team that sends the tickets with `label` to `workflow` in `project`.
+/// A rule of a team that sends the items with `label` to `workflow` in `project`.
 fn automation(id: &str, label: &str, project: &str, workflow: &str) -> Value {
     json!({
-        "id": id, "source": "github", "pattern": "*", "project": project, "workflow": workflow,
+        "id": id, "source": "tracker", "pattern": "*", "project": project, "workflow": workflow,
         "conditions": { "labels": [label] },
     })
 }
@@ -311,9 +310,9 @@ fn automation(id: &str, label: &str, project: &str, workflow: &str) -> Value {
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/domain/src/ingestion.rs`,
 /// `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn a_ticket_with_work_in_two_apps_gets_a_run_in_each() {
+async fn an_item_with_work_in_two_apps_gets_a_run_in_each() {
     let server = Server::plain(BOTH_APPS).await;
-    let both = ticket(&["shop", "mobile"]);
+    let both = item(&["shop", "mobile"]);
     let first = server.sends(&both).await.unwrap();
     assert_eq!(places(&first), ["shop fix started", "mobile fix started"]);
     for (run, app) in first["runs"]
@@ -354,9 +353,9 @@ async fn a_ticket_with_work_in_two_apps_gets_a_run_in_each() {
 
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/domain/src/ingestion.rs`
 #[tokio::test]
-async fn a_command_wins_over_the_rules_and_its_words_over_the_ticket() {
+async fn a_command_wins_over_the_rules_and_its_words_over_the_item() {
     let server = Server::plain(BOTH_APPS).await;
-    let labelled = ticket(&["shop"]);
+    let labelled = item(&["shop"]);
     let review = commanded(labelled.clone(), json!({ "workflow": "review" }), true);
     assert_eq!(server.goes(&review).await, ["shop review started"]);
 
@@ -382,28 +381,25 @@ async fn a_command_wins_over_the_rules_and_its_words_over_the_ticket() {
 #[tokio::test]
 async fn only_somebody_known_names_a_project_and_only_inside_the_scope_of_the_token() {
     let server = Server::plain(BOTH_APPS).await;
-    let to_mobile = |trusted| commanded(ticket(&[]), json!({ "project": "mobile" }), trusted);
+    let to_mobile = |trusted| commanded(item(&[]), json!({ "project": "mobile" }), trusted);
     let outside = server.sends(&to_mobile(false)).await.unwrap_err();
     assert_eq!(outside.code, ErrorCode::Forbidden);
     assert_eq!(outside.rule.as_deref(), Some("untrusted_destination"));
-    let team = commanded(ticket(&[]), json!({ "workspace": "checkout" }), false);
+    let team = commanded(item(&[]), json!({ "workspace": "checkout" }), false);
     let team = server.sends(&team).await.unwrap_err();
     assert_eq!(team.rule.as_deref(), Some("untrusted_destination"));
     assert_eq!(server.runs().await, 0);
-    let without_place = commanded(ticket(&[]), json!({ "words": "Now" }), false);
+    let without_place = commanded(item(&[]), json!({ "words": "Now" }), false);
     assert_eq!(server.goes(&without_place).await, ["default fix started"]);
     assert_eq!(server.goes(&to_mobile(true)).await, ["mobile fix started"]);
 
-    // GitHub does not tell a connector who keeps their membership private, and an administrator does.
-    let engine = server.dispatcher.engine();
-    engine
-        .set_identity_mapping("github", "ana-gh", "ana")
-        .unwrap();
+    // A tool does not always tell its bridge who is of the organization. An administrator can.
+    server.links_ana().await;
     let words = json!({ "project": "mobile", "words": "Only on the phone" });
-    let mapped = commanded(ticket(&[]), words, false);
-    assert_eq!(server.goes(&mapped).await, ["mobile fix started"]);
+    let linked = commanded(item(&[]), words, false);
+    assert_eq!(server.goes(&linked).await, ["mobile fix started"]);
 
-    let shop = connector(Some("shop"));
+    let shop = bridge(Some("shop"));
     let elsewhere = server.sends_as(&shop, &to_mobile(true)).await.unwrap_err();
     assert_eq!(elsewhere.code, ErrorCode::Forbidden);
     assert_eq!(elsewhere.rule.as_deref(), Some("project_scope_denied"));
@@ -416,11 +412,8 @@ async fn a_rule_that_leaves_the_scope_of_the_token_is_refused_beside_the_run_ins
     let server = Server::plain("version: 1\n").await;
     let config = server.tmp.path().join("shop/.yunta/config.yaml");
     std::fs::write(config, BOTH_APPS).unwrap();
-    let both = ticket(&["shop", "mobile"]);
-    let answer = server
-        .sends_as(&connector(Some("shop")), &both)
-        .await
-        .unwrap();
+    let both = item(&["shop", "mobile"]);
+    let answer = server.sends_as(&bridge(Some("shop")), &both).await.unwrap();
     assert_eq!(
         places(&answer),
         ["shop fix started", "mobile fix project_scope_denied"]
@@ -435,7 +428,7 @@ async fn a_rule_that_leaves_the_scope_of_the_token_is_refused_beside_the_run_ins
 #[tokio::test]
 async fn other_words_ask_for_other_work_when_the_person_is_known() {
     let server = Server::plain("version: 1\n").await;
-    let says = |words: &str, trusted| commanded(ticket(&[]), json!({ "words": words }), trusted);
+    let says = |words: &str, trusted| commanded(item(&[]), json!({ "words": words }), trusted);
     let cart = server.sends(&says("Fix the cart", true)).await.unwrap();
     assert_eq!(places(&cart), ["default fix started"]);
     let same = server.sends(&says(" Fix  the\ncart ", true)).await.unwrap();
@@ -470,7 +463,7 @@ async fn somebody_from_outside_opens_one_run_besides_the_configured_one() {
         std::fs::write(workflows.join(format!("{workflow}.yaml")), WAITS).unwrap();
     }
     let names =
-        |workflow: &str, trusted| commanded(ticket(&[]), json!({ "workflow": workflow }), trusted);
+        |workflow: &str, trusted| commanded(item(&[]), json!({ "workflow": workflow }), trusted);
     let chosen = server.sends(&names("review", false)).await.unwrap();
     assert_eq!(places(&chosen), ["default review started"]);
     for workflow in others {
@@ -483,7 +476,7 @@ async fn somebody_from_outside_opens_one_run_besides_the_configured_one() {
         assert_eq!(joined["runs"][0]["run_id"], chosen["runs"][0]["run_id"]);
     }
 
-    let configured = server.goes(&ticket(&[])).await;
+    let configured = server.goes(&item(&[])).await;
     assert_eq!(configured, ["default fix started"]);
     let same = server.goes(&names("fix", false)).await;
     assert_eq!(same, ["default fix joined"]);
@@ -497,7 +490,7 @@ async fn somebody_from_outside_opens_one_run_besides_the_configured_one() {
 async fn a_rule_says_what_runs_when_somebody_from_outside_asks() {
     let server = Server::plain(BOTH_APPS).await;
     let review = |labels: &[&str], trusted| {
-        commanded(ticket(labels), json!({ "workflow": "review" }), trusted)
+        commanded(item(labels), json!({ "workflow": "review" }), trusted)
     };
     assert_eq!(
         server.goes(&review(&["shop"], false)).await,
@@ -510,7 +503,7 @@ async fn a_rule_says_what_runs_when_somebody_from_outside_asks() {
     assert_eq!(
         server.goes(&review(&["docs"], false)).await,
         ["default review started"],
-        "no rule knows this ticket"
+        "no rule knows this item"
     );
 }
 
@@ -519,7 +512,7 @@ async fn a_rule_says_what_runs_when_somebody_from_outside_asks() {
 #[tokio::test]
 async fn work_that_was_just_done_starts_again_when_somebody_known_asks() {
     let server = Server::plain("version: 1\n").await;
-    let label = ticket(&["yunta"]);
+    let label = item(&["yunta"]);
     server.closes(&server.sends(&label).await.unwrap()).await;
     server.now.fetch_add(60_000, Ordering::SeqCst);
     let by = |trusted| commanded(another(&label), json!({ "workflow": "fix" }), trusted);
@@ -532,11 +525,7 @@ async fn work_that_was_just_done_starts_again_when_somebody_known_asks() {
     server.now.fetch_add(60_000, Ordering::SeqCst);
 
     let within = |envelope: Value, minutes: i64| json!({ "envelope": envelope, "cooldown_ms": minutes * 60_000 });
-    let sends = |params| async {
-        server
-            .call(&connector(None), "ingestion.submit", params)
-            .await
-    };
+    let sends = |params| async { server.call(&bridge(None), "ingestion.submit", params).await };
     let held = sends(within(by(true), 5)).await.unwrap();
     assert_eq!(
         places(&held),
@@ -567,17 +556,17 @@ async fn a_label_added_later_starts_only_the_work_it_brings() {
     )])
     .await;
     for (server, sent) in [
-        (&plain, (|ticket| ticket) as fn(Value) -> Value),
+        (&plain, (|item| item) as fn(Value) -> Value),
         (&managed, for_the_teams),
     ] {
-        let shop = server.sends(&sent(ticket(&["shop"]))).await.unwrap();
+        let shop = server.sends(&sent(item(&["shop"]))).await.unwrap();
         assert_eq!(places(&shop), ["shop fix started"]);
         server.closes(&shop).await;
         server.now.fetch_add(24 * 3_600_000, Ordering::SeqCst);
 
-        let later = changed(sent(ticket(&["shop", "mobile"])), &["shop"]);
+        let later = changed(sent(item(&["shop", "mobile"])), &["shop"]);
         assert_eq!(server.goes(&later).await, ["mobile fix started"]);
-        let no_news = changed(sent(ticket(&["shop", "mobile"])), &["shop", "mobile"]);
+        let no_news = changed(sent(item(&["shop", "mobile"])), &["shop", "mobile"]);
         let nothing = server.sends(&no_news).await.unwrap();
         assert_eq!(nothing, json!({ "runs": [], "refused": [] }));
         assert_eq!(server.runs().await, 2);
@@ -587,45 +576,60 @@ async fn a_label_added_later_starts_only_the_work_it_brings() {
             .contains(&"allowed: - - -".to_owned()));
     }
 
-    let target_only = changed(ticket(&["docs"]), &[]);
+    let target_only = changed(item(&["docs"]), &[]);
     assert!(plain.goes(&target_only).await.is_empty());
 }
 
-/// Teams watch a tracker whose tickets are mostly not theirs, and every edit of one arrives.
+/// Teams watch a tracker whose items are mostly not theirs, and every edit of one arrives. Nobody
+/// has to know who made an edit that asks for nothing.
 ///
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
-async fn an_edit_of_a_ticket_no_rule_knows_brings_nothing() {
+async fn an_edit_of_an_item_no_rule_knows_brings_nothing() {
     let rules = json!([automation("web", "shop", "shop", "fix")]);
     let server = Server::managed(&[("checkout", &["shop"], rules)]).await;
     let nothing = json!({ "runs": [], "refused": [] });
-    let docs = |actor: &str| {
-        let mut ticket = for_the_teams(ticket(&["docs"]));
-        ticket["trigger_actor"]["external_account_id"] = json!(actor);
-        ticket
+    let by = |account: &str, labels: &[&str]| {
+        let mut item = for_the_teams(item(labels));
+        item["trigger_actor"]["external_account_id"] = json!(account);
+        item
     };
-    for actor in ["ana-gh", "somebody-else"] {
-        let edited = server.sends(&changed(docs(actor), &[])).await.unwrap();
-        assert_eq!(edited, nothing, "{actor}");
+    for account in ["ana-t", "somebody-else"] {
+        for (labels, before) in [
+            (&["docs"][..], &[][..]),
+            (&["shop", "docs"], &["shop"]),
+            (&[], &["shop"]),
+        ] {
+            let edited = changed(by(account, labels), before);
+            let edited = server.sends(&edited).await.unwrap();
+            assert_eq!(edited, nothing, "{account} {labels:?}");
+        }
     }
-    assert_eq!(server.audited().await, ["allowed: - - -"; 2]);
+    assert_eq!(server.audited().await, ["allowed: - - -"; 6]);
 
-    let new_here = server.sends(&docs("ana-gh")).await.unwrap_err();
+    let new_here = server.sends(&by("ana-t", &["docs"])).await.unwrap_err();
     assert_eq!(new_here.rule.as_deref(), Some("workspace_access"));
-    let command = commanded(docs("ana-gh"), json!({}), true);
+    let command = commanded(by("ana-t", &["docs"]), json!({}), true);
     let command = server.sends(&command).await.unwrap_err();
     assert_eq!(command.rule.as_deref(), Some("workspace_access"));
+
+    // The label asks for work, and only then it matters who put it there.
+    let news = changed(by("somebody-else", &["shop"]), &[]);
+    let unknown = server.sends(&news).await.unwrap_err();
+    assert_eq!(unknown.rule.as_deref(), Some("account_not_linked"));
+    let news = changed(by("ana-t", &["shop"]), &[]);
+    assert_eq!(server.goes(&news).await, ["shop fix started"]);
 }
 
-/// A connector sends an envelope again when it cannot tell what came of it. That starts nothing
+/// A bridge sends an envelope again when it cannot tell what came of it. That starts nothing
 /// that is already done, and drives nothing twice.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/sqlite.rs`
 #[tokio::test]
 async fn the_same_request_gets_the_run_it_started() {
     let server = Server::plain(BOTH_APPS).await;
-    let label = ticket(&["shop"]);
-    let command = commanded(ticket(&["shop"]), json!({ "words": "Now" }), true);
+    let label = item(&["shop"]);
+    let command = commanded(item(&["shop"]), json!({ "words": "Now" }), true);
     for request in [label, command] {
         let first = server.sends(&request).await.unwrap();
         assert_eq!(places(&first), ["shop fix started"]);
@@ -645,7 +649,7 @@ async fn the_same_request_gets_the_run_it_started() {
         assert_ne!(other["runs"][0]["run_id"], first["runs"][0]["run_id"]);
     }
 
-    let mut without_key = ticket(&["mobile"]);
+    let mut without_key = item(&["mobile"]);
     without_key["idempotency_key"] = json!("");
     assert_eq!(server.goes(&without_key).await, ["mobile fix started"]);
     assert_eq!(
@@ -661,11 +665,11 @@ async fn a_request_sent_again_starts_only_what_was_missing() {
     let server = Server::plain(BOTH_APPS).await;
     let missing = server.tmp.path().join("mobile/.yunta/workflows/fix.yaml");
     std::fs::remove_file(&missing).unwrap();
-    let both = commanded(ticket(&["shop", "mobile"]), json!({}), true);
+    let both = commanded(item(&["shop", "mobile"]), json!({}), true);
     let first = server.sends(&both).await.unwrap();
     assert_eq!(places(&first), ["shop fix started", "mobile fix not_found"]);
     server.closes(&first).await;
-    let shop_again = another(&commanded(ticket(&["shop"]), json!({}), true));
+    let shop_again = another(&commanded(item(&["shop"]), json!({}), true));
     let other = server.sends(&shop_again).await.unwrap();
     assert_eq!(places(&other), ["shop fix started"]);
     server.closes(&other).await;
@@ -682,7 +686,7 @@ async fn a_request_sent_again_starts_only_what_was_missing() {
 #[tokio::test]
 async fn the_same_request_keeps_the_work_of_its_runs() {
     let server = Server::with_two_teams_in_shop().await;
-    let command = commanded(for_the_teams(ticket(&["bug"])), json!({}), true);
+    let command = commanded(for_the_teams(item(&["bug"])), json!({}), true);
     let first = server.sends(&command).await.unwrap();
     assert_eq!(places(&first), ["shop fix started", "shop fix started"]);
     server.closes(&first).await;
@@ -700,7 +704,7 @@ async fn the_same_request_keeps_the_work_of_its_runs() {
 async fn an_app_that_cannot_start_neither_holds_nor_hides_the_other() {
     let server = Server::plain(BOTH_APPS).await;
     let config = |app: &str| server.tmp.path().join(app).join(".yunta/config.yaml");
-    let both = ticket(&["shop", "mobile"]);
+    let both = item(&["shop", "mobile"]);
     std::fs::write(config("mobile"), "version: 1\nnonsense: true\n").unwrap();
     std::fs::write(config("shop"), "version: 1\nnonsense: true\n").unwrap();
     let neither = server.sends(&both).await.unwrap_err();
@@ -708,7 +712,7 @@ async fn an_app_that_cannot_start_neither_holds_nor_hides_the_other() {
     assert_eq!(neither.rule.as_deref(), Some("config_invalid"));
     assert!(neither.fix.contains("`fix` in `shop`"), "{}", neither.fix);
     assert!(neither.fix.contains("`fix` in `mobile`"), "{}", neither.fix);
-    let alone = server.sends(&ticket(&["mobile"])).await.unwrap_err();
+    let alone = server.sends(&item(&["mobile"])).await.unwrap_err();
     assert_eq!(alone.rule.as_deref(), Some("config_invalid"));
     assert!(!alone.fix.contains("No run started"), "{}", alone.fix);
 
@@ -735,16 +739,16 @@ async fn an_app_that_cannot_start_neither_holds_nor_hides_the_other() {
     assert_eq!(rest["runs"][0], one["runs"][0], "the run it started then");
 }
 
-/// A connector writes on the ticket why nothing started, where people from outside can read it. So
-/// it learns that the folder of a project is wrong and not where it is, which an administrator does.
+/// A bridge can write on the item why nothing started, where people from outside read it. So it
+/// learns that the folder of a project is wrong and not where it is, which an administrator does.
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
-async fn a_connector_is_told_no_folder_of_the_server() {
+async fn a_bridge_is_told_no_folder_of_the_server() {
     let server = Server::plain(BOTH_APPS).await;
     let root = server.tmp.path().join("mobile");
     std::fs::rename(&root, server.tmp.path().join("elsewhere")).unwrap();
-    let alone = server.sends(&ticket(&["mobile"])).await.unwrap_err();
-    let beside = server.sends(&ticket(&["shop", "mobile"])).await.unwrap();
+    let alone = server.sends(&item(&["mobile"])).await.unwrap_err();
+    let beside = server.sends(&item(&["shop", "mobile"])).await.unwrap();
     assert_eq!(
         places(&beside),
         ["shop fix started", "mobile fix not_found"]
@@ -759,7 +763,7 @@ async fn a_connector_is_told_no_folder_of_the_server() {
     }
 
     let admin = AuthContext::remote_principal("admin".into(), Role::Admin, None);
-    let told = server.sends_as(&admin, &ticket(&["mobile"])).await;
+    let told = server.sends_as(&admin, &item(&["mobile"])).await;
     let told = told.unwrap_err().fix;
     assert!(told.contains(root.to_str().unwrap()), "{told}");
 }
@@ -782,7 +786,7 @@ nodes:
   look: {kind: command, permissions: read, script: 'true'}
 ";
     write("mobile/.yunta/workflows/fix.yaml", works).unwrap();
-    let neither = server.sends(&ticket(&["shop", "mobile"])).await;
+    let neither = server.sends(&item(&["shop", "mobile"])).await;
     let neither = neither.unwrap_err();
     assert_eq!(
         neither.rule.as_deref(),
@@ -795,19 +799,19 @@ nodes:
 
     write("mobile/.yunta/config.yaml", BOTH_APPS).unwrap();
     std::fs::remove_file(server.tmp.path().join("mobile/.yunta/workflows/fix.yaml")).unwrap();
-    let of_mobile = connector(Some("mobile"));
-    let both = ticket(&["shop", "mobile"]);
+    let of_mobile = bridge(Some("mobile"));
+    let both = item(&["shop", "mobile"]);
     let neither = server.sends_as(&of_mobile, &both).await.unwrap_err();
     let rules = [0, 1].map(|place| &neither.data["refused"][place]["error"]["rule"]);
     assert_eq!(rules, ["project_scope_denied", "not_found"]);
     assert_eq!(neither.rule.as_deref(), Some("not_found"));
 }
 
-/// A ticket can be read by people who do not know the projects of a team, so a connector gets one
+/// An item can be read by people who do not know the projects of a team, so a bridge gets one
 /// reason and no list of places. An administrator gets the list.
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
-async fn a_connector_is_told_no_place_of_a_team() {
+async fn a_bridge_is_told_no_place_of_a_team() {
     let rules = json!([
         automation("mends", "bug", "shop", "fix"),
         automation("reads", "bug", "shop", "review"),
@@ -817,7 +821,7 @@ async fn a_connector_is_told_no_place_of_a_team() {
         let file = format!("shop/.yunta/workflows/{workflow}.yaml");
         std::fs::remove_file(server.tmp.path().join(file)).unwrap();
     }
-    let sent = for_the_teams(ticket(&["bug"]));
+    let sent = for_the_teams(item(&["bug"]));
     let told = server.sends(&sent).await.unwrap_err();
     assert_eq!(told.fix, "verify `workflow` identifier `fix` exists");
     assert!(told.data.get("refused").is_none(), "{told:?}");
@@ -832,9 +836,9 @@ async fn a_connector_is_told_no_place_of_a_team() {
 
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/work.rs`
 #[tokio::test]
-async fn two_teams_that_share_an_app_each_get_their_run_of_a_ticket() {
+async fn two_teams_that_share_an_app_each_get_their_run_of_an_item() {
     let server = Server::with_two_teams_in_shop().await;
-    let sent = for_the_teams(ticket(&["bug"]));
+    let sent = for_the_teams(item(&["bug"]));
     let answer = server.sends(&sent).await.unwrap();
     assert_eq!(places(&answer), ["shop fix started", "shop fix started"]);
 
@@ -864,38 +868,40 @@ async fn two_teams_that_share_an_app_each_get_their_run_of_a_ticket() {
         ["shop fix joined", "shop fix joined"]
     );
 
-    let to_shop = |asked| commanded(for_the_teams(ticket(&["bug"])), asked, true);
+    let to_shop = |asked| commanded(for_the_teams(item(&["bug"])), asked, true);
     let which = server
         .sends(&to_shop(json!({ "project": "shop", "workflow": "review" })))
         .await;
     let which = which.unwrap_err();
     assert_eq!(which.rule.as_deref(), Some("workspace_required"));
-    assert!(which.fix.contains("--workspace"), "{}", which.fix);
+    assert_eq!(which.data["workspaces"], json!(["checkout", "growth"]));
+    let told = "Several workspaces fit this request. Say which one it is for.";
+    assert_eq!(which.fix, told, "a bridge can write it where anybody reads");
     let said = json!({ "project": "shop", "workflow": "review", "workspace": "growth" });
     let said = server.sends(&to_shop(said)).await.unwrap();
     assert_eq!(said["runs"][0]["workspace"], "growth");
 }
 
-/// Nobody can say `--workspace` for a label, so a shared app that the token or the connector names
-/// is no reason to refuse it.
+/// Nobody can say which workspace a label is for, so a shared app that the token or the bridge
+/// names is no reason to refuse it.
 ///
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
-async fn a_label_reaches_every_team_of_the_app_its_connector_is_for() {
+async fn a_label_reaches_every_team_of_the_app_its_bridge_is_for() {
     let server = Server::with_two_teams_in_shop().await;
-    let issue = |number: u8, labels: &[&str], workflow: &str| {
-        let mut ticket = ticket(labels);
-        ticket["fingerprint"] = json!(format!("github:acme/app#{number}"));
-        ticket["target"] = json!({ "project_id": "shop", "workflow": workflow });
-        ticket
+    let numbered = |number: u8, labels: &[&str], workflow: &str| {
+        let mut item = item(labels);
+        item["fingerprint"] = json!(format!("tracker:acme/app#{number}"));
+        item["target"] = json!({ "project_id": "shop", "workflow": workflow });
+        item
     };
-    let any = connector(None);
-    let of_shop = connector(Some("shop"));
+    let any = bridge(None);
+    let of_shop = bridge(Some("shop"));
     let nothing = json!({ "runs": [], "refused": [] });
     for (auth, sent) in [
-        (&of_shop, for_the_teams(issue(1, &["bug"], ""))),
-        (&any, issue(2, &["bug"], "")),
-        (&any, issue(3, &["bug"], "fix")),
+        (&of_shop, for_the_teams(numbered(1, &["bug"], ""))),
+        (&any, numbered(2, &["bug"], "")),
+        (&any, numbered(3, &["bug"], "fix")),
     ] {
         let answer = server.sends_as(auth, &sent).await.unwrap();
         assert_eq!(places(&answer), ["shop fix started", "shop fix started"]);
@@ -906,7 +912,7 @@ async fn a_label_reaches_every_team_of_the_app_its_connector_is_for() {
     }
 
     let mut command = commanded(
-        issue(4, &["bug"], ""),
+        numbered(4, &["bug"], ""),
         json!({ "workflow": "review" }),
         true,
     );
@@ -920,12 +926,12 @@ async fn a_label_reaches_every_team_of_the_app_its_connector_is_for() {
     let which = server.sends_as(&of_shop, &command).await.unwrap_err();
     assert_eq!(which.rule.as_deref(), Some("workspace_required"));
 
-    let no_rule = issue(5, &["docs"], "fix");
+    let no_rule = numbered(5, &["docs"], "fix");
     let which = server.sends(&no_rule).await.unwrap_err();
     assert_eq!(which.rule.as_deref(), Some("workspace_required"));
     let changed = server.sends(&changed(no_rule, &[])).await.unwrap();
-    assert_eq!(changed, nothing, "the target of the connector is no news");
-    let nowhere = server.sends(&issue(6, &["docs"], "")).await.unwrap_err();
+    assert_eq!(changed, nothing, "the target of the bridge is no news");
+    let nowhere = server.sends(&numbered(6, &["docs"], "")).await.unwrap_err();
     assert_eq!(nowhere.rule.as_deref(), Some("workspace_access"));
 }
 
@@ -938,10 +944,7 @@ async fn every_workflow_the_rules_of_an_app_name_gets_a_run_or_a_reason() {
         automation("reads", "bug", "shop", "review"),
     ]);
     let server = Server::managed(&[("checkout", &["shop"], rules)]).await;
-    let answer = server
-        .sends(&for_the_teams(ticket(&["bug"])))
-        .await
-        .unwrap();
+    let answer = server.sends(&for_the_teams(item(&["bug"]))).await.unwrap();
     assert_eq!(places(&answer), ["shop fix started", "shop review started"]);
     let inputs = server.inputs(&answer, 0).await;
     assert_eq!(inputs["automation_rule"], "mends,mends-too");
@@ -950,7 +953,7 @@ async fn every_workflow_the_rules_of_an_app_name_gets_a_run_or_a_reason() {
     server.closes(&answer).await;
 
     let in_shop = json!({ "project": "shop" });
-    let in_shop = commanded(for_the_teams(ticket(&["bug"])), in_shop, true);
+    let in_shop = commanded(for_the_teams(item(&["bug"])), in_shop, true);
     let answer = server.sends(&another(&in_shop)).await.unwrap();
     assert_eq!(places(&answer), ["shop fix started", "shop review started"]);
     server.closes(&answer).await;

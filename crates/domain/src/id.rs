@@ -3,6 +3,7 @@
 //! No raw `String` crosses a domain boundary as an identifier. Every identifier
 //! validates its exact lexical grammar on construction and deserialization.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
 
@@ -74,54 +75,38 @@ pub enum IdError {
     },
 }
 
-fn validate_kebab_id(kind: &'static str, raw: &str, reserved: &Reserved) -> Result<(), IdError> {
-    if raw.is_empty() {
-        return Err(IdError::Invalid {
-            kind,
-            value: raw.to_string(),
-            reason: "must not be empty",
-        });
-    }
-    if raw.len() > MAX_KEBAB_ID_LEN {
-        return Err(IdError::Invalid {
-            kind,
-            value: raw.to_string(),
-            reason: "must be at most 48 characters",
-        });
-    }
-    if reserved.words.contains(&raw) {
-        return Err(IdError::Invalid {
-            kind,
-            value: raw.to_string(),
-            reason: reserved.reason,
-        });
-    }
-    let bytes = raw.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return Err(IdError::Invalid {
-            kind,
-            value: raw.to_string(),
-            reason: "must not be empty",
-        });
+/// Why `raw` is not a kebab-case identifier, and `None` when it is one.
+const fn not_kebab(raw: &str) -> Option<&'static str> {
+    let [first, rest @ ..] = raw.as_bytes() else {
+        return Some("must not be empty");
     };
+    if raw.len() > MAX_KEBAB_ID_LEN {
+        return Some("must be at most 48 characters");
+    }
     if !first.is_ascii_lowercase() {
-        return Err(IdError::Invalid {
+        return Some("must start with a lowercase ASCII letter");
+    }
+    let mut rest = rest;
+    while let [byte, after @ ..] = rest {
+        if !matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-') {
+            return Some("must match `[a-z][a-z0-9-]*`");
+        }
+        rest = after;
+    }
+    None
+}
+
+fn validate_kebab_id(kind: &'static str, raw: &str, reserved: &Reserved) -> Result<(), IdError> {
+    let is_reserved = reserved.words.contains(&raw);
+    let refused = is_reserved.then_some(reserved.reason);
+    match refused.or(not_kebab(raw)) {
+        None => Ok(()),
+        Some(reason) => Err(IdError::Invalid {
             kind,
             value: raw.to_string(),
-            reason: "must start with a lowercase ASCII letter",
-        });
+            reason,
+        }),
     }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-    {
-        return Err(IdError::Invalid {
-            kind,
-            value: raw.to_string(),
-            reason: "must match `[a-z][a-z0-9-]*`",
-        });
-    }
-    Ok(())
 }
 
 fn validate_option_id(raw: &str) -> Result<(), IdError> {
@@ -293,14 +278,14 @@ macro_rules! define_kebab_id {
         #[doc = $doc]
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema)]
         #[schemars(transparent)]
-        pub struct $name(String);
+        pub struct $name(Cow<'static, str>);
 
         impl $name {
             /// Parses and validates a kebab-case identifier (`[a-z][a-z0-9-]*`, max 48 chars).
             pub fn parse(raw: impl AsRef<str>) -> Result<Self, IdError> {
                 let s = raw.as_ref();
                 validate_kebab_id(stringify!($name), s, &$reserved)?;
-                Ok(Self(s.to_string()))
+                Ok(Self(Cow::Owned(s.to_owned())))
             }
 
             /// Returns the identifier as a string slice.
@@ -310,7 +295,7 @@ macro_rules! define_kebab_id {
 
             /// Returns a deterministic valid example for schemas and tests.
             pub fn example() -> Self {
-                Self($example.to_string())
+                Self(Cow::Borrowed($example))
             }
         }
 
@@ -645,6 +630,26 @@ define_kebab_id!(
     NOTHING_RESERVED,
     "repository"
 );
+
+impl FactName {
+    /// A name that the code of a bridge says, checked when it is compiled:
+    ///
+    /// ```
+    /// # use yunta_domain::id::FactName;
+    /// const REPOSITORY: FactName = FactName::from_static("repository");
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # use yunta_domain::id::FactName;
+    /// const REPOSITORY: FactName = FactName::from_static("Repository");
+    /// ```
+    #[must_use]
+    pub const fn from_static(name: &'static str) -> Self {
+        assert!(not_kebab(name).is_none(), "a fact has a kebab-case name");
+        Self(Cow::Borrowed(name))
+    }
+}
+
 define_kebab_id!(
     StageId,
     "Identifier of a stage in a multi-repository initiative.",
@@ -1031,7 +1036,7 @@ impl Fingerprint {
 
     /// Returns an example fingerprint.
     pub fn example() -> Self {
-        Self::of_bytes(b"github:eulke/yunta#42")
+        Self::of_bytes(b"tracker:acme/shop#42")
     }
 }
 

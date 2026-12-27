@@ -931,7 +931,7 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
         .await;
         // Local Web actor shares canonical local actor key with Local CLI.
         let local_places = disp
-            .opened_places_for_actor(&disp.canonical_actor_key(&local_web), None, &dec_id, None)
+            .opened_places_for_actor(&disp.canonical_actor_key(&local_web), &dec_id, None)
             .unwrap();
         assert!(
             local_places.contains("changes"),
@@ -939,7 +939,7 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
         );
         // Remote principal stays isolated.
         let bob_places = disp
-            .opened_places_for_actor(&disp.canonical_actor_key(&remote_bob), None, &dec_id, None)
+            .opened_places_for_actor(&disp.canonical_actor_key(&remote_bob), &dec_id, None)
             .unwrap();
         assert!(
             bob_places.is_empty(),
@@ -971,7 +971,7 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
     );
     let local_cli = AuthContext::local_admin("alice".into());
     let after_restart = disp2
-        .opened_places_for_actor(&disp2.canonical_actor_key(&local_cli), None, &dec_id, None)
+        .opened_places_for_actor(&disp2.canonical_actor_key(&local_cli), &dec_id, None)
         .unwrap();
     assert!(
         after_restart.contains("changes"),
