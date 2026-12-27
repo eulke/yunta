@@ -293,15 +293,15 @@ pub(crate) fn command_line(body: &str) -> Result<Option<&str>, ProtocolError> {
     Ok(None)
 }
 
-/// Parses the argument string following `/yunta` for surfaces already bound to a
-/// specific conversation (GitHub issue/PR, Jira issue, or Slack thread), rejecting
-/// explicit `--run <ref>` overrides so a command cannot silently hit the wrong run.
+/// Parses the argument string following `/yunta` in a Slack thread, which belongs to one run, and
+/// refuses `--run <ref>` there so a command cannot silently hit another one. A ticket can have
+/// several runs, so its commands are read by [`TicketCommand`](crate::ticket_command::TicketCommand).
 pub fn parse_bridge_command_args(args_str: &str) -> Result<BridgeCommand, ProtocolError> {
     let (explicit_run, cmd) = parse_bridge_command_args_with_run(args_str)?;
     if explicit_run.is_some() {
         return Err(ProtocolError::invalid(
             "unsupported_run_flag",
-            "`--run` is only supported in channel-level Slack `/yunta` slash commands; reply directly in the target issue, PR, or thread instead",
+            "a thread belongs to one run, so its commands take no `--run`; reply in the thread of the run you mean, or send `/yunta` in the channel",
         ));
     }
     Ok(cmd)
@@ -1384,7 +1384,7 @@ mod tests {
         assert!(parse_bridge_command("/yunta note plan").is_err());
         assert!(
             parse_bridge_command("/yunta --run 01ARZ3NDEKTSV4RRFFQ69G5FAV stop").is_err(),
-            "conversation-scoped surfaces must reject explicit --run overrides instead of silently discarding them"
+            "a thread must refuse --run instead of silently discarding it"
         );
         let (run_ref, cmd) =
             parse_bridge_command_args_with_run("--run 01ARZ3NDEKTSV4RRFFQ69G5FAV stop").unwrap();

@@ -20,7 +20,7 @@ pub mod adf;
 pub mod api;
 pub mod auth;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,10 +40,11 @@ use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
     build_decision_link, build_run_link, execute_bridge_command, http_status_for_error,
-    parse_bridge_command, primary_decision_anchor, run_event_poller, BridgeCommand,
+    primary_decision_anchor, run_event_poller, runs_of_ticket, BridgeCommand,
     MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
+use yunta_client::ticket_command::{run_name, RunChoice, TicketCommand};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, RunId};
@@ -60,7 +61,9 @@ use yunta_protocol::views::{DecisionView, RunView};
 use yunta_render::views::{checks_failed, failure_summary, stop_reason_label};
 
 pub use adf::markdown_to_adf;
-pub use api::{validate_issue_key, JiraApiClient, JiraApiConfig, JIRA_BRIDGE_PROPERTY_KEY};
+pub use api::{
+    validate_issue_key, CommentSubject, JiraApiClient, JiraApiConfig, JIRA_BRIDGE_PROPERTY_KEY,
+};
 pub use auth::{
     compute_jira_qsh, sign_jira_jwt, sign_jira_webhook, verify_jira_jwt, verify_jira_signature,
     JiraJwtClaims,
@@ -87,14 +90,9 @@ const MILLIS_PER_SECOND: i64 = 1_000;
 /// Threshold distinguishing Unix epoch millisecond timestamps from second timestamps (`10_000_000_000`).
 const EPOCH_MILLIS_THRESHOLD: i64 = 10_000_000_000;
 
-/// Maximum entries retained in bounded in-memory Jira correlation and replay caches (`4096`).
+/// Webhook deliveries and posted comments remembered so that none is handled twice (`4096`): days of
+/// a busy site, in less than a megabyte.
 const MAX_JIRA_CACHE_ENTRIES: usize = 4_096;
-
-/// Maximum pages scanned during bounded best-effort terminal Jira history backfill (`20` pages = `2,000` runs).
-const MAX_JIRA_RECOVERY_PAGES: usize = 20;
-
-/// Single-request snapshot size for non-terminal `run.list(all: false)` Jira recovery (`2,000` live runs).
-const MAX_JIRA_NONTERMINAL_SNAPSHOT: usize = 2_000;
 
 /// Injected millisecond wall-clock function used by [`JiraBridgeServer`] for deterministic testing.
 pub type JiraClock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -205,8 +203,8 @@ pub struct JiraOutboundAction {
     pub run_id: RunId,
     pub event_position: u64,
     pub issue_key: String,
-    pub markdown: String,
-    pub adf: Value,
+    /// The comment, in ADF. `None` when the event only moves the issue.
+    pub comment: Option<Value>,
     #[serde(default)]
     pub transition_id: Option<String>,
     #[serde(default)]
@@ -219,7 +217,13 @@ pub enum JiraWebhookOutcome {
     IgnoredLoop,
     IgnoredNoTrigger,
     Ingested(IngestionSubmitResult),
-    CommandRelayed { verb: String },
+    CommandRelayed {
+        verb: String,
+    },
+    /// The command went to no run, and the issue got the answer that says why.
+    NotRelayed {
+        reason: &'static str,
+    },
 }
 
 /// Formats a [`DecisionView`] as clean stacked Jira Markdown (converted via [`markdown_to_adf`])
@@ -240,11 +244,10 @@ fn jira_review(
     } else {
         "Yunta gate waiting at"
     };
+    let name = run.map_or_else(|| format!("`{}`", decision.run.short_id()), run_name);
     let mut md = format!(
-        "### {title} `{}`\n\n- **Run** `{}`\n- **Decision** `{}`\n",
-        decision.node,
-        decision.run.short_id(),
-        decision.id
+        "### {title} `{}`\n\n- **Run** {name}\n- **Decision** `{}`\n",
+        decision.node, decision.id
     );
     if let Some(run) = run {
         md.push_str(&format!("- **Run revision:** r{}\n", run.revision));
@@ -763,303 +766,11 @@ pub fn classify_jira_trust(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> 
     ContentTrust::Internal
 }
 
-fn insert_bounded<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: V, max: usize) {
-    if !map.contains_key(&key) && map.len() >= max {
-        map.pop_first();
-    }
-    map.insert(key, value);
-}
-
-/// Rebuilds `issue_to_run` / `run_to_issue` correlation maps after a bridge restart by querying
-/// live non-terminal runs (`all: false`) first, followed by a bounded best-effort historical
-/// terminal backfill (`all: true`) for runs whose durable `work_item_fingerprint` starts with
-/// `jira:<site_id>:`.
-/// Populates `run_to_issue` for all matching runs (including finished/closed runs so terminal outbound
-/// events still post comments and transitions) while preferring active runs for `issue_to_run`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum JiraRunPriority {
-    Terminal = 0,
-    Stopped = 1,
-    Active = 2,
-}
-
-fn jira_run_priority(status: yunta_domain::event::RunStatus) -> JiraRunPriority {
-    match status {
-        yunta_domain::event::RunStatus::Running | yunta_domain::event::RunStatus::Waiting => {
-            JiraRunPriority::Active
-        }
-        yunta_domain::event::RunStatus::Stopped => JiraRunPriority::Stopped,
-        _ => JiraRunPriority::Terminal,
-    }
-}
-
-async fn recover_jira_issue_mappings(
-    client: &HttpClient,
-    config: &JiraBridgeConfig,
-    issue_to_run: &Mutex<BTreeMap<String, RunId>>,
-    run_to_issue: &Mutex<BTreeMap<RunId, String>>,
-) -> Result<(), ProtocolError> {
-    recover_jira_issue_mappings_with_known(client, config, issue_to_run, run_to_issue, &[]).await
-}
-
-async fn recover_jira_issue_mappings_with_known(
-    client: &HttpClient,
-    config: &JiraBridgeConfig,
-    issue_to_run: &Mutex<BTreeMap<String, RunId>>,
-    run_to_issue: &Mutex<BTreeMap<RunId, String>>,
-    known_priorities: &[(RunId, JiraRunPriority)],
-) -> Result<(), ProtocolError> {
-    let prefix = format!("jira:{}:", config.site_id);
-
-    // 1. Recover all live non-terminal runs (`all: false`) first in a single bounded snapshot so
-    // large terminal history (>2,000 finished runs) never blocks active or stopped Jira commands.
-    let nonterminal_page = client
-        .call::<_, yunta_protocol::views::Page<yunta_protocol::views::RunView>>(
-            "run.list",
-            &json!({
-                "cursor": Value::Null,
-                "limit": MAX_JIRA_NONTERMINAL_SNAPSHOT,
-                "all": false,
-            }),
-        )
-        .await?;
-    if nonterminal_page.next_cursor.is_some() {
-        return Err(ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("jira_recovery_truncated"),
-            format!(
-                "Jira non-terminal issue mapping recovery exceeded {MAX_JIRA_NONTERMINAL_SNAPSHOT} live runs"
-            ),
-        ));
-    }
-    let mut nonterminal_discovered: Vec<(String, RunId, JiraRunPriority)> = Vec::new();
-    for run in nonterminal_page.items {
-        if let Some(fp) = run.work_item_fingerprint.as_deref() {
-            if let Some(issue_key) = fp.strip_prefix(&prefix) {
-                if !issue_key.is_empty() {
-                    nonterminal_discovered.push((
-                        issue_key.to_string(),
-                        run.id,
-                        jira_run_priority(run.status),
-                    ));
-                }
-            }
-        }
-    }
-    if !nonterminal_discovered.is_empty() {
-        let mut r2i = run_to_issue.lock().await;
-        let mut i2r = issue_to_run.lock().await;
-        merge_recovered_jira_mappings(
-            nonterminal_discovered,
-            known_priorities,
-            true,
-            &mut r2i,
-            &mut i2r,
-        );
-    }
-
-    // 2. Bounded best-effort backfill for historical terminal runs (`all: true`) so finished-run
-    // correlation stays warm without ever failing, rejecting, or evicting live mappings when
-    // historical volume exceeds 2,000 runs or the cache is at capacity.
-    let mut cursor: Option<String> = None;
-    let mut terminal_discovered: Vec<(String, RunId, JiraRunPriority)> = Vec::new();
-    let mut exhausted = false;
-    for _ in 0..MAX_JIRA_RECOVERY_PAGES {
-        let Ok(page) = client
-            .call::<_, yunta_protocol::views::Page<yunta_protocol::views::RunView>>(
-                "run.list",
-                &json!({
-                    "cursor": cursor,
-                    "limit": 100,
-                    "all": true,
-                }),
-            )
-            .await
-        else {
-            break;
-        };
-        for run in page.items {
-            if let Some(fp) = run.work_item_fingerprint.as_deref() {
-                if let Some(issue_key) = fp.strip_prefix(&prefix) {
-                    if !issue_key.is_empty() {
-                        terminal_discovered.push((
-                            issue_key.to_string(),
-                            run.id,
-                            jira_run_priority(run.status),
-                        ));
-                    }
-                }
-            }
-        }
-        if page.next_cursor.is_none() {
-            exhausted = true;
-            break;
-        }
-        cursor = page.next_cursor;
-    }
-    if !exhausted {
-        tracing::warn!(
-            site_id = %config.site_id,
-            max_pages = MAX_JIRA_RECOVERY_PAGES,
-            "Jira historical terminal run backfill hit page cap; active/stopped mappings remain intact"
-        );
-    }
-    if !terminal_discovered.is_empty() {
-        let mut r2i = run_to_issue.lock().await;
-        let mut i2r = issue_to_run.lock().await;
-        merge_recovered_jira_mappings(
-            terminal_discovered,
-            known_priorities,
-            false,
-            &mut r2i,
-            &mut i2r,
-        );
-    }
-    Ok(())
-}
-
-fn insert_bounded_preserving<K: Ord + Clone, V>(
-    map: &mut BTreeMap<K, V>,
-    key: K,
-    value: V,
-    max: usize,
-    protected: &BTreeSet<K>,
-) {
-    if !map.contains_key(&key) && map.len() >= max {
-        if let Some(evict_key) = map.keys().find(|k| !protected.contains(*k)).cloned() {
-            map.remove(&evict_key);
-        } else {
-            map.pop_first();
-        }
-    }
-    map.insert(key, value);
-}
-
-fn insert_if_room<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: V, max: usize) {
-    if map.contains_key(&key) || map.len() < max {
-        map.insert(key, value);
-    }
-}
-
-fn merge_recovered_jira_mappings(
-    discovered: Vec<(String, RunId, JiraRunPriority)>,
-    known_priorities: &[(RunId, JiraRunPriority)],
-    allow_eviction: bool,
-    run_to_issue: &mut BTreeMap<RunId, String>,
-    issue_to_run: &mut BTreeMap<String, RunId>,
-) {
-    let mut observed_priorities: BTreeMap<RunId, JiraRunPriority> = discovered
-        .iter()
-        .map(|(_, rid, prio)| (rid.clone(), *prio))
-        .collect();
-    for (rid, prio) in known_priorities {
-        observed_priorities.entry(rid.clone()).or_insert(*prio);
-    }
-    // Protect every key in the live non-terminal snapshot (`<= MAX_JIRA_NONTERMINAL_SNAPSHOT`,
-    // strictly smaller than `MAX_JIRA_CACHE_ENTRIES`) so inserting another live issue at a full
-    // cache never evicts an earlier live key from the same snapshot.
-    let protected_issues: BTreeSet<String> = if allow_eviction {
-        discovered.iter().map(|(k, _, _)| k.clone()).collect()
-    } else {
-        BTreeSet::new()
-    };
-    let protected_runs: BTreeSet<RunId> = if allow_eviction {
-        discovered.iter().map(|(_, rid, _)| rid.clone()).collect()
-    } else {
-        BTreeSet::new()
-    };
-    for (issue_key, run_id, prio) in discovered {
-        if !run_to_issue.contains_key(&run_id) {
-            if allow_eviction {
-                insert_bounded_preserving(
-                    run_to_issue,
-                    run_id.clone(),
-                    issue_key.clone(),
-                    MAX_JIRA_CACHE_ENTRIES,
-                    &protected_runs,
-                );
-            } else {
-                insert_if_room(
-                    run_to_issue,
-                    run_id.clone(),
-                    issue_key.clone(),
-                    MAX_JIRA_CACHE_ENTRIES,
-                );
-            }
-        }
-        // Rank `(Active > Stopped > Terminal, RunId)` so resumable stopped runs supersede
-        // terminal history (including confirmed-terminal cached runs excluded from `all: false`),
-        // while preserving concurrent newer runs not observed in the scan.
-        let should_update = match issue_to_run.get(&issue_key) {
-            None => true,
-            Some(existing) => match observed_priorities.get(existing) {
-                Some(&existing_prio) => (prio, &run_id) > (existing_prio, existing),
-                None => prio == JiraRunPriority::Active && existing < &run_id,
-            },
-        };
-        if should_update {
-            if allow_eviction {
-                insert_bounded_preserving(
-                    issue_to_run,
-                    issue_key,
-                    run_id,
-                    MAX_JIRA_CACHE_ENTRIES,
-                    &protected_issues,
-                );
-            } else {
-                insert_if_room(issue_to_run, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
-            }
-        }
-    }
-}
-
-fn record_outbound_recovered_mapping(
-    run: &RunView,
-    site_id: &str,
-    run_to_issue: &mut BTreeMap<RunId, String>,
-    issue_to_run: &mut BTreeMap<String, RunId>,
-) -> Option<String> {
-    let prefix = format!("jira:{site_id}:");
-    let issue_key = run
-        .work_item_fingerprint
-        .as_deref()
-        .and_then(|fp| fp.strip_prefix(&prefix))
-        .filter(|k| !k.is_empty())
-        .map(ToString::to_string)?;
-    insert_bounded(
-        run_to_issue,
-        run.id.clone(),
-        issue_key.clone(),
-        MAX_JIRA_CACHE_ENTRIES,
-    );
-    // Outbound replay may revisit historical finished runs or discover a newer active run whose
-    // ingestion HTTP response was lost. Never let an inactive or older run overwrite a newer
-    // `issue_to_run` entry, while allowing a newer active run (monotonic ULID) to supersede it.
-    let is_active = matches!(
-        run.status,
-        yunta_domain::event::RunStatus::Running | yunta_domain::event::RunStatus::Waiting
-    );
-    if is_active
-        && issue_to_run
-            .get(&issue_key)
-            .is_none_or(|existing| existing < &run.id)
-    {
-        insert_bounded(
-            issue_to_run,
-            issue_key.clone(),
-            run.id.clone(),
-            MAX_JIRA_CACHE_ENTRIES,
-        );
-    }
-    Some(issue_key)
-}
-
 async fn dispatch_jira_event(
     client: &HttpClient,
     config: &JiraBridgeConfig,
+    api: Option<&JiraApiClient>,
     ev: JiraWebhookEvent,
-    issue_to_run: &Mutex<BTreeMap<String, RunId>>,
-    run_to_issue: &Mutex<BTreeMap<RunId, String>>,
 ) -> Result<JiraWebhookOutcome, ProtocolError> {
     // Anti-loop immunity: ignore bot actor, Yunta comment properties, or raw bridge marker.
     if ev.actor_account_id == config.bot_account_id || ev.has_bridge_property {
@@ -1074,125 +785,64 @@ async fn dispatch_jira_event(
         return Ok(JiraWebhookOutcome::IgnoredLoop);
     }
 
-    let parsed_cmd = match ev.comment_body.as_deref() {
-        Some(comment) => parse_bridge_command(comment)?,
+    let command = match ev.comment_body.as_deref() {
+        Some(comment) => TicketCommand::read(comment)?,
         None => None,
     };
 
-    if let Some(cmd) = parsed_cmd {
-        match cmd {
-            BridgeCommand::Run { workflow, prompt } => {
-                let wf = workflow.unwrap_or_else(|| config.default_workflow.clone());
-                let body_md = prompt.unwrap_or_else(|| ev.description_markdown.clone());
-                let res = submit_jira_envelope(client, config, &ev, wf, body_md).await?;
-                if let Some(rid) = res.runs.first().map(|run| &run.run_id) {
-                    insert_bounded(
-                        &mut *issue_to_run.lock().await,
-                        ev.issue_key.clone(),
-                        rid.clone(),
-                        MAX_JIRA_CACHE_ENTRIES,
-                    );
-                    insert_bounded(
-                        &mut *run_to_issue.lock().await,
-                        rid.clone(),
-                        ev.issue_key.clone(),
-                        MAX_JIRA_CACHE_ENTRIES,
-                    );
-                }
-                return Ok(JiraWebhookOutcome::Ingested(res));
+    if let Some(mut command) = command {
+        if let BridgeCommand::Run { workflow, prompt } = command.command {
+            let wf = workflow.unwrap_or_else(|| config.default_workflow.clone());
+            let body_md = prompt.unwrap_or_else(|| ev.description_markdown.clone());
+            let res = submit_jira_envelope(client, config, &ev, wf, body_md).await?;
+            return Ok(JiraWebhookOutcome::Ingested(res));
+        }
+        // A relay that signs its own payload can name the decision and the run beside the comment,
+        // also a run that no issue started. What the person wrote goes before it.
+        if let BridgeCommand::Decide { decision, .. } | BridgeCommand::Note { decision, .. } =
+            &mut command.command
+        {
+            if decision.is_none() {
+                decision.clone_from(&ev.decision_id);
             }
-            live_cmd => {
-                let mut resolved_run = ev.run_id.clone();
-                if resolved_run.is_none() {
-                    // Drop the mutex guard before branching so recovery/removal never deadlocks
-                    // trying to re-acquire `issue_to_run` across `.await` points.
-                    let cached = issue_to_run.lock().await.get(&ev.issue_key).cloned();
-                    if let Some(cached) = cached {
-                        // Revalidate cached mappings against daemon state so a finished run does
-                        // not mask a newer active run created after a lost HTTP response.
-                        match client
-                            .call::<_, RunView>(
-                                "run.get",
-                                &RunIdParams {
-                                    run_id: cached.clone(),
-                                },
-                            )
-                            .await
-                        {
-                            Ok(run)
-                                if matches!(
-                                    run.status,
-                                    yunta_domain::event::RunStatus::Running
-                                        | yunta_domain::event::RunStatus::Waiting
-                                ) =>
-                            {
-                                resolved_run = Some(cached);
-                            }
-                            Ok(run) => {
-                                let known = [(cached.clone(), jira_run_priority(run.status))];
-                                recover_jira_issue_mappings_with_known(
-                                    client,
-                                    config,
-                                    issue_to_run,
-                                    run_to_issue,
-                                    &known,
-                                )
-                                .await?;
-                                resolved_run = issue_to_run
-                                    .lock()
-                                    .await
-                                    .get(&ev.issue_key)
-                                    .cloned()
-                                    .or(Some(cached));
-                            }
-                            Err(err) if err.code == ErrorCode::NotFound => {
-                                {
-                                    let mut i2r = issue_to_run.lock().await;
-                                    if i2r.get(&ev.issue_key) == Some(&cached) {
-                                        i2r.remove(&ev.issue_key);
-                                    }
-                                }
-                                recover_jira_issue_mappings(
-                                    client,
-                                    config,
-                                    issue_to_run,
-                                    run_to_issue,
-                                )
-                                .await?;
-                                resolved_run =
-                                    issue_to_run.lock().await.get(&ev.issue_key).cloned();
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    } else {
-                        recover_jira_issue_mappings(client, config, issue_to_run, run_to_issue)
-                            .await?;
-                        resolved_run = issue_to_run.lock().await.get(&ev.issue_key).cloned();
-                    }
-                }
-                let run_id = resolved_run.ok_or_else(|| {
+        }
+        let choice = match ev.run_id.clone().filter(|_| command.run.is_none()) {
+            Some(named) => RunChoice::Run(named),
+            None => {
+                let fingerprint =
+                    WorkItemEnvelope::jira_fingerprint(&config.site_id, &ev.issue_key);
+                let runs = runs_of_ticket(client, fingerprint).await?;
+                command.choose_run(&runs).ok_or_else(|| {
                     ProtocolError::invalid(
                         "missing_run_id",
                         format!("no Yunta run associated with Jira issue `{}`", ev.issue_key),
                     )
-                })?;
-                let verb = bridge_command_verb(&live_cmd).to_string();
-                let delegated = DelegatedActor {
-                    provider: "jira".to_string(),
-                    external_account_id: ev.actor_account_id.clone(),
-                    webhook_event_id: ev.webhook_event_id.clone(),
-                };
-                execute_bridge_command(
-                    client,
-                    &run_id,
-                    live_cmd,
-                    Some(delegated),
-                    ev.decision_id.clone(),
-                )
-                .await?;
-                return Ok(JiraWebhookOutcome::CommandRelayed { verb });
+                })?
             }
-        }
+        };
+        let run_id = match choice {
+            RunChoice::Run(run_id) => run_id,
+            RunChoice::Ask(question) => {
+                if let Some(api) = api {
+                    let about = CommentSubject::Comment(&ev.webhook_event_id);
+                    if !api.has_comment(&ev.issue_key, about).await? {
+                        let body = markdown_to_adf(&question.text);
+                        api.post_comment(&ev.issue_key, &body, about).await?;
+                    }
+                }
+                return Ok(JiraWebhookOutcome::NotRelayed {
+                    reason: question.reason,
+                });
+            }
+        };
+        let verb = bridge_command_verb(&command.command).to_string();
+        let delegated = DelegatedActor {
+            provider: "jira".to_string(),
+            external_account_id: ev.actor_account_id.clone(),
+            webhook_event_id: ev.webhook_event_id.clone(),
+        };
+        execute_bridge_command(client, &run_id, command.command, Some(delegated), None).await?;
+        return Ok(JiraWebhookOutcome::CommandRelayed { verb });
     }
 
     // Plain discussion comments without a `/yunta` command must never re-trigger issue ingestion.
@@ -1230,20 +880,6 @@ async fn dispatch_jira_event(
         ev.description_markdown.clone(),
     )
     .await?;
-    if let Some(rid) = res.runs.first().map(|run| &run.run_id) {
-        insert_bounded(
-            &mut *issue_to_run.lock().await,
-            ev.issue_key.clone(),
-            rid.clone(),
-            MAX_JIRA_CACHE_ENTRIES,
-        );
-        insert_bounded(
-            &mut *run_to_issue.lock().await,
-            rid.clone(),
-            ev.issue_key.clone(),
-            MAX_JIRA_CACHE_ENTRIES,
-        );
-    }
     Ok(JiraWebhookOutcome::Ingested(res))
 }
 
@@ -1313,15 +949,30 @@ fn bridge_command_verb(cmd: &BridgeCommand) -> &'static str {
     }
 }
 
+/// The issue that started `run`, when it is one of the site `site_id`.
+fn issue_of<'a>(run: &'a RunView, site_id: &str) -> Option<&'a str> {
+    let fingerprint = run.work_item_fingerprint.as_deref()?;
+    let issue = fingerprint.strip_prefix(&WorkItemEnvelope::jira_fingerprint(site_id, ""))?;
+    (!issue.is_empty()).then_some(issue)
+}
+
+/// What an event of a run changes in the issue that started it, or `None` when it changes nothing.
+///
+/// Done says that the whole issue is done, and the issue can have a run in each of several projects.
+/// So every event that can be the last one asks for the other runs: Done waits while one is not over,
+/// and the event of the last one to end applies it.
 async fn build_jira_outbound_action(
     client: &HttpClient,
     config: &JiraBridgeConfig,
     ev: &PublicEventRecord,
-    issue_key: &str,
 ) -> Result<Option<JiraOutboundAction>, ProtocolError> {
+    let can_be_done = matches!(
+        ev.kind.as_str(),
+        "run_finished" | "run_closed" | "merge_queue_merged"
+    );
     let transition_id = match ev.kind.as_str() {
+        _ if can_be_done => config.transitions.done.clone(),
         "pull_request_opened" => config.transitions.in_review.clone(),
-        "run_finished" | "merge_queue_merged" => config.transitions.done.clone(),
         "decision_opened" | "run_stopped" | "merge_queue_evicted" => {
             config.transitions.needs_human.clone()
         }
@@ -1332,7 +983,31 @@ async fn build_jira_outbound_action(
         run_id: ev.run_id.clone(),
     };
     let run: RunView = client.call("run.get", &params).await?;
-    let mut pr_url = None;
+    let Some(issue_key) = issue_of(&run, &config.site_id) else {
+        return Ok(None);
+    };
+    let mut others = Vec::new();
+    if can_be_done {
+        let fingerprint = WorkItemEnvelope::jira_fingerprint(&config.site_id, issue_key);
+        others = runs_of_ticket(client, fingerprint).await?;
+        others.retain(|other| other.id != run.id);
+    }
+    let one_finished = others
+        .iter()
+        .any(|other| other.status == RunStatus::Finished);
+    others.retain(|other| !other.status.is_final());
+    let mut action = JiraOutboundAction {
+        run_id: ev.run_id.clone(),
+        event_position: ev.position,
+        issue_key: issue_key.to_string(),
+        comment: None,
+        transition_id: transition_id.filter(|_| others.is_empty()),
+        pr_url: None,
+    };
+    if ev.kind == "run_closed" {
+        // Who closed the run knows it, so the issue moves without a comment.
+        return Ok((one_finished && action.transition_id.is_some()).then_some(action));
+    }
     let link = |receipt| {
         config
             .public_url
@@ -1374,13 +1049,15 @@ async fn build_jira_outbound_action(
             jira_review(&decision, Some(&run), review_link.as_deref())
         }
         "run_finished" if run.status == RunStatus::Finished => {
-            let message = match client.call::<_, Receipt>("run.receipt", &params).await {
-                Ok(receipt) => format_jira_receipt_markdown(&receipt),
-                Err(_) => format!(
-                    "Run `{}` finished. The bridge cannot read the receipt.",
-                    run.id.short_id()
-                ),
-            };
+            let mut message = format!("Run {} finished.", run_name(&run));
+            message.push_str(&still_going(&others));
+            match client.call::<_, Receipt>("run.receipt", &params).await {
+                Ok(receipt) => {
+                    message.push_str("\n\n");
+                    message.push_str(&format_jira_receipt_markdown(&receipt));
+                }
+                Err(_) => message.push_str(" The bridge cannot read the receipt."),
+            }
             linked_jira_update(&message, "Open receipt in Yunta", link(true).as_deref())
         }
         "pull_request_opened" => {
@@ -1398,34 +1075,39 @@ async fn build_jira_outbound_action(
                 return Ok(None);
             };
             let message = format!(
-                "Yunta opened a [pull request]({url}) for run `{}`.",
-                run.id.short_id()
+                "Yunta opened a [pull request]({url}) for run {}.",
+                run_name(&run)
             );
-            pr_url = Some(url.to_string());
+            action.pr_url = Some(url.to_string());
             linked_jira_update(&message, "Inspect run in Yunta", link(false).as_deref())
         }
         _ => {
-            let Some(message) = jira_status(&run, &ev.kind) else {
+            let Some(mut message) = jira_status(&run, &ev.kind) else {
                 return Ok(None);
             };
+            message.push_str(&still_going(&others));
             linked_jira_update(&message, "Inspect run in Yunta", link(false).as_deref())
         }
     };
 
-    let adf = markdown_to_adf(&markdown);
-    Ok(Some(JiraOutboundAction {
-        run_id: ev.run_id.clone(),
-        event_position: ev.position,
-        issue_key: issue_key.to_string(),
-        markdown,
-        adf,
-        transition_id,
-        pr_url,
-    }))
+    action.comment = Some(markdown_to_adf(&markdown));
+    Ok(Some(action))
+}
+
+/// Why an issue is not done although a run of it is: the other runs that are not over.
+fn still_going(others: &[RunView]) -> String {
+    if others.is_empty() {
+        return String::new();
+    }
+    let runs: Vec<String> = others
+        .iter()
+        .map(|run| format!("run {} is {}", run_name(run), run.status.as_str()))
+        .collect();
+    format!("\n\nThis issue has more work open: {}.", runs.join(", "))
 }
 
 fn jira_status(run: &RunView, event: &str) -> Option<String> {
-    let id = run.id.short_id();
+    let name = run_name(run);
     match event {
         "run_stopped"
             if run.status == RunStatus::Stopped && !run.decisions.iter().any(|d| d.open) =>
@@ -1435,7 +1117,7 @@ fn jira_status(run: &RunView, event: &str) -> Option<String> {
                 return None;
             }
             let mut text = format!(
-                "### Yunta run stopped\n\nRun `{id}` stopped because of {}.",
+                "### Yunta run stopped\n\nRun {name} stopped because of {}.",
                 stop_reason_label(reason)
             );
             if let Some(detail) = failure_summary(run, None) {
@@ -1445,13 +1127,13 @@ fn jira_status(run: &RunView, event: &str) -> Option<String> {
             Some(text)
         }
         "run_resumed" if run.status == RunStatus::Running => Some(format!(
-            "Yunta run `{id}` resumed. Verification is still in progress."
+            "Yunta run {name} resumed. Verification is still in progress."
         )),
         "merge_queue_merged" => Some(format!(
-            "The merge queue merged the pull request for run `{id}`."
+            "The merge queue merged the pull request for run {name}."
         )),
         "merge_queue_evicted" => Some(format!(
-            "The merge queue removed the pull request for run `{id}`. Review the checks before resubmitting."
+            "The merge queue removed the pull request for run {name}. Review the checks before resubmitting."
         )),
         _ => None,
     }
@@ -1462,26 +1144,18 @@ async fn deliver_jira_action(
     action: &JiraOutboundAction,
     posted_comments: &Mutex<BTreeSet<(RunId, u64)>>,
 ) -> Result<(), ProtocolError> {
-    let comment_key = (action.run_id.clone(), action.event_position);
-    if posted_comments.lock().await.contains(&comment_key)
-        || api
-            .has_delivery_comment(
-                &action.issue_key,
-                action.run_id.as_str(),
-                action.event_position,
-            )
-            .await?
-    {
-        return Ok(());
-    }
-    api.post_comment(
-        &action.issue_key,
-        &action.adf,
-        action.run_id.as_str(),
-        Some(action.event_position),
-    )
-    .await?;
-    {
+    if let Some(ref comment) = action.comment {
+        let comment_key = (action.run_id.clone(), action.event_position);
+        let about = CommentSubject::Event {
+            run_id: action.run_id.as_str(),
+            position: action.event_position,
+        };
+        if posted_comments.lock().await.contains(&comment_key)
+            || api.has_comment(&action.issue_key, about).await?
+        {
+            return Ok(());
+        }
+        api.post_comment(&action.issue_key, comment, about).await?;
         let mut posted = posted_comments.lock().await;
         if posted.len() >= MAX_JIRA_CACHE_ENTRIES {
             posted.pop_first();
@@ -1664,9 +1338,9 @@ fn flush_jira_replay_store_blocking(path: &Path, entries: &[String]) -> Result<(
 struct JiraServerState {
     config: JiraBridgeConfig,
     client: Arc<HttpClient>,
+    /// Answers a command on its issue. `None` when the connector has no access to Jira's API.
+    api: Option<JiraApiClient>,
     now_ms: JiraClock,
-    issue_to_run: Arc<Mutex<BTreeMap<String, RunId>>>,
-    run_to_issue: Arc<Mutex<BTreeMap<RunId, String>>>,
     seen_deliveries: Mutex<JiraReplayCache>,
     replay_flush_lock: Mutex<()>,
 }
@@ -1762,16 +1436,12 @@ impl JiraBridgeServer {
         })?;
 
         let client_arc = Arc::new(client);
-        let issue_to_run = Arc::new(Mutex::new(BTreeMap::new()));
-        let run_to_issue = Arc::new(Mutex::new(BTreeMap::new()));
-        let issue_to_run_poll = Arc::clone(&issue_to_run);
         let replay_cache = JiraReplayCache::load_async(config.replay_store_path.clone()).await;
         let state = Arc::new(JiraServerState {
             config: config.clone(),
             client: Arc::clone(&client_arc),
+            api: api.clone(),
             now_ms,
-            issue_to_run,
-            run_to_issue: Arc::clone(&run_to_issue),
             seen_deliveries: Mutex::new(replay_cache),
             replay_flush_lock: Mutex::new(()),
         });
@@ -1801,14 +1471,6 @@ impl JiraBridgeServer {
 
         let poll_client = Arc::clone(&client_arc);
         let poll_cfg = config.clone();
-        // Recover persisted Jira issue <-> run mappings once at startup before polling events.
-        if let Err(err) =
-            recover_jira_issue_mappings(&poll_client, &poll_cfg, &issue_to_run_poll, &run_to_issue)
-                .await
-        {
-            tracing::warn!(error = %err, "initial Jira issue mapping recovery failed; will retry on command");
-        }
-        let non_jira_runs = Arc::new(Mutex::new(BTreeSet::<RunId>::new()));
         let posted_comments = Arc::new(Mutex::new(BTreeSet::<(RunId, u64)>::new()));
         let poll_task = tokio::spawn(async move {
             run_event_poller(
@@ -1819,44 +1481,10 @@ impl JiraBridgeServer {
                 move |ev| {
                     let c = Arc::clone(&poll_client);
                     let cfg = poll_cfg.clone();
-                    let map = Arc::clone(&run_to_issue);
-                    let rev_map = Arc::clone(&issue_to_run_poll);
-                    let neg_cache = Arc::clone(&non_jira_runs);
                     let posted = Arc::clone(&posted_comments);
                     let api_c = api.clone();
                     async move {
-                        let mut maybe_issue = map.lock().await.get(&ev.run_id).cloned();
-                        if maybe_issue.is_none() && !neg_cache.lock().await.contains(&ev.run_id) {
-                            let run: RunView = c
-                                .call(
-                                    "run.get",
-                                    &RunIdParams {
-                                        run_id: ev.run_id.clone(),
-                                    },
-                                )
-                                .await?;
-                            {
-                                let mut r2i = map.lock().await;
-                                let mut i2r = rev_map.lock().await;
-                                maybe_issue = record_outbound_recovered_mapping(
-                                    &run,
-                                    &cfg.site_id,
-                                    &mut r2i,
-                                    &mut i2r,
-                                );
-                            }
-                            if maybe_issue.is_none() {
-                                let mut neg = neg_cache.lock().await;
-                                if neg.len() >= MAX_JIRA_CACHE_ENTRIES {
-                                    neg.clear();
-                                }
-                                neg.insert(ev.run_id.clone());
-                            }
-                        }
-                        let Some(issue_key) = maybe_issue else {
-                            return Ok(());
-                        };
-                        let action = build_jira_outbound_action(&c, &cfg, &ev, &issue_key).await?;
+                        let action = build_jira_outbound_action(&c, &cfg, &ev).await?;
                         if let (Some(api_client), Some(act)) = (api_c.as_ref(), action.as_ref()) {
                             deliver_jira_action(api_client, act, &posted).await?;
                         }
@@ -2023,14 +1651,7 @@ async fn handle_jira_http_webhook(
             .into_response();
     }
 
-    let outcome = dispatch_jira_event(
-        &state.client,
-        &state.config,
-        ev,
-        &state.issue_to_run,
-        &state.run_to_issue,
-    )
-    .await;
+    let outcome = dispatch_jira_event(&state.client, &state.config, state.api.as_ref(), ev).await;
 
     match outcome {
         Ok(res) => {
@@ -2058,6 +1679,11 @@ async fn handle_jira_http_webhook(
                 JiraWebhookOutcome::CommandRelayed { verb } => {
                     (StatusCode::OK, Json(json!({ "ok": true, "relayed": verb }))).into_response()
                 }
+                JiraWebhookOutcome::NotRelayed { reason } => (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "relayed": false, "reason": reason })),
+                )
+                    .into_response(),
             }
         }
         Err(err) => {
@@ -2286,6 +1912,51 @@ mod tests {
         assert!(resumed.contains("resumed") && !resumed.contains("exit 7"));
     }
 
+    /// A client of the Jira that `app` answers for.
+    async fn jira(app: Router) -> (JiraApiClient, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = JiraApiConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            email: None,
+            api_token: String::new(),
+        };
+        let trusted = yunta_client::http::ClientCaBundle::default();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (JiraApiClient::new(config, &trusted).unwrap(), task)
+    }
+
+    /// Jira refuses a transition the status of an issue does not offer, such as Done from Done. The
+    /// event is delivered all the same, because Jira would refuse it again.
+    /// Reached by: `crates/bridge-jira/src/api.rs`
+    #[tokio::test]
+    async fn a_transition_that_jira_refuses_leaves_the_event_delivered() {
+        let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&refused);
+        let (api, task) = jira(Router::new().route(
+            "/rest/api/3/issue/PAY-10/transitions",
+            axum::routing::post(move || async move {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                StatusCode::BAD_REQUEST
+            }),
+        ))
+        .await;
+        let last_run_closed = JiraOutboundAction {
+            run_id: RunId::example(),
+            event_position: 12,
+            issue_key: "PAY-10".into(),
+            comment: None,
+            transition_id: Some("41".into()),
+            pr_url: None,
+        };
+        deliver_jira_action(&api, &last_run_closed, &Mutex::new(BTreeSet::new()))
+            .await
+            .unwrap();
+        assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 1);
+        task.abort();
+    }
+
     #[tokio::test]
     async fn replay_after_restart_keeps_the_newer_issue_status() {
         let run_id = RunId::example();
@@ -2301,25 +1972,12 @@ mod tests {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 StatusCode::NO_CONTENT
             });
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = JiraApiClient::new(
-            JiraApiConfig {
-                base_url: format!("http://{}", listener.local_addr().unwrap()),
-                email: None,
-                api_token: String::new(),
-            },
-            &yunta_client::http::ClientCaBundle::default(),
-        )
-        .unwrap();
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        let (api, task) = jira(app).await;
         let update = JiraOutboundAction {
             run_id,
             event_position: 12,
             issue_key: "PAY-10".into(),
-            markdown: "Review".into(),
-            adf: markdown_to_adf("Review"),
+            comment: Some(markdown_to_adf("Review")),
             transition_id: Some("21".into()),
             pr_url: Some("https://review.example/pull/1".into()),
         };
@@ -2328,473 +1986,5 @@ mod tests {
             .unwrap();
         assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
         task.abort();
-    }
-
-    #[test]
-    fn outbound_recovery_preserves_newer_active_issue_mapping_on_historical_replay() {
-        let active_run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC2").unwrap();
-        let old_run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC1").unwrap();
-        let mut run_to_issue = BTreeMap::new();
-        let mut issue_to_run = BTreeMap::new();
-        run_to_issue.insert(active_run_id.clone(), "PAY-10".to_string());
-        issue_to_run.insert("PAY-10".to_string(), active_run_id.clone());
-
-        let old_finished_run = test_issue_run(&old_run_id);
-
-        let recovered = record_outbound_recovered_mapping(
-            &old_finished_run,
-            "acme",
-            &mut run_to_issue,
-            &mut issue_to_run,
-        );
-        assert_eq!(recovered.as_deref(), Some("PAY-10"));
-        assert_eq!(
-            run_to_issue.get(&old_run_id).map(String::as_str),
-            Some("PAY-10"),
-            "outbound recovery must cache run_to_issue for the replayed run"
-        );
-        assert_eq!(
-            issue_to_run.get("PAY-10"),
-            Some(&active_run_id),
-            "historical outbound replay must not overwrite an existing newer active issue_to_run mapping"
-        );
-
-        // Even when no issue_to_run mapping exists yet, a historical finished run must not seed it.
-        let mut empty_i2r = BTreeMap::new();
-        let mut empty_r2i = BTreeMap::new();
-        let _ = record_outbound_recovered_mapping(
-            &old_finished_run,
-            "acme",
-            &mut empty_r2i,
-            &mut empty_i2r,
-        );
-        assert!(
-            !empty_i2r.contains_key("PAY-10"),
-            "finished historical run replay must not seed issue_to_run"
-        );
-
-        // Conversely, when `issue_to_run` holds older finished run A and outbound recovery discovers
-        // newer active run B (e.g. after a lost ingestion HTTP response), B supersedes A.
-        let mut stale_i2r = BTreeMap::new();
-        let mut stale_r2i = BTreeMap::new();
-        stale_i2r.insert("PAY-10".to_string(), old_run_id.clone());
-        let mut newer_active_run = old_finished_run.clone();
-        newer_active_run.id = active_run_id.clone();
-        newer_active_run.status = yunta_domain::event::RunStatus::Running;
-        let _ = record_outbound_recovered_mapping(
-            &newer_active_run,
-            "acme",
-            &mut stale_r2i,
-            &mut stale_i2r,
-        );
-        assert_eq!(
-            stale_i2r.get("PAY-10"),
-            Some(&active_run_id),
-            "newer active run discovered during outbound recovery must supersede older stale mapping"
-        );
-
-        // Paginated recovery must preserve concurrent newer run C, replace finished A with active B,
-        // and replace finished A with newer resumable stopped run D.
-        let newest_concurrent_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3").unwrap();
-        let stopped_run_d = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC4").unwrap();
-        let mut scan_r2i = BTreeMap::new();
-        let mut scan_i2r = BTreeMap::new();
-        scan_i2r.insert("PAY-10".to_string(), newest_concurrent_id.clone());
-        scan_i2r.insert("PAY-11".to_string(), old_run_id.clone());
-        scan_i2r.insert("PAY-12".to_string(), old_run_id.clone());
-        merge_recovered_jira_mappings(
-            vec![
-                (
-                    "PAY-10".to_string(),
-                    active_run_id.clone(),
-                    JiraRunPriority::Active,
-                ),
-                (
-                    "PAY-11".to_string(),
-                    active_run_id.clone(),
-                    JiraRunPriority::Active,
-                ),
-                (
-                    "PAY-11".to_string(),
-                    old_run_id.clone(),
-                    JiraRunPriority::Terminal,
-                ),
-                (
-                    "PAY-12".to_string(),
-                    old_run_id.clone(),
-                    JiraRunPriority::Terminal,
-                ),
-                (
-                    "PAY-12".to_string(),
-                    stopped_run_d.clone(),
-                    JiraRunPriority::Stopped,
-                ),
-            ],
-            &[],
-            true,
-            &mut scan_r2i,
-            &mut scan_i2r,
-        );
-        assert_eq!(
-            scan_i2r.get("PAY-10"),
-            Some(&newest_concurrent_id),
-            "paginated recovery must preserve a newer run established concurrently during the scan"
-        );
-        assert_eq!(
-            scan_i2r.get("PAY-11"),
-            Some(&active_run_id),
-            "paginated recovery must replace a confirmed-inactive mapping with an active run"
-        );
-        assert_eq!(
-            scan_i2r.get("PAY-12"),
-            Some(&stopped_run_d),
-            "paginated recovery must prefer a newer resumable stopped run over terminal history"
-        );
-
-        // When cached finished run A is absent from both `all: false` and historical pages,
-        // passing its confirmed Terminal priority from `run.get` allows newer Stopped run D to supersede A.
-        let mut absent_r2i = BTreeMap::new();
-        let mut absent_i2r = BTreeMap::new();
-        absent_i2r.insert("PAY-13".to_string(), old_run_id.clone());
-        merge_recovered_jira_mappings(
-            vec![(
-                "PAY-13".to_string(),
-                stopped_run_d.clone(),
-                JiraRunPriority::Stopped,
-            )],
-            &[(old_run_id.clone(), JiraRunPriority::Terminal)],
-            true,
-            &mut absent_r2i,
-            &mut absent_i2r,
-        );
-        assert_eq!(
-            absent_i2r.get("PAY-13"),
-            Some(&stopped_run_d),
-            "confirmed terminal cached run absent from scan must be superseded by newer stopped run"
-        );
-
-        // Live recovery (`allow_eviction = true`) at a full cache must protect every live
-        // snapshot key from eviction: replacing terminal `AAA-1` with its stopped successor and
-        // inserting a brand-new live issue `ZZZ-LIVE` must evict a non-live cached key instead of
-        // `AAA-1`.
-        let mut live_full_r2i = BTreeMap::new();
-        let mut live_full_i2r = BTreeMap::new();
-        live_full_i2r.insert("AAA-1".to_string(), old_run_id.clone());
-        for idx in 1..MAX_JIRA_CACHE_ENTRIES {
-            live_full_i2r.insert(format!("MMM-{idx:05}"), old_run_id.clone());
-        }
-        assert_eq!(live_full_i2r.len(), MAX_JIRA_CACHE_ENTRIES);
-        merge_recovered_jira_mappings(
-            vec![
-                (
-                    "AAA-1".to_string(),
-                    stopped_run_d.clone(),
-                    JiraRunPriority::Stopped,
-                ),
-                (
-                    "ZZZ-LIVE".to_string(),
-                    active_run_id.clone(),
-                    JiraRunPriority::Active,
-                ),
-            ],
-            &[(old_run_id.clone(), JiraRunPriority::Terminal)],
-            true,
-            &mut live_full_r2i,
-            &mut live_full_i2r,
-        );
-        assert_eq!(
-            live_full_i2r.get("AAA-1"),
-            Some(&stopped_run_d),
-            "live snapshot recovery must not evict its own selected live key AAA-1"
-        );
-        assert_eq!(
-            live_full_i2r.get("ZZZ-LIVE"),
-            Some(&active_run_id),
-            "live snapshot recovery must install additional live keys by evicting non-live entries"
-        );
-        assert_eq!(live_full_i2r.len(), MAX_JIRA_CACHE_ENTRIES);
-
-        // Historical terminal backfill (`allow_eviction = false`) must never evict a live mapping
-        // like `AAA-1` when `issue_to_run` is already at `MAX_JIRA_CACHE_ENTRIES`.
-        let mut full_r2i = BTreeMap::new();
-        let mut full_i2r = BTreeMap::new();
-        full_i2r.insert("AAA-1".to_string(), active_run_id.clone());
-        for idx in 1..MAX_JIRA_CACHE_ENTRIES {
-            full_i2r.insert(format!("MMM-{idx:05}"), active_run_id.clone());
-        }
-        assert_eq!(full_i2r.len(), MAX_JIRA_CACHE_ENTRIES);
-        merge_recovered_jira_mappings(
-            vec![(
-                "ZZZ-9999".to_string(),
-                old_run_id,
-                JiraRunPriority::Terminal,
-            )],
-            &[],
-            false,
-            &mut full_r2i,
-            &mut full_i2r,
-        );
-        assert_eq!(
-            full_i2r.get("AAA-1"),
-            Some(&active_run_id),
-            "historical terminal backfill must never evict a live mapping from a full cache"
-        );
-        assert!(
-            !full_i2r.contains_key("ZZZ-9999"),
-            "historical terminal backfill must skip inserting new keys when cache is at capacity"
-        );
-    }
-
-    #[tokio::test]
-    async fn dispatch_jira_event_revalidates_cached_run_without_deadlock_on_inactive_not_found_and_miss(
-    ) {
-        let finished_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FD1").unwrap();
-        let active_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FD2").unwrap();
-        let missing_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FD0").unwrap();
-        let stopped_targets = Arc::new(Mutex::new(Vec::<String>::new()));
-
-        let make_run_json = |id: &RunId, status: yunta_domain::event::RunStatus| {
-            serde_json::to_value(RunView {
-                target: None,
-                id: id.clone(),
-                revision: 1,
-                workflow: "fix".into(),
-                status,
-                stop_reason: None,
-                outcome: None,
-                request: None,
-                base_sha: "abc1234".into(),
-                head_commit: "def5678".into(),
-                branch: None,
-                route: yunta_protocol::views::RouteView::default(),
-                tasks: Vec::new(),
-                decisions: Vec::new(),
-                findings: Vec::new(),
-                sessions: Vec::new(),
-                usage: yunta_protocol::views::UsageView {
-                    tokens: Default::default(),
-                    weighted_tokens: 0,
-                    cap: 0,
-                    cache_hit_rate: 0.0,
-                },
-                trees: Vec::new(),
-                delivery: Vec::new(),
-                pull_request: None,
-                receipt: None,
-                failures: Vec::new(),
-                follows: None,
-                worker_recovery: None,
-                work_item_fingerprint: Some("jira:acme:PAY-20".into()),
-                project: None,
-                stopped_on: None,
-            })
-            .unwrap()
-        };
-
-        let fin_j = make_run_json(&finished_id, yunta_domain::event::RunStatus::Finished);
-        let act_j = make_run_json(&active_id, yunta_domain::event::RunStatus::Running);
-        let fin_str = finished_id.to_string();
-        let act_str = active_id.to_string();
-        let stops_c = Arc::clone(&stopped_targets);
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new().route(
-            "/rpc",
-            post(move |Json(body): Json<Value>| {
-                let fin_j = fin_j.clone();
-                let act_j = act_j.clone();
-                let fin_str = fin_str.clone();
-                let act_str = act_str.clone();
-                let stops_c = Arc::clone(&stops_c);
-                async move {
-                    let id = body.get("id").cloned().unwrap_or(json!(1));
-                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
-                    match method {
-                        "initialize" => (
-                            StatusCode::OK,
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
-                                    "server_version": "0.1.0",
-                                    "capabilities": [],
-                                    "actor_id": "jira-test",
-                                    "role": "admin"
-                                }
-                            })),
-                        )
-                            .into_response(),
-                        "run.get" => {
-                            let rid = body
-                                .pointer("/params/run_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if rid == fin_str {
-                                (
-                                    StatusCode::OK,
-                                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": fin_j })),
-                                )
-                                    .into_response()
-                            } else if rid == act_str {
-                                (
-                                    StatusCode::OK,
-                                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": act_j })),
-                                )
-                                    .into_response()
-                            } else {
-                                (
-                                    StatusCode::OK,
-                                    Json(json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "error": {
-                                            "code": -32004,
-                                            "message": "not found",
-                                            "data": {
-                                                "code": "not_found",
-                                                "rule": "run_not_found",
-                                                "fix": "run does not exist"
-                                            }
-                                        }
-                                    })),
-                                )
-                                    .into_response()
-                            }
-                        }
-                        "run.list" => {
-                            let include_all = body
-                                .pointer("/params/all")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            // Simulate >2,000 historical terminal runs truncating `all: true`,
-                            // while `all: false` returns the live active run cleanly in one shot.
-                            if include_all {
-                                (
-                                    StatusCode::OK,
-                                    Json(json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "result": {
-                                            "items": [act_j, fin_j],
-                                            "next_cursor": "history-overflow"
-                                        }
-                                    })),
-                                )
-                                    .into_response()
-                            } else {
-                                (
-                                    StatusCode::OK,
-                                    Json(json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "result": {
-                                            "items": [act_j],
-                                            "next_cursor": null
-                                        }
-                                    })),
-                                )
-                                    .into_response()
-                            }
-                        }
-                        "run.stop" => {
-                            let rid = body
-                                .pointer("/params/run_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            stops_c.lock().await.push(rid);
-                            (
-                                StatusCode::OK,
-                                Json(json!({ "jsonrpc": "2.0", "id": id, "result": act_j })),
-                            )
-                                .into_response()
-                        }
-                        other => (
-                            StatusCode::BAD_REQUEST,
-                            format!("unexpected method {other}"),
-                        )
-                            .into_response(),
-                    }
-                }
-            }),
-        );
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let client = HttpClient::connect(
-            &format!("http://{addr}"),
-            "test-token",
-            "jira-test",
-            "0.1.0",
-            yunta_domain::event::Surface::Bridge,
-        )
-        .await
-        .unwrap();
-        let cfg = JiraBridgeConfig {
-            webhook_secret: "secret".into(),
-            site_id: "acme".into(),
-            allowed_org_groups: vec!["engineering".into()],
-            ..JiraBridgeConfig::default()
-        };
-        let make_stop_ev = |ev_id: &str| JiraWebhookEvent {
-            webhook_event_id: ev_id.into(),
-            issue_key: "PAY-20".into(),
-            summary: "Stop test".into(),
-            description_markdown: String::new(),
-            issue_type: None,
-            labels: Vec::new(),
-            status_name: None,
-            comment_body: Some("/yunta stop".into()),
-            actor_account_id: "acct-1".into(),
-            actor_account_type: "atlassian".into(),
-            actor_groups: vec!["engineering".into()],
-            reporter_account_type: None,
-            reporter_groups: Vec::new(),
-            creator_account_type: None,
-            creator_groups: Vec::new(),
-            run_id: None,
-            decision_id: None,
-            has_bridge_property: false,
-            event_timestamp_ms: None,
-        };
-
-        // 1. Cache miss -> recovers active run without deadlocking.
-        let i2r = Mutex::new(BTreeMap::new());
-        let r2i = Mutex::new(BTreeMap::new());
-        dispatch_jira_event(&client, &cfg, make_stop_ev("ev-miss"), &i2r, &r2i)
-            .await
-            .unwrap();
-        assert_eq!(i2r.lock().await.get("PAY-20"), Some(&active_id));
-
-        // 2. Inactive cached run (finished_id) -> revalidates, recovers active_id, dispatches to active_id.
-        i2r.lock()
-            .await
-            .insert("PAY-20".into(), finished_id.clone());
-        dispatch_jira_event(&client, &cfg, make_stop_ev("ev-inactive"), &i2r, &r2i)
-            .await
-            .unwrap();
-        assert_eq!(i2r.lock().await.get("PAY-20"), Some(&active_id));
-
-        // 3. NotFound cached run (missing_id) -> removes stale entry, recovers active_id, dispatches to active_id.
-        i2r.lock().await.insert("PAY-20".into(), missing_id.clone());
-        dispatch_jira_event(&client, &cfg, make_stop_ev("ev-notfound"), &i2r, &r2i)
-            .await
-            .unwrap();
-        assert_eq!(i2r.lock().await.get("PAY-20"), Some(&active_id));
-
-        let targets = stopped_targets.lock().await.clone();
-        assert_eq!(
-            targets,
-            vec![
-                active_id.to_string(),
-                active_id.to_string(),
-                active_id.to_string(),
-            ],
-            "all three dispatch paths must resolve and stop the active run without deadlocking"
-        );
-        server.abort();
     }
 }
