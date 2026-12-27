@@ -467,23 +467,13 @@ impl Server {
     /// Sends a comment by somebody, given by their account and what Jira says it is.
     async fn comment_by(
         &self,
-        (account, kind): (&str, &str),
+        author: (&str, &str),
         bridge: &JiraBridgeServer,
         issue: &str,
         id: u64,
         body: &str,
     ) -> (u16, Value) {
-        let payload = json!({
-            "webhookEvent": "comment_created",
-            "timestamp": NOW_MS,
-            "issue": {"key": issue, "fields": {
-                "summary": "Fix the cart", "description": "It is empty on Mondays",
-            }},
-            "comment": {
-                "id": id.to_string(), "body": body,
-                "author": {"accountId": account, "accountType": kind},
-            },
-        });
+        let payload = comment_created(author, issue, id, body);
         self.send(bridge, &payload).await
     }
 
@@ -550,6 +540,21 @@ impl Server {
         bridge.stop().await;
         self.remote.stop().await;
     }
+}
+
+/// The event of a comment by somebody, given by their account and what Jira says it is.
+fn comment_created((account, kind): (&str, &str), issue: &str, id: u64, body: &str) -> Value {
+    json!({
+        "webhookEvent": "comment_created",
+        "timestamp": NOW_MS,
+        "issue": {"key": issue, "fields": {
+            "summary": "Fix the cart", "description": "It is empty on Mondays",
+        }},
+        "comment": {
+            "id": id.to_string(), "body": body,
+            "author": {"accountId": account, "accountType": kind},
+        },
+    })
 }
 
 /// How a comment names `run`.
@@ -1057,5 +1062,52 @@ async fn an_issue_is_not_done_while_a_request_of_it_waits_for_an_answer() {
     assert!(!server.is_done("PAY-2"));
     server.finish(&server.runs("PAY-2")[1]).await;
     until("the issue being done", || server.is_done("PAY-2")).await;
+    server.stop(bridge).await;
+}
+
+/// Jira shows a comment to one group, and a service desk to its own people. The answer is for
+/// everybody who sees the issue, so it holds nothing of what such a comment says.
+/// Reached by: `crates/client/src/written_command.rs`, `crates/client/src/not_started.rs`
+#[tokio::test]
+async fn a_restricted_comment_is_not_repeated_on_its_issue() {
+    let server = Server::start().await;
+    let bridge = server.connect().await;
+    let runs = [
+        server.run_for("PAY-1", "shop").await,
+        server.run_for("PAY-1", "mobile").await,
+    ];
+    let group = json!({"type": "group", "value": "security"});
+    let restricted = [
+        json!({"visibility": group}),
+        json!({"jsdPublic": false}),
+        json!({"jsdPublic": true, "visibility": null}),
+    ];
+    for (id, mark) in (1..).zip(&restricted) {
+        let alice = ("acct-alice", "atlassian");
+        let send = async |id: u64, body: &str| {
+            let mut payload = comment_created(alice, "PAY-1", id, body);
+            let comment = payload["comment"].as_object_mut().unwrap();
+            comment.extend(mark.as_object().unwrap().clone());
+            server.send(&bridge, &payload).await
+        };
+        let is_open = id == 3;
+        let asked = send(id, "/yunta say The key leaks in cart.rs").await;
+        assert_eq!(asked, not_sent("several_runs"));
+        let question = server.comments_that_say("PAY-1", "nothing was sent").pop();
+        let question = question.unwrap();
+        assert_eq!(question.contains("cart.rs"), is_open, "{mark}: {question}");
+        for run in &runs {
+            let flag = format!("--run {}", run.id.short_id());
+            assert!(question.contains(&flag), "{mark}: {question}");
+        }
+
+        let (status, answer) = send(10 + id, "/yunta run leak --project acquired").await;
+        assert_eq!(status, 404, "{mark}: {answer}");
+        let answer = server.comments_that_say("PAY-1", "no such project").pop();
+        let answer = answer.unwrap();
+        for word in ["leak", "acquired"] {
+            assert_eq!(answer.contains(word), is_open, "{mark}: {answer}");
+        }
+    }
     server.stop(bridge).await;
 }

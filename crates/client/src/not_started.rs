@@ -32,6 +32,8 @@ pub struct Commander {
     /// Whether the connector knows them as one of the organization's own. The daemon can know
     /// somebody the connector does not.
     pub trusted: bool,
+    /// Whether they wrote to fewer people than read the answer.
+    pub in_private: bool,
 }
 
 /// Submits what an event of a ticket asks for. When a comment asked, `commander` wrote it, and
@@ -55,9 +57,13 @@ where
         cooldown_ms: None,
     };
     let submitted = client.call("ingestion.submit", &submission).await;
-    let Some(not_started) = NotStarted::of(asked.as_ref(), &submitted) else {
+    let Some(mut not_started) = NotStarted::of(asked.as_ref(), &submitted) else {
         return submitted;
     };
+    let in_private = commander.as_ref().is_some_and(|person| person.in_private);
+    if let Some(asked) = asked.as_ref().filter(|_| in_private) {
+        not_started.leave_out(asked);
+    }
     let told = match commander {
         Some(commander) => match not_started.answer_to(&commander, client, &ticket).await {
             Ok(Some(text)) => answer(text).await,
@@ -174,6 +180,17 @@ impl NotStarted {
         };
         let some = !joined.is_empty() || !refused.is_empty();
         some.then_some(Self { joined, refused })
+    }
+
+    /// Leaves out the names that somebody `asked` for in private.
+    fn leave_out(&mut self, asked: &AskedWork) {
+        for Refusal {
+            project, workflow, ..
+        } in &mut self.refused
+        {
+            project.take_if(|name| asked.project.as_ref() == Some(name));
+            workflow.take_if(|name| asked.workflow.as_ref() == Some(name));
+        }
     }
 
     /// The error that has an event sent again, when a place was refused for a reason that passes.

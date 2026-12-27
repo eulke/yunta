@@ -190,6 +190,9 @@ pub struct JiraWebhookEvent {
     pub creator_groups: Vec<String>,
     #[serde(default)]
     pub comment_body: Option<String>,
+    /// Whether only some of those who see the issue can read the comment.
+    #[serde(default)]
+    pub comment_is_restricted: bool,
     #[serde(default)]
     pub has_bridge_property: bool,
     #[serde(default)]
@@ -508,6 +511,12 @@ pub fn parse_jira_webhook_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, P
                 .any(|p| p.get("key").and_then(Value::as_str) == Some(JIRA_BRIDGE_PROPERTY_KEY))
         });
 
+    // Jira shows a comment to one group or role alone, and a service desk to its own people alone.
+    let comment_is_restricted = comment.is_some_and(|c| {
+        let to_some = c.get("visibility").is_some_and(|only| !only.is_null());
+        to_some || c.get("jsdPublic") == Some(&Value::Bool(false))
+    });
+
     let actor_obj = comment
         .and_then(|c| c.get("author"))
         .or_else(|| val.get("user"))
@@ -588,6 +597,7 @@ pub fn parse_jira_webhook_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, P
         creator_account_type,
         creator_groups,
         comment_body,
+        comment_is_restricted,
         has_bridge_property,
         run_id: None,
         decision_id: None,
@@ -838,6 +848,9 @@ async fn dispatch_jira_event(
                 decision.clone_from(&ev.decision_id);
             }
         }
+        if ev.comment_is_restricted {
+            command = command.in_private();
+        }
         let delegated = person_of(&ev);
         let choice = match ev.run_id.clone().filter(|_| command.run.is_none()) {
             Some(named) => RunChoice::Run(named),
@@ -993,6 +1006,7 @@ async fn submit_issue(
     let commander = asked.is_some().then(|| Commander {
         actor: person_of(ev),
         trusted,
+        in_private: ev.comment_is_restricted,
     });
     let envelope = WorkItemEnvelope {
         source: WorkItemSource::Jira,
@@ -1932,6 +1946,7 @@ mod tests {
             labels: vec!["ai-ready".into()],
             status_name: None,
             comment_body: None,
+            comment_is_restricted: false,
             actor_account_id: "acct-1".into(),
             actor_account_type: "atlassian".into(),
             actor_groups: vec!["engineering".into()],

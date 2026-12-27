@@ -265,12 +265,15 @@ pub fn parse_bridge_command(body: &str) -> Result<Option<BridgeCommand>, Protoco
         .transpose()
 }
 
+/// Where Markdown ends a line, also at a carriage return by itself.
+pub(crate) const LINE_BREAKS: [char; 2] = ['\n', '\r'];
+
 /// What follows `/yunta` on the first line of `body` that begins with it, outside code blocks. A line
-/// ends where Markdown ends it, also at a carriage return by itself: a question repeats the command
-/// inside inline code, and what comes after a line break would be the connector's own words.
+/// ends where Markdown ends it: a question repeats the command inside inline code, and what comes
+/// after a line break would be the connector's own words.
 pub(crate) fn command_line(body: &str) -> Result<Option<&str>, ProtocolError> {
     let mut in_fence = false;
-    for raw_line in body.split(['\n', '\r']) {
+    for raw_line in body.split(LINE_BREAKS) {
         let trimmed = raw_line.trim();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;

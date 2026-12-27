@@ -50,6 +50,7 @@ pub(super) async fn start_work(
             webhook_event_id: envelope.idempotency_key.clone(),
         },
         trusted: envelope.trigger_actor.trusted,
+        in_private: false,
     };
     let submitted: Result<IngestionSubmitResult, ProtocolError> = state
         .client

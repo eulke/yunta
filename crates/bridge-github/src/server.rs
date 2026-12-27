@@ -925,6 +925,7 @@ async fn dispatch_github_event_inner(
                 let commander = Commander {
                     actor: delegated,
                     trusted: comment_trust == ContentTrust::Internal,
+                    in_private: false,
                 };
                 let answer = |text: String| {
                     let text =

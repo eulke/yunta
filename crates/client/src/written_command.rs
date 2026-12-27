@@ -14,7 +14,7 @@ use yunta_domain::id::{RunId, RunRef, RunRefMatch};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::RunView;
 
-use crate::bridge::{command_line, parse_bridge_command_args_with_run, BridgeCommand};
+use crate::bridge::{command_line, parse_bridge_command_args_with_run, BridgeCommand, LINE_BREAKS};
 use crate::command_words;
 
 /// The flag that names the run of a command.
@@ -31,8 +31,10 @@ pub struct WrittenCommand {
     pub command: BridgeCommand,
     /// The id of a run or its last characters.
     pub run: Option<String>,
-    /// What follows `/yunta`, without the flag that names a run. A question repeats it.
-    line: String,
+    /// What follows `/yunta`, without the flag that names a run, for a question to repeat. `None`
+    /// when a question cannot: a line break ends inline code, and more people can read the question
+    /// than a private command.
+    line: Option<String>,
 }
 
 /// Where a command goes among the runs of its ticket or its channel.
@@ -70,8 +72,14 @@ impl WrittenCommand {
         Ok(Self {
             command,
             run,
-            line: command_words::without_run(line),
+            line: Some(command_words::without_run(line)).filter(|line| !line.contains(LINE_BREAKS)),
         })
+    }
+
+    /// The same command, whose words no question repeats.
+    #[must_use]
+    pub fn in_private(self) -> Self {
+        Self { line: None, ..self }
     }
 
     /// Chooses among `runs`, those of the ticket or the channel in any order. `None` when there is
@@ -150,10 +158,12 @@ impl WrittenCommand {
             }
             text
         };
-        let whole = list("Send it again for the run you mean:", &|run| {
-            format!("/yunta {RUN_FLAG} {run} {}", self.line)
+        let whole = self.line.as_ref().map(|line| {
+            list("Send it again for the run you mean:", &|run| {
+                format!("/yunta {RUN_FLAG} {run} {line}")
+            })
         });
-        if whole.len() <= LONGEST_QUESTION {
+        if let Some(whole) = whole.filter(|whole| whole.len() <= LONGEST_QUESTION) {
             return whole;
         }
         list(
@@ -411,6 +421,14 @@ pub(crate) mod tests {
                     "{comment:?}"
                 );
             }
+            // A slash command is one command whole, and a line break in it would end the code too.
+            let slash = format!("say hi{end}[a](https://a.test)");
+            let choice = WrittenCommand::from_line(&slash).unwrap();
+            assert_eq!(
+                offered(&choice.choose_run(&of_ticket), "several_runs"),
+                ["--run QA0001", "--run QA0000"],
+                "{end:?}"
+            );
         }
     }
 
