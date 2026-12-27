@@ -1066,7 +1066,7 @@ fn issue_of<'a>(run: &'a RunView, site_id: &str) -> Option<&'a str> {
 ///
 /// An event that can be the last one of the issue moves it to Done, when [`done`] says so. An event
 /// can be read long after it happened, so what a run that is over did before its end no longer moves
-/// the issue.
+/// the issue. What the merge queue says always comes after that end.
 async fn build_jira_outbound_action(
     client: &HttpClient,
     config: &JiraBridgeConfig,
@@ -1100,7 +1100,7 @@ async fn build_jira_outbound_action(
         rest = RestOfIssue::after(&run.id, was_closed, client, requests, issue).await?;
         rest.done == Done::Yes
     } else {
-        !run.status.is_final()
+        ev.kind == "merge_queue_evicted" || !run.status.is_final()
     };
     let mut action = JiraOutboundAction {
         run_id: ev.run_id.clone(),

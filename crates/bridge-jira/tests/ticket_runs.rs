@@ -141,6 +141,9 @@ async fn serve(way: Arc<Way>, daemon: SocketAddr) -> SocketAddr {
 /// The transition to Done, as the connector is set up by default.
 const DONE: &str = "41";
 
+/// The transition that asks for a person, as the connector is set up by default.
+const NEEDS_HUMAN: &str = "21";
+
 /// What Jira holds of an issue. A transition to Done from Done is refused, as Jira does with one
 /// that does not leave the status an issue is in.
 #[derive(Default)]
@@ -1046,6 +1049,39 @@ async fn what_a_run_did_before_its_end_does_not_take_its_issue_back_from_done() 
     let issue = &issues.lock().unwrap()["PAY-1"];
     assert_eq!(issue.links.len(), 1);
     assert_eq!(issue.moves, [DONE]);
+}
+
+/// The merge queue only takes a run that is over, so a pull request it gives up is news. The issue
+/// goes back from done, because a person has to look.
+/// Reached by: `crates/engine/src/merge_queue.rs`
+#[tokio::test]
+async fn a_pull_request_the_queue_gives_up_takes_its_issue_back_from_done() {
+    let server = Server::start().await;
+    let bridge = server.connect().await;
+    let run = server.run_of("ship", "PAY-1", "shop").await;
+    server.decide(&run, "approve-run").await;
+    server.decide(&run, "approve").await;
+    until("the issue being done", || server.is_done("PAY-1")).await;
+
+    let opened = server.daemon.engine().get_run(&run.id).unwrap();
+    let opened = opened.pull_request.unwrap();
+    let queued = json!({
+        "project_id": "shop", "run_id": run.id, "pr_number": opened.number,
+        "branch_name": opened.head_branch, "target_branch": opened.base_branch,
+        "pr_head_sha": "",
+    });
+    let queued = server.admin("merge_queue.enqueue", queued).await;
+    let given_up = json!({"item_id": queued["item_id"], "reason": "the checks fail"});
+    server.admin("merge_queue.evict", given_up).await;
+    let told = format!("removed the pull request for run {}.", name(&run));
+    until("the issue being told", || {
+        server.comments_that_say("PAY-1", &told).len() == 1
+    })
+    .await;
+    let issues = Arc::clone(&server.issues);
+    server.stop(bridge).await;
+    let issue = &issues.lock().unwrap()["PAY-1"];
+    assert_eq!(issue.moves.last().unwrap(), NEEDS_HUMAN);
 }
 
 /// Somebody opens a done issue again, starts a run and closes it. The run that finished before does
