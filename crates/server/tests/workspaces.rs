@@ -19,6 +19,7 @@ use yunta_protocol::{
     rpc::{RpcId, RpcRequest},
 };
 use yunta_server::{auth::AuthContext, dispatch::Dispatcher};
+use yunta_store::traits::EventStore as _;
 use yunta_testkit::agent_double::OpenHold;
 use yunta_testkit::parity::until;
 
@@ -1701,4 +1702,59 @@ async fn a_ticket_lists_the_runs_it_started_and_the_run_of_its_pull_request() {
         .await,
         ids(&[&in_mobile])
     );
+}
+
+/// What the runs of a ticket cost does not grow with the runs of others: the daemon finds them when
+/// no other log can be read, and neither can the public feed.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/sqlite.rs`.
+#[tokio::test]
+async fn the_runs_of_a_ticket_are_found_without_reading_any_other_log() {
+    let (tmp, d) = registered_repos().await;
+    let store = d.engine().store_arc();
+    let started = run_for_ticket(&d, "github:acme/app#7", "shop").await;
+    let opened = run_for_ticket(&d, "github:acme/app#3", "shop").await;
+    let opens = EventBody::PullRequestOpened {
+        number: 7,
+        url: "https://github.com/acme/app/pull/7".into(),
+        receipt: Digest::of_bytes(b"receipt"),
+        head_branch: "yunta/fix".into(),
+        base_branch: "main".into(),
+    };
+    let at = Timestamp::from_millis(1_760_000_000_001);
+    store
+        .append_next_batch(&opened, at, vec![(Actor::engine(), opens)])
+        .unwrap();
+    let others: Vec<_> = (0..100)
+        .map(|nth| RunId::from_parts(1_760_000_000_000, 1_000 + nth))
+        .collect();
+    for (nth, other) in others.iter().enumerate() {
+        let mut created = store.events_for_run(&started).unwrap().swap_remove(0);
+        created.run = other.clone();
+        if let EventBody::RunCreated {
+            work_item_fingerprint,
+            ..
+        } = &mut created.body
+        {
+            *work_item_fingerprint = Some(format!("github:acme/app#{}", 100 + nth));
+        }
+        store.append(&created).unwrap();
+    }
+    rusqlite::Connection::open(tmp.path().join("data/yunta.db"))
+        .unwrap()
+        .execute_batch(&format!(
+            "UPDATE events SET body_json = '{{' WHERE run_id NOT IN ('{started}', '{opened}');
+             UPDATE public_events SET body_json = '{{';"
+        ))
+        .unwrap();
+    for other in &others {
+        assert!(store.events_for_run(other).is_err());
+    }
+
+    let page = admin(&d, "run.list", json!({"ticket": "github:acme/app#7"})).await;
+    let runs = page["items"].as_array().unwrap();
+    let mut found: Vec<_> = runs.iter().map(|run| run["id"].as_str().unwrap()).collect();
+    found.sort_unstable();
+    let mut of_the_ticket = [started.as_str(), opened.as_str()];
+    of_the_ticket.sort_unstable();
+    assert_eq!(found, of_the_ticket);
 }

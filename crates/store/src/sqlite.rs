@@ -20,6 +20,7 @@ use yunta_domain::id::{
     DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{Cooldown, IncidentKey};
+use yunta_domain::ticket::Ticket;
 
 use crate::migrations::{
     check_and_advance_sqlite_projection_version, migrate, write_projection_version,
@@ -44,6 +45,7 @@ const DELETED_WITH_RUN: &[&str] = &[
     "decision_runs",
     "run_open_findings",
     "run_starters",
+    "run_tickets",
     "worker_leases",
     "worker_queue",
     "active_worktrees",
@@ -361,6 +363,17 @@ impl SqliteStore {
             }
         }
         Ok(out)
+    }
+
+    /// The runs of `ticket`, the one that changed last first.
+    pub fn runs_of_ticket(&self, ticket: &Ticket) -> Result<Vec<RunId>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT t.run_id FROM run_tickets t JOIN runs r ON r.run_id = t.run_id
+             WHERE t.ticket = ?1 ORDER BY r.updated_at_ms DESC, r.run_id DESC",
+        )?;
+        let rows = stmt.query_map([ticket.as_str()], |row| row.get::<_, String>(0))?;
+        rows.map(|run| Ok(RunId::parse(run?)?)).collect()
     }
 
     /// Lists all distinct content digests owned by `run` (`owner_kind IN ('run', 'worker_upload')`).
@@ -4130,7 +4143,7 @@ pub struct RebuildProjectionsCounts {
 
 /// Rebuilds all run-derived SQLite tables (`runs`, `run_snapshots`, `decisions`,
 /// `decision_runs`, `run_open_findings`, `run_starters`,
-/// `active_worktrees`, and `run`-owned `object_refs`) transactionally from `events`
+/// `run_tickets`, `active_worktrees`, and `run`-owned `object_refs`) transactionally from `events`
 /// while preserving pre-attribution `run_starters.project_id` entries and stamping
 /// `meta.projection_version = PROJECTION_VERSION`.
 pub fn rebuild_projections_on_conn(
@@ -4160,6 +4173,7 @@ pub fn rebuild_projections_on_conn(
     tx.execute("DELETE FROM decision_runs", [])?;
     tx.execute("DELETE FROM run_open_findings", [])?;
     tx.execute("DELETE FROM run_starters", [])?;
+    tx.execute("DELETE FROM run_tickets", [])?;
     tx.execute("DELETE FROM active_worktrees", [])?;
     tx.execute("DELETE FROM object_refs WHERE owner_kind = 'run'", [])?;
 
@@ -4467,6 +4481,10 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
     let seq = i64::try_from(event.seq.get()).unwrap_or(i64::MAX);
     let at_ms = event.at.as_millis();
 
+    if let Some(ticket) = Ticket::named_by(&event.body) {
+        tx.prepare_cached("INSERT OR IGNORE INTO run_tickets (ticket, run_id) VALUES (?1, ?2)")?
+            .execute([ticket.as_str(), run_id])?;
+    }
     match &event.body {
         EventBody::RunCreated {
             project,

@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
+use std::slice;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -18,6 +19,7 @@ use yunta_domain::id::{
     WorkflowName,
 };
 use yunta_domain::ingestion::{Cooldown, IncidentKey};
+use yunta_domain::ticket::Ticket;
 use yunta_store::backend::ControlStore;
 use yunta_store::migrations::{sqlite_migrations, SCHEMA_VERSION};
 use yunta_store::postgres::pubsub::PG_CHANNEL_RUN_EVENTS;
@@ -781,6 +783,109 @@ fn postgres_a_run_that_is_over_holds_its_work_for_a_while() {
     on_postgres("cooldown", check_what_a_run_holds);
 }
 
+/// The first event of `run`, which the ticket `fingerprint` starts.
+fn started_by(run: &RunId, fingerprint: &str) -> Event {
+    let mut created = run_created_event(run);
+    if let EventBody::RunCreated {
+        work_item_fingerprint,
+        ..
+    } = &mut created.body
+    {
+        *work_item_fingerprint = Some(fingerprint.to_owned());
+    }
+    created
+}
+
+/// The second event of `run`, which opens the pull request at `url`, `after_ms` later.
+fn opens(run: &RunId, after_ms: i64, url: &str) -> Event {
+    Event {
+        run: run.clone(),
+        seq: Seq::new(2).unwrap(),
+        at: Timestamp::from_millis(1_700_000_000_000 + after_ms),
+        actor: Actor::engine(),
+        body: EventBody::PullRequestOpened {
+            number: 7,
+            url: url.to_owned(),
+            receipt: Digest::of_bytes(b"receipt"),
+            head_branch: "yunta/fix".to_owned(),
+            base_branch: "main".to_owned(),
+        },
+    }
+}
+
+/// The runs `store` finds for the ticket `fingerprint`.
+fn runs_of(store: &ControlStore, fingerprint: &str) -> Vec<RunId> {
+    let ticket = Ticket::from_fingerprint(fingerprint).unwrap();
+    store.runs_of_ticket(&ticket).unwrap()
+}
+
+/// The runs of a ticket are those it started, whatever the case of its fingerprint, and those whose
+/// pull request it is. The one that changed last comes first, a run that is both is there once, and
+/// a run that is deleted is gone. A rebuild from the logs finds the same ones.
+fn check_runs_of_a_ticket(store: &ControlStore) {
+    let [in_shop, in_mobile, opened_it, both, of_jira, elsewhere] =
+        [1, 2, 3, 4, 5, 6].map(|nth| RunId::from_parts(1_700_000_370_000, nth));
+    for event in [
+        started_by(&in_shop, "github:Acme/App#7"),
+        started_by(&in_mobile, "github:acme/app#7"),
+        started_by(&opened_it, "github:acme/app#3"),
+        started_by(&both, "github:acme/app#7"),
+        started_by(&of_jira, "jira:acme:PAY-7"),
+        started_by(&elsewhere, "github:acme/app#70"),
+        opens(&opened_it, 1, "https://github.com/Acme/App/pull/7"),
+        opens(&both, 2, "https://github.com/acme/app/pull/7"),
+        opens(
+            &elsewhere,
+            3,
+            "https://gitlab.test/acme/app/-/merge_requests/7",
+        ),
+    ] {
+        store.append(&event).unwrap();
+    }
+
+    let check = || {
+        for ticket in ["github:acme/app#7", "GitHub:ACME/app#7"] {
+            assert_eq!(
+                runs_of(store, ticket),
+                [&both, &opened_it, &in_mobile, &in_shop].map(Clone::clone),
+                "{ticket}"
+            );
+        }
+        assert_eq!(
+            runs_of(store, "github:acme/app#3"),
+            slice::from_ref(&opened_it)
+        );
+        assert_eq!(runs_of(store, "jira:Acme:pay-7"), slice::from_ref(&of_jira));
+        assert_eq!(runs_of(store, "github:acme/app#8"), []);
+        assert_eq!(runs_of(store, "github:acme/other#7"), []);
+    };
+    check();
+    store.rebuild_projections().unwrap();
+    check();
+
+    for run in [&both, &in_shop] {
+        let at = Timestamp::from_millis(1_700_000_000_010);
+        let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+        store.append_next_batch(run, at, closed).unwrap();
+    }
+    store
+        .delete_runs_records_with_public_event(&[both, in_shop], false, None)
+        .unwrap();
+    assert_eq!(runs_of(store, "github:acme/app#7"), [opened_it, in_mobile]);
+}
+
+/// Reached by: `crates/store/src/sqlite.rs`, `crates/domain/src/ticket.rs`
+#[test]
+fn sqlite_a_ticket_finds_its_runs() {
+    on_sqlite(check_runs_of_a_ticket);
+}
+
+/// Reached by: `crates/store/src/postgres/mod.rs`, `crates/domain/src/ticket.rs`
+#[test]
+fn postgres_a_ticket_finds_its_runs() {
+    on_postgres("lookup", check_runs_of_a_ticket);
+}
+
 /// Events that ask for one work at the same moment give one run, which the others join.
 fn check_one_work_asked_for_at_once(store: &ControlStore) {
     let runs = [1, 2, 3, 4].map(|nth| RunId::from_parts(1_700_000_340_000, nth));
@@ -1046,21 +1151,30 @@ fn sqlite_of_an_earlier_release(
 /// The schema and the projection of the last release and of the store this one replaces.
 const EARLIER_SQLITE: [(u32, u32); 2] = [(11, 2), (13, 3)];
 
+/// The log of a run that the ticket `github:acme/app#7` started, and of one that opened it.
+fn runs_of_one_ticket() -> ([RunId; 2], [Event; 3]) {
+    let [started, opened] = [1, 2].map(|nth| RunId::from_parts(1_700_000_380_000, nth));
+    let log = [
+        started_by(&started, "github:Acme/App#7"),
+        started_by(&opened, "github:acme/app#3"),
+        opens(&opened, 1, "https://github.com/acme/app/pull/7"),
+    ];
+    ([opened, started], log)
+}
+
+/// A store that knew nothing of tickets finds the runs it already had, and loses the table of
+/// branches, which nobody reads.
 /// Reached by: `crates/store/src/migrations.rs`
 #[test]
-fn sqlite_a_store_of_an_earlier_release_opens_without_the_table_of_branches() {
+fn sqlite_a_store_of_an_earlier_release_finds_the_runs_of_its_tickets() {
     for (schema, projection) in EARLIER_SQLITE {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("yunta.db");
-        let run = RunId::from_parts(1_700_000_380_000, 1);
-        sqlite_of_an_earlier_release(&path, schema, projection, &[run_created_event(&run)]);
+        let (runs, log) = runs_of_one_ticket();
+        sqlite_of_an_earlier_release(&path, schema, projection, &log);
 
         let store = ControlStore::open_sqlite(path.clone()).unwrap();
-        assert_eq!(
-            store.events_for_run(&run).unwrap().len(),
-            1,
-            "from {schema}"
-        );
+        assert_eq!(runs_of(&store, "github:acme/app#7"), runs, "from {schema}");
         let tables: i64 = Connection::open(&path)
             .unwrap()
             .query_row(
@@ -1073,9 +1187,10 @@ fn sqlite_a_store_of_an_earlier_release_opens_without_the_table_of_branches() {
     }
 }
 
+/// The same on PostgreSQL, where an operator applies the rebuild.
 /// Reached by: `crates/store/src/postgres/migrations.rs`
 #[test]
-fn postgres_a_store_of_an_earlier_release_opens_without_the_table_of_branches() {
+fn postgres_a_store_of_an_earlier_release_finds_the_runs_of_its_tickets() {
     let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
         return;
     };
@@ -1084,15 +1199,23 @@ fn postgres_a_store_of_an_earlier_release_opens_without_the_table_of_branches() 
         schema: unique_test_schema("earlier"),
         ..PostgresConfig::default()
     };
-    let run = RunId::from_parts(1_700_000_380_000, 1);
+    let (runs, log) = runs_of_one_ticket();
     {
         let store = PostgresStore::connect(config.clone()).unwrap();
-        store.append(&run_created_event(&run)).unwrap();
+        for event in &log {
+            store.append(event).unwrap();
+        }
     }
     postgres_sql(&dsn, &config.schema, POSTGRES_OF_THE_STORE_BEFORE);
 
+    let refused = PostgresStore::connect(config.clone()).err().unwrap();
+    assert!(
+        matches!(refused, StoreError::MaintenanceRequired { .. }),
+        "{refused:?}"
+    );
+    PostgresStore::apply_admin_migrations(config.clone(), true).unwrap();
     let store = ControlStore::connect_postgres(config.clone()).unwrap();
-    assert_eq!(store.events_for_run(&run).unwrap().len(), 1);
+    assert_eq!(runs_of(&store, "github:acme/app#7"), runs);
     let table = postgres_sql(
         &dsn,
         &config.schema,
@@ -1116,7 +1239,9 @@ const POSTGRES_OF_THE_STORE_BEFORE: &str = "DROP TABLE incidents;
         run_id TEXT NOT NULL,
         PRIMARY KEY (project_id, branch_name)
     );
+    DROP TABLE IF EXISTS run_tickets;
     UPDATE meta SET value = '9' WHERE key = 'schema_version';
+    UPDATE meta SET value = '3' WHERE key = 'projection_version';
     DELETE FROM schema_migrations WHERE version = 10;";
 
 fn check_run_admission(store: &yunta_store::backend::ControlStore) {

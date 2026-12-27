@@ -49,6 +49,7 @@ use yunta_domain::id::{
     DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{Cooldown, IncidentKey};
+use yunta_domain::ticket::Ticket;
 
 use crate::migrations::PROJECTION_VERSION;
 use crate::postgres::migrations::{
@@ -95,6 +96,7 @@ const DELETED_WITH_RUN: &[&str] = &[
     "decisions",
     "decision_runs",
     "run_starters",
+    "run_tickets",
     "worker_leases",
     "worker_queue",
     "active_worktrees",
@@ -556,6 +558,27 @@ impl PostgresStore {
                 }
             }
             Ok(out)
+        })
+    }
+
+    /// The runs of `ticket`, the one that changed last first.
+    pub fn runs_of_ticket(&self, ticket: &Ticket) -> Result<Vec<RunId>, StoreError> {
+        let pool = self.pool.clone();
+        let ticket = ticket.clone();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT t.run_id FROM run_tickets t JOIN runs r ON r.run_id = t.run_id
+                     WHERE t.ticket = $1 ORDER BY r.updated_at_ms DESC, r.run_id DESC",
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client.query(&stmt, &[&ticket.as_str()]).await;
+            let rows = rows.map_err(pg_err)?;
+            rows.iter()
+                .map(|row| Ok(RunId::parse(row.get::<_, String>(0))?))
+                .collect()
         })
     }
 
@@ -2436,6 +2459,9 @@ async fn rebuild_projections_on_client_tx(
     tx.execute("DELETE FROM run_starters", &[])
         .await
         .map_err(pg_err)?;
+    tx.execute("DELETE FROM run_tickets", &[])
+        .await
+        .map_err(pg_err)?;
     tx.execute("DELETE FROM active_worktrees", &[])
         .await
         .map_err(pg_err)?;
@@ -2559,6 +2585,7 @@ fn is_steady_state_projection(body: &EventBody) -> bool {
             | EventBody::FindingSettled { .. }
             | EventBody::EngineFault { .. }
             | EventBody::TurnFinished { .. }
+            | EventBody::PullRequestOpened { .. }
     )
 }
 
@@ -2969,6 +2996,17 @@ async fn apply_event_projections_in_tx(
         _ => {
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
+    }
+    if let Some(ticket) = Ticket::named_by(&ev.body) {
+        let stmt = tx
+            .prepare_cached(
+                "INSERT INTO run_tickets (ticket, run_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            )
+            .await
+            .map_err(pg_err)?;
+        tx.execute(&stmt, &[&ticket.as_str(), &run_s])
+            .await
+            .map_err(pg_err)?;
     }
     for digest in digests {
         insert_run_object_ref_in_tx(tx, run_s, digest.as_str()).await?;

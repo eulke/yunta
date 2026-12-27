@@ -29,10 +29,10 @@ const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 /// Current SQLite schema version supported by this build.
 pub const SCHEMA_VERSION: u32 = 14;
 
-/// Current derived-projection format version stored in `meta.projection_version`. Three, because
-/// a stored run snapshot says which checks of a delivery are red and at which step a person
-/// stopped the run, and a snapshot that says neither must be rebuilt from the log.
-pub const PROJECTION_VERSION: u32 = 3;
+/// Current derived-projection format version stored in `meta.projection_version`. Four, because
+/// the runs of a ticket are found in `run_tickets`, and only a rebuild from the logs puts there the
+/// runs a store already has.
+pub const PROJECTION_VERSION: u32 = 4;
 
 /// Maximum event rows automatically rebuilt on local SQLite startup before deferring to maintenance mode.
 pub const AUTO_REBUILD_EVENT_THRESHOLD: u64 = 50_000;
@@ -656,6 +656,17 @@ const UNREADABLE_INCIDENTS_SQL: &str = "DELETE FROM incidents WHERE EXISTS (
     WHERE e.run_id = incidents.active_run_id AND e.seq = 1 AND NOT json_valid(e.body_json)
 );";
 
+/// Keeps each ticket with each of its runs, so that finding them reads no log. The index is for a
+/// run that is deleted.
+pub(crate) const RUN_TICKETS_SQL: &str = "CREATE TABLE IF NOT EXISTS run_tickets (
+    ticket TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    PRIMARY KEY (ticket, run_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_run_tickets_run_id
+    ON run_tickets(run_id);";
+
 /// Drops a table nobody reads: the log of a run says its branch.
 pub(crate) const DROP_ACTIVE_BRANCHES_SQL: &str = "DROP TABLE IF EXISTS active_branches;";
 
@@ -692,6 +703,8 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         "\n",
         INCIDENTS_BY_WORK_SQL,
         "\n",
+        RUN_TICKETS_SQL,
+        "\n",
         DROP_ACTIVE_BRANCHES_SQL,
     ],
 ];
@@ -716,7 +729,7 @@ pub fn sqlite_migrations() -> Migrations<'static> {
         M::up(WORKSPACE_EVENTS_SQL),
         M::up(RUN_VOICE_SQL),
         M::up(SIDE_CHAT_SQL),
-        M::up_with_hook("", key_incidents_by_work),
+        M::up_with_hook("", find_work_by_ticket),
     ])
 }
 
@@ -731,12 +744,13 @@ fn add_gateway_reservation_column(
     Ok(())
 }
 
-// An older schema marker can come back over the table of today, whose rows stay as they are.
-fn key_incidents_by_work(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
+// An older schema marker can come back over the tables of today, whose rows stay as they are.
+fn find_work_by_ticket(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
     if !table_has_column(tx, "incidents", "workflow")? {
         tx.execute_batch(UNREADABLE_INCIDENTS_SQL)?;
         tx.execute_batch(INCIDENTS_BY_WORK_SQL)?;
     }
+    tx.execute_batch(RUN_TICKETS_SQL)?;
     tx.execute_batch(DROP_ACTIVE_BRANCHES_SQL)?;
     Ok(())
 }
@@ -2128,7 +2142,7 @@ mod tests {
             "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
             "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
             "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
-            "1328c6478fcf4de3ea9924746b7a95f05d9079fa0848f349f6543190ef28b549",
+            "0292b5d527fe4716d8bc19e302d1cdc0a54d2f94bf1d1bc86d03de77b7fdd2ce",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

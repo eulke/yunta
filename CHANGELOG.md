@@ -79,7 +79,7 @@ All notable product releases of Yunta are documented here.
 - **Corrections:** pass `--follows` where you passed `--corrects`, and `follows` where a client sent `corrects` to `run.start`.
 - **Notes of a task:** a task in a run's view no longer has `carried_notes`. `run.thread` returns the notes of each answer in its decision.
 - **Reading outside your home:** with `permissions.read.mode: allowlist`, a session reads no directory at the top of the file system but the ones the operating system runs from. Mounted disks and directories of your own, such as `/Volumes` or `/data`, were readable. Name one in `permissions.read.allow` of a trusted layer if a session needs it.
-- **Stored state:** a store gains the tables that hold what agents say and each person's side chat, its projections carry version 3 and are rebuilt, and an earlier release does not open it after that. Back it up before you upgrade.
+- **Stored state:** a store gains the tables that hold what agents say, each person's side chat and the runs of each ticket, its projections carry version 4 and are rebuilt, and an earlier release does not open it after that. Back it up before you upgrade.
 - **Protocol version:** `protocol_version` is `5`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`. Build a client of your own again from the published schemas or SDK. On a Unix socket or a WebSocket, answers can come in another order than their requests, so match each one by its `id`.
 
 ## 0.2.0

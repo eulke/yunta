@@ -16,6 +16,7 @@ use yunta_domain::merge_queue::{
     MergeQueueEventKind, MergeQueueEventRecord, MergeQueueItem, TrackedPrRecord,
 };
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
+use yunta_domain::ticket::Ticket;
 
 use crate::blobs::LocalBlobStore;
 use crate::postgres::{PgDumpExecutor, PostgresConfig, PostgresStore};
@@ -181,6 +182,12 @@ impl ControlStore {
 
     pub fn find_run_ids_by_suffix(&self, run_ref: &RunRef) -> Result<Vec<RunId>, StoreError> {
         dispatch_store!(self, find_run_ids_by_suffix(run_ref))
+    }
+
+    /// The runs of `ticket`, the one that changed last first: those it started and those whose pull
+    /// request it is.
+    pub fn runs_of_ticket(&self, ticket: &Ticket) -> Result<Vec<RunId>, StoreError> {
+        dispatch_store!(self, runs_of_ticket(ticket))
     }
 
     pub fn list_run_object_refs(&self, run: &RunId) -> Result<Vec<Digest>, StoreError> {

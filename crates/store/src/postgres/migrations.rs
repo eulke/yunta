@@ -5,7 +5,7 @@ use tokio_postgres::Client;
 
 use crate::migrations::{
     migration_checksum_parts, DROP_ACTIVE_BRANCHES_SQL, INCIDENTS_BY_WORK_SQL, PROJECTION_VERSION,
-    RUN_VOICE_SQL, SIDE_CHAT_SQL, WORKSPACE_EVENTS_SQL,
+    RUN_TICKETS_SQL, RUN_VOICE_SQL, SIDE_CHAT_SQL, WORKSPACE_EVENTS_SQL,
 };
 use crate::traits::StoreError;
 
@@ -590,7 +590,14 @@ const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
     (7, &[WORKSPACE_EVENTS_SQL]),
     (8, &[RUN_VOICE_SQL]),
     (9, &[SIDE_CHAT_SQL]),
-    (10, &[INCIDENTS_BY_WORK_SQL, DROP_ACTIVE_BRANCHES_SQL]),
+    (
+        10,
+        &[
+            INCIDENTS_BY_WORK_SQL,
+            RUN_TICKETS_SQL,
+            DROP_ACTIVE_BRANCHES_SQL,
+        ],
+    ),
 ];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
@@ -1041,7 +1048,7 @@ mod tests {
             ),
             (
                 10u32,
-                "31de749fc92db86b6f08343b68e3fd170d7236904b880b516ff89b1ace66f08f",
+                "1f72beddc119c662c03b43d615f43b2a76b3f16f4ed6d9e7e771aad85a5f5721",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

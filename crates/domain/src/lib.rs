@@ -34,7 +34,7 @@
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `routing`: Declarative workspace automation rules, pure routing matchers, workflow catalog views, and read-only diagnosis.
 //! - `shell`: POSIX/bash shell AST analyzer (`brush-parser`) and precompiled command policy matcher (`globset::GlobSet`).
-//! - `ticket`: The GitHub issue or pull request a run answers to, read from a fingerprint or from a web address.
+//! - `ticket`: The ticket of any source a run answers to, said in one way, and the GitHub issue or pull request one is, read from a fingerprint or from a web address.
 //! - `workspaces`: Project grants, channel bindings and work request resolution.
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
