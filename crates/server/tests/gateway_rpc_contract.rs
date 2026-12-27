@@ -92,10 +92,6 @@ async fn server_gateway_rpc_contracts_redaction_config_check_preflight_and_box_r
 
     // Create an org-layer config inside `data/org-config.yaml` with dynamic gateway URL & CA bundle
     // so both remote callers (which exclude person config) and local callers see it.
-    let dead_port = {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        l.local_addr().unwrap().port()
-    };
     let ca_file = tmp.path().join("corp-ca.pem");
     let ca_pem = {
         let mut params = rcgen::CertificateParams::new(vec!["Corp Root".to_string()]).unwrap();
@@ -122,7 +118,7 @@ providers:
   claude-down:
     cli: claude
     gateway:
-      url: \"http://127.0.0.1:{dead_port}\"
+      url: \"http://127.0.0.1:1\"
       access: private
 ",
             ca_file.to_string_lossy()
@@ -681,11 +677,9 @@ nodes:
     .await
     .unwrap();
     assert_eq!(box_val["exit_code"], 0);
-    assert!(
-        box_val["stdout"]
-            .as_str()
-            .unwrap_or("")
-            .contains(&format!("http://127.0.0.1:{dead_port}")),
+    assert_eq!(
+        box_val["stdout"].as_str().map(str::trim),
+        Some("http://127.0.0.1:1"),
         "expected ANTHROPIC_BASE_URL from box.run --provider: {box_val}"
     );
 }

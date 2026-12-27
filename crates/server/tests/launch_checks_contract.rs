@@ -471,13 +471,12 @@ async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
 async fn a_silent_gateway_blocks_every_provider_that_dials_it() {
     let fx = launchable_fixture();
     let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let silent = silent_port();
     bind_runners(
         &fx,
         &[
-            ("builder", "claude", "localhost", silent),
-            ("codex", "codex", "127.0.0.1", silent),
-            ("lab", "claude", "127.0.0.1", silent),
+            ("builder", "claude", "localhost", SILENT_PORT),
+            ("codex", "codex", "127.0.0.1", SILENT_PORT),
+            ("lab", "claude", "127.0.0.1", SILENT_PORT),
             (
                 "live",
                 "codex",
@@ -503,13 +502,12 @@ async fn a_silent_gateway_blocks_every_provider_that_dials_it() {
 #[tokio::test]
 async fn a_choice_that_dials_two_addresses_is_blocked_once_both_are_silent() {
     let fx = launchable_fixture();
-    let silent = silent_port();
     bind_runners(
         &fx,
         &[
-            ("builder", "claude", "127.0.0.1", silent),
-            ("second", "claude", "[::1]", silent),
-            ("both", "codex", "localhost", silent),
+            ("builder", "claude", "127.0.0.1", SILENT_PORT),
+            ("second", "claude", "[::1]", SILENT_PORT),
+            ("both", "codex", "localhost", SILENT_PORT),
         ],
     );
     let post = "  post:\n    kind: agent\n    runner: second\n    after: [work]\n    prompt: Post the summary\n    outputs:\n      summary: text\n";
@@ -533,7 +531,7 @@ async fn a_choice_that_dials_two_addresses_is_blocked_once_both_are_silent() {
 async fn a_silent_gateway_a_host_file_prints_blocks_every_name_of_its_provider() {
     let fx = launchable_fixture();
     let printed = fx.tmp.path().join("gateway-url");
-    std::fs::write(&printed, format!("http://127.0.0.1:{}", silent_port())).unwrap();
+    std::fs::write(&printed, format!("http://127.0.0.1:{SILENT_PORT}")).unwrap();
     let corp = format!(
         "version: 1\nproviders:\n  claude-corp:\n    cli: claude\n    gateway:\n      file: \"{}\"\n      access: private\n",
         printed.display()
@@ -1937,18 +1935,15 @@ async fn refused_start_audited_under(fx: &Fixture) -> Option<String> {
     start.rule.clone()
 }
 
-/// A loopback port nothing listens on.
-fn silent_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
+/// Nothing listens on port 1, and the system never hands it out. A free port that a test lets go
+/// can be the next one another test listens on.
+const SILENT_PORT: u16 = 1;
 
 /// A `claude` profile in the organization layer whose declared loopback gateway nothing
 /// answers at.
 fn unanswered_gateway(provider: &str) -> String {
-    let port = silent_port();
     format!(
-        "version: 1\nproviders:\n  {provider}:\n    cli: claude\n    gateway:\n      url: \"http://127.0.0.1:{port}\"\n      access: private\n"
+        "version: 1\nproviders:\n  {provider}:\n    cli: claude\n    gateway:\n      url: \"http://127.0.0.1:{SILENT_PORT}\"\n      access: private\n"
     )
 }
 

@@ -289,11 +289,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_endpoint_that_does_not_answer_gives_no_verdict() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        drop(listener);
         let verdict = endpoint_trust(
-            &endpoint(port, Exit::Direct),
+            &endpoint(1, Exit::Direct),
             &CaBundle::default(),
             VERDICT_TIMEOUT,
         )

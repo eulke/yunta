@@ -619,13 +619,8 @@ mod tests {
     /// A server address nothing listens at is a daemon no call reached.
     #[tokio::test]
     async fn an_address_nothing_listens_at_is_a_daemon_no_call_reached() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let err = HttpClient::connect_with_tls_pem(
-            &format!("http://127.0.0.1:{port}"),
+            "http://127.0.0.1:1",
             "",
             None,
             None,

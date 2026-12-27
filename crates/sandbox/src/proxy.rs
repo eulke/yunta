@@ -2538,9 +2538,7 @@ mod tests {
         //    open tunnel + concurrency cap enforcement.
         let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo_listener.local_addr().unwrap();
-        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = dead_listener.local_addr().unwrap();
-        drop(dead_listener);
+        let dead_addr = SocketAddr::from(([127, 0, 0, 1], 1));
 
         let echo_task = tokio::spawn(async move {
             for _ in 0..2 {
