@@ -25,6 +25,11 @@ Paths: `crates/engine/src/engine.rs`, `crates/engine/src/merge_queue.rs`, `crate
 
 The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. So does a daemon that ended between creating the run of a stage or of a merge repair and binding it to its stage or queue item. The key outlives the daemon once a store keeps it with its run.
 
+### No command ties an outside account to a person
+Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`, `crates/protocol/src/methods.rs`
+
+Somebody acts on a run from GitHub, Jira or Slack only when `identity_mappings` has a row for their account, and nothing but the tests calls `Engine::set_identity_mapping`, so an administrator writes that row with SQL. The gap closes once an administrator can add, list and remove a mapping by command.
+
 ### Quota, credential and rate-limit causes come from the CLI's text
 Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
 
