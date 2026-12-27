@@ -1852,6 +1852,108 @@ E"#)
         theirs.wait().unwrap();
     }
 
+    /// The program that listens on a socket acts from outside the box, so seeing its path is not
+    /// enough to reach it. One in the folders of the box is its own.
+    #[tokio::test]
+    async fn a_box_does_not_reach_a_program_through_a_socket_that_it_sees() {
+        let plain = PlainBox::new("contract-seen");
+        let seen = plain.tree.with_file_name("seen");
+        std::fs::create_dir(&seen).unwrap();
+        std::fs::write(seen.join("beside"), "read").unwrap();
+        let (theirs, own) = (seen.join("theirs.sock"), plain.tree.join("own.sock"));
+        let _listening = [&theirs, &own].map(|socket| UnixListener::bind(socket).unwrap());
+        let mut conf = plain.conf.clone();
+        conf.readable.push(seen.clone());
+
+        let connect = |socket: &Path| {
+            format!(
+                "cat {}/beside && python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{}\")'",
+                seen.display(),
+                socket.display()
+            )
+        };
+        assert!(outside(&connect(&theirs)).status.success());
+        let (reached, read, _) = run_sh(&conf, &connect(&theirs), "contract-seen").await;
+        assert_eq!(read, "read", "the box has to see the folder");
+        assert!(!reached, "a box reached a program outside it");
+        let (reached, _, err) = run_sh(&conf, &connect(&own), "contract-seen").await;
+        assert!(reached, "{err}");
+    }
+
+    /// Two doors of the kernel of Linux go around the network of a box: the families of socket that
+    /// reach past it, and `io_uring`, which makes a socket that no filter sees. A box has neither,
+    /// and answers as a kernel without them, so that a program tries its other way.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_box_of_linux_makes_no_socket_that_goes_around_its_network() {
+        let plain = PlainBox::new("contract-calls");
+        let (ok, _, err) = plain
+            .sh(r#"python3 - <<'E'
+import ctypes, errno, socket
+for family in (socket.AF_UNIX, socket.AF_INET, socket.AF_INET6, socket.AF_NETLINK):
+    socket.socket(family, socket.SOCK_DGRAM).close()
+PACKET, ALG, VSOCK = 17, 38, 40
+for family in (PACKET, ALG, VSOCK):
+    try:
+        socket.socket(family, socket.SOCK_DGRAM).close()
+        raise SystemExit(f"a box made a socket of the family {family}")
+    except OSError as refused:
+        assert refused.errno == errno.EAFNOSUPPORT, (family, refused)
+IO_URING_SETUP = 425
+kernel = ctypes.CDLL(None, use_errno=True)
+assert kernel.syscall(IO_URING_SETUP, 8, None) == -1
+assert ctypes.get_errno() == errno.ENOSYS, errno.errorcode[ctypes.get_errno()]
+E"#)
+            .await;
+        assert!(ok, "{err}");
+    }
+
+    /// The filter of a box is open while the box starts, and boxes start at the same time. One that
+    /// found the filter of another could read from it and leave the other with less.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_box_finds_the_filter_of_another() {
+        let plain = PlainBox::new("contract-filters");
+        let boxes = (0..24).map(|_| {
+            let conf = plain.conf.clone();
+            tokio::spawn(
+                async move { run_sh(&conf, "ls -l /proc/self/fd", "contract-filters").await },
+            )
+        });
+        for one in boxes.collect::<Vec<_>>() {
+            let (ok, open, err) = one.await.unwrap();
+            assert!(ok, "{err}");
+            assert!(!open.contains("seccomp"), "{open}");
+        }
+    }
+
+    /// On Linux a name that does not exist is protected by a placeholder. The box must not take it
+    /// for a file of the project: git says nothing of it, a check that reads every file of a kind
+    /// finds it valid, and nothing of it stays.
+    #[tokio::test]
+    async fn protecting_a_file_that_does_not_exist_leaves_no_trace_of_it() {
+        let mut plain = PlainBox::new("contract-absent");
+        let git = "git init -q . && touch new.txt && git status --short --untracked-files=all";
+        plain.conf.protected = [".envrc", ".mcp.json", "odd [name]*", ".vscode/"]
+            .map(|name| plain.tree.join(name))
+            .to_vec();
+        let (ok, told, err) = plain.sh(git).await;
+        assert!(ok, "{err}");
+        assert_eq!(told, "?? new.txt\n");
+        let valid = "test ! -e .mcp.json || python3 -m json.tool .mcp.json";
+        let (ok, _, err) = plain.sh(valid).await;
+        assert!(ok, "{err}");
+        let (wrote, _, _) = plain.sh("echo own > .envrc").await;
+        assert!(!wrote, "a box wrote a protected file");
+
+        let mut left: Vec<_> = std::fs::read_dir(&plain.tree)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".git", "new.txt"]);
+    }
+
     /// What macOS answers about an operation or a service for a process of `conf`, by name.
     #[cfg(target_os = "macos")]
     async fn asked_of_macos(conf: &Confinement, names: &[&str]) -> BTreeMap<String, bool> {

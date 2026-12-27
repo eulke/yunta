@@ -308,14 +308,11 @@ pub(crate) fn build_box_rules(
     confinement: &Confinement,
     network: &NetworkSpec,
     protected: &[String],
+    closed_settings: &[&str],
 ) -> String {
     if confinement.external {
         return String::new();
     }
-    let quoted = |words: &[String]| -> String {
-        let quoted: Vec<String> = words.iter().map(|word| format!("`{word}`")).collect();
-        quoted.join(", ")
-    };
     let writes_tree = confinement.writable.contains(&confinement.tree);
     let places = match (writes_tree, confinement.tools_home.is_some()) {
         (true, true) => "in the worktree, `$HOME` and `$TMPDIR`",
@@ -335,6 +332,13 @@ pub(crate) fn build_box_rules(
             "- No command changes {}. Yunta commits your work.\n",
             quoted(protected)
         ));
+        if !closed_settings.is_empty() {
+            out.push_str(&format!(
+                "- {} start programs on the person's computer, so they are closed to you. When \
+                 your work is about one of them, ask for it with `request_scope`.\n",
+                quoted(closed_settings)
+            ));
+        }
     }
     let hosts = match &network.hosts {
         NetworkHosts::Open => "every public host".to_string(),
@@ -353,6 +357,11 @@ pub(crate) fn build_box_rules(
         "- The ports of this machine are closed, also to a test that starts its own server.\n"
     });
     out
+}
+
+fn quoted<S: AsRef<str>>(words: &[S]) -> String {
+    let quoted = words.iter().map(|word| format!("`{}`", word.as_ref()));
+    quoted.collect::<Vec<_>>().join(", ")
 }
 
 pub(crate) fn build_system_rules(offered: &[yunta_contract::tools::ToolSpec]) -> String {
@@ -1261,6 +1270,7 @@ pub(crate) async fn resolve_context_reads(
                     process_mark: &process_mark,
                     step_id: Some("context-command"),
                     writable_tree: false,
+                    scope: &[],
                     config: &launch_config,
                     secrets: &BTreeMap::new(),
                     proxy: None,
@@ -3130,6 +3140,7 @@ mod tests {
                 process_mark: &ProcessMark::new(td.path(), "one"),
                 step_id: None,
                 writable_tree,
+                scope: &[],
                 config: &config,
                 secrets: &BTreeMap::new(),
                 proxy: None,
@@ -3144,6 +3155,7 @@ mod tests {
                 &confinement,
                 &words.into(),
                 &[".git".into(), "docs/**".into()],
+                &[".envrc", ".vscode/"],
             )
         };
 
@@ -3152,6 +3164,7 @@ mod tests {
             "`Operation not permitted`",
             "writes in the worktree, `$HOME` and `$TMPDIR`.",
             "No command changes `.git`, `docs/**`.",
+            "- `.envrc`, `.vscode/` start programs on the person's computer",
             "reaches `crates.io`, through the proxy of `HTTPS_PROXY`.",
             "starts servers on this machine",
         ] {
@@ -3165,7 +3178,7 @@ mod tests {
         ] {
             assert!(reads.contains(said), "{said:?} is not in {reads}");
         }
-        assert!(!reads.contains("No command changes"), "{reads}");
+        assert!(!reads.contains("changes"), "{reads}");
         assert_eq!(rules(true, true, &[]), "");
     }
 

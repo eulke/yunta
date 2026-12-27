@@ -17,7 +17,7 @@ use yunta_workspace::git::WorkspaceError;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
-    exemptible_protected_patterns, hard_unconditional_protected_patterns,
+    closed_settings, exemptible_protected_patterns, hard_unconditional_protected_patterns,
 };
 use crate::exec_loop::prompt::resolve_scope_patterns;
 
@@ -62,7 +62,7 @@ impl Engine {
         let (repository_id, repository) = self.repository_origin(run);
         let (read_paths, knowledge_sources) = authorized_read_context(run, workflows);
         let (writable_paths, dynamic_scope) = declared_scope(run, workflows, level);
-        let protected_paths = protected_scope(run);
+        let protected_paths = protected_scope(run, &writable_paths, self.project_root());
         let delivery_conditions = declared_delivery_conditions(run, workflows, level);
         RunTarget {
             project_id: project_id.to_owned(),
@@ -335,9 +335,15 @@ fn declared_scope(
     (paths.into_iter().collect(), dynamic)
 }
 
-fn protected_scope(config: &RunConfig) -> Vec<String> {
+/// What the run leaves as it is. Of the settings of the person's tools, those that the project has
+/// and that no step names in its scope.
+fn protected_scope(config: &RunConfig, scope: &[String], project: &Path) -> Vec<String> {
     let mut patterns = hard_unconditional_protected_patterns(config);
-    for pattern in exemptible_protected_patterns(config) {
+    let settings = closed_settings(scope, config).into_iter();
+    let of_the_project = settings
+        .filter(|settings| project.join(settings).exists())
+        .map(String::from);
+    for pattern in of_the_project.chain(exemptible_protected_patterns(config)) {
         if !patterns.contains(&pattern) {
             patterns.push(pattern);
         }

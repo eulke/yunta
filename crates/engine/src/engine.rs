@@ -8828,6 +8828,7 @@ impl Engine {
                 process_mark: &process_mark,
                 step_id: Some("box-run"),
                 writable_tree: true,
+                scope: &[],
                 config: &cfg,
                 secrets: &BTreeMap::new(),
                 proxy: proxy_ep.as_ref(),
@@ -21426,6 +21427,7 @@ nodes:
             ],
         )
         .unwrap();
+        std::fs::create_dir(root.join(".vscode")).unwrap();
         std::fs::write(
             root.join(".yunta/config.yaml"),
             r#"version: 1
@@ -21500,6 +21502,7 @@ nodes:
             ".yunta",
             "AGENTS.md",
             "CLAUDE.md",
+            ".vscode/",
             "secrets/**",
             "tests/judges/**",
         ] {
@@ -21512,6 +21515,8 @@ nodes:
                 preflight_target.protected_paths
             );
         }
+        // Of the settings of tools, a run names those that its project has.
+        assert!(!preflight_target.protected_paths.contains(&".zed/".into()));
         assert_eq!(
             preflight_target.delivery_conditions,
             [

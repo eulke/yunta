@@ -111,6 +111,7 @@ impl Scratch {
             process_mark: needs.process_mark,
             step_id: Some(STEP),
             writable_tree: false,
+            scope: &[],
             approved_judge_paths: &NOTHING_APPROVED,
             spec_protected_files: &[],
             config: &config,

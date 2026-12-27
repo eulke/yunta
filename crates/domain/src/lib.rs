@@ -33,6 +33,7 @@
 //! - `organizations`: Persistent organizations, teams, subject validation, and project ownership invariants.
 //! - `outline`: What a run does as a person reads it: one sentence, the stops of its route and the decisions a person can settle before it starts.
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
+//! - `protected`: The files that no wide scope opens: the rules of a run, and the settings that a person's tools run when they open a folder.
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
 //! - `routing`: Declarative workspace automation rules, pure routing matchers, workflow catalog views, and read-only diagnosis.
@@ -78,6 +79,7 @@ pub mod network_address;
 pub mod organizations;
 pub mod outline;
 pub mod policy;
+pub mod protected;
 pub mod rag;
 pub mod relay;
 pub mod resolution;

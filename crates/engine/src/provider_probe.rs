@@ -478,6 +478,7 @@ impl ProbeWorkspace {
             process_mark,
             step_id: Some(PROBE_STEP),
             writable_tree: false,
+            scope: &[],
             approved_judge_paths: &NO_JUDGE_PATHS,
             spec_protected_files: &[],
             config: cfg,

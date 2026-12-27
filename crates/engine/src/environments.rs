@@ -354,6 +354,7 @@ async fn run_confined_seed_command(
         process_mark: &process_mark,
         step_id: Some(step_label),
         writable_tree: false,
+        scope: &[],
         config,
         secrets: &spec_runtime.secrets,
         proxy: spec_runtime.proxy.as_ref().map(|p| p.endpoint()),

@@ -56,9 +56,10 @@ use crate::exec_loop::closing::{
     evaluate_closing_judgment, run_live_check, ClosingVerdict,
 };
 use crate::exec_loop::confinement::{
-    bind_provider_network, build_session_box, exemptible_protected_patterns,
-    expand_protected_paths_with_judges, hard_unconditional_protected_patterns,
-    resolve_declared_secrets, unconditional_protected_patterns, ProviderNetwork, SessionBoxInput,
+    bind_provider_network, build_session_box, closed_settings, closed_settings_patterns,
+    exemptible_protected_patterns, expand_protected_paths_with_judges,
+    hard_unconditional_protected_patterns, resolve_declared_secrets,
+    unconditional_protected_patterns, ProviderNetwork, SessionBoxInput,
 };
 use crate::exec_loop::cut::{CutSession, Next};
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
@@ -3119,10 +3120,28 @@ async fn run_assigned_session(
             let offered_specs = tools_for_session(&tool_ctx);
             let allowed_tools: Vec<RunTool> = offered_specs.iter().map(|s| s.tool).collect();
 
+            let writes_tree =
+                inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
+            let scope = if writes_tree {
+                let test_paths = &inv.state.config.workspace.test_paths;
+                let only_tests = inv.state.effective_level == Some(0);
+                effective_session_scope(
+                    false,
+                    &inv.scope_patterns,
+                    &inv.granted_scope,
+                    None,
+                    &[],
+                    only_tests.then_some(test_paths.as_slice()),
+                )
+            } else {
+                Vec::new()
+            };
+
             // Build live policy broker: hard unconditional roots + `org_paths_deny` + `spec` files
             // are never exempt; `config.judges` and project-only `paths_deny` exempt ONLY the exact
-            // human-approved `approved_judge_paths`.
+            // human-approved `approved_judge_paths`; the settings of tools, those the scope names.
             let mut uncond_patterns = hard_unconditional_protected_patterns(&inv.state.config);
+            uncond_patterns.extend(closed_settings_patterns(&scope, &inv.state.config));
             let exemptible_patterns = exemptible_protected_patterns(&inv.state.config);
             let mut spec_rel_paths = Vec::new();
             for sp in &inv.spec_protected_files {
@@ -3135,6 +3154,7 @@ async fn run_assigned_session(
             let mut protected_paths = expand_protected_paths_with_judges(
                 &inv.tree,
                 &inv.state.config,
+                &scope,
                 &inv.approved_judge_paths,
             );
             for sp in &inv.spec_protected_files {
@@ -3144,36 +3164,10 @@ async fn run_assigned_session(
                 ProtocolError::refused("protected_hardlink_alias", err.to_string())
             })?;
 
-            let writes_tree =
-                inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
-            let broker_patterns = if writes_tree {
-                let mut pats = inv.scope_patterns.clone();
-                if inv.state.effective_level == Some(0) {
-                    for g in &inv.granted_scope {
-                        if crate::tools::validate::scope_pattern_contained_in(
-                            g,
-                            &inv.state.config.workspace.test_paths,
-                        ) {
-                            pats.push(g.clone());
-                        }
-                    }
-                    pats.retain(|p| {
-                        crate::tools::validate::scope_pattern_contained_in(
-                            p,
-                            &inv.state.config.workspace.test_paths,
-                        )
-                    });
-                } else {
-                    pats.extend(inv.granted_scope.iter().cloned());
-                }
-                pats
-            } else {
-                Vec::new()
-            };
             let approved_judge_list: Vec<String> =
                 inv.approved_judge_paths.iter().cloned().collect();
             let policy = Arc::new(
-                DefaultPolicyBroker::new(inv.tree.clone(), &broker_patterns, protected_paths, true)
+                DefaultPolicyBroker::new(inv.tree.clone(), &scope, protected_paths, true)
                     .and_then(|b| b.with_protected_patterns(&uncond_patterns))
                     .and_then(|b| b.with_judge_patterns(&exemptible_patterns, &approved_judge_list))
                     .map(|b| {
@@ -3858,6 +3852,7 @@ async fn run_assigned_session(
                 process_mark: &process_mark,
                 step_id: Some(&format!("{}@{}", inv.node, inv.visit)),
                 writable_tree: writes_tree,
+                scope: &scope,
                 approved_judge_paths: &inv.approved_judge_paths,
                 spec_protected_files: &inv.spec_protected_files,
                 config: &inv.launch_config,
@@ -3985,6 +3980,7 @@ async fn run_assigned_session(
                 &launch.confinement,
                 &reached,
                 &unconditional_protected_patterns(&inv.launch_config.run),
+                &closed_settings(&scope, &inv.launch_config.run),
             ));
             let session_spec = SessionSpec {
                 when_flagged,

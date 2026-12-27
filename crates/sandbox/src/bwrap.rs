@@ -5,7 +5,8 @@
 //! over unreadable roots with `--ro-bind` readable paths on top, and a layer over the person's
 //! folders that takes what the tools write), network
 //! isolation (`--unshare-net` + proxy Unix socket bridged via `yunta sandbox-helper`),
-//! socket covers (`--tmpfs` over `/run`, `/tmp`, `/var/tmp`, `/dev/shm`), and
+//! socket covers (`--tmpfs` over `/run`, `/tmp`, `/var/tmp`, `/dev/shm`, and what `sockets` finds
+//! elsewhere), the calls to the kernel that go around that network (`seccomp`), and
 //! PID namespace teardown (`--unshare-pid`, `--die-with-parent`).
 //!
 //! One predicate says when a box needs `yunta sandbox-helper`: environment endpoints, pinned
@@ -33,6 +34,17 @@ use crate::confinement::{
     Network, ProxyEndpoint, SandboxError, WrappedCommand,
 };
 use yunta_domain::launch::SandboxBackend;
+
+#[cfg(any(target_os = "linux", test))]
+mod seccomp;
+mod sockets;
+
+#[cfg(target_os = "linux")]
+pub(crate) use seccomp::OpenFilter;
+
+/// Where programs keep the sockets that others reach them by. A box has these folders empty, so
+/// it does not meet the ones that open later either.
+const FOLDERS_OF_SOCKETS: [&str; 4] = ["/run", "/tmp", "/var/tmp", "/dev/shm"];
 
 /// Strategy for mounting `/dev` and `/proc` selected once by [`crate::probe::probe_bwrap_mode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,8 +151,7 @@ pub fn wrap_with_bin(
         }
     }
 
-    // Cover standard shared socket directories so late-born host sockets stay unreachable.
-    for covered in ["/run", "/tmp", "/var/tmp", "/dev/shm"] {
+    for covered in FOLDERS_OF_SOCKETS {
         if Path::new(covered).is_dir() {
             bwrap_args.extend(["--tmpfs".to_string(), covered.to_string()]);
         }
@@ -330,7 +341,7 @@ pub fn wrap_with_bin(
     let mut pinned_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
     let mut protected_existing_dirs: Vec<PathBuf> = Vec::new();
     let mut absent_protected_dirs: Vec<PathBuf> = Vec::new();
-    let mut ro_file_placeholder: Option<PathBuf> = None;
+    let mut ro_file_placeholders: BTreeMap<&str, PathBuf> = BTreeMap::new();
     let mut ro_dir_placeholder: Option<PathBuf> = None;
     for idx in 0..sorted_protected.len() {
         let Some((canon, explicit_wants_dir)) = sorted_protected.get(idx).cloned() else {
@@ -410,16 +421,18 @@ pub fn wrap_with_bin(
                     absent_protected_dirs.push(canon.clone());
                     ro_dir_placeholder.clone()
                 } else {
-                    if ro_file_placeholder.is_none() {
+                    let content = content_of_a_placeholder(&canon);
+                    if !ro_file_placeholders.contains_key(content) {
                         let ph = create_ephemeral_ro_placeholder(
                             daemon_marker_dir.as_deref(),
                             &existing_writable_dirs,
+                            content,
                         )?;
                         register_absent_mountpoint(&ph, false);
                         rollback_guard.markers.push(ph.clone());
-                        ro_file_placeholder = Some(ph);
+                        ro_file_placeholders.insert(content, ph);
                     }
-                    ro_file_placeholder.clone()
+                    ro_file_placeholders.get(content).cloned()
                 };
                 if let Some(placeholder) = placeholder {
                     ops.push(MountOp::ProtectedPlaceholder {
@@ -429,6 +442,28 @@ pub fn wrap_with_bin(
                 }
             }
         }
+    }
+
+    // Git tells about every file that is new to it, and in a box those would be the placeholders
+    // too. The session has a file with what git leaves out, and the box finds them listed there.
+    let absent = ops.iter().filter_map(|op| match op {
+        MountOp::ProtectedPlaceholder { target, .. } => target.strip_prefix(&canon_tree).ok(),
+        _ => None,
+    });
+    let left_out: String = absent.map(line_for_git).collect();
+    let list = canon_session_dir
+        .as_ref()
+        .map(|dir| dir.join(crate::env::GIT_EXCLUDES))
+        .filter(|list| std::fs::symlink_metadata(list).is_ok_and(|meta| meta.is_file()));
+    if let Some(target) = list.filter(|_| !left_out.is_empty()) {
+        let source = create_ephemeral_ro_placeholder(
+            daemon_marker_dir.as_deref(),
+            &existing_writable_dirs,
+            &left_out,
+        )?;
+        register_absent_mountpoint(&source, false);
+        rollback_guard.markers.push(source.clone());
+        ops.push(MountOp::ReadonlyOverlay { source, target });
     }
 
     // Persist a crash-recovery marker manifest strictly inside daemon-private `marker_dir`
@@ -469,10 +504,41 @@ pub fn wrap_with_bin(
     for u in &canon_unreadable {
         if u.is_dir() {
             ops.push(MountOp::UnreadableDir(u.clone()));
-        } else if u.is_file() {
+        } else if u.exists() {
             ops.push(MountOp::UnreadableFile(u.clone()));
         }
     }
+
+    // The sockets of other programs that the mounts so far leave in sight, outside the folders
+    // that the box writes.
+    let named = named_sockets(confinement);
+    let in_sight = |socket: &Path| {
+        let innermost = ops
+            .iter()
+            .filter(|op| socket.starts_with(op.target()))
+            .max_by_key(|op| (op.target().components().count(), op.priority()));
+        match innermost {
+            Some(MountOp::Readable(_) | MountOp::Layered(_) | MountOp::ProtectedExisting(_)) => {
+                true
+            }
+            Some(_) => false,
+            None => !FOLDERS_OF_SOCKETS
+                .iter()
+                .any(|folder| socket.starts_with(folder)),
+        }
+    };
+    let of_others: BTreeSet<PathBuf> = sockets::open_on_this_machine()?
+        .iter()
+        .map(|socket| canonicalize_best_effort(socket))
+        .filter(|socket| {
+            let is_one = socket.exists() && !socket.is_file() && !socket.is_dir();
+            is_one && !named.contains(socket) && in_sight(socket)
+        })
+        .collect();
+    if let Some(socket) = of_others.first() {
+        crate::probe::hides_a_socket(&bwrap_bin, socket)?;
+    }
+    ops.extend(of_others.into_iter().map(MountOp::UnreadableFile));
 
     for (source, target) in &confinement.readonly_file_overlays {
         let src_meta =
@@ -610,23 +676,8 @@ pub fn wrap_with_bin(
         pinned_forwards.push((ep.port, canon));
     }
 
-    // Mount explicitly permitted Unix sockets (session socket, env sockets, pinned loopback
-    // bridges, Linux proxy socket).
-    let mut all_sockets: Vec<PathBuf> = confinement.sockets.clone();
-    for ep in &confinement.env_endpoints {
-        all_sockets.push(ep.socket_path.clone());
-    }
-    for (_, sock) in &pinned_forwards {
-        all_sockets.push(sock.clone());
-    }
-    if let Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, .. }) = &confinement.network {
-        all_sockets.push(socket_path.clone());
-    }
-    for sock in all_sockets {
-        let canon = canonicalize_best_effort(&sock);
-        if canon.exists() {
-            bwrap_args.extend(["--bind".to_string(), path_str(&canon), path_str(&canon)]);
-        }
+    for socket in named.iter().filter(|socket| socket.exists()) {
+        bwrap_args.extend(["--bind".to_string(), path_str(socket), path_str(socket)]);
     }
 
     // Bind absolute executable binaries read-only if they live under a covered directory
@@ -717,6 +768,28 @@ pub fn wrap_with_bin(
         backend: SandboxBackend::Bubblewrap,
         cleanup_markers,
     })
+}
+
+/// The Unix sockets that the box is given by name: the one of its session, those of the services
+/// around it, and the one of its proxy.
+fn named_sockets(confinement: &Confinement) -> BTreeSet<PathBuf> {
+    let of_services = confinement.env_endpoints.iter().map(|ep| &ep.socket_path);
+    let of_ports = confinement
+        .pinned_loopback
+        .iter()
+        .flat_map(|ep| &ep.socket_path);
+    let of_the_proxy = match &confinement.network {
+        Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, .. }) => Some(socket_path),
+        _ => None,
+    };
+    confinement
+        .sockets
+        .iter()
+        .chain(of_services)
+        .chain(of_ports)
+        .chain(of_the_proxy)
+        .map(|socket| canonicalize_best_effort(socket))
+        .collect()
 }
 
 /// Locates `bwrap` in standard system directories or `PATH`.
@@ -1076,11 +1149,35 @@ fn resolve_placeholder_parent(
     Ok(parent)
 }
 
-/// Creates a fresh exclusive `0444` empty regular file (`create_new(true)`) to serve as the
-/// read-only bind source for absent protected files.
+/// What the tools in a box find in the place of a protected file that does not exist: nothing, or
+/// what a file of its kind needs to be valid, because a check of every file of the project reads it.
+fn content_of_a_placeholder(absent: &Path) -> &'static str {
+    match absent.extension().and_then(std::ffi::OsStr::to_str) {
+        Some("json") => "{}\n",
+        _ => "",
+    }
+}
+
+/// The line that makes git leave out the file at `path` of the tree, and no other: a pattern that
+/// starts at the root, with no letter that means more than itself.
+fn line_for_git(path: &Path) -> String {
+    let mut line = String::from("/");
+    for letter in path.to_string_lossy().chars() {
+        if matches!(letter, '*' | '?' | '[' | '\\' | ' ') {
+            line.push('\\');
+        }
+        line.push(letter);
+    }
+    line.push('\n');
+    line
+}
+
+/// Creates a fresh exclusive `0444` regular file (`create_new(true)`) with `content`, to serve as
+/// the read-only bind source for absent protected files.
 fn create_ephemeral_ro_placeholder(
     marker_dir: Option<&Path>,
     existing_writable_dirs: &[PathBuf],
+    content: &str,
 ) -> Result<PathBuf, SandboxError> {
     let parent_dir = resolve_placeholder_parent(marker_dir, existing_writable_dirs)?;
     let pid = std::process::id();
@@ -1092,7 +1189,8 @@ fn create_ephemeral_ro_placeholder(
             .write(true)
             .open(&candidate)
         {
-            Ok(_) => {
+            Ok(mut file) => {
+                std::io::Write::write_all(&mut file, content.as_bytes())?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -1206,7 +1304,8 @@ fn remove_empty_marker_if_safe(path: &Path) -> bool {
     if meta.file_type().is_symlink() {
         return false;
     }
-    if meta.file_type().is_file() && (meta.len() == 0 || is_marker_manifest_path(path)) {
+    let is_ours = is_marker_manifest_path(path) || is_ephemeral_placeholder_path(path);
+    if meta.file_type().is_file() && (meta.len() == 0 || is_ours) {
         return std::fs::remove_file(path).is_ok();
     }
     if meta.file_type().is_dir() {

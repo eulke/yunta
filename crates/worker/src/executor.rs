@@ -10,6 +10,7 @@ use yunta_domain::cluster::{CheckpointArtifact, WorkerWorkSpec};
 use yunta_domain::config::{parse_config, ConfigScope};
 use yunta_domain::event::EventBody;
 use yunta_domain::id::{ByteSize, Digest, DurationSpec, RunId};
+use yunta_domain::protected::{RULES_OF_A_RUN, SETTINGS_OF_TOOLS};
 use yunta_exec::command::{
     run_confined_command, CommandOutcome, ExecError, DEFAULT_COMMAND_TIMEOUT_SECS,
 };
@@ -559,7 +560,7 @@ fn build_worker_confinement(
         }
     };
     let mut protected_set: BTreeSet<PathBuf> = BTreeSet::new();
-    for fixed in [".yunta", ".git", "AGENTS.md", "CLAUDE.md"] {
+    for fixed in RULES_OF_A_RUN.iter().chain(&SETTINGS_OF_TOOLS) {
         insert_protected(&mut protected_set, workspace_dir.join(fixed));
     }
     let mut mem_limit = ByteSize(DEFAULT_WORKER_MEMORY_BYTES);
@@ -755,10 +756,9 @@ mod tests {
         assert_eq!(conf.limits.processes, Some(64));
         assert_eq!(conf.limits.wall, Some(DurationSpec(90)));
         assert_eq!(conf.limits.idle, Some(DurationSpec(30)));
-        assert!(conf.protected.contains(&ws.join(".yunta")));
-        assert!(conf.protected.contains(&ws.join(".git")));
-        assert!(conf.protected.contains(&ws.join("AGENTS.md")));
-        assert!(conf.protected.contains(&ws.join("CLAUDE.md")));
+        for fixed in RULES_OF_A_RUN.iter().chain(&SETTINGS_OF_TOOLS) {
+            assert!(conf.protected.contains(&ws.join(fixed)), "{fixed}");
+        }
         assert!(
             conf.protected
                 .iter()

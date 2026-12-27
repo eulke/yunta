@@ -125,6 +125,7 @@ impl CodexMachine {
             process_mark: &ProcessMark::new(&self.data_dir, session),
             step_id: Some("implement@1"),
             writable_tree: true,
+            scope: &[],
             approved_judge_paths: &BTreeSet::new(),
             spec_protected_files: &[],
             config,

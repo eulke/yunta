@@ -244,12 +244,15 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
     env
 }
 
+/// The file in the folder of a session with what git leaves out there.
+pub(crate) const GIT_EXCLUDES: &str = "git-excludes";
+
 /// Writes a hermetic session git config file pointing `core.excludesFile` and
 /// `core.attributesFile` to empty session-local files so git runs cleanly without
 /// reading `~/.gitconfig` or `~/.config/git/ignore`.
 pub fn write_session_git_config(session_dir: &Path) -> Result<std::path::PathBuf, std::io::Error> {
     std::fs::create_dir_all(session_dir)?;
-    let excludes = session_dir.join("git-excludes");
+    let excludes = session_dir.join(GIT_EXCLUDES);
     let attributes = session_dir.join("git-attributes");
     let config = session_dir.join("gitconfig");
     std::fs::write(&excludes, "")?;

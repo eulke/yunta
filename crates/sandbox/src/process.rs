@@ -355,26 +355,40 @@ pub struct WatchdogSample {
     pub rss_bytes: u64,
 }
 
+/// Starts `wrapped`. A box of Linux gets its filter of the kernel's calls here and not among its
+/// arguments, because the filter is open only while the box starts.
+fn start(wrapped: &WrappedCommand) -> std::io::Result<Child> {
+    let mut cmd = Command::new(&wrapped.program);
+    #[cfg(target_os = "linux")]
+    let filter = (wrapped.backend == SandboxBackend::Bubblewrap)
+        .then(crate::bwrap::OpenFilter::new)
+        .transpose()?;
+    #[cfg(target_os = "linux")]
+    if let Some(filter) = &filter {
+        cmd.args(filter.arguments());
+    }
+    cmd.args(&wrapped.args)
+        .current_dir(&wrapped.cwd)
+        .env_clear()
+        .envs(&wrapped.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    cmd.spawn()
+}
+
 impl ConfinedChild {
     /// Spawns `wrapped` with a completely cleared environment, piped stdio, and its own process
     /// group; its end sweeps every process carrying `process_mark`.
     pub fn spawn(wrapped: WrappedCommand, process_mark: ProcessMark) -> Result<Self, SandboxError> {
-        let mut cmd = Command::new(&wrapped.program);
-        cmd.args(&wrapped.args)
-            .current_dir(&wrapped.cwd)
-            .env_clear()
-            .envs(&wrapped.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        let child = match cmd.spawn() {
+        let child = match start(&wrapped) {
             Ok(c) => c,
             Err(err) => {
                 for marker in &wrapped.cleanup_markers {

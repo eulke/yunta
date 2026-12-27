@@ -33,7 +33,7 @@ use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
-    build_command_confinement, exemptible_protected_patterns,
+    build_command_confinement, closed_settings_patterns, exemptible_protected_patterns,
     hard_unconditional_protected_patterns, prepare_command_spec_runtime, CommandConfinementInput,
 };
 use crate::exec_loop::judge::evaluate_gone_criterion;
@@ -169,6 +169,7 @@ async fn judge_specs_core(
             process_mark,
             step_id,
             writable_tree: true,
+            scope: &[],
             config,
             secrets: &BTreeMap::new(),
             proxy: None,
@@ -234,6 +235,7 @@ async fn judge_specs_core(
             process_mark: &spec_mark,
             step_id,
             writable_tree: true,
+            scope: &[],
             config,
             secrets: &runtime.secrets,
             proxy: runtime.proxy.as_ref().map(|p| p.endpoint()),
@@ -1294,6 +1296,7 @@ pub(crate) async fn eval_criterion_command(
         process_mark: &process_mark,
         step_id: Some("tool-eval"),
         writable_tree: true,
+        scope: &[],
         config,
         secrets: &spec_runtime.secrets,
         proxy: spec_runtime.proxy.as_ref().map(|p| p.endpoint()),
@@ -1423,6 +1426,7 @@ async fn audit_tree_against_policy(
     }
 
     let mut uncond_patterns = hard_unconditional_protected_patterns(config);
+    uncond_patterns.extend(closed_settings_patterns(scope, config));
     for sp in spec_protected_files {
         if let Ok(rel) = sp.strip_prefix(tree) {
             uncond_patterns.push(rel.to_string_lossy().replace('\\', "/"));
@@ -2159,54 +2163,79 @@ pub(crate) fn collect_findings_json(
 mod tests {
     use super::*;
 
+    /// A repository with one commit of these files, and what audits it.
+    struct Audited {
+        _tmp: tempfile::TempDir,
+        repo: PathBuf,
+        base_commit: String,
+        workspace: yunta_workspace::manager::WorktreeManager,
+    }
+
+    impl Audited {
+        fn new(files: &[&str]) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let path_var = yunta_testkit::host::path_var();
+            let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("scratch"), &path_var)
+                .unwrap();
+            git.run(&repo, &["init", "-b", "main"]).unwrap();
+            let mut audited = Self {
+                repo: repo.clone(),
+                base_commit: String::new(),
+                workspace: yunta_workspace::manager::WorktreeManager::new(
+                    repo.clone(),
+                    tmp.path().join("trees"),
+                    &path_var,
+                )
+                .unwrap(),
+                _tmp: tmp,
+            };
+            audited.write(files, "// base\n");
+            git.commit_all(&repo, "init").unwrap();
+            let head = git.run(&repo, &["rev-parse", "HEAD"]).unwrap();
+            audited.base_commit = head.stdout.trim().to_string();
+            audited
+        }
+
+        fn write(&self, files: &[&str], text: &str) {
+            for file in files {
+                let path = self.repo.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+        }
+
+        async fn audit(&self, scope: &[&str], level0_test_paths: Option<&[String]>) -> AuditedTree {
+            audit_tree_against_policy(
+                &self.workspace,
+                &self.repo,
+                &self.base_commit,
+                &Config::default().run,
+                &scope.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                level0_test_paths,
+                None,
+                None,
+                &[],
+                &Default::default(),
+                &BTreeSet::new(),
+            )
+            .await
+            .expect("audit should succeed")
+        }
+    }
+
     #[tokio::test]
     async fn audit_tree_enforces_level0_nonrecursive_test_paths_ceiling() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        let trees = tmp.path().join("trees");
-        std::fs::create_dir_all(repo.join("tests/sub")).unwrap();
-        std::fs::write(repo.join("tests/repro.rs"), "// base\n").unwrap();
-        std::fs::write(repo.join("tests/sub/deep.rs"), "// base\n").unwrap();
-        let git = yunta_workspace::git::HermeticGit::new(
-            tmp.path().join("scratch"),
-            &yunta_testkit::host::path_var(),
-        )
-        .unwrap();
-        git.run(&repo, &["init", "-b", "main"]).unwrap();
-        git.commit_all(&repo, "init").unwrap();
-        let base_commit = git.run(&repo, &["rev-parse", "HEAD"]).unwrap();
-        let base_commit = base_commit.stdout.trim().to_string();
-
+        let files = ["tests/repro.rs", "tests/sub/deep.rs"];
+        let tree = Audited::new(&files);
         // Agent edits both `tests/repro.rs` (allowed by `tests/*`) and `tests/sub/deep.rs`
         // (matched by literal directory prefix `tests/sub`, but OUTSIDE non-recursive `tests/*`).
-        std::fs::write(repo.join("tests/repro.rs"), "// updated\n").unwrap();
-        std::fs::write(repo.join("tests/sub/deep.rs"), "// escaped\n").unwrap();
+        tree.write(&files, "// updated\n");
 
-        let ws = yunta_workspace::manager::WorktreeManager::new(
-            repo.clone(),
-            trees,
-            &yunta_testkit::host::path_var(),
-        )
-        .unwrap();
-        let cfg = Config::default();
-        let session_scope = vec!["tests/repro.rs".to_string(), "tests/sub".to_string()];
         let level0_test_paths = vec!["tests/*".to_string()];
-
-        let audited = audit_tree_against_policy(
-            &ws,
-            &repo,
-            &base_commit,
-            &cfg.run,
-            &session_scope,
-            Some(&level0_test_paths),
-            None,
-            None,
-            &[],
-            &Default::default(),
-            &BTreeSet::new(),
-        )
-        .await
-        .expect("audit should succeed");
+        let scope = ["tests/repro.rs", "tests/sub"];
+        let audited = tree.audit(&scope, Some(&level0_test_paths)).await;
         assert!(
             audited.out_of_scope.iter().any(|p| p == "tests/sub/deep.rs"),
             "non-recursive Level 0 test_paths `tests/*` must reject `tests/sub/deep.rs` even when session scope includes literal `tests/sub`: {:?}",
@@ -2217,5 +2246,25 @@ mod tests {
             "`tests/repro.rs` must remain permitted under `tests/*`: {:?}",
             audited.out_of_scope
         );
+    }
+
+    /// The box closes the settings of tools at the root of the tree, and the audit finds the rest:
+    /// a person opens the folders inside it too. The scope of a step about them opens them.
+    /// Reached by: `crates/domain/src/protected.rs`, `crates/engine/src/exec_loop/confinement.rs`
+    #[tokio::test]
+    async fn an_audit_finds_the_settings_of_tools_that_no_scope_names() {
+        let tree = Audited::new(&["web/.vscode/tasks.json", "web/main.ts"]);
+        let changed = ["web/.vscode/tasks.json", "web/main.ts", "web/.envrc"];
+        tree.write(&changed, "// updated\n");
+
+        let wide = tree.audit(&["**"], None).await;
+        assert_eq!(
+            wide.touched_protected,
+            ["web/.vscode/tasks.json", "web/.envrc"]
+        );
+        let about_them = ["web/**", "web/.vscode/**", "web/.envrc"];
+        let named = tree.audit(&about_them, None).await;
+        assert_eq!(named.touched_protected, [""; 0]);
+        assert_eq!(named.out_of_scope, [""; 0]);
     }
 }

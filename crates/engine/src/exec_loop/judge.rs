@@ -41,8 +41,9 @@ use yunta_workspace::lease::LeaseKind;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
-    bind_session_proxy_with_policy, build_command_confinement, resolve_declared_secrets,
-    unconditional_protected_patterns, CommandConfinementInput, ProxyBindError,
+    bind_session_proxy_with_policy, build_command_confinement, closed_settings_patterns,
+    resolve_declared_secrets, unconditional_protected_patterns, CommandConfinementInput,
+    ProxyBindError,
 };
 use crate::exec_loop::prompt::resolve_scope_patterns;
 use crate::exec_loop::{
@@ -457,6 +458,15 @@ pub async fn execute_run_command(
         } else {
             Vec::new()
         };
+        let scope_patterns = if state.effective_level == Some(0) {
+            state.config.workspace.test_paths.clone()
+        } else {
+            resolve_scope_patterns(
+                cmd_node.and_then(|c| c.scope.as_ref().map(|(_, s)| s)),
+                &state.config,
+                &run_changed_before,
+            )
+        };
         let helper = super::confinement::resolve_helper_binary();
         // Several commands in one run can share a visit number.
         let process_mark = ProcessMark::new(
@@ -471,6 +481,7 @@ pub async fn execute_run_command(
             process_mark: &process_mark,
             step_id: Some(step.as_str()),
             writable_tree: writable,
+            scope: &scope_patterns,
             config: &launch_config,
             secrets: &secrets,
             proxy: proxy_ep.as_ref(),
@@ -536,7 +547,7 @@ pub async fn execute_run_command(
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("exec"), e.to_string()))?;
 
-        Ok((run_changed_before, declared_outputs, outputs_path, outcome))
+        Ok((scope_patterns, declared_outputs, outputs_path, outcome))
     }
     .await;
 
@@ -544,7 +555,7 @@ pub async fn execute_run_command(
         p.close().await;
     }
 
-    let (run_changed_before, declared_outputs, outputs_path, outcome) = match run_res {
+    let (scope_patterns, declared_outputs, outputs_path, outcome) = match run_res {
         Ok(ran) => ran,
         Err(LaunchFailure::Refused(issue)) => return refused(vec![issue]),
         Err(LaunchFailure::Engine(err)) => return Err(err),
@@ -557,23 +568,15 @@ pub async fn execute_run_command(
 
     if outcome.passed {
         if writable && tree.join(".git").exists() {
-            let scope_patterns = if state.effective_level == Some(0) {
-                if state.config.workspace.test_paths.is_empty() {
-                    return Err(ProtocolError::refused(
-                        "adoption_level_0_test_paths_required",
-                        "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
-                    ));
-                }
-                state.config.workspace.test_paths.clone()
-            } else {
-                resolve_scope_patterns(
-                    cmd_node.and_then(|c| c.scope.as_ref().map(|(_, s)| s)),
-                    &state.config,
-                    &run_changed_before,
-                )
-            };
+            if state.effective_level == Some(0) && scope_patterns.is_empty() {
+                return Err(ProtocolError::refused(
+                    "adoption_level_0_test_paths_required",
+                    "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+                ));
+            }
             let mut protected_patterns = unconditional_protected_patterns(&state.config);
             protected_patterns.extend(state.config.judges.iter().cloned());
+            protected_patterns.extend(closed_settings_patterns(&scope_patterns, &state.config));
             let ignored_markers = yunta_sandbox::bwrap::active_markers_under(&tree);
             if let Ok(audit) = engine.workspace().audit_tree_excluding(
                 &tree,

@@ -211,6 +211,7 @@ impl Engine {
                 process_mark: &process_mark,
                 step_id: Some("model-list"),
                 writable_tree: false,
+                scope: &[],
                 approved_judge_paths: &BTreeSet::new(),
                 spec_protected_files: &[],
                 config,

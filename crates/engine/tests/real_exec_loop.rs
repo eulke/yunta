@@ -10331,6 +10331,129 @@ nodes:
     }
 }
 
+/// A command writes the settings of a person's tool, which start programs outside the box when the
+/// person opens the folder, only where the scope of its step names them. The box refuses the ones
+/// at the root of the tree as they are written, and the audit finds those of a folder inside it.
+/// Reached by: `crates/domain/src/protected.rs`, `crates/engine/src/exec_loop/confinement.rs`, `crates/sandbox/src/bwrap.rs`
+#[tokio::test]
+async fn a_command_writes_the_settings_of_a_tool_where_its_scope_names_them() {
+    let (root, inside) = (".vscode/tasks.json", "web/.vscode/tasks.json");
+    for (scope, file, is_named) in [
+        ("tree", root, false),
+        ("tree", inside, false),
+        (r#"["**", ".vscode/**"]"#, root, true),
+        (r#"["web/.vscode/**"]"#, inside, true),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let workflows = repo.join(".yunta/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(repo.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+        std::fs::write(
+            workflows.join("settings.yaml"),
+            format!(
+                r#"version: 1
+defaults: {{on_failure: {{"*": ask}}}}
+nodes:
+  write:
+    kind: command
+    permissions: edit
+    scope: {scope}
+    script: mkdir -p $(dirname {file}) && echo '{{}}' > {file}
+"#
+            ),
+        )
+        .unwrap();
+        init_git_repo(&repo, tmp.path());
+        let engine = Engine::open(
+            repo,
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            false,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap();
+        let request = RunRequest {
+            workflow: "settings".into(),
+            ..Default::default()
+        };
+        let run = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        assert_eq!(
+            run.status == RunStatus::Finished,
+            is_named,
+            "{scope} | {file}: {:#?}",
+            engine.events_for_run(&run.id).unwrap()
+        );
+    }
+}
+
+/// A project keeps the instructions of several agents in one file, or their settings in one folder,
+/// with links to it. Its steps run, and what a link leads to is as closed as the link.
+/// Reached by: `crates/engine/src/exec_loop/confinement.rs`, `crates/sandbox/src/bwrap.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn a_project_that_links_what_a_run_protects_still_runs() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let workflows = repo.join(".yunta/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::create_dir_all(repo.join("agents/skills")).unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+    std::fs::write(repo.join("AGENTS.md"), "rules\n").unwrap();
+    std::fs::write(repo.join("agents/skills/one.md"), "a skill\n").unwrap();
+    symlink("AGENTS.md", repo.join("CLAUDE.md")).unwrap();
+    symlink("agents", repo.join(".claude")).unwrap();
+    symlink(tmp.path().join("elsewhere"), repo.join(".vscode")).unwrap();
+    std::fs::write(
+        workflows.join("links.yaml"),
+        r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  work:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: |
+      echo done > work.txt
+      for closed in CLAUDE.md agents/skills/one.md .claude/skills/two.md; do
+        if (echo changed > "$closed") 2>/dev/null; then echo "wrote $closed"; exit 1; fi
+      done
+"#,
+    )
+    .unwrap();
+    init_git_repo(&repo, tmp.path());
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        false,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
+    )
+    .unwrap();
+    let request = RunRequest {
+        workflow: "links".into(),
+        ..Default::default()
+    };
+    let run = engine
+        .start_run(&request, Actor::person("alice", Surface::Cli))
+        .await
+        .unwrap();
+    assert_eq!(
+        run.status,
+        RunStatus::Finished,
+        "{:#?}",
+        engine.events_for_run(&run.id).unwrap()
+    );
+}
+
 /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/sandbox/src/proxy.rs`
 #[tokio::test]
 async fn command_proxy_credentials_stay_out_of_blobs_and_events() {

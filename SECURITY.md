@@ -61,7 +61,13 @@ Apple marks `sandbox-exec` deprecated in its manual page; it remains functional 
 
 Yunta launches one bubblewrap instance per session with `--ro-bind / /`, explicit `--bind` for writable paths, `--ro-bind` overlays (with pinned parent directories) for protected paths, `--tmpfs` covers over `$HOME`, `/run`, `/tmp`, `/var/tmp`, and `/dev/shm` with `--ro-bind` for listed `readable` paths (or an overlay that takes what tools write in the folders of `$HOME`, from `bwrap` 0.11 on), `--unshare-net` with an authenticated proxy bridge socket, and `--unshare-pid` with `--die-with-parent`. A writable path that exists at launch is a mount point inside the namespace, which the session can neither rename nor remove, and one that does not exist is not mounted and stays under the read-only root, so neither can become a link the next launch would bind.
 
-Documented Linux socket limit: covering `$HOME`, Yunta's data directory, `/run`, and `/tmp` blocks both pre-existing sockets and sockets created after session start in those directories. A host service that creates a new Unix domain socket after session startup in an uncovered system path remains reachable.
+- **Unix sockets:** `--unshare-net` closes the network and not the sockets that have a path: whoever sees the path connects, also through a read-only mount, and the program that listens acts from outside the box. The directories where programs keep theirs are empty (`/run`, `/tmp`, `/var/tmp`, `/dev/shm`), so what opens there later is out of reach too. Every other one that is open when the box starts is hidden by its path, except those the launch declares and those in the directories the box writes. A `bwrap` older than 0.5 cannot hide a socket, and the box is refused when it would see one.
+- **Calls to the kernel:** A seccomp filter leaves the socket families Unix, IPv4, IPv6 and netlink. `AF_VSOCK`, which reaches past the box to a virtual machine or its host, is not one of them. It also refuses `io_uring`, which makes sockets that no filter sees. Both answer as a kernel without them, so a program falls back to its other way.
+
+The kernel gives no way to close these, which stay in reach where the box sees their directory:
+
+- A socket that a program opens after the box starts, outside the four directories above.
+- One that its program named by a relative path, or that belongs to a program with another network, such as a container that shares its files.
 
 ## Honest credential reachability
 

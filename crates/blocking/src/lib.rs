@@ -70,7 +70,9 @@ mod tests {
     const WAITS_FOR: Duration = Duration::from_secs(5);
 
     /// Reached by: `crates/workspace/src/git.rs`, `crates/forge/src/github.rs`,
-    /// `crates/store/src/postgres/mod.rs`, `crates/store/src/s3.rs`, `crates/sandbox/src/env.rs`.
+    /// `crates/store/src/postgres/mod.rs`, `crates/store/src/s3.rs`, `crates/sandbox/src/env.rs`,
+    /// `crates/sandbox/src/confinement.rs`, `crates/sandbox/src/probe.rs`,
+    /// `crates/sandbox/src/seatbelt.rs`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn the_rest_of_the_runtime_goes_on_while_work_waits() {
         let (started, waits) = tokio::sync::oneshot::channel();
@@ -86,7 +88,8 @@ mod tests {
 
     /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/budget.rs`,
     /// `crates/engine/src/exec_loop/session_policy.rs`,
-    /// `crates/engine/src/tools/session_handler.rs`, `crates/server/src/auth.rs`,
+    /// `crates/engine/src/tools/session_handler.rs`, `crates/sandbox/src/bwrap/seccomp.rs`,
+    /// `crates/sandbox/src/probe.rs`, `crates/server/src/auth.rs`,
     /// `crates/server/src/dispatch.rs`, `crates/server/src/policy.rs`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn the_rest_of_the_runtime_goes_on_while_somebody_waits_for_a_lock() {

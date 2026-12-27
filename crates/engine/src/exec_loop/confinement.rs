@@ -11,6 +11,7 @@ use yunta_domain::config::{
 use yunta_domain::launch::NetworkCeilingIssue;
 use yunta_domain::launch::SecretIssue;
 use yunta_domain::network::{is_localhost, NetworkHosts, NetworkSpec};
+use yunta_domain::protected::{settings_closed_to, RULES_OF_A_RUN};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_providers::launch::normalize_host;
@@ -126,8 +127,8 @@ fn collect_pass_vars(config: &Config) -> BTreeMap<String, String> {
     out
 }
 
-/// Returns the unconditional repository-relative protected path patterns (`.git`, `.yunta`,
-/// `AGENTS.md`, `CLAUDE.md`, and `permissions.paths.deny`) for non-exemptible contexts.
+/// Returns the unconditional repository-relative protected path patterns ([`RULES_OF_A_RUN`] and
+/// `permissions.paths.deny`) for non-exemptible contexts.
 pub(crate) fn unconditional_protected_patterns(config: &RunConfig) -> Vec<String> {
     let mut patterns = hard_unconditional_protected_patterns(config);
     for p in &config.permissions.paths_deny {
@@ -138,16 +139,11 @@ pub(crate) fn unconditional_protected_patterns(config: &RunConfig) -> Vec<String
     patterns
 }
 
-/// Returns strictly non-exemptible protected path patterns (`.git`, `.yunta`, `AGENTS.md`,
-/// `CLAUDE.md`, and organization-mandated `permissions.org_paths_deny`) that can never be
-/// waived by human `JudgeChange` approval or `allows_protected_proposal`.
+/// Returns strictly non-exemptible protected path patterns ([`RULES_OF_A_RUN`] and
+/// organization-mandated `permissions.org_paths_deny`) that can never be waived by human
+/// `JudgeChange` approval or `allows_protected_proposal`.
 pub(crate) fn hard_unconditional_protected_patterns(config: &RunConfig) -> Vec<String> {
-    let mut patterns = vec![
-        ".git".to_string(),
-        ".yunta".to_string(),
-        "AGENTS.md".to_string(),
-        "CLAUDE.md".to_string(),
-    ];
+    let mut patterns = RULES_OF_A_RUN.map(String::from).to_vec();
     for p in &config.permissions.org_paths_deny {
         if !patterns.contains(p) {
             patterns.push(p.clone());
@@ -170,6 +166,24 @@ pub(crate) fn exemptible_protected_patterns(config: &RunConfig) -> Vec<String> {
     patterns
 }
 
+/// The settings of the person's tools that a launch with this `scope` leaves as they are. A rule
+/// that grants requests for more scope opens those that it names from the start, because the box
+/// of a session does not change once it is open.
+pub(crate) fn closed_settings(scope: &[String], config: &RunConfig) -> Vec<&'static str> {
+    settings_closed_to(scope.iter().chain(&config.permissions.scope_requests_allow))
+}
+
+/// The patterns of [`closed_settings`] at any depth of the tree, because a person also opens a
+/// folder inside it. A box holds the ones at its root, and these hold the others in the session
+/// and in the audit after it.
+pub(crate) fn closed_settings_patterns(scope: &[String], config: &RunConfig) -> Vec<String> {
+    let names = closed_settings(scope, config).into_iter();
+    names
+        .map(|settings| settings.trim_end_matches('/'))
+        .flat_map(|name| [format!("**/{name}"), format!("**/{name}/**")])
+        .collect()
+}
+
 /// Inserts a protected path into `out`, preferring trailing-slash directory markers over
 /// equal bare paths (because `Path::eq` ignores trailing slashes, `BTreeSet::insert` would
 /// otherwise discard `foo/` when `foo` is already present).
@@ -181,18 +195,64 @@ fn insert_protected_path(out: &mut BTreeSet<PathBuf>, path: PathBuf) {
     }
 }
 
-/// Expands hard-unconditional protected paths plus `config.judges` and project-only
-/// `permissions.paths_deny` inside `tree`, omitting only paths explicitly matched by
-/// `approved_judge_paths` (never exempting `.git`, `.yunta`, `AGENTS.md`, `CLAUDE.md`, or
+/// Where a path of the tree is.
+enum Place {
+    Itself,
+    /// It is a link to this other place of the tree.
+    Another(PathBuf),
+    /// It is a link out of the tree, where no box writes, or to nothing.
+    Away,
+}
+
+fn place_of(path: &Path, tree: &Path) -> Place {
+    // Without the `/` that marks a folder, which would lead through the link.
+    let path: PathBuf = path.components().collect();
+    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink()) {
+        return Place::Itself;
+    }
+    match (path.canonicalize(), tree.canonicalize()) {
+        (Ok(target), Ok(tree)) if target != tree && target.starts_with(&tree) => {
+            Place::Another(target)
+        }
+        _ => Place::Away,
+    }
+}
+
+/// `protected` as a box of this system holds it. `bwrap` mounts nothing over a link, so there the
+/// box holds the place of the tree that the link leads to, and the audit after the step finds a
+/// link that is no longer what it was.
+fn held_by_the_box(protected: Vec<PathBuf>, tree: &Path) -> Vec<PathBuf> {
+    if cfg!(not(target_os = "linux")) {
+        return protected;
+    }
+    let held = protected
+        .into_iter()
+        .map(|path| match place_of(&path, tree) {
+            Place::Another(target) => target,
+            Place::Itself | Place::Away => path,
+        });
+    held.collect()
+}
+
+/// Expands hard-unconditional protected paths, the [`closed_settings`] of `scope`, `config.judges`
+/// and project-only `permissions.paths_deny` inside `tree`, omitting only paths explicitly matched
+/// by `approved_judge_paths` (never exempting [`RULES_OF_A_RUN`], the settings of tools, or
 /// organization-mandated `org_paths_deny`).
 pub(crate) fn expand_protected_paths_with_judges(
     tree: &Path,
     config: &RunConfig,
+    scope: &[String],
     approved_judge_paths: &BTreeSet<String>,
 ) -> Vec<PathBuf> {
     let mut out: BTreeSet<PathBuf> = BTreeSet::new();
     for p in expand_protected_paths(tree, &hard_unconditional_protected_patterns(config)) {
         insert_protected_path(&mut out, p);
+    }
+    for settings in closed_settings(scope, config) {
+        let path = tree.join(settings);
+        if !matches!(place_of(&path, tree), Place::Away) {
+            insert_protected_path(&mut out, path);
+        }
     }
     let exemptible = exemptible_protected_patterns(config);
     if exemptible.is_empty() {
@@ -295,11 +355,11 @@ pub(crate) fn expand_protected_paths_with_judges(
 }
 
 /// Expands repository-relative literal paths and glob patterns (`config.judges`,
-/// `permissions.paths.deny`) plus mandatory protected roots (`.git`, `.yunta`,
-/// `AGENTS.md`, `CLAUDE.md`) into concrete filesystem paths inside `tree` for OS confinement.
+/// `permissions.paths.deny`) plus [`RULES_OF_A_RUN`] into concrete filesystem paths inside `tree`
+/// for OS confinement.
 pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> {
     let mut out = BTreeSet::new();
-    for fixed in [".git", ".yunta", "AGENTS.md", "CLAUDE.md"] {
+    for fixed in RULES_OF_A_RUN {
         out.insert(tree.join(fixed));
     }
 
@@ -1000,6 +1060,9 @@ pub struct CommandConfinementInput<'a> {
     pub process_mark: &'a ProcessMark,
     pub step_id: Option<&'a str>,
     pub writable_tree: bool,
+    /// The patterns of what the launch is to change, which open the settings of the person's tools
+    /// that they name. Empty where nobody declares them, as for a check.
+    pub scope: &'a [String],
     pub config: &'a Config,
     pub secrets: &'a BTreeMap<String, String>,
     pub proxy: Option<&'a ProxyEndpoint>,
@@ -1043,8 +1106,13 @@ pub fn build_command_confinement(
         writable.push(input.tree.to_path_buf());
     }
 
-    let protected =
-        expand_protected_paths_with_judges(input.tree, &input.config.run, &BTreeSet::new());
+    let protected = expand_protected_paths_with_judges(
+        input.tree,
+        &input.config.run,
+        input.scope,
+        &BTreeSet::new(),
+    );
+    let protected = held_by_the_box(protected, input.tree);
 
     let (unreadable, mut readable) = build_read_boundaries(
         input.config,
@@ -1132,6 +1200,9 @@ pub struct SessionBoxInput<'a> {
     pub process_mark: &'a ProcessMark,
     pub step_id: Option<&'a str>,
     pub writable_tree: bool,
+    /// The patterns of what the launch is to change, which open the settings of the person's tools
+    /// that they name. Empty where nobody declares them, as for a check.
+    pub scope: &'a [String],
     pub approved_judge_paths: &'a BTreeSet<String>,
     pub spec_protected_files: &'a [PathBuf],
     pub config: &'a Config,
@@ -1175,11 +1246,13 @@ pub fn build_session_box(input: &SessionBoxInput<'_>) -> Result<Confinement, std
         writable.push(input.tree.to_path_buf());
     }
 
-    let mut protected = expand_protected_paths_with_judges(
+    let protected = expand_protected_paths_with_judges(
         input.tree,
         &input.config.run,
+        input.scope,
         input.approved_judge_paths,
     );
+    let mut protected = held_by_the_box(protected, input.tree);
     protected.extend(input.spec_protected_files.iter().cloned());
 
     let (unreadable, mut readable) = build_read_boundaries(
@@ -1582,6 +1655,7 @@ mod tests {
             process_mark: &ProcessMark::new(&data, "private-gateway"),
             step_id: None,
             writable_tree: false,
+            scope: &[],
             approved_judge_paths: &empty,
             spec_protected_files: &[],
             config: &cfg,
@@ -1655,6 +1729,7 @@ mod tests {
                     process_mark: &ProcessMark::new(&data, "test-mark"),
                     step_id: Some("node@1"),
                     writable_tree: true,
+                    scope: &[],
                     approved_judge_paths: &empty_approved,
                     spec_protected_files: &[],
                     config: &cfg,
@@ -1723,6 +1798,7 @@ mod tests {
             process_mark: &ProcessMark::new(&data, "test-mark-approved"),
             step_id: Some("node@2"),
             writable_tree: true,
+            scope: &[],
             approved_judge_paths: &partial_approved,
             spec_protected_files: &[],
             config: &cfg,
@@ -1765,6 +1841,7 @@ mod tests {
             process_mark: &ProcessMark::new(&data, "test-mark-nested"),
             step_id: Some("node@3"),
             writable_tree: true,
+            scope: &[],
             approved_judge_paths: &nested_approved,
             spec_protected_files: &[],
             config: &cfg,
@@ -1793,7 +1870,7 @@ mod tests {
 
         let uncond = unconditional_protected_patterns(&cfg.run);
         let broker_protected =
-            expand_protected_paths_with_judges(&tree, &cfg.run, &nested_approved);
+            expand_protected_paths_with_judges(&tree, &cfg.run, &[], &nested_approved);
         let approved_vec: Vec<String> = nested_approved.iter().cloned().collect();
         let broker = yunta_providers::port::DefaultPolicyBroker::new(
             tree.clone(),
@@ -1850,6 +1927,7 @@ mod tests {
             process_mark: &ProcessMark::new(&data, "loads-test"),
             step_id: Some("node@1"),
             writable_tree: true,
+            scope: &[],
             approved_judge_paths: &empty,
             spec_protected_files: &[],
             config: &cfg,
@@ -2016,6 +2094,34 @@ mod tests {
         );
     }
 
+    /// What the box holds at the root of the tree, the broker and the audit hold at any depth. All
+    /// of them open the settings that the scope names, and those of a rule that grants requests,
+    /// because the box of a session does not change when the rule answers.
+    /// Reached by: `crates/domain/src/protected.rs`
+    #[test]
+    fn the_settings_of_tools_are_closed_until_a_scope_or_a_rule_names_them() {
+        let tree = Path::new("/tree");
+        let mut run = Config::default().run;
+        run.permissions.scope_requests_allow = vec![".zed/**".into()];
+        let scope = ["**".to_string(), "web/.vscode/launch.json".to_string()];
+        let of_the_box = expand_protected_paths_with_judges(tree, &run, &scope, &BTreeSet::new());
+        let at_any_depth = closed_settings_patterns(&scope, &run);
+        for (settings, nested, closed) in [
+            (".claude/", "web/.claude/settings.json", true),
+            (".mcp.json", "web/.mcp.json", true),
+            (".vscode/", "web/.vscode/tasks.json", false),
+            (".zed/", ".zed/tasks.json", false),
+        ] {
+            // A folder that does not exist keeps its `/`, which tells the box what to put there.
+            let marked = of_the_box
+                .iter()
+                .any(|path| path.as_os_str() == tree.join(settings).as_os_str());
+            assert_eq!(marked, closed, "{settings} in {of_the_box:?}");
+            let found = crate::tools::validate::path_matches_pattern_list(nested, &at_any_depth);
+            assert_eq!(found, closed, "{nested} in {at_any_depth:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn expand_protected_paths_ignores_symlink_directory_loops() {
@@ -2043,7 +2149,7 @@ mod tests {
         };
         let mut approved = BTreeSet::new();
         approved.insert("tests/approved.rs".to_string());
-        let protected = expand_protected_paths_with_judges(td.path(), &cfg, &approved);
+        let protected = expand_protected_paths_with_judges(td.path(), &cfg, &[], &approved);
         let raw_strings: Vec<String> = protected
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -2072,7 +2178,8 @@ mod tests {
         let mut cfg_dup = Config::default();
         cfg_dup.run.permissions.paths_deny = vec!["docs".to_string()];
         cfg_dup.run.judges = vec!["docs/**".to_string()];
-        let merged = expand_protected_paths_with_judges(td.path(), &cfg_dup.run, &BTreeSet::new());
+        let merged =
+            expand_protected_paths_with_judges(td.path(), &cfg_dup.run, &[], &BTreeSet::new());
         assert!(
             merged
                 .iter()
@@ -2137,6 +2244,7 @@ mod tests {
                 approved_judge_paths: &empty,
                 spec_protected_files: &[],
                 writable_tree: false,
+                scope: &[],
                 proxy: None,
                 mcp_socket: None,
                 external_sandbox: false,
@@ -2284,6 +2392,7 @@ mod tests {
                 approved_judge_paths: &empty,
                 spec_protected_files: &[],
                 writable_tree: true,
+                scope: &[],
                 proxy: None,
                 mcp_socket: None,
                 external_sandbox: false,
@@ -2474,6 +2583,7 @@ mod tests {
                 process_mark: &ProcessMark::new(&data_dir, "box-run-ext"),
                 step_id: Some("box@1"),
                 writable_tree: false,
+                scope: &[],
                 config: &cfg,
                 secrets: &empty_secrets,
                 proxy: None,
@@ -2563,6 +2673,7 @@ mod tests {
                 approved_judge_paths: &empty,
                 spec_protected_files: &[],
                 writable_tree: false,
+                scope: &[],
                 proxy: None,
                 mcp_socket: None,
                 external_sandbox: false,
@@ -2705,6 +2816,7 @@ mod tests {
                     process_mark: &ProcessMark::new(&data, "replaceable-test"),
                     step_id: Some("node@1"),
                     writable_tree: true,
+                    scope: &[],
                     approved_judge_paths: &empty_approved,
                     spec_protected_files: &[],
                     config: &cfg,
@@ -2779,7 +2891,7 @@ mod tests {
         .collect();
 
         let tree = std::fs::canonicalize(&tree).unwrap();
-        let protected = expand_protected_paths_with_judges(&tree, &cfg.run, &approved);
+        let protected = expand_protected_paths_with_judges(&tree, &cfg.run, &[], &approved);
         assert!(
             protected.iter().any(|p| p == &tree.join(".yunta")),
             ".yunta must stay unconditionally protected despite approval: {protected:?}"
@@ -2882,6 +2994,7 @@ mod tests {
                 process_mark: &ProcessMark::new(td.path(), "localhost"),
                 step_id: None,
                 writable_tree: false,
+                scope: &[],
                 config: &config,
                 secrets: &runtime.secrets,
                 proxy: runtime.proxy.as_ref().map(EgressProxy::endpoint),

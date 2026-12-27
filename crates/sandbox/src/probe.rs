@@ -4,7 +4,9 @@
 //! mount form so preflight refuses broken hosts without adding per-session latency.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, PoisonError};
 
 use crate::bwrap::DevProcMode;
@@ -107,15 +109,51 @@ pub(crate) fn takes_a_layer(bwrap: &Path, folder: &Path) -> bool {
     let asked = (bwrap.to_path_buf(), folder.to_path_buf());
     let mut answers = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
     *answers.entry(asked).or_insert_with(|| {
-        let mut layer = std::process::Command::new(bwrap);
-        layer
-            .args(["--unshare-user", "--ro-bind", "/", "/", "--overlay-src"])
-            .arg(folder)
-            .arg("--tmp-overlay")
-            .arg(folder)
-            .args(["--", "/bin/true"]);
-        yunta_blocking::run(|| layer.output()).is_ok_and(|output| output.status.success())
+        let over: [&OsStr; 4] = [
+            "--overlay-src".as_ref(),
+            folder.as_ref(),
+            "--tmp-overlay".as_ref(),
+            folder.as_ref(),
+        ];
+        mounts(bwrap, &over).is_some_and(|output| output.status.success())
     })
+}
+
+/// Refuses a `bwrap` that puts nothing over a Unix socket, as those older than 0.5 do. Asked until
+/// one is hidden.
+pub(crate) fn hides_a_socket(bwrap: &Path, socket: &Path) -> Result<(), SandboxError> {
+    static IT_DOES: AtomicBool = AtomicBool::new(false);
+    if IT_DOES.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let over: [&OsStr; 3] = ["--ro-bind".as_ref(), "/dev/null".as_ref(), socket.as_ref()];
+    match mounts(bwrap, &over) {
+        Some(output) if !output.status.success() => Err(SandboxError::Unavailable {
+            backend: "bubblewrap",
+            reason: format!(
+                "the box would reach the program that listens on `{}`, because `bwrap` does not hide it: {}",
+                socket.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            remediation:
+                "update `bubblewrap` to 0.5 or later, or let the box read less of this machine"
+                    .to_string(),
+        }),
+        answer => {
+            IT_DOES.store(answer.is_some(), Ordering::Relaxed);
+            Ok(())
+        }
+    }
+}
+
+/// What `bwrap` answers to these mounts over the files of this machine, when it runs at all.
+fn mounts(bwrap: &Path, these: &[&OsStr]) -> Option<std::process::Output> {
+    let mut box_of_one = std::process::Command::new(bwrap);
+    box_of_one
+        .args(["--unshare-user", "--ro-bind", "/", "/"])
+        .args(these)
+        .args(["--", "/bin/true"]);
+    yunta_blocking::run(|| box_of_one.output()).ok()
 }
 
 fn run_linux_probe() -> Result<DevProcMode, (String, String)> {
