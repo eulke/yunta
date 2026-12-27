@@ -49,9 +49,20 @@ nodes:
     outputs: { summary: text }
 "#;
 
+/// A workflow that only waits for a person.
+const CHECK_WF: &str = r#"version: 1
+description: Ask a person
+nodes:
+  approve:
+    kind: gate
+    ask: always
+    options: [{id: approve, label: Approve}]
+"#;
+
+/// What the connector sent to Slack.
 type Messages = Arc<Mutex<Vec<Value>>>;
 
-/// Keeps a message and gives it the timestamp that names its thread, unless Slack is `down`.
+/// Keeps a message and gives it the timestamp that names its thread. When it is `down`, refuses it.
 async fn keep(
     State((messages, down)): State<(Messages, Arc<AtomicBool>)>,
     Json(message): Json<Value>,
@@ -120,6 +131,8 @@ struct Server {
     messages: Messages,
     /// Whether Slack refuses messages.
     slack_down: Arc<AtomicBool>,
+    /// The confirmations it opened.
+    modals: Messages,
     _hold: OpenHold,
     http: reqwest::Client,
 }
@@ -136,7 +149,10 @@ impl Server {
                 "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
             )
             .unwrap();
-            std::fs::write(root.join(".yunta/workflows/fix.yaml"), FIX_WF).unwrap();
+            for (name, workflow) in [("fix", FIX_WF), ("check", CHECK_WF)] {
+                let path = root.join(format!(".yunta/workflows/{name}.yaml"));
+                std::fs::write(path, workflow).unwrap();
+            }
             for args in [
                 &["init", "-b", "main"][..],
                 &["config", "user.email", "test@example.com"][..],
@@ -198,10 +214,12 @@ impl Server {
         let relay = token("slack-relay", Role::BridgeRelay);
         let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&daemon));
         let remote = remote.await.unwrap();
-        let (messages, slack_down) = (Messages::default(), Arc::<AtomicBool>::default());
+        let (messages, modals) = (Messages::default(), Messages::default());
+        let slack_down = Arc::<AtomicBool>::default();
+        let keeps = |kept: &Messages| post(keep).with_state((Arc::clone(kept), slack_down.clone()));
         let slack = Router::new()
-            .route("/chat.postMessage", post(keep))
-            .with_state((Arc::clone(&messages), Arc::clone(&slack_down)));
+            .route("/chat.postMessage", keeps(&messages))
+            .route("/views.open", keeps(&modals));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, slack).await });
@@ -234,6 +252,7 @@ impl Server {
             way,
             messages,
             slack_down,
+            modals,
             _hold: hold,
         };
         for project in ["shop", "mobile"] {
@@ -314,6 +333,15 @@ impl Server {
         runs.retain(|run| run.project.as_deref() == Some(project));
         assert_eq!(runs.len(), 1, "{project}");
         runs.remove(0)
+    }
+
+    /// The command that `answer` offers for `run`, without `/yunta`, as it is typed in Slack.
+    fn offered(answer: &Value, run: &RunView) -> String {
+        let start = format!("- `{}` ", run.id.short_id());
+        let mut lines = answer["text"].as_str().unwrap().lines();
+        let line = lines.find(|line| line.starts_with(&start)).unwrap();
+        let (_, command) = line.split_once(": `/yunta ").unwrap();
+        command.trim_end_matches('`').to_owned()
     }
 
     fn status(&self, run: &RunId) -> RunStatus {
@@ -479,5 +507,83 @@ async fn a_command_that_starts_nothing_is_answered_in_private() {
     );
     assert_eq!(answer["run_ids"], json!([shop.id]));
     assert_eq!(server.messages.lock().unwrap().len(), posted);
+    server.stop().await;
+}
+
+/// A command typed in a channel that has the runs of two projects goes to the one its state fits.
+/// When both fit it goes to none, and the person alone gets the command for each.
+/// Reached by: `crates/client/src/written_command.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_command_in_a_channel_with_two_runs_never_picks_one_by_itself() {
+    let server = Server::start().await;
+    server
+        .command("one", "run fix --project mobile Fix the cart")
+        .await;
+    server
+        .command("two", "run fix --project shop Fix the cart too")
+        .await;
+    let (mobile, shop) = (server.run_of("mobile"), server.run_of("shop"));
+    let states = || [&mobile, &shop].map(|run| server.status(&run.id));
+    until("both runs at work", || states() == [RunStatus::Running; 2]).await;
+    let posted = server.messages.lock().unwrap().len();
+
+    let say = "say Keep the old API, as in #42";
+    for (trigger, command) in [("three", say), ("four", "stop")] {
+        let answer = server.command(trigger, command).await;
+        assert_eq!(answer["response_type"], "ephemeral");
+        let opening = "2 runs can take this command, so nothing was sent. ";
+        assert!(
+            answer["text"].as_str().unwrap().starts_with(opening),
+            "{answer}"
+        );
+        for run in [&mobile, &shop] {
+            let named = format!("--run {} {command}", run.id.short_id());
+            assert_eq!(Server::offered(&answer, run), named);
+        }
+    }
+    assert_eq!(states(), [RunStatus::Running; 2]);
+    assert_eq!(server.messages.lock().unwrap().len(), posted);
+
+    // The newest run is the one of the shop.
+    let answer = server.command("five", "stop").await;
+    server
+        .command("six", &Server::offered(&answer, &mobile))
+        .await;
+    until("the run it names stopped", || {
+        states() == [RunStatus::Stopped, RunStatus::Running]
+    })
+    .await;
+    server.command("seven", "resume").await;
+    until("the only stopped run at work again", || {
+        states() == [RunStatus::Running; 2]
+    })
+    .await;
+    server.stop().await;
+}
+
+/// A confirmation opens for a run, so `decide` with a decision waiting in each of two runs asks
+/// which one before it opens any.
+/// Reached by: `crates/client/src/written_command.rs`
+#[tokio::test]
+async fn a_decision_is_confirmed_once_its_run_is_known() {
+    let server = Server::start().await;
+    server.command("one", "run check --project mobile").await;
+    server.command("two", "run check --project shop").await;
+    let (mobile, shop) = (server.run_of("mobile"), server.run_of("shop"));
+    until("both runs waiting", || {
+        [&mobile, &shop].map(|run| server.status(&run.id)) == [RunStatus::Waiting; 2]
+    })
+    .await;
+
+    let answer = server.command("three", "decide approve").await;
+    let named = Server::offered(&answer, &mobile);
+    assert_eq!(server.modals.lock().unwrap().len(), 0);
+    server.command("four", &named).await;
+    let modals = server.modals.lock().unwrap().clone();
+    let [modal] = modals.as_slice() else {
+        panic!("one confirmation: {modals:?}");
+    };
+    let about = modal["view"]["private_metadata"].as_str().unwrap();
+    assert!(about.contains(mobile.id.as_str()), "{about}");
     server.stop().await;
 }

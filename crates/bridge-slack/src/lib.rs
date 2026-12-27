@@ -11,6 +11,7 @@
 //!
 //! Modules:
 //! - [`api`]: Slack Web API client (`chat.postMessage`, `views.open` with jittered retries).
+//! - `channel`: the run a command typed in a channel goes to.
 //! - `mentions`: natural Slack `@yunta` mentions with private ephemeral replies.
 //! - `start`: what `/yunta run` starts on a server without workspaces, with a thread for each run.
 //! - `workspaces`: private Slack intake, project confirmation and scoped status.
@@ -18,6 +19,7 @@
 
 pub mod api;
 pub mod blocks;
+mod channel;
 mod mentions;
 mod start;
 mod workspaces;
@@ -44,11 +46,12 @@ use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
     build_decision_link, build_run_link, compute_hmac_sha256_hex, execute_bridge_command,
-    http_status_for_error, parse_bridge_command, parse_bridge_command_args_with_run,
+    http_status_for_error, parse_bridge_command, parse_bridge_command_args,
     primary_decision_anchor, resolve_open_decision, run_event_poller, verify_prefixed_hmac_sha256,
     BridgeCommand, BridgeCommandOutcome, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
+use yunta_client::written_command::{RunChoice, WrittenCommand};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{DecisionId, OptionId, RunId};
@@ -58,7 +61,7 @@ use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveParams, DecisionResolveResult, DecisionSubmission,
     DelegatedActor, PublicEventRecord, RunIdParams,
 };
-use yunta_protocol::views::{DecisionView, Page, RunView};
+use yunta_protocol::views::{DecisionView, RunView};
 
 pub use api::{SlackApiClient, DEFAULT_SLACK_API_URL};
 pub use blocks::{
@@ -1170,7 +1173,6 @@ struct SlackConfirmMetadata {
 
 #[derive(Default)]
 struct ChannelRunState {
-    latest_active: BTreeMap<String, RunId>,
     terminal_runs: BTreeSet<RunId>,
     /// True once a full `recover_slack_mappings` scan completed at the current
     /// `recovery_epoch` without an intervening lifecycle invalidation.
@@ -1197,27 +1199,6 @@ impl ChannelRunState {
         }
     }
 
-    fn record_active(&mut self, channel: String, run_id: RunId) {
-        if self.terminal_runs.contains(&run_id) {
-            return;
-        }
-        // RunId is a monotonic ULID: never let replay of an older active run overwrite a newer
-        // active run already selected as the channel's latest.
-        if self
-            .latest_active
-            .get(&channel)
-            .is_some_and(|existing| existing > &run_id)
-        {
-            return;
-        }
-        insert_bounded(
-            &mut self.latest_active,
-            channel,
-            run_id,
-            MAX_SLACK_CACHE_ENTRIES,
-        );
-    }
-
     fn mark_terminal(&mut self, run_id: RunId) {
         if !self.terminal_runs.contains(&run_id)
             && self.terminal_runs.len() >= MAX_SLACK_CACHE_ENTRIES
@@ -1226,26 +1207,11 @@ impl ChannelRunState {
                 self.terminal_runs.remove(&oldest);
             }
         }
-        self.terminal_runs.insert(run_id.clone());
-        self.latest_active.retain(|_, rid| rid != &run_id);
-    }
-
-    fn mark_inactive(&mut self, run_id: &RunId) {
-        self.latest_active.retain(|_, rid| rid != run_id);
+        self.terminal_runs.insert(run_id);
     }
 
     fn clear_terminal(&mut self, run_id: &RunId) {
         self.terminal_runs.remove(run_id);
-    }
-
-    fn remove_if_matches(&mut self, channel: &str, run_id: &RunId) {
-        if self.latest_active.get(channel) == Some(run_id) {
-            self.latest_active.remove(channel);
-        }
-    }
-
-    fn get_latest(&self, channel: &str) -> Option<RunId> {
-        self.latest_active.get(channel).cloned()
     }
 }
 
@@ -1299,17 +1265,12 @@ impl SlackServerState {
         if !channel.trim().is_empty() {
             let recorded_thread = {
                 let mut table = self.correlations.lock().await;
-                let mut st = self.channel_state.lock().await;
+                let st = self.channel_state.lock().await;
                 // Do not resurrect a run already observed terminal or stopped if a lifecycle
                 // event raced ahead of `ingestion.submit` returning.
                 let already_inactive =
                     st.terminal_runs.contains(&run_id) || table.stopped_seq.contains_key(&run_id);
-                let live = if already_inactive {
-                    None
-                } else {
-                    st.record_active(channel.clone(), run_id.clone());
-                    Some(true)
-                };
+                let live = (!already_inactive).then_some(true);
                 let (_, recorded) = table.record_posted_root(
                     run_id.clone(),
                     channel,
@@ -1386,28 +1347,10 @@ async fn recover_slack_mappings(
     };
     // Fetch live non-terminal runs (`all: false`) in a single bounded snapshot so large terminal
     // history (>2,000 finished runs) never blocks active Slack channel or thread recovery.
-    let page = client
-        .call::<_, Page<RunView>>(
-            "run.list",
-            &json!({
-                "cursor": Value::Null,
-                "limit": MAX_SLACK_NONTERMINAL_SNAPSHOT,
-                "all": false,
-            }),
-        )
-        .await?;
-    if page.next_cursor.is_some() {
-        return Err(ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("slack_recovery_truncated"),
-            format!(
-                "Slack non-terminal run recovery exceeded {MAX_SLACK_NONTERMINAL_SNAPSHOT} live runs"
-            ),
-        ));
-    }
+    let live = channel::runs_not_over(client, None).await?;
     let mut discovered: Vec<(String, Option<String>, RunId, bool)> = Vec::new();
     let mut nonterminal_ids = BTreeSet::new();
-    for run in page.items {
+    for run in live {
         nonterminal_ids.insert(run.id.clone());
         if let Some((ch, ts)) = run
             .work_item_fingerprint
@@ -1609,7 +1552,6 @@ async fn recover_slack_mappings(
         }
         if is_active {
             table.clear_stopped_at_or_before(&run_id, started_seq);
-            cstate.record_active(ch, run_id);
         }
     }
     cstate.last_committed_recovery_seq = my_scan_seq;
@@ -1633,12 +1575,8 @@ async fn apply_slack_poller_lifecycle_event(
         table.set_live(&ev.run_id, false);
         st.mark_terminal(ev.run_id.clone());
     } else if is_stopped {
-        // Stopped runs can be resumed later, so evict from `latest_active`
-        // without permanently blacklisting in `terminal_runs`.
-        let mut table = correlations.lock().await;
-        let mut st = channel_state.lock().await;
-        table.set_live(&ev.run_id, false);
-        st.mark_inactive(&ev.run_id);
+        // A stopped run can be resumed later, so it does not go to `terminal_runs`.
+        correlations.lock().await.set_live(&ev.run_id, false);
     } else if matches!(ev.kind.as_str(), "run_started" | "run_resumed") {
         let cached_entry = correlations.lock().await.get_run(&ev.run_id).cloned();
         if let Some(ref entry) = cached_entry {
@@ -1764,14 +1702,10 @@ async fn apply_slack_poller_lifecycle_event(
             if run_is_final {
                 table.set_live(&ev.run_id, false);
                 st.mark_terminal(ev.run_id.clone());
-            } else if run_is_active {
-                if ev.kind == "run_resumed" {
-                    st.clear_terminal(&ev.run_id);
-                }
-                st.record_active(ch.clone(), ev.run_id.clone());
-            } else {
+            } else if !run_is_active {
                 table.set_live(&ev.run_id, false);
-                st.mark_inactive(&ev.run_id);
+            } else if ev.kind == "run_resumed" {
+                st.clear_terminal(&ev.run_id);
             }
             if let Some(thread_ts) = effective_ts {
                 let should_update = match table.get_thread(&ch, &thread_ts) {
@@ -2003,17 +1937,6 @@ impl SlackBridgeServer {
                                     &post.blocks,
                                 )
                                 .await?;
-                            if !is_final && !is_stopped && post.has_slack_correlation {
-                                let table = corr.lock().await;
-                                if !table.stopped_seq.contains_key(&ev.run_id)
-                                    && !table.get_run(&ev.run_id).is_some_and(|r| !r.live)
-                                {
-                                    cstate
-                                        .lock()
-                                        .await
-                                        .record_active(post.channel.clone(), ev.run_id.clone());
-                                }
-                            }
                             if post.thread_ts.is_none() && !ts.is_empty() {
                                 record_poller_posted_root(
                                     &corr,
@@ -2192,45 +2115,6 @@ fn view_submission_error_response(message: impl Into<String>) -> Response {
         .into_response()
 }
 
-async fn resolve_slack_target_run(
-    state: &SlackServerState,
-    explicit_run: Option<&str>,
-    channel_id: &str,
-    thread_ts: Option<&str>,
-) -> Result<Option<RunId>, ProtocolError> {
-    if let Some(raw_ref) = explicit_run {
-        if let Ok(full) = RunId::parse(raw_ref) {
-            return Ok(Some(full));
-        }
-        let view: RunView = state
-            .client
-            .call("run.get", &json!({ "run_id": raw_ref }))
-            .await?;
-        return Ok(Some(view.id));
-    }
-    if let Some(ts) = thread_ts.map(str::trim).filter(|s| !s.is_empty()) {
-        return resolve_slack_thread_run(state, channel_id, ts).await;
-    }
-    if !channel_id.trim().is_empty() {
-        let recovery_complete = { state.channel_state.lock().await.recovery_complete };
-        if !recovery_complete {
-            state.recover_mappings().await?;
-        }
-        let cached = { state.channel_state.lock().await.get_latest(channel_id) };
-        if let Some(rid) = cached {
-            if let Some(active_id) = validate_active_channel_run(state, channel_id, &rid).await? {
-                return Ok(Some(active_id));
-            }
-        }
-        state.recover_mappings().await?;
-        let recovered = { state.channel_state.lock().await.get_latest(channel_id) };
-        if let Some(rid) = recovered {
-            return validate_active_channel_run(state, channel_id, &rid).await;
-        }
-    }
-    Ok(None)
-}
-
 async fn resolve_slack_thread_run(
     state: &SlackServerState,
     channel_id: &str,
@@ -2301,49 +2185,6 @@ async fn resolve_slack_thread_run(
         .await
         .get_thread(channel_id, thread_ts)
         .cloned())
-}
-
-async fn validate_active_channel_run(
-    state: &SlackServerState,
-    channel_id: &str,
-    rid: &RunId,
-) -> Result<Option<RunId>, ProtocolError> {
-    match state
-        .client
-        .call::<_, RunView>(
-            "run.get",
-            &RunIdParams {
-                run_id: rid.clone(),
-            },
-        )
-        .await
-    {
-        Ok(view) if matches!(view.status, RunStatus::Running | RunStatus::Waiting) => {
-            Ok(Some(rid.clone()))
-        }
-        Ok(view) if view.status == RunStatus::Stopped => {
-            let mut table = state.correlations.lock().await;
-            let mut st = state.channel_state.lock().await;
-            table.set_live(rid, false);
-            st.mark_inactive(rid);
-            Ok(None)
-        }
-        Ok(_) => {
-            let mut table = state.correlations.lock().await;
-            let mut st = state.channel_state.lock().await;
-            table.set_live(rid, false);
-            st.mark_terminal(rid.clone());
-            Ok(None)
-        }
-        Err(err) if err.code == ErrorCode::NotFound => {
-            let mut table = state.correlations.lock().await;
-            let mut st = state.channel_state.lock().await;
-            table.remove_run(rid);
-            st.remove_if_matches(channel_id, rid);
-            Ok(None)
-        }
-        Err(err) => Err(err),
-    }
 }
 
 async fn handle_healthz() -> impl IntoResponse {
@@ -2577,125 +2418,104 @@ async fn handle_slack_commands(
     if let Some(reply) = workspaces::handle_command(&state, &form).await {
         return reply;
     }
-    let has_thread_ts = form
-        .thread_ts
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    let (explicit_run, cmd) = if has_thread_ts {
-        match yunta_client::bridge::parse_bridge_command_args(&form.text) {
-            Ok(cmd) => (None, cmd),
-            Err(err) => return map_err_response(err),
-        }
+    let thread = (form.thread_ts.as_deref())
+        .map(str::trim)
+        .filter(|thread| !thread.is_empty());
+    let read = match thread {
+        // A thread belongs to one run, so its commands name none.
+        Some(_) => parse_bridge_command_args(&form.text).map(|_| ()),
+        None => Ok(()),
+    };
+    let written = match read.and_then(|()| WrittenCommand::from_line(&form.text)) {
+        Ok(written) => written,
+        Err(err) => return map_err_response(err),
+    };
+    if let BridgeCommand::Run(asked) = written.command {
+        // Slack hangs up after a few seconds. A run that started is introduced also then.
+        let work = tokio::spawn(async move { start::start_work(&state, &form, asked).await });
+        let failed = |error: tokio::task::JoinError| ProtocolError::internal(error.to_string());
+        return (work.await).unwrap_or_else(|error| map_err_response(failed(error)));
+    }
+    let trigger_id = form.trigger_id.trim();
+    let event_suffix = if trigger_id.is_empty() {
+        let req_ts = headers
+            .get("x-slack-request-timestamp")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("0");
+        format!("{}-{}-{}", req_ts.trim(), form.channel_id, form.user_id)
     } else {
-        match parse_bridge_command_args_with_run(&form.text) {
-            Ok(parsed) => parsed,
-            Err(err) => return map_err_response(err),
+        trigger_id.to_owned()
+    };
+    let person = DelegatedActor {
+        provider: "slack".to_string(),
+        external_account_id: form.user_id.clone(),
+        webhook_event_id: format!("slack:cmd:{event_suffix}"),
+    };
+    let chosen = match thread {
+        Some(thread) => {
+            let run = resolve_slack_thread_run(&state, &form.channel_id, thread).await;
+            run.map(|run| run.map(RunChoice::Run))
+        }
+        None => {
+            channel::choose_run(&state.client, &form.channel_id, &written, person.clone()).await
         }
     };
-
-    match cmd {
-        // Slack hangs up after a few seconds. A run that started is introduced also then.
-        BridgeCommand::Run(asked) => {
-            let work = tokio::spawn(async move { start::start_work(&state, &form, asked).await });
-            let failed = |error: tokio::task::JoinError| ProtocolError::internal(error.to_string());
-            (work.await).unwrap_or_else(|error| map_err_response(failed(error)))
+    let run_id = match chosen {
+        Ok(Some(RunChoice::Run(run_id))) => run_id,
+        Ok(Some(RunChoice::Ask(question))) => return private_answer(&question.text),
+        Ok(None) => {
+            return map_err_response(ProtocolError::not_found(
+                "run_not_found",
+                "no active Yunta run found for this Slack channel or thread; pass `--run <id>` or reply inside a run thread",
+            ));
         }
-        BridgeCommand::Decide {
+        Err(err) => return map_err_response(err),
+    };
+    let BridgeCommand::Decide {
+        option,
+        text,
+        decision,
+        model,
+    } = written.command
+    else {
+        let relayed =
+            execute_bridge_command(&state.client, &run_id, written.command, Some(person), None);
+        return match relayed.await {
+            Ok(outcome) => private_answer(&relayed_command_reply(&run_id, &outcome)),
+            Err(err) => map_err_response(err),
+        };
+    };
+    if trigger_id.is_empty() {
+        return map_err_response(ProtocolError::refused(
+            "confirmation_modal_required",
+            "Slack `/yunta decide` requires a `trigger_id` to open the 2-step confirmation modal; click a decision button instead",
+        ));
+    }
+    let decision_id = match resolve_open_decision(&state.client, &run_id, decision).await {
+        Ok(did) => did,
+        Err(err) => return map_err_response(err),
+    };
+    let trigger_id = trigger_id.to_string();
+    open_slack_confirmation_modal(
+        &state,
+        form.user_id,
+        run_id,
+        decision_id,
+        Answer {
             option,
             text,
-            decision,
             model,
-        } => {
-            let run_id = match resolve_slack_target_run(
-                &state,
-                explicit_run.as_deref(),
-                &form.channel_id,
-                form.thread_ts.as_deref(),
-            )
-            .await
-            {
-                Ok(Some(id)) => id,
-                Ok(None) => {
-                    return map_err_response(ProtocolError::not_found(
-                        "run_not_found",
-                        "no active Yunta run found for this Slack channel or thread; pass `--run <id>` or reply inside a run thread",
-                    ));
-                }
-                Err(err) => return map_err_response(err),
-            };
-            let trigger_id = form.trigger_id.trim();
-            if trigger_id.is_empty() {
-                return map_err_response(ProtocolError::refused(
-                    "confirmation_modal_required",
-                    "Slack `/yunta decide` requires a `trigger_id` to open the 2-step confirmation modal; click a decision button instead",
-                ));
-            }
-            let decision_id = match resolve_open_decision(&state.client, &run_id, decision).await {
-                Ok(did) => did,
-                Err(err) => return map_err_response(err),
-            };
-            open_slack_confirmation_modal(
-                &state,
-                form.user_id,
-                run_id,
-                decision_id,
-                Answer {
-                    option,
-                    text,
-                    model,
-                },
-                Some(trigger_id.to_string()),
-                "slash",
-            )
-            .await
-        }
-        live_cmd => {
-            let run_id = match resolve_slack_target_run(
-                &state,
-                explicit_run.as_deref(),
-                &form.channel_id,
-                form.thread_ts.as_deref(),
-            )
-            .await
-            {
-                Ok(Some(id)) => id,
-                Ok(None) => {
-                    return map_err_response(ProtocolError::not_found(
-                        "run_not_found",
-                        "no active Yunta run found for this Slack channel or thread; pass `--run <id>` or reply inside a run thread",
-                    ));
-                }
-                Err(err) => return map_err_response(err),
-            };
-            let req_ts = headers
-                .get("x-slack-request-timestamp")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("0");
-            let event_suffix = if !form.trigger_id.trim().is_empty() {
-                form.trigger_id.clone()
-            } else {
-                format!("{}-{}-{}", req_ts.trim(), form.channel_id, form.user_id)
-            };
-            let delegated = DelegatedActor {
-                provider: "slack".to_string(),
-                external_account_id: form.user_id,
-                webhook_event_id: format!("slack:cmd:{event_suffix}"),
-            };
-            match execute_bridge_command(&state.client, &run_id, live_cmd, Some(delegated), None)
-                .await
-            {
-                Ok(outcome) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "response_type": "ephemeral",
-                        "text": relayed_command_reply(&run_id, &outcome)
-                    })),
-                )
-                    .into_response(),
-                Err(err) => map_err_response(err),
-            }
-        }
-    }
+        },
+        Some(trigger_id),
+        "slash",
+    )
+    .await
+}
+
+/// The answer of a slash command that only the person who sent it sees.
+fn private_answer(text: &str) -> Response {
+    let answer = json!({ "response_type": "ephemeral", "text": text });
+    (StatusCode::OK, Json(answer)).into_response()
 }
 
 /// What the slash command answers the person once the engine ran a live command: that the
@@ -2828,7 +2648,11 @@ async fn handle_slack_message_shortcut(
         .message
         .as_ref()
         .and_then(|m| m.thread_ts.as_deref().or(m.ts.as_deref()));
-    let run_id = match resolve_slack_target_run(state, None, channel_id, thread_ts).await {
+    let run = match thread_ts {
+        Some(thread_ts) => resolve_slack_thread_run(state, channel_id, thread_ts).await,
+        None => Ok(None),
+    };
+    let run_id = match run {
         Ok(Some(id)) => id,
         Ok(None) => {
             return map_err_response(ProtocolError::not_found(
@@ -3404,43 +3228,6 @@ mod tests {
         assert_eq!(parse_slack_fingerprint("github:a/b#1"), None);
     }
 
-    #[test]
-    fn channel_run_state_allows_resumed_stopped_runs_while_excluding_final_runs() {
-        let mut st = ChannelRunState::default();
-        let run1 = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA1").unwrap();
-        let run2 = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA2").unwrap();
-
-        st.record_active("C1".into(), run1.clone());
-        assert_eq!(st.get_latest("C1"), Some(run1.clone()));
-
-        // Stopping removes from latest_active without permanently excluding on resume.
-        st.mark_inactive(&run1);
-        assert_eq!(st.get_latest("C1"), None);
-        st.record_active("C1".into(), run1.clone());
-        assert_eq!(st.get_latest("C1"), Some(run1.clone()));
-
-        // Finalizing permanently excludes the run from implicit channel selection.
-        st.mark_terminal(run2.clone());
-        st.record_active("C2".into(), run2);
-        assert_eq!(st.get_latest("C2"), None);
-
-        // Two-active-run recency guard: replaying an event for older active run A must not
-        // overwrite newer active run B as the channel's latest target.
-        let run_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB1").unwrap();
-        let run_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB2").unwrap();
-        st.record_active("C-MULTI".into(), run_b.clone());
-        st.record_active("C-MULTI".into(), run_a.clone());
-        assert_eq!(
-            st.get_latest("C-MULTI"),
-            Some(run_b.clone()),
-            "replaying older active run A must not displace newer active run B"
-        );
-        // Once B finishes, older active run A can take over cleanly.
-        st.mark_terminal(run_b);
-        st.record_active("C-MULTI".into(), run_a.clone());
-        assert_eq!(st.get_latest("C-MULTI"), Some(run_a));
-    }
-
     #[tokio::test]
     async fn prepare_slack_event_propagates_run_get_failure_even_with_default_channel() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3636,21 +3423,16 @@ mod tests {
 
         assert!(cstate.lock().await.recovery_complete);
         assert_eq!(
-            cstate.lock().await.get_latest("C-REC"),
-            Some(newer_b.clone()),
-            "restart recovery must select newer active run B even when older active run A appears first in run.list"
-        );
-        assert_eq!(
             correlations
                 .lock()
                 .await
                 .get_thread("C-REC", "1700000000.000100"),
             Some(&newer_b),
-            "thread recovery must replace persisted newer finished run C with active run B"
+            "thread recovery must replace persisted newer finished run C with newer active run B even when older active run A appears first in run.list"
         );
 
         // Replaying `run_started` for newer finished run C must not undo
-        // recovery or displace active run B in either `correlations` or `channel_state`.
+        // recovery or displace active run B in `correlations`.
         let replay_start_c = PublicEventRecord {
             position: 99,
             kind: "run_started".into(),
@@ -3667,11 +3449,6 @@ mod tests {
                 .get_thread("C-REC", "1700000000.000100"),
             Some(&newer_b),
             "replayed run_started for newer finished run C must not overwrite active thread target B"
-        );
-        assert_eq!(
-            cstate.lock().await.get_latest("C-REC"),
-            Some(newer_b),
-            "replayed run_started for newer finished run C must not overwrite active channel target B"
         );
         server.abort();
     }
@@ -4138,8 +3915,6 @@ mod tests {
             Some(true),
             &BTreeSet::new(),
         );
-        initial_dual_cstate.record_active("C-AAA".into(), active_first.clone());
-        initial_dual_cstate.record_active("C-ZZZ".into(), active_other.clone());
         for idx in 1..MAX_SLACK_CACHE_ENTRIES {
             let fin_id = make_fin_id(idx);
             let fin_ts = format!("1700000000.{idx:06}");
@@ -4949,11 +4724,6 @@ mod tests {
                 !guard.get_run(&stopped_mid_scan_b).is_some_and(|r| r.live),
                 "snapshot-active B stopped mid-recovery must not be resurrected as live"
             );
-            assert_eq!(
-                cstate.lock().await.get_latest("C-STOP"),
-                Some(active_a.clone()),
-                "channel latest_active must keep active A rather than concurrently stopped B"
-            );
         }
 
         // Also verify `record_poller_posted_root(..., is_live = false)` for a stop notification
@@ -5368,7 +5138,7 @@ mod tests {
 
         // 6. Delayed slash-command introduction (`attach_posted_thread_root`) completing while
         // recovery is in flight after B already stopped must NOT clear `stopped_seq` or resurrect
-        // B as live; recovery and `resolve_slack_target_run` must return active A instead.
+        // B as live; recovery and `resolve_slack_thread_run` must return active A instead.
         let r37_list_entered = Arc::new(tokio::sync::Notify::new());
         let r37_list_release = Arc::new(tokio::sync::Notify::new());
         let r37_a_json = make_run_json(
@@ -5515,10 +5285,7 @@ mod tests {
         });
         let resolve_task = tokio::spawn({
             let r37_state = Arc::clone(&r37_state);
-            async move {
-                resolve_slack_target_run(&r37_state, None, "C-SLASH", Some("1700000000.000500"))
-                    .await
-            }
+            async move { resolve_slack_thread_run(&r37_state, "C-SLASH", "1700000000.000500").await }
         });
         // Wait until the resolver validated B as Stopped and paused inside `run.list`.
         r37_list_entered.notified().await;
@@ -5703,9 +5470,7 @@ mod tests {
         });
         let r38_resolve = tokio::spawn({
             let r38_state = Arc::clone(&r38_state);
-            async move {
-                resolve_slack_target_run(&r38_state, None, "C-RES", Some("1700000000.000600")).await
-            }
+            async move { resolve_slack_thread_run(&r38_state, "C-RES", "1700000000.000600").await }
         });
         r38_list_entered.notified().await;
         // Delayed slash introduction for B completes mid-recovery while B is already marked
@@ -5858,10 +5623,7 @@ mod tests {
         });
         let miss_resolve = tokio::spawn({
             let miss_state = Arc::clone(&miss_state);
-            async move {
-                resolve_slack_target_run(&miss_state, None, "C-MISS", Some("1700000000.000700"))
-                    .await
-            }
+            async move { resolve_slack_thread_run(&miss_state, "C-MISS", "1700000000.000700").await }
         });
         miss_list_entered.notified().await;
         // B's delayed intro completes on an empty correlation table before any stop event arrives.
@@ -6102,16 +5864,23 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Unavailable);
         assert!(!cstate.lock().await.recovery_complete);
         assert_eq!(
-            cstate.lock().await.get_latest("C-PARTIAL"),
+            correlations
+                .lock()
+                .await
+                .get_thread("C-PARTIAL", "1700000000.000200"),
             None,
             "partial page-1 run A must not be installed when page 2 fails"
         );
 
-        // 2. Processing `run_started` for newer active B supersedes cached active A independent of Slack API delivery.
-        cstate
-            .lock()
-            .await
-            .record_active("C-PARTIAL".into(), older_a.clone());
+        // 2. Processing `run_started` for newer active B supersedes active A in their thread, independent of Slack API delivery.
+        correlations.lock().await.record_posted_root(
+            older_a.clone(),
+            "C-PARTIAL".into(),
+            Some("1700000000.000200".into()),
+            true,
+            Some(true),
+            &BTreeSet::new(),
+        );
         let start_ev = PublicEventRecord {
             position: 42,
             kind: "run_started".into(),
@@ -6122,25 +5891,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            cstate.lock().await.get_latest("C-PARTIAL"),
-            Some(newer_b.clone()),
+            correlations
+                .lock()
+                .await
+                .get_thread("C-PARTIAL", "1700000000.000200"),
+            Some(&newer_b),
             "run_started must recover B's Slack fingerprint and supersede older active run A"
         );
 
-        // 3. Non-Slack run (Jira/CLI) must NEVER hijack Slack channel command routing.
+        // 3. A run that Slack did not start (Jira/CLI) must never enter the table of Slack threads.
         let non_slack_ev = PublicEventRecord {
             position: 43,
             kind: "run_started".into(),
-            run_id: non_slack_c,
+            run_id: non_slack_c.clone(),
             payload: json!({}),
         };
         apply_slack_poller_lifecycle_event(&client, &non_slack_ev, &correlations, &cstate)
             .await
             .unwrap();
-        assert_eq!(
-            cstate.lock().await.get_latest("C-PARTIAL"),
-            Some(newer_b),
-            "non-Slack runs must never displace Slack channel command routing"
+        assert!(
+            correlations.lock().await.get_run(&non_slack_c).is_none(),
+            "a non-Slack run must not be taken for a run of a channel"
         );
 
         // 4. Failed lifecycle `run.get` must invalidate `recovery_complete` so implicit commands
@@ -6188,14 +5959,9 @@ mod tests {
             pending_confirms: Mutex::new(BTreeMap::new()),
             confirm_seq: AtomicU64::new(1),
         };
-        let thread_err = resolve_slack_target_run(
-            &state,
-            None,
-            "C-PARTIAL",
-            Some("1700000000.000200"),
-        )
-        .await
-        .expect_err("persisted thread lookup must fail closed when recovery_complete is false and recovery fails");
+        let thread_err = resolve_slack_thread_run(&state, "C-PARTIAL", "1700000000.000200")
+            .await
+            .expect_err("persisted thread lookup must fail closed when recovery_complete is false and recovery fails");
         assert_eq!(thread_err.code, ErrorCode::Unavailable);
         server.abort();
     }
@@ -6370,10 +6136,6 @@ mod tests {
         );
         let correlations = Arc::new(Mutex::new(SlackCorrelationTable::default()));
         let cstate = Arc::new(Mutex::new(ChannelRunState::default()));
-        cstate
-            .lock()
-            .await
-            .record_active("C-DEFAULT".into(), slack_run_a.clone());
 
         // 1. Non-Slack Jira run B broadcasts to `default_channel`, caches & persists its thread ts
         // with `slack_origin: false`, then receives follow-up `decision_opened` and `run_resumed`.
@@ -6471,10 +6233,9 @@ mod tests {
         apply_slack_poller_lifecycle_event(&client, &resume_ev, &correlations, &cstate)
             .await
             .unwrap();
-        assert_eq!(
-            cstate.lock().await.get_latest("C-DEFAULT"),
-            Some(slack_run_a),
-            "follow-up run_resumed on cached broadcast run B must not displace active Slack run A"
+        assert!(
+            !(correlations.lock().await.get_run(&jira_run_b)).is_some_and(|run| run.slack_origin),
+            "follow-up run_resumed on cached broadcast run B must not make it a run of the channel"
         );
 
         // 2. Concurrent recovery vs lifecycle failure invalidation: an in-flight `recover_slack_mappings`
@@ -6498,7 +6259,7 @@ mod tests {
         });
         let resolve_task = tokio::spawn({
             let state = Arc::clone(&state);
-            async move { resolve_slack_target_run(&state, None, "C-DEFAULT", None).await }
+            async move { resolve_slack_thread_run(&state, "C-DEFAULT", "1700000000.000900").await }
         });
         list_entered.notified().await;
         let fail_ev = PublicEventRecord {

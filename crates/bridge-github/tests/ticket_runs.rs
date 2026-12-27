@@ -611,7 +611,7 @@ async fn a_label_added_later_starts_the_work_it_brings() {
 /// With a run in each of two projects, a command on the issue goes to the run it names or to the
 /// only one whose state it fits. Otherwise it goes to none, and the issue gets one answer with the
 /// command for each run.
-/// Reached by: `crates/client/src/ticket_command.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+/// Reached by: `crates/client/src/written_command.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     let server = Server::start().await;
@@ -722,7 +722,7 @@ async fn only_somebody_who_can_act_on_a_run_is_told_which_runs_an_issue_has() {
 
 /// Every comment about a run names its project and its workflow beside its short id, because the
 /// issue can have a run in another project.
-/// Reached by: `crates/client/src/ticket_command.rs`
+/// Reached by: `crates/client/src/written_command.rs`
 #[tokio::test]
 async fn a_comment_about_a_run_names_its_project_and_workflow() {
     let server = Server::start().await;

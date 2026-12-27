@@ -297,7 +297,7 @@ pub(crate) fn command_line(body: &str) -> Result<Option<&str>, ProtocolError> {
 
 /// Parses the argument string following `/yunta` in a Slack thread, which belongs to one run, and
 /// refuses `--run <ref>` there so a command cannot silently hit another one. A ticket can have
-/// several runs, so its commands are read by [`TicketCommand`](crate::ticket_command::TicketCommand).
+/// several runs, so its commands are read by [`WrittenCommand`](crate::written_command::WrittenCommand).
 pub fn parse_bridge_command_args(args_str: &str) -> Result<BridgeCommand, ProtocolError> {
     let (explicit_run, cmd) = parse_bridge_command_args_with_run(args_str)?;
     if explicit_run.is_some() {
@@ -1362,7 +1362,7 @@ mod tests {
     }
 
     /// People name a ticket with `#`, so it is a character of a command like any other.
-    /// Reached by: `crates/client/src/command_words.rs`, `crates/client/src/ticket_command.rs`
+    /// Reached by: `crates/client/src/command_words.rs`, `crates/client/src/written_command.rs`
     #[test]
     fn a_ticket_named_with_a_hash_stays_in_the_words() {
         for (line, message) in [

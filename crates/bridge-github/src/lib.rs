@@ -21,7 +21,7 @@ use yunta_client::bridge::{
     verify_prefixed_hmac_sha256,
 };
 use yunta_client::http::HttpClient;
-use yunta_client::ticket_command::run_name;
+use yunta_client::written_command::run_name;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
 use yunta_domain::id::DecisionId;

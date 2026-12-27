@@ -22,7 +22,7 @@ use yunta_client::bridge::{
 };
 use yunta_client::http::HttpClient;
 use yunta_client::not_started::{submit_from_ticket, Commander};
-use yunta_client::ticket_command::{RunChoice, TicketCommand};
+use yunta_client::written_command::{RunChoice, WrittenCommand};
 use yunta_domain::event::RunStatus;
 use yunta_domain::ingestion::{
     ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
@@ -835,7 +835,7 @@ async fn dispatch_github_event_inner(
             {
                 return Ok(json!({ "ok": true, "ignored": "bot_commenter" }));
             }
-            let Some(command) = TicketCommand::read(&comment.body)? else {
+            let Some(command) = WrittenCommand::read(&comment.body)? else {
                 return Ok(json!({ "ok": true, "ignored": "no_command" }));
             };
 

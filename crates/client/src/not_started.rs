@@ -23,7 +23,7 @@ use yunta_protocol::views::RunView;
 
 use crate::bridge::runs_of_ticket;
 use crate::http::HttpClient;
-use crate::ticket_command::{code, run_name};
+use crate::written_command::{code, run_name};
 
 /// Who wrote a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,7 +246,7 @@ fn already_there(run: &RunView, can_act: bool) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::ticket_command::tests::runs;
+    use crate::written_command::tests::runs;
     use serde_json::Value;
     use yunta_domain::event::RunStatus;
 

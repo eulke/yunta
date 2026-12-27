@@ -672,7 +672,7 @@ async fn an_update_starts_the_work_it_brings() {
 /// With a run in each of two projects, a command on the issue goes to the run it names or to the
 /// only one whose state it fits. Otherwise it goes to none, and the issue gets one answer with the
 /// command for each run.
-/// Reached by: `crates/client/src/ticket_command.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+/// Reached by: `crates/client/src/written_command.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     let server = Server::start().await;
@@ -750,7 +750,7 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
 
 /// The issue is done when the last of its runs is over and one of them finished. Until then the
 /// comment of a run that finished says which one is still open.
-/// Reached by: `crates/engine/src/engine.rs`, `crates/client/src/ticket_command.rs`
+/// Reached by: `crates/engine/src/engine.rs`, `crates/client/src/written_command.rs`
 #[tokio::test]
 async fn an_issue_is_done_when_its_last_run_is_over() {
     let server = Server::start().await;

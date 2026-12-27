@@ -45,7 +45,7 @@ use yunta_client::bridge::{
 };
 use yunta_client::http::HttpClient;
 use yunta_client::not_started::{submit_from_ticket, Commander};
-use yunta_client::ticket_command::{run_name, RunChoice, TicketCommand};
+use yunta_client::written_command::{run_name, RunChoice, WrittenCommand};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, RunId};
@@ -814,7 +814,7 @@ async fn dispatch_jira_event(
     }
 
     let command = match ev.comment_body.as_deref() {
-        Some(comment) => TicketCommand::read(comment)?,
+        Some(comment) => WrittenCommand::read(comment)?,
         None => None,
     };
 

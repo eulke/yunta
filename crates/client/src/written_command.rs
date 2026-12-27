@@ -1,13 +1,13 @@
-//! A `/yunta` command written on a ticket, and the run it goes to.
+//! A `/yunta` command as a person wrote it, and the run it goes to.
 //!
-//! One ticket can have a run in each of several projects. A command that names no run goes by what
-//! the runs are doing: `stop` means one that works or waits, `resume` one that stopped, `decide` the
-//! one that waits for the answer. When several fit, nothing is sent: the ticket gets a question with
-//! the person's own command once per run. Taking the newest run instead would send an answer or a
-//! message to work the person did not mean, and nobody would see it.
+//! A ticket and a Slack channel can have a run in each of several projects. A command that names no
+//! run goes by what the runs are doing: `stop` means one that works or waits, `resume` one that
+//! stopped, `decide` the one that waits for the answer. When several fit, nothing is sent: the
+//! person gets a question with their own command once per run. Taking the newest run instead would
+//! send an answer or a message to work the person did not mean, and nobody would see it.
 //!
-//! Every ticket connector uses it. It reaches neither the daemon nor the ticket: the connector reads
-//! the runs of the ticket, sends the command and posts the question.
+//! Every connector uses it. It reaches neither the daemon nor the person: the connector reads the
+//! runs of the ticket or the channel, sends the command and gives the question.
 
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{RunId, RunRef, RunRefMatch};
@@ -17,17 +17,17 @@ use yunta_protocol::views::RunView;
 use crate::bridge::{command_line, parse_bridge_command_args_with_run, BridgeCommand};
 use crate::command_words;
 
-/// The flag that names a run on a ticket.
+/// The flag that names the run of a command.
 const RUN_FLAG: &str = "--run";
 
 /// Bytes of a question that repeats the command for each run. Jira takes 32,768 characters in a
 /// comment, and a connector adds its own mark after the question.
 const LONGEST_QUESTION: usize = 30_000;
 
-/// A command as a person wrote it on a ticket, with the run they named, if any.
+/// A command as a person wrote it, with the run they named, if any.
 /// Not [`BridgeCommand`], which says what to do and not to which run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TicketCommand {
+pub struct WrittenCommand {
     pub command: BridgeCommand,
     /// The id of a run or its last characters.
     pub run: Option<String>,
@@ -35,15 +35,15 @@ pub struct TicketCommand {
     line: String,
 }
 
-/// Where a command goes among the runs of its ticket.
+/// Where a command goes among the runs of its ticket or its channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunChoice {
     Run(RunId),
-    /// Nothing is sent, and the ticket gets this question.
+    /// Nothing is sent, and the person gets this question.
     Ask(RunQuestion),
 }
 
-/// What the ticket gets when a command does not say which of its runs it means.
+/// What a person gets when their command does not say which of several runs it means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunQuestion {
     /// Why nothing was sent: `several_runs` or `unknown_run`.
@@ -52,12 +52,14 @@ pub struct RunQuestion {
     pub text: String,
 }
 
-impl TicketCommand {
+impl WrittenCommand {
     /// Reads the first command line of a comment, outside its code blocks. `None` when it has none.
     pub fn read(comment: &str) -> Result<Option<Self>, ProtocolError> {
-        let Some(line) = command_line(comment)? else {
-            return Ok(None);
-        };
+        command_line(comment)?.map(Self::from_line).transpose()
+    }
+
+    /// Reads `line`, what follows `/yunta`.
+    pub fn from_line(line: &str) -> Result<Self, ProtocolError> {
         let (run, command) = parse_bridge_command_args_with_run(line)?;
         if run.is_some() && matches!(command, BridgeCommand::Run(_)) {
             return Err(ProtocolError::invalid(
@@ -65,14 +67,15 @@ impl TicketCommand {
                 "`/yunta run` starts a run of its own, so it takes no `--run`",
             ));
         }
-        Ok(Some(Self {
+        Ok(Self {
             command,
             run,
             line: command_words::without_run(line),
-        }))
+        })
     }
 
-    /// Chooses among `runs`, the runs of the ticket in any order. `None` when it has none.
+    /// Chooses among `runs`, those of the ticket or the channel in any order. `None` when there is
+    /// none.
     ///
     /// With no run the command fits, it goes to the newest one and the daemon says why that run
     /// cannot take it.
@@ -88,7 +91,8 @@ impl TicketCommand {
             if let Ok(RunRefMatch::Unique(run)) = found {
                 return Some(RunChoice::Run(run));
             }
-            let opening = "The `--run` of this command does not name one of this ticket's runs, so nothing was sent.";
+            let opening =
+                "The `--run` of this command names none of the runs here, so nothing was sent.";
             let offered = if fitting.is_empty() { &runs } else { &fitting };
             return Some(RunChoice::Ask(RunQuestion {
                 reason: "unknown_run",
@@ -100,7 +104,7 @@ impl TicketCommand {
             [only] => RunChoice::Run(only.id.clone()),
             several => {
                 let opening = format!(
-                    "This ticket has {} runs that can take this command, so nothing was sent.",
+                    "{} runs can take this command, so nothing was sent.",
                     several.len()
                 );
                 RunChoice::Ask(RunQuestion {
@@ -218,8 +222,8 @@ pub(crate) mod tests {
         RunId::parse(format!("01JGT5Z0Q7W8E9R4F2K9QA00{place:02}")).unwrap()
     }
 
-    fn read(line: &str) -> TicketCommand {
-        TicketCommand::read(line).unwrap().unwrap()
+    fn read(line: &str) -> WrittenCommand {
+        WrittenCommand::read(line).unwrap().unwrap()
     }
 
     fn goes_to(run: &RunId) -> Option<RunChoice> {
@@ -368,12 +372,12 @@ pub(crate) mod tests {
         };
         assert_eq!(
             question.text,
-            "This ticket has 2 runs that can take this command, so nothing was sent. \
+            "2 runs can take this command, so nothing was sent. \
              Send it again for the run you mean:\n\
              \n- `QA0001` (`mobile`, `yunta/fix`) is waiting: `/yunta --run QA0001 stop`\
              \n- `QA0000` (`shop`, `yunta/fix`) is running: `/yunta --run QA0000 stop`"
         );
-        assert_eq!(TicketCommand::read(&question.text).unwrap(), None);
+        assert_eq!(WrittenCommand::read(&question.text).unwrap(), None);
 
         // A command too long to repeat is asked for with its flag alone.
         let long = format!("/yunta say {}", "word ".repeat(LONGEST_QUESTION / 5));
@@ -508,19 +512,19 @@ pub(crate) mod tests {
             assert_eq!(read(line).run, named, "{line}");
         }
 
-        let refused = TicketCommand::read("/yunta run --run 4F2K9Q yunta/fix").unwrap_err();
+        let refused = WrittenCommand::read("/yunta run --run 4F2K9Q yunta/fix").unwrap_err();
         assert_eq!(refused.rule.as_deref(), Some("unsupported_run_flag"));
         // The session it names is missing, and what follows is not taken for it.
         for line in [
             "/yunta stop --run 4F2K9Q --run 4F2K9R",
             "/yunta say --session --run --run 4F2K9Q hello",
         ] {
-            assert!(TicketCommand::read(line).is_err(), "{line}");
+            assert!(WrittenCommand::read(line).is_err(), "{line}");
         }
         let named = read("/yunta say --session '--run' --run 4F2K9Q hello");
         assert_eq!(named.run.as_deref(), Some("4F2K9Q"));
         let session = Some("--run".to_owned());
         assert!(matches!(named.command, BridgeCommand::Say { session: of, .. } if of == session));
-        assert_eq!(TicketCommand::read("Looks good to me").unwrap(), None);
+        assert_eq!(WrittenCommand::read("Looks good to me").unwrap(), None);
     }
 }
