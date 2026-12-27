@@ -11,7 +11,7 @@ A workflow file declares `version: 1`, optional `inputs`, optional `defaults`, a
 | Order steps | `after: [node_a]` | Acyclic graph; downstream nodes wait for prerequisites. Declare `context` separately for data reads. |
 | Branch conditionally | `when: '<expr>'` | Every referenced gate choice or node output must be reachable on that route. |
 | Loop back for revision | Gate option `to: fix`, `max: 2` | Target node must be reachable and return loops stay bounded. |
-| Restrict file writes | `permissions: edit` + `scope: ["src/**"]` | Enforced by OS confinement and `PolicyBroker`; keep protected tests outside write scope. |
+| Restrict file writes | `permissions: edit` + `scope: ["src/**"]` | A file tool of the agent is refused outside `scope`, and a step that changed anything outside it does not pass. The OS sandbox opens the whole worktree except its [protected paths](../explanation/security-and-sessions.md#who-holds-what-a-step-may-write), so name in `judges` the tests that nobody should change. |
 | Require proof at delivery | `invariant: true` on `kind: command` | Invariants stand alone (no `after:` edge) and run automatically before delivery gates. |
 | Compose another workflow | `kind: call`, `workflow: <name>` | Validates typed inputs and gates, rejects cycles, and enforces `limits.call_depth`. |
 | Publish a pull request | `kind: pull_request` | Checks target base, forge credentials, and prior approval gates. |

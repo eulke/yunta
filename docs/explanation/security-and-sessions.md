@@ -2,9 +2,28 @@
 
 Yunta runs every coding agent CLI inside an operating-system sandbox (`sandbox-exec` on macOS and `bubblewrap` on Linux) unless a machine administrator explicitly configures `sandbox: external` inside an outer VM or container. There is no silent fallback to unconfined execution.
 
-## How write confinement protects tests
+## Who holds what a step may write
 
-In the [backoff workflow](../guides/writing-workflows.md), the `fix` agent can edit only `src/**`. Protected files—including `tests/retry.sh`, `.git`, and `.yunta/`—remain read-only at the OS layer, and Yunta evaluates `retry-tests` in a separate confined command process.
+In the [backoff workflow](../guides/writing-workflows.md), the `fix` agent has `scope: ["src/**"]`. Three parts hold what it writes, and each one covers what the others cannot:
+
+| Part | What it holds | When |
+| --- | --- | --- |
+| **The OS sandbox** | Every process of the agent writes only in the worktree of the run, except in its protected paths. It does not know the `scope`. | At each write |
+| **The policy broker** | The file tools of the agent write only in the `scope`. It does not see what a command writes. | Before each write |
+| **The audit** | All the changes of the step are in the `scope`, whatever made them. Otherwise the step does not pass: the agent reverts them, or asks for more with `request_scope`. | When the step ends |
+
+So a command of the agent can change a file in `tests/`, and that change never leaves the step. Yunta runs `retry-tests` after it, in a separate process with a box of its own.
+
+To close files for the OS sandbox too, name them in `.yunta/config.yaml`:
+
+```yaml
+version: 1
+judges: ["tests/**"]
+```
+
+- **`judges`** are the files that judge the work. Only a plan with a task about one of them opens it, after you approve that file.
+- **`permissions.paths.deny`** closes any other path, and a plan that asks for it is refused.
+- **`.git`, `.yunta/`, `AGENTS.md` and `CLAUDE.md`** are always closed, and so are the [settings of your tools](#the-settings-of-your-tools) that the `scope` does not name.
 
 ## Confinement model
 

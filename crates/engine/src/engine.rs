@@ -45,6 +45,9 @@ use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
 use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
+use yunta_environments::{
+    ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
+};
 use yunta_exec::command::run_confined_command;
 use yunta_forge::port::{ForgeFactory, ForgePort, StaticForgeFactory};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -67,9 +70,6 @@ use yunta_protocol::views::{
     VerifyReport, VoiceMessage, WorkflowInputView, WrittenAmount,
 };
 use yunta_providers::declaration::ProviderDeclaration;
-use yunta_sandbox::compose::{
-    ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
-};
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::host_paths::HostPaths;
 use yunta_sandbox::process::ProcessMark;

@@ -119,7 +119,9 @@ pub(super) fn discarded_results(text: &str) -> usize {
 
 /// Enforces subprocess spawning ownership across production crates via `syn`:
 /// - `git` is launched only by `crates/workspace`.
-/// - `sandbox-exec`, `bwrap`, `docker`, `podman`, `kubectl` are launched only by `crates/sandbox`.
+/// - `sandbox-exec` and `bwrap` are launched only by `crates/sandbox`.
+/// - `docker`, `podman` and `kubectl` are launched by no crate: `crates/environments` calls the
+///   API of the container engine, and `crates/engine` the one of the cluster.
 /// - Agent CLIs (`claude`, `codex`, `agy`) are launched only by `crates/providers`.
 /// - `portable_pty::CommandBuilder::new` is permitted only inside `crates/desktop/src/terminal/`.
 /// - Generic `Command::new` outside `workspace`, `sandbox`, `providers`, `server`, `cli`,
@@ -245,15 +247,12 @@ fn violates_command_owner(
         }
         if matches!(
             bin,
-            "sandbox-exec"
-                | "/usr/bin/sandbox-exec"
-                | "bwrap"
-                | "/usr/bin/bwrap"
-                | "docker"
-                | "podman"
-                | "kubectl"
+            "sandbox-exec" | "/usr/bin/sandbox-exec" | "bwrap" | "/usr/bin/bwrap"
         ) {
             return crate_name != "sandbox";
+        }
+        if matches!(bin, "docker" | "podman" | "kubectl") {
+            return true;
         }
         if matches!(bin, "claude" | "codex" | "agy") {
             return crate_name != "providers";
@@ -903,7 +902,7 @@ mod tests {
                 ),
                 (
                     "crates/sandbox/src/lib.rs",
-                    "fn f() { let _ = Command::new(\"bwrap\"); }\n",
+                    "fn f() { let _ = Command::new(\"bwrap\"); let _ = Command::new(\"docker\"); }\n",
                 ),
                 (
                     "crates/desktop/src/terminal/pty_unix.rs",
@@ -923,7 +922,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(command_new_outside_owner(root.path()).unwrap(), 5);
+        assert_eq!(command_new_outside_owner(root.path()).unwrap(), 6);
     }
 
     #[test]

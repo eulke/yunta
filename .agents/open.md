@@ -58,7 +58,17 @@ The session proxy builds it empty, and private gateways pass as pinned endpoints
 ### pnpm does not change a `node_modules` that another box installed
 Paths: `crates/sandbox/src/tools_home.rs`
 
-pnpm writes the path of its store in `node_modules`, and on macOS the home of the tools is at another path in each box. So `pnpm add` stops with `ERR_PNPM_UNEXPECTED_STORE` in a tree that another box or the person installed, and `pnpm install` asks for `CI=true`, with which it installs everything again. The store of the person has the same trouble while the box cannot write in it. It works once the store has one path for all the boxes of a tree and what one leaves there reaches no other.
+pnpm writes the path of its store in `node_modules`, and on macOS each box has its home at another path. So `pnpm add` stops with `ERR_PNPM_UNEXPECTED_STORE`, and `pnpm install` starts over, with `CI=true`. It works once the boxes of a tree share the path of the store, and what one leaves there reaches no other.
+
+### A command of an agent can read the credential of its CLI
+Paths: `crates/sandbox/src/proxy.rs`, `crates/providers/src/launch/resolve.rs`
+
+They share one box, so what the CLI reads to sign in, its commands read too. The box holds no credential once the proxy adds it to the requests, which takes a proxy that opens the TLS of the provider and a CLI that signs in with a word of no worth.
+
+### A box shares the kernel of its machine
+Paths: `crates/sandbox/src/confinement.rs`
+
+A fault in the kernel opens every box. A small virtual machine for each is a third form of `Confinement`, once somebody measures what it costs a command.
 
 ### `bwrap` is found on the daemon's own `PATH`
 Paths: `crates/sandbox/src/bwrap.rs`

@@ -7229,6 +7229,7 @@ dependencies = [
  "yunta-blocking",
  "yunta-contract",
  "yunta-domain",
+ "yunta-environments",
  "yunta-exec",
  "yunta-forge",
  "yunta-protocol",
@@ -7237,6 +7238,21 @@ dependencies = [
  "yunta-store",
  "yunta-testkit",
  "yunta-workspace",
+]
+
+[[package]]
+name = "yunta-environments"
+version = "0.2.0"
+dependencies = [
+ "bollard",
+ "bytesize",
+ "futures-util",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "yunta-domain",
+ "yunta-sandbox",
 ]
 
 [[package]]
@@ -7354,11 +7370,8 @@ version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
- "bollard",
  "bytes",
- "bytesize",
  "directories",
- "futures-util",
  "getrandom 0.4.4",
  "http",
  "http-body-util",
@@ -7441,6 +7454,7 @@ dependencies = [
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
+ "yunta-environments",
  "yunta-forge",
  "yunta-protocol",
  "yunta-providers",

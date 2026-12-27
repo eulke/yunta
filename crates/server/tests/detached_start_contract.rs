@@ -56,6 +56,7 @@ use yunta_domain::merge_queue::{
 };
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::trust::DaemonCaBundle;
+use yunta_environments::ComposeBackend;
 use yunta_forge::port::{
     CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestRecord, PullRequestSpec,
     PullRequestState,
@@ -69,7 +70,6 @@ use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
 use yunta_protocol::views::{
     PreflightIssueKind, PreflightReport, PullRequestView, RunView, SubscriptionEvent,
 };
-use yunta_sandbox::compose::ComposeBackend;
 use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -2287,7 +2287,7 @@ async fn silent_container_engine() -> (ComposeBackend, Arc<AtomicUsize>) {
 /// A daemon that stops asks for the environments of all its runs to be taken down at once, and
 /// goes on when nobody answers it.
 ///
-/// Reached by: `crates/engine/src/engine.rs`, `crates/sandbox/src/compose.rs`
+/// Reached by: `crates/engine/src/engine.rs`, `crates/environments/src/lib.rs`
 #[tokio::test]
 async fn a_daemon_that_stops_does_not_wait_for_a_silent_container_engine() {
     let fx = fixture();

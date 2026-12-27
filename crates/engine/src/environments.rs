@@ -13,9 +13,9 @@ use yunta_domain::config::Config;
 use yunta_domain::environment::env_vars_for_endpoints;
 use yunta_domain::event::{Actor, EventBody};
 use yunta_domain::id::{CommandName, EnvName, RunId, StepId};
+use yunta_environments::ProvisionedEnvironment;
 use yunta_exec::command::run_confined_command;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_sandbox::compose::ProvisionedEnvironment;
 use yunta_sandbox::confinement::EnvEndpoint;
 use yunta_sandbox::process::ProcessMark;
 

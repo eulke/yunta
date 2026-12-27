@@ -3772,8 +3772,8 @@ mod tests {
         EnvResetStrategy, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
     };
     use yunta_domain::id::{EnvName, Timestamp};
+    use yunta_environments::ComposeBackend;
     use yunta_forge::port::UnconfiguredForge;
-    use yunta_sandbox::compose::ComposeBackend;
 
     fn test_clock() -> crate::engine::Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))

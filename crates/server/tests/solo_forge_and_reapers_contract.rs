@@ -29,6 +29,7 @@ use yunta_domain::launch::SandboxBackend;
 use yunta_domain::merge_queue::MergeQueueConfig;
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
+use yunta_environments::ComposeBackend;
 use yunta_forge::port::{
     CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestRecord, PullRequestSpec,
 };
@@ -46,7 +47,6 @@ use yunta_providers::port::{
     BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent, SessionSpec,
     StopReason as ProviderStopReason, Turn,
 };
-use yunta_sandbox::compose::ComposeBackend;
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::policy::PolicyManager;

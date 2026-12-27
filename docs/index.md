@@ -13,7 +13,7 @@ Find a guide or try a working example.
 
 Yunta is a workflow engine for software teams working with coding agents. Keep steps, file scopes, checks, and human decision gates in Git. Give a model one confined job at a time—Yunta evaluates the tests and policies that decide what happens next.
 
-![A workflow in Git runs a confined editing agent inside an OS sandbox scoped to src/**, runs invariant tests outside the agent, and opens human review only on passing checks.](assets/flow.svg)
+![A workflow in Git runs an editing agent inside an OS sandbox, lets only changes to src/** pass, runs invariant tests outside the agent, and opens human review only on passing checks.](assets/flow.svg)
 
 ## The mental model in four pieces
 
@@ -29,7 +29,7 @@ Yunta is a workflow engine for software teams working with coding agents. Keep s
 | Layer | Owns | Examples |
 | --- | --- | --- |
 | **Coding agent CLI** | Code analysis, planning, and edits inside one confined session | Claude Code, Codex, Antigravity |
-| **Yunta** | Multi-phase routing, OS write scopes, external checks, human gates, and replay | `yunta run`, Studio, the run's thread, MCP |
+| **Yunta** | Multi-phase routing, OS sandboxes, write scopes, external checks, human gates, and replay | `yunta run`, Studio, the run's thread, MCP |
 | **Forge & CI** | Repository hosting, branch protection, and post-PR integration checks | GitHub Actions, GitHub PRs, Jira, Slack |
 
 ## See the engine judge three candidates

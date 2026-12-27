@@ -3654,7 +3654,7 @@ async fn an_environment_seed_that_cannot_launch_fails_its_node_into_its_failure_
     );
     let engine = fx.engine(yunta_testkit::agent_double::ProtocolTestMode::AutoFulfill);
     engine
-        .set_compose_backend(yunta_sandbox::compose::ComposeBackend::InMemory)
+        .set_compose_backend(yunta_environments::ComposeBackend::InMemory)
         .unwrap();
     let done = a_refused_launch_fails_its_step_and_retries(&fx, &engine, "go", "step").await;
     let events = engine.events_for_run(&done.id).unwrap();
