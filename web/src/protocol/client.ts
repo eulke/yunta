@@ -44,7 +44,7 @@ export class YuntaRpcError extends Error {
     super(error.fix || error.rule || error.code);
     this.name = "YuntaRpcError";
     this.code = error.code;
-    this.rule = error.rule;
+    this.rule = error.rule ?? undefined;
     this.data = error.data;
     this.fix = error.fix;
     this.httpStatus = httpStatus;

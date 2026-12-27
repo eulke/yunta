@@ -17,13 +17,6 @@ export const PROTOCOL_ERROR_CODES = [
 
 export type ProtocolErrorCode = (typeof PROTOCOL_ERROR_CODES)[number];
 
-export interface ProtocolError {
-  code: ProtocolErrorCode;
-  rule?: string | undefined;
-  data?: unknown;
-  fix: string;
-}
-
 export const SUBSCRIPTION_TOPICS = [
   "runs",
   "run:<run_id>",
