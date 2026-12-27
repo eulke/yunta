@@ -115,6 +115,7 @@ fn setup_repo() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
     }
 
     let forge = Arc::new(InMemoryForge::new());
+    forge.set_repository_url("https://github.com/acme/app");
     let engine = Arc::new(
         Engine::open(
             project,

@@ -36,7 +36,7 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::RunView;
 
 use crate::{
-    classify_github_trust, post_comment_async, prepare_github_public_event,
+    classify_github_trust, opened_by, post_comment_async, prepare_github_public_event,
     verify_github_signature, GitHubBridgeConfig, GITHUB_BRIDGE_MARKER,
 };
 
@@ -341,11 +341,11 @@ impl GitHubBridgeServer {
                             state.config.configured_repo.as_deref(),
                         )
                         .await?;
-                        if let Some((number, comment)) = prepared {
+                        if let Some((place, comment)) = prepared {
                             state
                                 .post_once(
                                     format!("{}/{}", ev.run_id, ev.position),
-                                    number,
+                                    place.number(),
                                     comment,
                                 )
                                 .await?;
@@ -636,13 +636,9 @@ fn repo_key(owner: &str, repo: &str) -> String {
 /// The run a pull request event is about: the one that opened the pull request. When several did,
 /// one at work goes before one that stopped, and that before one that is over.
 fn run_that_opened(ticket: &GitHubTicket, runs: Vec<RunView>) -> Option<RunView> {
-    let opened = runs.into_iter().filter(|run| {
-        let opened = run.pull_request.as_ref();
-        opened
-            .and_then(|pr| GitHubTicket::from_url(&pr.url))
-            .as_ref()
-            == Some(ticket)
-    });
+    let opened = runs
+        .into_iter()
+        .filter(|run| opened_by(run).as_ref() == Some(ticket));
     opened.max_by_key(|run| {
         let at_work = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
         (at_work, !run.status.is_final(), run.id.clone())

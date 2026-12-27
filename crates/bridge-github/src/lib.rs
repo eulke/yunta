@@ -173,20 +173,49 @@ fn ticket_of(run: &RunView) -> Option<GitHubTicket> {
     GitHubTicket::from_fingerprint(run.work_item_fingerprint.as_deref()?)
 }
 
-/// The number a comment about `run` goes to: its pull request once it has one, its ticket until then.
-/// `None` when it has neither or when one of them is not of `configured_repo`.
-fn comment_number(run: &RunView, configured_repo: Option<&str>) -> Option<u64> {
-    let ticket = ticket_of(run);
-    if let Some(expected) = configured_repo.map(str::trim).filter(|s| !s.is_empty()) {
-        let opened = run.pull_request.as_ref();
-        let opened = opened.and_then(|pr| GitHubTicket::from_url(&pr.url));
-        let mut known = ticket.iter().chain(&opened).peekable();
-        if known.peek().is_none() || known.any(|known| !known.is_of(expected)) {
-            return None;
+/// The pull request `run` opened, when its web address is a GitHub one.
+pub(crate) fn opened_by(run: &RunView) -> Option<GitHubTicket> {
+    GitHubTicket::from_url(&run.pull_request.as_ref()?.url)
+}
+
+/// Where a connector can say something about one run: on its ticket and on the pull request it
+/// opened, each when it is of the connector's repository. A number of another repository names
+/// something else in this one, so a run whose pull request is elsewhere is told by the connector of
+/// each.
+struct Places {
+    ticket: Option<GitHubTicket>,
+    opened: Option<GitHubTicket>,
+}
+
+impl Places {
+    /// A connector that was given no repository is of the one of the ticket, which came through it.
+    fn of(run: &RunView, configured_repo: Option<&str>) -> Self {
+        let (ticket, opened) = (ticket_of(run), opened_by(run));
+        let configured = configured_repo.map(str::trim).filter(|s| !s.is_empty());
+        let known = ticket.as_ref().or(opened.as_ref());
+        let own = configured.or(known.map(GitHubTicket::repository));
+        let own = own.map(str::to_owned);
+        let is_here = |place: &GitHubTicket| own.as_deref().is_some_and(|own| place.is_of(own));
+        Self {
+            ticket: ticket.filter(is_here),
+            opened: opened.filter(is_here),
         }
     }
-    let opened = run.pull_request.as_ref().map(|pr| pr.number);
-    opened.or(ticket.map(|ticket| ticket.number()))
+
+    /// The pull request, where the work is reviewed, or the ticket until there is one here.
+    fn first(&self) -> Option<&GitHubTicket> {
+        self.opened.as_ref().or(self.ticket.as_ref())
+    }
+}
+
+/// How a comment on `place` names `other`. GitHub reads a bare number as one of the same repository.
+fn name_from(place: &GitHubTicket, other: &GitHubTicket) -> String {
+    let (repository, number) = (other.repository(), other.number());
+    if place.is_of(repository) {
+        format!("#{number}")
+    } else {
+        format!("{repository}#{number}")
+    }
 }
 
 fn verification(run: &RunView) -> String {
@@ -359,14 +388,14 @@ pub fn classify_github_trust(
     WorkItemEnvelope::trust_from_github_association(author_association)
 }
 
-/// Prepares the outbound GitHub comment `(issue_or_pr_number, markdown_body)` for one
-/// [`PublicEventRecord`] using lock-free protocol calls.
+/// Prepares the outbound GitHub comment for one [`PublicEventRecord`], with the issue or the pull
+/// request it goes to, using lock-free protocol calls.
 pub(crate) async fn prepare_github_public_event(
     client: &HttpClient,
     ev: &PublicEventRecord,
     public_url: Option<&str>,
     configured_repo: Option<&str>,
-) -> Result<Option<(u64, String)>, ProtocolError> {
+) -> Result<Option<(GitHubTicket, String)>, ProtocolError> {
     if !matches!(
         ev.kind.as_str(),
         "decision_opened"
@@ -383,44 +412,50 @@ pub(crate) async fn prepare_github_public_event(
         run_id: ev.run_id.clone(),
     };
     let run: RunView = client.call("run.get", &run_params).await?;
-    let Some(number) = comment_number(&run, configured_repo) else {
+    let places = Places::of(&run, configured_repo);
+    let Some(place) = places.first().cloned() else {
         return Ok(None);
     };
     match ev.kind.as_str() {
         "pull_request_opened" => {
             // The pull request says it by itself, so only the ticket behind it is told.
-            let opened = ev.payload.get("number").and_then(serde_json::Value::as_u64);
-            let ticket = ticket_of(&run).map(|ticket| ticket.number());
-            let (Some(opened), Some(ticket)) = (opened, ticket.filter(|n| Some(*n) != opened))
+            let url = ev.payload.get("url").and_then(serde_json::Value::as_str);
+            let (Some(url), Some(ticket)) = (url, places.ticket) else {
+                return Ok(None);
+            };
+            let Some(opened) = GitHubTicket::from_url(url).filter(|opened| *opened != ticket)
             else {
                 return Ok(None);
             };
-            let url = ev.payload.get("url").and_then(serde_json::Value::as_str);
             let message = format!(
-                "Yunta opened pull request #{opened} for run {}: {}",
+                "Yunta opened pull request {} for run {}: {url}",
+                name_from(&ticket, &opened),
                 run_name(&run),
-                url.unwrap_or_default()
             );
             let comment = decorate_github_comment(&message, None, GITHUB_COMMENT_LIMIT);
             Ok(Some((ticket, comment)))
         }
         "merge_queue_merged" | "merge_queue_evicted" => {
             let said = |key: &str| ev.payload.get(key).and_then(serde_json::Value::as_str);
+            let opened = opened_by(&run).map_or_else(
+                || "the pull request".to_owned(),
+                |opened| format!("PR {}", name_from(&place, &opened)),
+            );
             let summary = if ev.kind == "merge_queue_merged" {
                 let sha = said("merge_sha").unwrap_or("merged");
                 format!(
-                    "Merge queue merged PR #{number} (`{sha}`) of run {}.",
+                    "Merge queue merged {opened} (`{sha}`) of run {}.",
                     run_name(&run)
                 )
             } else {
                 let reason = said("reason").unwrap_or("evicted");
                 format!(
-                    "Merge queue evicted PR #{number} of run {}: {reason}",
+                    "Merge queue evicted {opened} of run {}: {reason}",
                     run_name(&run)
                 )
             };
             let comment = decorate_github_comment(&summary, None, GITHUB_COMMENT_LIMIT);
-            Ok(Some((number, comment)))
+            Ok(Some((place, comment)))
         }
         "decision_opened" => {
             if run.status.is_final() || run.status == RunStatus::Stopped {
@@ -466,7 +501,7 @@ pub(crate) async fn prepare_github_public_event(
             let raw = format_decision_comment_with_run(&dec, Some(&run), GITHUB_COMMENT_LIMIT);
             let comment =
                 decorate_github_comment(&raw, review_link.as_deref(), GITHUB_COMMENT_LIMIT);
-            Ok(Some((number, comment)))
+            Ok(Some((place, comment)))
         }
         _ => {
             let Some(mut message) = status_message(&run, &ev.kind) else {
@@ -493,7 +528,7 @@ pub(crate) async fn prepare_github_public_event(
                 url.as_deref().map(|u| (label, u)),
                 GITHUB_COMMENT_LIMIT,
             );
-            Ok(Some((number, comment)))
+            Ok(Some((place, comment)))
         }
     }
 }

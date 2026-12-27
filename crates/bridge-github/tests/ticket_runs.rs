@@ -26,6 +26,13 @@ use yunta_testkit::parity::until;
 
 const SECRET: &str = "gh-ticket-secret";
 
+/// The config of each project. Until a person trusts a project more, its runs edit nothing but tests.
+const CONFIG: &str = "version: 1
+workspace: {test_paths: [READY.md]}
+runners:
+  builder: {provider: claude, model: sonnet}
+";
+
 const FIX_WF: &str = r#"version: 1
 description: Fix what the ticket says
 defaults:
@@ -38,11 +45,48 @@ nodes:
     outputs: { summary: text }
 "#;
 
+/// Opens a pull request and asks a person about it.
+const SHIP_WF: &str = r#"version: 1
+description: Ship a change
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  change:
+    kind: command
+    permissions: edit
+    scope: test_paths
+    script: "printf 'ready\n' > READY.md"
+  open:
+    kind: pull_request
+    after: [change]
+    title: Ready to ship
+  look:
+    kind: gate
+    after: [open]
+    ask: always
+    options: [{id: approve, label: Approve}]
+"#;
+
+/// A GitHub that has the issue or the pull request `number`, which are numbered together. It takes
+/// comments on the numbers it has.
+fn forge_with(number: u64) -> Arc<InMemoryForge> {
+    let forge = InMemoryForge::new();
+    let known = json!({
+        "number": number, "url": format!("https://github.com/acme/app/issues/{number}"),
+        "title": "Fix the cart", "body": "", "state": "open", "draft": false, "head_branch": "",
+        "base_branch": "main", "head_sha": "",
+    });
+    forge.seed_pull_request(serde_json::from_value(known).unwrap());
+    Arc::new(forge)
+}
+
 /// A daemon with the projects `shop` and `mobile` behind a GitHub connector. Agents open their
 /// session once `hold` lets them.
 struct Server {
     _tmp: TempDir,
     daemon: Arc<Dispatcher>,
+    /// The address a connector reaches it at, and its token.
+    daemon_at: (String, String),
     remote: RemoteServer,
     bridge: GitHubBridgeServer,
     forge: Arc<InMemoryForge>,
@@ -57,12 +101,11 @@ impl Server {
         for project in ["shop", "mobile"] {
             let root = tmp.path().join(project);
             std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
-            std::fs::write(
-                root.join(".yunta/config.yaml"),
-                "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
-            )
-            .unwrap();
-            std::fs::write(root.join(".yunta/workflows/fix.yaml"), FIX_WF).unwrap();
+            std::fs::write(root.join(".yunta/config.yaml"), CONFIG).unwrap();
+            for (name, workflow) in [("fix", FIX_WF), ("ship", SHIP_WF)] {
+                let path = root.join(format!(".yunta/workflows/{name}.yaml"));
+                std::fs::write(path, workflow).unwrap();
+            }
             for args in [
                 &["init", "-b", "main"][..],
                 &["config", "user.email", "test@example.com"][..],
@@ -78,15 +121,7 @@ impl Server {
             }
         }
 
-        let forge = Arc::new(InMemoryForge::new());
-        // GitHub numbers issues and pull requests together. The double takes comments on the numbers
-        // it was given.
-        let issue = json!({
-            "number": 7, "url": "https://github.com/acme/app/issues/7", "title": "Fix the cart",
-            "body": "", "state": "open", "draft": false, "head_branch": "", "base_branch": "main",
-            "head_sha": "",
-        });
-        forge.seed_pull_request(serde_json::from_value(issue).unwrap());
+        let forge = forge_with(7);
         let data = tmp.path().join("data");
         let engine = Engine::open(
             tmp.path().join("shop"),
@@ -133,18 +168,10 @@ impl Server {
         let relay = token("gh-relay", Role::BridgeRelay);
         let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&daemon));
         let remote = remote.await.unwrap();
-        let address = remote.local_addr().to_string();
-        let client =
-            HttpClient::connect(&address, &relay, "gh-ticket-runs", "0.1.0", Surface::Bridge);
-        let config = GitHubBridgeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            webhook_secret: SECRET.into(),
-            poll_interval: Duration::from_millis(25),
-            ..GitHubBridgeConfig::default()
-        };
-        let bridge = GitHubBridgeServer::bind(config, client.await.unwrap(), forge.clone());
+        let daemon_at = (remote.local_addr().to_string(), relay);
         let server = Self {
-            bridge: bridge.await.unwrap(),
+            bridge: connect(&daemon_at, "issues", None, &forge).await,
+            daemon_at,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             _tmp: tmp,
             daemon,
@@ -172,13 +199,17 @@ impl Server {
 
     /// Starts a run of `project` for the issue `number`, which waits for a person to let it in.
     async fn run_for(&self, number: u64, project: &str) -> RunView {
+        self.run_of("fix", number, project).await
+    }
+
+    async fn run_of(&self, workflow: &str, number: u64, project: &str) -> RunView {
         let fingerprint = format!("github:acme/app#{number}");
         let envelope = json!({
             "source": "github",
             "external_id": format!("acme/app#{number}"),
             "fingerprint": fingerprint,
             "idempotency_key": format!("{fingerprint}/{project}"),
-            "target": {"project_id": project, "workflow": "fix"},
+            "target": {"project_id": project, "workflow": workflow},
             "payload": {"title": "Fix the cart"},
         });
         self.admin("ingestion.submit", json!({"envelope": envelope}))
@@ -261,10 +292,41 @@ impl Server {
         comments
     }
 
+    /// Answers the one decision `run` waits for.
+    async fn decide(&self, run: &RunView, option: &str) {
+        let run = self.daemon.engine().get_run(&run.id).unwrap();
+        let open = run.decisions.iter().find(|decision| decision.open);
+        let answer = json!({
+            "run_id": run.id, "decision_id": open.unwrap().id, "option": option,
+            "return_after_commit": true,
+        });
+        self.admin("decision.resolve", answer).await;
+    }
+
     async fn stop(self) {
         self.bridge.stop().await;
         self.remote.stop().await;
     }
+}
+
+/// A connector that reads events as `reader` and speaks in `forge`, which is `repository`.
+async fn connect(
+    (address, token): &(String, String),
+    reader: &str,
+    repository: Option<&str>,
+    forge: &Arc<InMemoryForge>,
+) -> GitHubBridgeServer {
+    let client = HttpClient::connect(address, token, reader, "0.1.0", Surface::Bridge);
+    let config = GitHubBridgeConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        webhook_secret: SECRET.into(),
+        reader_name: reader.into(),
+        configured_repo: repository.map(Into::into),
+        poll_interval: Duration::from_millis(25),
+        ..GitHubBridgeConfig::default()
+    };
+    let bridge = GitHubBridgeServer::bind(config, client.await.unwrap(), forge.clone());
+    bridge.await.unwrap()
 }
 
 /// The command a question offers for `run`.
@@ -450,5 +512,68 @@ async fn a_comment_about_a_run_names_its_project_and_workflow() {
     })
     .await;
     assert_eq!(comments_that("run finished", &shop), 0);
+    server.stop().await;
+}
+
+/// A run can open its pull request in another repository than its issue's. The connector of each
+/// repository tells its own, and a number of one is never used in the other, also when both have it.
+/// Reached by: `crates/domain/src/ticket.rs`
+#[tokio::test]
+async fn a_run_is_told_on_its_issue_and_on_its_pull_request_in_another_repository() {
+    let server = Server::start().await;
+    server
+        .forge
+        .set_repository_url("https://github.com/acme/mobile");
+    let mut connectors = Vec::new();
+    for (reader, repository) in [
+        ("app", Some("acme/app")),
+        ("mobile", Some("acme/mobile")),
+        ("none", None),
+        ("other", Some("acme/other")),
+    ] {
+        let forge = forge_with(8);
+        let bridge = connect(&server.daemon_at, reader, repository, &forge).await;
+        connectors.push((reader, forge, bridge));
+    }
+    let told = |words: &str| {
+        let count = |forge: &Arc<InMemoryForge>| {
+            let comments = forge.comments_for(8);
+            comments.iter().filter(|said| said.contains(words)).count()
+        };
+        let counts = connectors
+            .iter()
+            .map(|(name, forge, _)| (*name, count(forge)));
+        counts.collect::<Vec<_>>()
+    };
+
+    let run = server.run_of("ship", 8, "mobile").await;
+    until("the issue told that the run waits", || {
+        told("gate waiting") == [("app", 1), ("mobile", 0), ("none", 1), ("other", 0)]
+    })
+    .await;
+    server.decide(&run, "approve-run").await;
+    until("both told of the question about the pull request", || {
+        told("gate waiting") == [("app", 2), ("mobile", 1), ("none", 2), ("other", 0)]
+    })
+    .await;
+    let opened = server
+        .daemon
+        .engine()
+        .get_run(&run.id)
+        .unwrap()
+        .pull_request;
+    assert_eq!(opened.unwrap().url, "https://github.com/acme/mobile/pull/8");
+    assert_eq!(
+        told("Yunta opened pull request acme/mobile#8 for run"),
+        [("app", 1), ("mobile", 0), ("none", 1), ("other", 0)]
+    );
+    server.decide(&run, "approve").await;
+    until("both told of the end", || {
+        told("run finished") == [("app", 1), ("mobile", 1), ("none", 1), ("other", 0)]
+    })
+    .await;
+    for (_, _, bridge) in connectors {
+        bridge.stop().await;
+    }
     server.stop().await;
 }
