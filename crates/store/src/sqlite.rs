@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use yunta_domain::event::{
     Actor, DecisionKind, Event, EventBody, PublicEvent, RunOutcome, RunStatus,
@@ -209,6 +210,11 @@ impl PreparedIngestItem {
     }
 }
 
+/// How many compiled statements a connection keeps: more than the store has, which together take
+/// less than 2 MiB. A ticket from outside runs more than the 16 that `rusqlite` keeps, so each one
+/// would be dropped right before the next ticket asks for it, and compiled under the write lock.
+const KEPT_STATEMENTS: usize = 512;
+
 /// Bit shift packing `(running: u32, waiting: u32)` into one tear-free `AtomicU64`.
 const RUN_COUNTS_HIGH_SHIFT: u32 = 32;
 
@@ -285,6 +291,7 @@ impl SqliteStore {
         )
         .ok()
         .and_then(|rc| {
+            keep_statements_compiled(&rc).ok()?;
             rc.execute_batch(
                 "PRAGMA query_only = ON;
                  PRAGMA busy_timeout = 5000;
@@ -3831,7 +3838,18 @@ fn check_its_place(
     Ok(())
 }
 
+/// Makes `conn` compile each statement once.
+fn keep_statements_compiled(conn: &Connection) -> rusqlite::Result<()> {
+    conn.set_prepared_statement_cache_capacity(KEPT_STATEMENTS);
+    // Without this, SQLite compiles a kept statement again when another value could give it a
+    // better plan, which it believes of most that sort, join or take a limit. None has one here,
+    // because the store gathers no statistics to weigh a value with.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
+    Ok(())
+}
+
 fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
+    keep_statements_compiled(conn)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -5298,13 +5316,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn ingest_batch_deduplicates_within_same_transaction_and_isolates_savepoint_errors() {
-        let store = SqliteStore::open_in_memory().unwrap();
-        let r1 = RunId::from_parts(1_700_000_000_000, 1);
-        let r2 = RunId::from_parts(1_700_000_000_000, 2);
-        let r3 = RunId::from_parts(1_700_000_000_000, 3);
-        let make_created = |run: &RunId, seq: u64| Event {
+    fn run_of_a_ticket(run: &RunId, seq: u64) -> Event {
+        Event {
             run: run.clone(),
             seq: Seq::new(seq).unwrap(),
             at: Timestamp::from_millis(1_700_000_000_000),
@@ -5330,29 +5343,108 @@ mod tests {
                 project_config_blob: None,
                 remote_caller: false,
             },
-        };
+        }
+    }
 
-        let dec_id = DecisionId::from_parts(1_700_000_000_000, 10);
-        let follow = vec![(
-            Actor::engine(),
-            EventBody::DecisionOpened {
-                decision: dec_id,
-                decision_kind: DecisionKind::Gate,
-                node: NodePath::parse("gate-entry").unwrap(),
-                menu: vec![DecisionOption {
-                    id: OptionId::example(),
-                    label: "Approve".to_string(),
-                    offered: true,
-                    withheld_reason: None,
-                    to: None,
-                }],
-                commit: Some("abc123".to_string()),
-                expires_at: None,
-                parked_session: None,
-                discarded_auto: None,
-                allowed_approvers: None,
-            },
-        )];
+    fn question_about_a_ticket(decision: DecisionId) -> (Actor, EventBody) {
+        let question = EventBody::DecisionOpened {
+            decision,
+            decision_kind: DecisionKind::Gate,
+            node: NodePath::parse("gate-entry").unwrap(),
+            menu: vec![DecisionOption {
+                id: OptionId::example(),
+                label: "Approve".to_string(),
+                offered: true,
+                withheld_reason: None,
+                to: None,
+            }],
+            commit: Some("abc123".to_string()),
+            expires_at: None,
+            parked_session: None,
+            discarded_auto: None,
+            allowed_approvers: None,
+        };
+        (Actor::engine(), question)
+    }
+
+    /// A connection compiles each statement once, also one that sorts, joins or takes a limit. So
+    /// a ticket from outside pays for what it writes and reads, and for no compilation.
+    /// Reached by: `crates/store/src/server_state.rs`
+    #[test]
+    fn a_second_ticket_compiles_nothing() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("yunta.db")).unwrap();
+        let compiled = Arc::new(Mutex::new(Vec::new()));
+        for conn in [&store.conn, store.read_conn.as_ref().unwrap()] {
+            let compiled = Arc::clone(&compiled);
+            let record = move |statement: AuthContext<'_>| {
+                // Nobody keeps the text that opens or ends a transaction.
+                if !matches!(
+                    statement.action,
+                    AuthAction::Transaction { .. } | AuthAction::Savepoint { .. }
+                ) {
+                    compiled
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", statement.action));
+                }
+                Authorization::Allow
+            };
+            conn.lock().unwrap().authorizer(Some(record)).unwrap();
+        }
+
+        let now_ms = 1_700_000_000_000;
+        for nth in 1..=2 {
+            compiled.lock().unwrap().clear();
+            let run = RunId::from_parts(now_ms as u64, nth);
+            let work = IncidentKey {
+                fingerprint: format!("github:acme/app#{nth}"),
+                project_id: "shop".into(),
+                workspace: None,
+                workflow: Some("fix".into()),
+                words: None,
+            };
+            let ticket = PreparedIngestItem::prepare(
+                work,
+                Some(format!("event-{nth}")),
+                now_ms,
+                Cooldown::AsGiven,
+                run_of_a_ticket(&run, 1),
+                &[question_about_a_ticket(DecisionId::from_parts(
+                    now_ms as u64,
+                    nth,
+                ))],
+            )
+            .unwrap()
+            .with_audit_row((
+                now_ms,
+                "github".into(),
+                "ingestion.submit".into(),
+                "{}".into(),
+            ));
+            let started = store
+                .ingest_incident_and_create_run_batch(vec![ticket])
+                .unwrap();
+            assert_eq!(started[0].as_ref().unwrap().0, IncidentCheck::Accepted);
+            store.events_for_run_page(&run, 0, Some(10)).unwrap();
+            store.workspace_head("item:acme/app#1").unwrap();
+        }
+        assert_eq!(*compiled.lock().unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn ingest_batch_deduplicates_within_same_transaction_and_isolates_savepoint_errors() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let r1 = RunId::from_parts(1_700_000_000_000, 1);
+        let r2 = RunId::from_parts(1_700_000_000_000, 2);
+        let r3 = RunId::from_parts(1_700_000_000_000, 3);
+
+        let follow = [question_about_a_ticket(DecisionId::from_parts(
+            1_700_000_000_000,
+            10,
+        ))];
 
         let work = |fingerprint: &str| IncidentKey {
             fingerprint: fingerprint.to_string(),
@@ -5369,7 +5461,7 @@ mod tests {
                 None,
                 1_700_000_000_000,
                 Cooldown::AsGiven,
-                make_created(&r1, 1),
+                run_of_a_ticket(&r1, 1),
                 &follow,
             )
             .unwrap(),
@@ -5378,7 +5470,7 @@ mod tests {
                 None,
                 1_700_000_000_000,
                 Cooldown::AsGiven,
-                make_created(&r2, 1),
+                run_of_a_ticket(&r2, 1),
                 &[],
             )
             .unwrap(),
@@ -5387,7 +5479,7 @@ mod tests {
                 None,
                 1_700_000_000_000,
                 Cooldown::AsGiven,
-                make_created(&r3, 2),
+                run_of_a_ticket(&r3, 2),
                 &[],
             )
             .unwrap(),
@@ -5435,7 +5527,7 @@ mod tests {
             None,
             1_700_000_000_000,
             Cooldown::AsGiven,
-            make_created(&r3, 1),
+            run_of_a_ticket(&r3, 1),
             &[],
         )
         .unwrap();
