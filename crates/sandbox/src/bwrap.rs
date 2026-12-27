@@ -2,7 +2,8 @@
 //!
 //! Enforces filesystem writes (`--ro-bind / /` + `--bind` writable + pinned
 //! ancestor `--bind` of what is protected or hidden + `--ro-bind` protected), private-home reads (`--tmpfs`
-//! over unreadable roots with `--ro-bind` readable paths on top), network
+//! over unreadable roots with `--ro-bind` readable paths on top, and a layer over the person's
+//! folders that takes what the tools write), network
 //! isolation (`--unshare-net` + proxy Unix socket bridged via `yunta sandbox-helper`),
 //! socket covers (`--tmpfs` over `/run`, `/tmp`, `/var/tmp`, `/dev/shm`), and
 //! PID namespace teardown (`--unshare-pid`, `--die-with-parent`).
@@ -185,6 +186,11 @@ pub fn wrap_with_bin(
     #[derive(Clone, PartialEq, Eq)]
     enum MountOp {
         Readable(PathBuf),
+        /// A folder of the person, with a layer over it that takes what the tools write.
+        Layered(PathBuf),
+        /// An empty folder over one of the person's that has no layer and that its tool needs to
+        /// write in.
+        Emptied(PathBuf),
         Writable(PathBuf),
         PinnedAncestor(PathBuf),
         ProtectedExisting(PathBuf),
@@ -204,6 +210,8 @@ pub fn wrap_with_bin(
         fn target(&self) -> &Path {
             match self {
                 Self::Readable(p)
+                | Self::Layered(p)
+                | Self::Emptied(p)
                 | Self::Writable(p)
                 | Self::PinnedAncestor(p)
                 | Self::ProtectedExisting(p)
@@ -216,8 +224,8 @@ pub fn wrap_with_bin(
 
         fn priority(&self) -> u8 {
             match self {
-                Self::Readable(_) => 0,
-                Self::Writable(_) => 1,
+                Self::Readable(_) | Self::Layered(_) => 0,
+                Self::Writable(_) | Self::Emptied(_) => 1,
                 Self::PinnedAncestor(_) => 2,
                 Self::ProtectedExisting(_) | Self::ProtectedPlaceholder { .. } => 3,
                 Self::UnreadableDir(_) | Self::UnreadableFile(_) => 4,
@@ -237,24 +245,46 @@ pub fn wrap_with_bin(
             ops.push(MountOp::Readable(sd.clone()));
         }
     }
+    let (mut layered, mut emptied) = (Vec::new(), Vec::new());
+    if let Some(home) = &confinement.tools_home {
+        layered = home
+            .shown
+            .iter()
+            .map(|place| canonicalize_best_effort(&home.person.join(place)))
+            .filter(|folder| folder.is_dir() && crate::probe::takes_a_layer(&bwrap_bin, folder))
+            .collect();
+        emptied = home
+            .emptied()
+            .map(|folder| canonicalize_best_effort(&folder))
+            .filter(|folder| {
+                folder.is_dir() && !layered.iter().any(|layer| folder.starts_with(layer))
+            })
+            .collect();
+    }
     for r in &canon_readable {
-        if !r.exists() {
+        if !r.exists() || emptied.contains(r) {
             continue;
         }
         // Skip redundant deeper read-only binds inside an enclosing writable root (unless an
         // unreadable mount sits in between), so deeper readable paths inside a writable root
         // stay writable rather than turning read-only.
-        let covered_writable = canon_writable.iter().any(|w| {
+        let covered_writable = canon_writable.iter().chain(&layered).any(|w| {
             r.starts_with(w)
                 && r != w
                 && !canon_unreadable
                     .iter()
                     .any(|u| r.starts_with(u) && u.starts_with(w) && u != w)
         });
-        if !covered_writable {
-            ops.push(MountOp::Readable(r.clone()));
+        if covered_writable {
+            continue;
         }
+        ops.push(if layered.contains(r) {
+            MountOp::Layered(r.clone())
+        } else {
+            MountOp::Readable(r.clone())
+        });
     }
+    ops.extend(emptied.into_iter().map(MountOp::Emptied));
     for w in &canon_writable {
         if w.exists() {
             ops.push(MountOp::Writable(w.clone()));
@@ -502,6 +532,14 @@ pub fn wrap_with_bin(
             MountOp::Readable(p) | MountOp::ProtectedExisting(p) => {
                 bwrap_args.extend(["--ro-bind".to_string(), path_str(&p), path_str(&p)]);
             }
+            MountOp::Layered(p) => {
+                bwrap_args.extend([
+                    "--overlay-src".to_string(),
+                    path_str(&p),
+                    "--tmp-overlay".to_string(),
+                    path_str(&p),
+                ]);
+            }
             MountOp::Writable(p) | MountOp::PinnedAncestor(p) => {
                 bwrap_args.extend(["--bind".to_string(), path_str(&p), path_str(&p)]);
             }
@@ -515,7 +553,7 @@ pub fn wrap_with_bin(
                     path_str(&target),
                 ]);
             }
-            MountOp::UnreadableDir(p) => {
+            MountOp::Emptied(p) | MountOp::UnreadableDir(p) => {
                 bwrap_args.extend(["--tmpfs".to_string(), path_str(&p)]);
             }
             MountOp::UnreadableFile(p) => {
@@ -671,7 +709,7 @@ pub fn wrap_with_bin(
     let cleanup_markers = rollback_guard.into_cleanup_markers();
 
     Ok(WrappedCommand {
-        cache: None,
+        belongings: Vec::new(),
         program: bwrap_bin,
         args: bwrap_args,
         env: outer_env,
@@ -1373,6 +1411,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
 
@@ -1485,6 +1524,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: Some(marker_dir.clone()),
         };
 
@@ -1681,6 +1721,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let err = wrap_with_bin(
@@ -1761,6 +1802,7 @@ mod tests {
             helper_binary: None,
             session_dir: Some(sess.clone()),
             cache_templates: None,
+            tools_home: None,
             marker_dir: Some(markers_dir.clone()),
         };
         assert!(wrap_with_bin(
@@ -1802,6 +1844,7 @@ mod tests {
             helper_binary: None,
             session_dir: Some(sess.clone()),
             cache_templates: None,
+            tools_home: None,
             marker_dir: Some(markers_dir.clone()),
         };
         let wrapped = wrap_with_bin(
@@ -1928,6 +1971,7 @@ mod tests {
             helper_binary: None,
             session_dir: Some(sess),
             cache_templates: None,
+            tools_home: None,
             marker_dir: Some(markers_dir),
         };
         let nested_wrapped = wrap_with_bin(
@@ -1966,6 +2010,72 @@ mod tests {
         }
     }
 
+    /// The folders of the person have a layer that takes what the tools write. Where `bwrap` has
+    /// none, a folder whose tool needs to write in it is an empty one, and the others only read.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_the_person_has_a_layer_or_an_empty_folder_where_its_tool_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("root");
+        let (tree, person) = (root.join("tree"), root.join("person"));
+        std::fs::create_dir(&tree).expect("tree");
+        let places = [".cargo", ".cargo/bin", ".npm", "go", "tool.conf"];
+        for folder in [".cargo/bin", ".npm", "go/bin", "go/pkg"] {
+            std::fs::create_dir_all(person.join(folder)).expect("folder");
+        }
+        std::fs::write(person.join("tool.conf"), "").expect("file");
+        let readable = places.map(|place| person.join(place)).to_vec();
+        let mut home = crate::tools_home::ToolsHome::new(&root, &person, &readable);
+        home.path.clone_from(&person);
+        home.downloads = true;
+        let conf = Confinement {
+            unreadable: vec![person.clone()],
+            readable,
+            tools_home: Some(home),
+            ..crate::confinement::tests::writable_box(&tree, vec![tree.clone()])
+        };
+        let mounts = |answer: &str| {
+            let bwrap = root.join(format!("bwrap-{answer}"));
+            std::fs::write(&bwrap, format!("#!/bin/sh\nexit {answer}\n")).expect("bwrap");
+            std::fs::set_permissions(&bwrap, PermissionsExt::from_mode(0o755)).expect("mode");
+            let (shell, mode) = (Path::new("/bin/sh"), DevProcMode::FreshDevProc);
+            let args = wrap_with_bin(&conf, shell, &[], mode, bwrap)
+                .expect("wrap")
+                .args;
+            let is_of_the_person = |place: &&String| Path::new(place).starts_with(&person);
+            let mounts = args.windows(2).filter(|pair| is_of_the_person(&&pair[1]));
+            mounts
+                .filter(|pair| pair[0].starts_with("--"))
+                .map(|pair| {
+                    let place = Path::new(&pair[1]).strip_prefix(&person).expect("place");
+                    format!("{} {}", pair[0], place.display())
+                })
+                .collect::<Vec<_>>()
+        };
+        let layer = |place: &str| {
+            [
+                format!("--overlay-src {place}"),
+                format!("--tmp-overlay {place}"),
+            ]
+        };
+        let mut layered = vec!["--tmpfs ".to_string()];
+        layered.extend([".cargo", ".npm", "go"].into_iter().flat_map(layer));
+        layered.push("--ro-bind tool.conf".to_string());
+        assert_eq!(mounts("0"), layered);
+        let bare = [
+            "--tmpfs ",
+            "--ro-bind .cargo",
+            "--ro-bind go",
+            "--ro-bind tool.conf",
+            "--tmpfs .npm",
+            "--ro-bind .cargo/bin",
+            "--tmpfs go/pkg",
+        ];
+        assert_eq!(mounts("1"), bare);
+    }
+
     #[test]
     fn deeper_readable_inside_writable_root_does_not_turn_subdir_read_only() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1992,6 +2102,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let wrapped = wrap_with_bin(
@@ -2047,6 +2158,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
 
@@ -2109,6 +2221,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let wrap = |conf: &Confinement| {
@@ -2189,6 +2302,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let wrap = |conf: &Confinement| {
@@ -2294,6 +2408,7 @@ mod tests {
             helper_binary: None,
             session_dir: Some(session.clone()),
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
 
@@ -2403,6 +2518,7 @@ mod tests {
             helper_binary: None,
             session_dir: Some(session),
             cache_templates: None,
+            tools_home: None,
             marker_dir: Some(marker_dir),
         };
 
@@ -2468,6 +2584,7 @@ mod tests {
             helper_binary: None,
             session_dir: Some(session),
             cache_templates: None,
+            tools_home: None,
             marker_dir: Some(bad_marker_dir.clone()),
         };
 
@@ -2522,6 +2639,7 @@ mod tests {
             helper_binary: None,
             session_dir: Some(session),
             cache_templates: None,
+            tools_home: None,
             marker_dir: Some(marker_dir),
         };
 
@@ -2575,6 +2693,7 @@ mod tests {
             helper_binary: None,
             session_dir: Some(session.clone()),
             cache_templates: None,
+            tools_home: None,
             marker_dir: Some(marker_dir.clone()),
         };
 
@@ -2699,6 +2818,7 @@ mod tests {
             helper_binary: Some(helper.clone()),
             session_dir: Some(session.clone()),
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
 
@@ -2848,6 +2968,7 @@ mod tests {
             replaceable: Vec::new(),
             session_dir: Some(sess),
             cache_templates: None,
+            tools_home: None,
             marker_dir: Some(markers),
             external: false,
             helper_binary: None,

@@ -26,8 +26,9 @@ use yunta_domain::naming::{
     resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
     WorkspaceVarSpec, WorktreeNamingConfig,
 };
+use yunta_domain::network::NetworkSpec;
 use yunta_domain::relay::conversations;
-use yunta_domain::workflow::{NetworkSpec, NodeKind, OutputType, ReadKind};
+use yunta_domain::workflow::{NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
@@ -324,39 +325,11 @@ pub async fn execute_run_command(
             run_changed_digest: None,
         },
     )?;
-    let merged_network = match (
-        cmd_node.and_then(|c| c.network.as_ref()),
-        cmd_def.map(|d| d.network.as_slice()).unwrap_or(&[]),
-    ) {
-        (Some(NetworkSpec::None), _) => Some(NetworkSpec::None),
-        (Some(NetworkSpec::Open), _) => Some(NetworkSpec::Open),
-        (Some(NetworkSpec::Hosts(node_hosts)), def_hosts) => {
-            if def_hosts
-                .iter()
-                .any(|h| h.trim().eq_ignore_ascii_case("open"))
-            {
-                Some(NetworkSpec::Open)
-            } else {
-                let mut combined = node_hosts.clone();
-                for h in def_hosts {
-                    if !combined.contains(h) {
-                        combined.push(h.clone());
-                    }
-                }
-                Some(NetworkSpec::Hosts(combined))
-            }
-        }
-        (None, def_hosts) if !def_hosts.is_empty() => {
-            if def_hosts
-                .iter()
-                .any(|h| h.trim().eq_ignore_ascii_case("open"))
-            {
-                Some(NetworkSpec::Open)
-            } else {
-                Some(NetworkSpec::Hosts(def_hosts.to_vec()))
-            }
-        }
-        (None, _) => None,
+    let node_network = cmd_node.and_then(|c| c.network.as_ref());
+    let own_network = cmd_def.and_then(|own| own.network.as_ref());
+    let network = match (node_network, own_network) {
+        (Some(node), Some(own)) if !node.is_none() => Some(node.and(own)),
+        (node, own) => node.or(own).cloned(),
     };
     let mut merged_secrets = cmd_node.map(|c| c.secrets.clone()).unwrap_or_default();
     if let Some(def) = cmd_def {
@@ -397,10 +370,7 @@ pub async fn execute_run_command(
             issues.push(issue.into());
             BTreeMap::new()
         });
-    let ca_bundle = if matches!(
-        merged_network,
-        Some(NetworkSpec::Open | NetworkSpec::Hosts(_))
-    ) {
+    let ca_bundle = if network.as_ref().is_some_and(NetworkSpec::reaches_hosts) {
         crate::trust::load_ca_bundle(
             &launch_config.host,
             engine.host_paths(),
@@ -443,7 +413,7 @@ pub async fn execute_run_command(
         &sess_dir,
         super::confinement::proxy_password()?,
         None,
-        merged_network.as_ref(),
+        network.as_ref(),
         &launch_config,
         &[],
         engine.is_external_sandbox(),
@@ -504,6 +474,12 @@ pub async fn execute_run_command(
             config: &launch_config,
             secrets: &secrets,
             proxy: proxy_ep.as_ref(),
+            localhost: super::confinement::network_of_step(
+                network.as_ref(),
+                &launch_config.run,
+                active_policy.as_ref(),
+            )
+            .localhost,
             external_sandbox: engine.is_external_sandbox(),
             helper_binary: helper,
             host_paths: engine.host_paths(),
@@ -555,6 +531,7 @@ pub async fn execute_run_command(
             timeout,
             effective_inline_limit(&state.config),
             &redactor,
+            proxy.as_ref(),
         )
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("exec"), e.to_string()))?;
@@ -573,10 +550,9 @@ pub async fn execute_run_command(
         Err(LaunchFailure::Engine(err)) => return Err(err),
     };
 
-    let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
     let put_res = engine
         .blobs()
-        .put(combined.as_bytes(), MAX_STORED_OUTPUT_BYTES);
+        .put(outcome.full_output().as_bytes(), MAX_STORED_OUTPUT_BYTES);
     let output_digest = put_res.ok();
 
     if outcome.passed {
@@ -3850,7 +3826,7 @@ mod tests {
                 flake_sensitive: false,
                 repeatable: true,
                 environment: None,
-                network: Vec::new(),
+                network: None,
                 secrets: Vec::new(),
             },
         );
@@ -3973,7 +3949,7 @@ mod tests {
             yunta_domain::config::CommandSpec {
                 cmd: spec.command.clone(),
                 secrets: vec![yunta_domain::id::SecretName::parse("TEST_GUARD_TOKEN").unwrap()],
-                network: Vec::new(),
+                network: None,
                 repeatable: true,
                 flake_sensitive: true,
                 report: yunta_domain::config::CommandReportFormat::JunitXml,

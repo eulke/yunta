@@ -18289,11 +18289,14 @@
                 "type": "boolean"
               },
               "network": {
-                "default": [],
+                "description": "What it reaches. One that says nothing takes the `localhost` of the configuration, and an\nempty list takes nothing.",
                 "items": {
                   "type": "string"
                 },
-                "type": "array"
+                "type": [
+                  "array",
+                  "null"
+                ]
               },
               "repeatable": {
                 "default": false,
@@ -23982,6 +23985,7 @@
               },
               "network_hosts": {
                 "default": [],
+                "description": "Hosts every agent session reaches beyond those of its provider. `localhost` among them\nopens the ports of this machine to every step and every check.",
                 "items": {
                   "type": "string"
                 },
@@ -40150,11 +40154,14 @@
                 "type": "boolean"
               },
               "network": {
-                "default": [],
+                "description": "What it reaches. One that says nothing takes the `localhost` of the configuration, and an\nempty list takes nothing.",
                 "items": {
                   "type": "string"
                 },
-                "type": "array"
+                "type": [
+                  "array",
+                  "null"
+                ]
               },
               "repeatable": {
                 "default": false,
@@ -40312,6 +40319,7 @@
               },
               "network_hosts": {
                 "default": [],
+                "description": "Hosts every agent session reaches beyond those of its provider. `localhost` among them\nopens the ports of this machine to every step and every check.",
                 "items": {
                   "type": "string"
                 },
@@ -43073,6 +43081,13 @@
             "format": "int32",
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "refused": {
+            "description": "What the sandbox refused to a command that failed, where something says so.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -55347,11 +55362,14 @@
                 "type": "boolean"
               },
               "network": {
-                "default": [],
+                "description": "What it reaches. One that says nothing takes the `localhost` of the configuration, and an\nempty list takes nothing.",
                 "items": {
                   "type": "string"
                 },
-                "type": "array"
+                "type": [
+                  "array",
+                  "null"
+                ]
               },
               "repeatable": {
                 "default": false,
@@ -61012,6 +61030,7 @@
               },
               "network_hosts": {
                 "default": [],
+                "description": "Hosts every agent session reaches beyond those of its provider. `localhost` among them\nopens the ports of this machine to every step and every check.",
                 "items": {
                   "type": "string"
                 },

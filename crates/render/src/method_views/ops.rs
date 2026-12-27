@@ -84,6 +84,13 @@ pub fn render_box_run(res: &BoxRunResult) -> Document {
             vec![code_block("stderr", None, res.stderr.trim_end())],
         ));
     }
+    if let Some(refused) = &res.refused {
+        doc = doc.with(section_toned(
+            Tone::Warning,
+            "Sandbox",
+            vec![code_block("sandbox", None, refused.trim_end())],
+        ));
+    }
     doc
 }
 

@@ -40,6 +40,7 @@ use yunta_domain::learning::{
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_domain::model::{name_of, Candidate, ExactModel, Fallback, ModelRule, RunModels};
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
+use yunta_domain::network::NetworkSpec;
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
@@ -8792,7 +8793,7 @@ impl Engine {
             let bound = crate::exec_loop::confinement::bind_provider_network(
                 &sess_dir,
                 &resolved,
-                Some(&yunta_domain::workflow::NetworkSpec::None),
+                Some(&NetworkSpec::default()),
                 &cfg,
                 &[],
                 self.external_sandbox,
@@ -8830,6 +8831,9 @@ impl Engine {
                 config: &cfg,
                 secrets: &BTreeMap::new(),
                 proxy: proxy_ep.as_ref(),
+                // Opened below: with a provider, `localhost` is where its gateway may listen, and
+                // only the proxy reaches that port.
+                localhost: false,
                 external_sandbox: self.external_sandbox,
                 helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
                 host_paths: &self.host_paths,
@@ -8853,6 +8857,9 @@ impl Engine {
                 return Err(err);
             }
         };
+        conf.loopback_ipc =
+            crate::exec_loop::confinement::network_of_step(None, &cfg.run, active_policy.as_ref())
+                .localhost;
         conf.denied_loopback_ports = denied_loopback_ports;
         if let Some(network) = network.as_mut() {
             conf.pinned_loopback = std::mem::take(&mut network.pinned_loopback);
@@ -8880,6 +8887,7 @@ impl Engine {
             Duration::from_secs(COMMAND_NODE_TIMEOUT_SECS),
             crate::exec_loop::effective_inline_limit(&cfg.run),
             &redactor,
+            network.as_ref().and_then(|network| network.proxy.as_ref()),
         )
         .await;
         if let Some(network) = network {
@@ -8891,6 +8899,7 @@ impl Engine {
             exit_code: out.exit_code,
             stdout: out.stdout,
             stderr: out.stderr,
+            refused: out.refused,
             backend: backend.as_str().to_string(),
         })
     }
@@ -10249,8 +10258,8 @@ impl Engine {
         if !short_dir.exists() {
             return;
         }
-        // best-effort: remove ephemeral run session sockets, read-only mounts and conversations.
-        let _ = yunta_blocking::run(|| std::fs::remove_dir_all(&short_dir));
+        // best-effort: what a daemon left there when it died stays until the run is deleted.
+        let _ = yunta_blocking::run(|| yunta_sandbox::tools_home::remove_all(&short_dir));
     }
 
     fn kept_branches_excluding(
@@ -19366,11 +19375,14 @@ fn normalize_dns_host(host: &str) -> &str {
 fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
     use yunta_domain::policy::NetworkCeiling;
 
+    // The ceiling speaks of other machines: the word for this one stays under it.
+    let of_this_machine = |host: &String| yunta_domain::network::is_localhost(host);
     if policy.network_ceiling == NetworkCeiling::None {
-        cfg.run.network_hosts.clear();
-    } else if !policy.network_hosts_deny.is_empty() {
-        cfg.run.network_hosts.retain(|h| !policy.is_host_denied(h));
+        cfg.run.network_hosts.retain(of_this_machine);
     }
+    cfg.run.network_hosts.retain(|host| {
+        !policy.is_host_denied(host) && !(of_this_machine(host) && policy.denies_this_machine())
+    });
     for denied in &policy.permissions_paths_deny {
         if !cfg.run.permissions.org_paths_deny.contains(denied) {
             cfg.run.permissions.org_paths_deny.push(denied.clone());
@@ -19706,7 +19718,6 @@ fn validate_policy_for_run(
     ceiling: CeilingCheck,
 ) -> Result<(), ProtocolError> {
     use yunta_domain::policy::NetworkCeiling;
-    use yunta_domain::workflow::NetworkSpec;
 
     if policy.sandbox_external_forbid && external_sandbox {
         return Err(ProtocolError::new(
@@ -19750,45 +19761,9 @@ fn validate_policy_for_run(
                 NodeKind::Command(c) => c.network.as_ref(),
                 _ => None,
             };
-            match net {
-                Some(NetworkSpec::Open)
-                    if ceiling == CeilingCheck::Refuse
-                        && policy.network_ceiling != NetworkCeiling::Open =>
-                {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Refused,
-                        Some("policy_network_ceiling"),
-                        format!(
-                            "node `{node_id}` declares `network: open`, which exceeds organization `network.ceiling`"
-                        ),
-                    ));
-                }
-                Some(NetworkSpec::Hosts(hosts)) => {
-                    if ceiling == CeilingCheck::Refuse
-                        && policy.network_ceiling == NetworkCeiling::None
-                        && !hosts.is_empty()
-                    {
-                        return Err(ProtocolError::new(
-                            ErrorCode::Refused,
-                            Some("policy_network_ceiling"),
-                            format!(
-                                "node `{node_id}` declares extra network hosts, which exceeds organization `network.ceiling: none`"
-                            ),
-                        ));
-                    }
-                    for host in hosts {
-                        if policy.is_host_denied(host) {
-                            return Err(ProtocolError::new(
-                                ErrorCode::Refused,
-                                Some("policy_network_host_denied"),
-                                format!(
-                                    "node `{node_id}` requests host `{host}`, which is denied by organization policy"
-                                ),
-                            ));
-                        }
-                    }
-                }
-                _ => {}
+            if let Some(network) = net {
+                let who = format!("node `{node_id}`");
+                validate_network_against_policy(&who, network, policy, ceiling)?;
             }
         }
     }
@@ -19852,48 +19827,61 @@ fn validate_policy_for_run(
     }
 
     for (cmd_name, cspec) in &cfg.run.commands {
-        if cspec.network.is_empty() {
-            continue;
-        }
-        for host in &cspec.network {
-            let norm = normalize_dns_host(host);
-            if norm.is_empty() {
-                continue;
-            }
-            if norm.eq_ignore_ascii_case("open") {
-                if ceiling == CeilingCheck::Refuse && policy.network_ceiling != NetworkCeiling::Open
-                {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Refused,
-                        Some("policy_network_ceiling"),
-                        format!(
-                            "command `{cmd_name}` declares `network: open`, which exceeds organization `network.ceiling`"
-                        ),
-                    ));
-                }
-                continue;
-            }
-            if ceiling == CeilingCheck::Refuse && policy.network_ceiling == NetworkCeiling::None {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("policy_network_ceiling"),
-                    format!(
-                        "command `{cmd_name}` declares extra network hosts, which exceeds organization `network.ceiling: none`"
-                    ),
-                ));
-            }
-            if policy.is_host_denied(norm) {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("policy_network_host_denied"),
-                    format!(
-                        "command `{cmd_name}` requests host `{host}`, which is denied by organization policy"
-                    ),
-                ));
-            }
+        if let Some(network) = &cspec.network {
+            let who = format!("command `{cmd_name}`");
+            validate_network_against_policy(&who, network, policy, ceiling)?;
         }
     }
     Ok(())
+}
+
+/// Whether `policy` lets `who`, a step or a command, reach what it says in `network:`.
+fn validate_network_against_policy(
+    who: &str,
+    network: &NetworkSpec,
+    policy: &OrgPolicy,
+    ceiling: CeilingCheck,
+) -> Result<(), ProtocolError> {
+    use yunta_domain::network::{NetworkHosts, LOCALHOST};
+    use yunta_domain::policy::NetworkCeiling;
+
+    let refused = |rule: &str, why: &str| {
+        Err(ProtocolError::new(
+            ErrorCode::Refused,
+            Some(rule),
+            format!("{who} {why}"),
+        ))
+    };
+    let held = ceiling == CeilingCheck::Refuse;
+    let hosts: &[String] = match &network.hosts {
+        NetworkHosts::Open if held && policy.network_ceiling != NetworkCeiling::Open => {
+            return refused(
+                "policy_network_ceiling",
+                "declares `network: open`, which exceeds organization `network.ceiling`",
+            );
+        }
+        NetworkHosts::Open => &[],
+        NetworkHosts::Listed(hosts) => hosts,
+    };
+    if held && policy.network_ceiling == NetworkCeiling::None && !hosts.is_empty() {
+        return refused(
+            "policy_network_ceiling",
+            "declares extra network hosts, which exceeds organization `network.ceiling: none`",
+        );
+    }
+    let this_machine = network.localhost && policy.denies_this_machine();
+    let denied = hosts
+        .iter()
+        .map(String::as_str)
+        .find(|host| policy.is_host_denied(host))
+        .or(this_machine.then_some(LOCALHOST));
+    match denied {
+        Some(host) => refused(
+            "policy_network_host_denied",
+            &format!("requests host `{host}`, which is denied by organization policy"),
+        ),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn builtin_hosts(cli: Option<KnownCli>) -> BTreeSet<String> {

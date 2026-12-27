@@ -18,10 +18,10 @@ use crate::expr::{
     type_check_expr, Expr, ExprType, ExprValue, FitsOutcome, MapValueEnv, RefPath, TypeEnv,
 };
 use crate::id::{NodeId, NodePath, OptionId, OutputName, RunnerName};
+use crate::network::NetworkSpec;
 use crate::workflow::{
-    FailureRoute, GateOption, IfMissing, Independence, InputType, NetworkSpec, Node, NodeCriterion,
-    NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource,
-    Workflow,
+    FailureRoute, GateOption, IfMissing, Independence, InputType, Node, NodeCriterion, NodeKind,
+    OutputType, PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource, Workflow,
 };
 use crate::yaml::SourceSpan;
 
@@ -3573,7 +3573,7 @@ fn untrusted_violation(node: &Node, config: &RunConfig) -> Option<&'static str> 
             if a.permissions == PermissionsMode::Edit {
                 return Some("`permissions: edit` is forbidden before a human gate");
             }
-            if !matches!(a.network, Some(NetworkSpec::None)) {
+            if !a.network.as_ref().is_some_and(NetworkSpec::is_none) {
                 return Some("`network` must be `none` before a human gate");
             }
             if !a.secrets.is_empty() {

@@ -32,6 +32,7 @@ mod unix_contract {
     use yunta_sandbox::probe::probe_sandbox;
     use yunta_sandbox::process::{sample_marked_processes, ConfinedChild, ProcessMark};
     use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
+    use yunta_sandbox::tools_home::ToolsHome;
 
     fn base_confinement(
         tree: &Path,
@@ -80,6 +81,7 @@ mod unix_contract {
             replaceable: Vec::new(),
             session_dir: Some(session_dir.to_path_buf()),
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
             external: false,
             helper_binary: None,
@@ -1082,6 +1084,7 @@ mod unix_contract {
             replaceable: Vec::new(),
             session_dir: Some(sess.clone()),
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
             external: false,
             helper_binary: None,
@@ -1205,7 +1208,7 @@ mod unix_contract {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn seatbelt_blocks_home_metadata_probing_and_denies_scoped_loopback_port() {
+    async fn seatbelt_blocks_home_metadata_probing_and_refuses_an_escaping_protected_link() {
         let root = TempDir::new().unwrap();
         let fake_home = root.path().join("home");
         let data_dir = fake_home.join(".yunta/data");
@@ -1218,16 +1221,7 @@ mod unix_contract {
         std::fs::create_dir_all(&ssh_dir).unwrap();
         std::fs::write(&ssh_key, "PRIVATE-KEY").unwrap();
 
-        // Bind a local listener on an ephemeral port and deny it explicitly via `denied_loopback_ports`.
-        let blocked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let blocked_port = blocked_listener.local_addr().unwrap().port();
-        let allowed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let allowed_port = allowed_listener.local_addr().unwrap().port();
-        let accept_allowed = tokio::spawn(async move {
-            let _ = allowed_listener.accept().await;
-        });
-
-        let mut conf = base_confinement(
+        let conf = base_confinement(
             &tree,
             vec![tree.clone(), sess.clone()],
             Vec::new(),
@@ -1243,8 +1237,6 @@ mod unix_contract {
             "contract-seatbelt-hardening",
             &sess,
         );
-        conf.loopback_ipc = true;
-        conf.denied_loopback_ports = vec![blocked_port];
 
         // 1. Metadata probing (`test -e` / `stat`) of `$HOME/.ssh/id_ed25519` must fail.
         let (ok_stat, _, _) = run_sh(
@@ -1258,33 +1250,7 @@ mod unix_contract {
             "file-read-metadata under unreadable $HOME/.ssh must be denied"
         );
 
-        // 2. `loopback_ipc` allows unblocked ephemeral ports while denying `denied_loopback_ports`.
-        let (ok_blocked, _, _) = run_sh(
-            &conf,
-            &format!(
-                "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {blocked_port}), timeout=2)'"
-            ),
-            "contract-seatbelt-hardening",
-        )
-        .await;
-        assert!(
-            !ok_blocked,
-            "denied_loopback_ports must block outbound loopback connect to port {blocked_port}"
-        );
-        let (ok_allowed, _, err_allowed) = run_sh(
-            &conf,
-            &format!(
-                "python3 -c 'import socket; s = socket.create_connection((\"127.0.0.1\", {allowed_port}), timeout=2); s.close()'"
-            ),
-            "contract-seatbelt-hardening",
-        )
-        .await;
-        assert!(
-            ok_allowed,
-            "unblocked loopback IPC port {allowed_port} must stay reachable: {err_allowed}"
-        );
-
-        // 3. Escaping symlink in `protected` (`tree/AGENTS.md -> <unreadable_home>/.ssh/id_ed25519`)
+        // 2. Escaping symlink in `protected` (`tree/AGENTS.md -> <unreadable_home>/.ssh/id_ed25519`)
         //    must fail closed during `wrap_command` before launching any sandboxed child.
         let ssh_dir = fake_home.join(".ssh");
         std::fs::create_dir_all(&ssh_dir).unwrap();
@@ -1316,9 +1282,6 @@ mod unix_contract {
             ),
             "expected ProtectedSymlinkEscape, got {wrap_err:?}"
         );
-
-        drop(blocked_listener);
-        let _ = accept_allowed.await;
     }
 
     /// A Codex-shaped login directory: the login file, its lock, and a sibling the person's
@@ -1644,6 +1607,37 @@ mod unix_contract {
         async fn sh(&self, script: &str) -> (bool, String, String) {
             run_sh(&self.conf, script, "contract-plain").await
         }
+
+        /// Puts `files` in the home of the person, lets the box read `places` of it, and gives the
+        /// commands a home of their own.
+        fn with_tools(&mut self, files: &[&str], places: &[&str], downloads: bool) {
+            for file in files {
+                let path = self.home.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "theirs").unwrap();
+            }
+            let places: Vec<PathBuf> = places.iter().map(|place| self.home.join(place)).collect();
+            let mut home = ToolsHome::new(&self.sess, &self.home, &places);
+            home.downloads = downloads;
+            self.conf.readable.extend(places);
+            self.conf.tools_home = Some(home);
+            let env = &mut self.conf.env;
+            env.insert("HOME".into(), self.home.to_str().unwrap().into());
+            self.conf.env.extend(self.conf.variables_of_commands());
+        }
+
+        /// The files of the person, by their place in the home.
+        fn files_of_the_person(&self) -> BTreeMap<PathBuf, String> {
+            let found = walkdir::WalkDir::new(&self.home).into_iter().flatten();
+            found
+                .filter(|entry| entry.file_type().is_file())
+                .map(|entry| {
+                    let place = entry.path().strip_prefix(&self.home).unwrap();
+                    let text = std::fs::read_to_string(entry.path()).unwrap();
+                    (place.to_path_buf(), text)
+                })
+                .collect()
+        }
     }
 
     /// `script` with nothing around it: what a box refuses has to work here, or its refusal
@@ -1935,23 +1929,124 @@ E"#,
         assert!(asked_of_macos(&plain.conf, &[trust]).await[trust]);
     }
 
+    /// What a command leaves in its home goes with it: the next one starts clean, so nothing that
+    /// an agent leaves there reaches the checks that judge its work, and the person's stays as it
+    /// was. The tools of the person are where they look for them.
+    /// Reached by: `crates/sandbox/src/tools_home.rs`, `crates/sandbox/src/bwrap.rs`
+    #[tokio::test]
+    async fn each_command_has_a_home_of_its_own_with_the_tools_of_the_person() {
+        let mut plain = PlainBox::new("contract-home");
+        plain.with_tools(&[".tool/version", ".ssh/id"], &[".tool"], false);
+        let before = plain.files_of_the_person();
+        for _ in 0..2 {
+            let (ok, out, err) = plain
+                .sh(r#"set -e
+                    test ! -e "$HOME/.history" && test ! -e "$HOME/.ssh"
+                    cat "$HOME/.tool/version"
+                    mkdir -p "$HOME/.cache/deep" && echo mine > "$HOME/.history"
+                    if echo mine > "$HOME/.tool/version"; then cat "$HOME/.tool/version" >&2; fi"#)
+                .await;
+            assert!(ok, "{err}");
+            assert_eq!(out, "theirs");
+        }
+        assert_eq!(plain.files_of_the_person(), before);
+        let left: Vec<_> = std::fs::read_dir(&plain.sess).unwrap().flatten().collect();
+        assert!(
+            left.iter().all(|entry| entry.file_name() != "home"),
+            "{left:?}"
+        );
+    }
+
+    /// Package managers write what they download beside what the person has, and Go closes each
+    /// module to writing. In the box they find the first, add to it, and the person's stays as it
+    /// was. What the box hides is in none of it.
+    /// Reached by: `crates/sandbox/src/tools_home.rs`, `crates/sandbox/src/bwrap.rs`
+    #[tokio::test]
+    async fn a_download_goes_beside_those_of_the_person_and_never_reaches_them() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut plain = PlainBox::new("contract-downloads");
+        let files = [".npm/old", "go/pkg/mod/left/go.mod", ".cache/pip/key"];
+        plain.with_tools(&files, &[".npm", "go", ".cache/pip"], true);
+        plain
+            .conf
+            .unreadable
+            .push(plain.home.join(".cache/pip/key"));
+        let module = plain.home.join("go/pkg/mod/left");
+        std::fs::set_permissions(&module, PermissionsExt::from_mode(0o555)).unwrap();
+        let before = plain.files_of_the_person();
+        let (ok, out, err) = plain
+            .sh(r#"set -e
+                cat "$HOME/.npm/old" "$HOME/go/pkg/mod/left/go.mod" || true
+                mkdir -p "$HOME/.npm" "$HOME/go/pkg/mod/right" "$HOME/.cache/pip"
+                echo new > "$HOME/.npm/new" && echo new > "$HOME/.npm/old"
+                echo new > "$HOME/go/pkg/mod/right/go.mod" && chmod 555 "$HOME/go/pkg/mod/right"
+                echo new > "$HOME/.cache/pip/new"
+                if grep theirs "$HOME/.cache/pip/key"; then exit 1; fi"#)
+            .await;
+        assert!(ok, "{err}");
+        // A `bwrap` with no layers has empty folders there, and the tools start from nothing.
+        let sees_them = cfg!(target_os = "macos")
+            || String::from_utf8_lossy(&outside("bwrap --help").stdout).contains("--tmp-overlay");
+        assert_eq!(out, if sees_them { "theirstheirs" } else { "" }, "{err}");
+        assert_eq!(plain.files_of_the_person(), before);
+    }
+
+    /// A box that may use `localhost` starts servers and reaches them, on both systems.
+    #[tokio::test]
+    async fn a_box_with_localhost_reaches_the_servers_it_starts() {
+        let mut plain = PlainBox::new("contract-localhost");
+        let serve = r#"python3 - <<'E'
+import socket
+for address in ("127.0.0.1", "0.0.0.0", "::1"):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    server = socket.create_server((address, 0), family=family)
+    port = server.getsockname()[1]
+    here = "::1" if ":" in address else "127.0.0.1"
+    socket.create_connection((here, port), timeout=5).close()
+E"#;
+        plain.conf.loopback_ipc = true;
+        let (ok, _, err) = plain.sh(serve).await;
+        assert!(ok, "{err}");
+        // A box of Linux has ports of its own, so there is nothing to close.
+        if cfg!(target_os = "macos") {
+            plain.conf.loopback_ipc = false;
+            let (served, _, _) = plain.sh(serve).await;
+            assert!(!served, "a box opened a server without the permission");
+        }
+    }
+
+    /// Every program of this Mac shares its ports, the other boxes included. A box that may use
+    /// them stays off the ones where somebody listens when it starts, but for its own gateway.
+    ///
     /// macOS closes one port of an open `localhost:*` for some ways of writing the rule and not
-    /// for others, so every port is tried. Nothing listens: the box refuses with `EPERM` before
-    /// the system can answer that nobody is there.
+    /// for others, so many are tried. The box refuses with `EPERM`, before the system can answer
+    /// that nobody is there.
     /// Reached by: `crates/sandbox/src/seatbelt.rs`
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn every_port_a_box_may_not_reach_is_refused_and_every_other_is_not() {
+    async fn a_box_with_localhost_reaches_no_server_that_was_there_before() {
         let mut plain = PlainBox::new("contract-ports");
+        let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = |listener: &std::net::TcpListener| listener.local_addr().unwrap().port();
+        let (database, gateway) = (listen(), listen());
+        let datagrams = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let free: Vec<u16> = [listen(), listen(), listen()].iter().map(port).collect();
         plain.conf.loopback_ipc = true;
-        plain.conf.denied_loopback_ports = vec![19001, 54321];
+        plain.conf.denied_loopback_ports = (19001..19011).chain([54321]).collect();
         plain.conf.pinned_loopback = vec![yunta_sandbox::confinement::PinnedLoopbackEndpoint {
-            port: 8080,
+            port: port(&gateway),
             socket_path: None,
         }];
+        let mut closed = plain.conf.denied_loopback_ports.clone();
+        closed.extend([port(&database), datagrams.local_addr().unwrap().port()]);
+        let mut open = free;
+        open.push(port(&gateway));
+        let script = format!("CLOSED, OPEN = {closed:?}, {open:?}\n");
         let (ok, out, err) = plain
-            .sh(r#"python3 - <<'E'
-import errno, socket
+            .sh(&format!(
+                "python3 - <<'E'\n{script}{}\nE",
+                r#"import errno, socket
 def refused(family, kind, address, port):
     asks = socket.socket(family, kind)
     asks.settimeout(2)
@@ -1964,8 +2059,6 @@ def refused(family, kind, address, port):
     return False
 KINDS = (socket.SOCK_STREAM, socket.SOCK_DGRAM)
 HERE = ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"))
-CLOSED = (22, 80, 443, 2375, 2376, 3306, 5432, 6379, 8000, 8443, 9200, 11434, 27017, 19001, 54321)
-OPEN = (8080, 3000, 5173, 45433, 65535)
 for ports, expected in ((CLOSED, True), (OPEN, False)):
     for port in ports:
         for kind in KINDS:
@@ -1975,8 +2068,8 @@ for ports, expected in ((CLOSED, True), (OPEN, False)):
 for family, address in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
     for kind in KINDS:
         if not refused(family, kind, address, 4433):
-            print("open to", address, kind)
-E"#)
+            print("open to", address, kind)"#
+            ))
             .await;
         assert!(ok, "{err}");
         assert_eq!(out, "");

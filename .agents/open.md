@@ -55,6 +55,11 @@ Paths: `crates/sandbox/src/proxy.rs`, `crates/engine/src/exec_loop/confinement.r
 
 The session proxy builds it empty, and private gateways pass as pinned endpoints instead. The field and its branch are deleted, with the proxy tests that fill it.
 
+### pnpm does not change a `node_modules` that another box installed
+Paths: `crates/sandbox/src/tools_home.rs`
+
+pnpm writes the path of its store in `node_modules`, and on macOS the home of the tools is at another path in each box. So `pnpm add` stops with `ERR_PNPM_UNEXPECTED_STORE` in a tree that another box or the person installed, and `pnpm install` asks for `CI=true`, with which it installs everything again. The store of the person has the same trouble while the box cannot write in it. It works once the store has one path for all the boxes of a tree and what one leaves there reaches no other.
+
 ### `bwrap` is found on the daemon's own `PATH`
 Paths: `crates/sandbox/src/bwrap.rs`
 

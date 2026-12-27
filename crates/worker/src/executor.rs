@@ -338,6 +338,7 @@ pub async fn execute_claimed_run_with_steering(
             timeout,
             DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
             &redactor,
+            None,
         ) => Some(exec_res),
     };
     let interrupted_non_repeatable = interrupted_effect(work_spec, result.as_ref());
@@ -668,6 +669,7 @@ fn build_worker_confinement(
         replaceable: Vec::new(),
         session_dir: Some(session_tmp.to_path_buf()),
         cache_templates: None,
+        tools_home: None,
         marker_dir: worker_marker_dir,
         external: external_sandbox,
         helper_binary: None,

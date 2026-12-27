@@ -718,10 +718,19 @@ async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential()
         let before = codex_state(&machine.home);
 
         let facts = discovered_facts(&engine, provider).await;
-        let args = expected.args(["app-server".to_string(), "--stdio".to_string()]);
+        let codex_home = PathBuf::from(&facts["codex_home"]);
+        // The arguments name the folder of the launch, and each one has its own.
+        let folder = |of: Option<&Path>| of.unwrap().to_string_lossy().into_owned();
+        let args = expected
+            .args(["app-server".to_string(), "--stdio".to_string()])
+            .join(" ")
+            .replace(
+                &folder(expected.confinement.session_dir.as_deref()),
+                &folder(codex_home.parent()),
+            );
         assert_eq!(
             facts.get("args").map(String::as_str),
-            Some(as_reported(&args.join(" ")).as_str()),
+            Some(as_reported(&args).as_str()),
             "{case}: {facts:?}"
         );
         assert_eq!(
@@ -734,7 +743,6 @@ async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential()
             Some(linked(&expected, "auth.json").as_str()),
             "{case}"
         );
-        let codex_home = PathBuf::from(&facts["codex_home"]);
         assert!(
             codex_home.starts_with(machine.data_dir.join("b")) && codex_home.ends_with("home"),
             "{case}: {codex_home:?}"
@@ -754,11 +762,7 @@ async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential()
         assert_spy_wrote(&facts, wrote, case);
         assert_eq!(codex_state(&machine.home), before, "{case}");
         if case == "gateway" {
-            assert!(
-                args.iter()
-                    .any(|arg| arg.contains("https://gw.corp.example")),
-                "{args:?}"
-            );
+            assert!(args.contains("https://gw.corp.example"), "{args}");
         }
     }
 }
@@ -1810,6 +1814,7 @@ async fn network_ca_bundle_stages_0444_and_sets_all_seven_tls_env_vars() {
         replaceable: Vec::new(),
         session_dir: Some(sess.clone()),
         cache_templates: None,
+        tools_home: None,
         marker_dir: None,
         external: false,
         helper_binary: None,

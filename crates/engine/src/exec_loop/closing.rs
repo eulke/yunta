@@ -155,7 +155,7 @@ async fn judge_specs_core(
             .as_deref()
             .and_then(|n| CommandName::parse(n).ok())
             .and_then(|cn| config.run.commands.get(&cn))
-            .is_some_and(|c| !c.network.is_empty() || !c.secrets.is_empty())
+            .is_some_and(|c| c.network.is_some() || !c.secrets.is_empty())
     });
     let redaction_patterns = active_policy.map_or(&[][..], |p| p.redaction_patterns.as_slice());
     let helper = crate::exec_loop::confinement::resolve_helper_binary();
@@ -172,6 +172,8 @@ async fn judge_specs_core(
             config,
             secrets: &BTreeMap::new(),
             proxy: None,
+            localhost: super::confinement::network_of_step(None, &config.run, active_policy)
+                .localhost,
             external_sandbox,
             helper_binary: helper,
             host_paths,
@@ -193,6 +195,7 @@ async fn judge_specs_core(
                 timeout,
                 inline_limit: effective_inline_limit(&config.run),
                 redactor: &redactor,
+                proxy: None,
                 clone_ms,
             },
         )
@@ -234,6 +237,7 @@ async fn judge_specs_core(
             config,
             secrets: &runtime.secrets,
             proxy: runtime.proxy.as_ref().map(|p| p.endpoint()),
+            localhost: runtime.localhost,
             external_sandbox,
             helper_binary: helper.clone(),
             host_paths,
@@ -256,6 +260,7 @@ async fn judge_specs_core(
                 timeout,
                 inline_limit: effective_inline_limit(&config.run),
                 redactor: &runtime.redactor,
+                proxy: runtime.proxy.as_ref(),
                 clone_ms,
             },
         )
@@ -1292,6 +1297,7 @@ pub(crate) async fn eval_criterion_command(
         config,
         secrets: &spec_runtime.secrets,
         proxy: spec_runtime.proxy.as_ref().map(|p| p.endpoint()),
+        localhost: spec_runtime.localhost,
         external_sandbox: engine.external_sandbox,
         helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
         host_paths: &engine.host_paths,
@@ -1331,6 +1337,7 @@ pub(crate) async fn eval_criterion_command(
         config.run.limits.judgment_timeout(),
         effective_inline_limit(&config.run),
         &spec_runtime.redactor,
+        spec_runtime.proxy.as_ref(),
     )
     .await;
     drop(spec_runtime.proxy);
@@ -1347,10 +1354,9 @@ pub(crate) async fn eval_criterion_command(
 
     match res {
         Ok(outcome) => {
-            let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
             let put_res = engine
                 .blobs
-                .put(combined.as_bytes(), MAX_STORED_OUTPUT_BYTES);
+                .put(outcome.full_output().as_bytes(), MAX_STORED_OUTPUT_BYTES);
             let output_digest = put_res.ok();
             let unavailable = yunta_exec::judge::unavailable_command(outcome.exit_code);
             Ok(CommandEvalOutcome {

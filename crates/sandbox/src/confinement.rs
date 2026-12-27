@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use yunta_domain::id::{ByteSize, DurationSpec};
 use yunta_domain::launch::SandboxBackend;
+use yunta_domain::network::LOCALHOST;
 
 use crate::host_paths::HostPaths;
+use crate::tools_home::ToolsHome;
 
 /// Local seed and lifetime policy for private tool directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,8 +136,10 @@ pub struct Confinement {
     pub env: BTreeMap<String, String>,
     /// Watchdog limits.
     pub limits: ResourceLimits,
-    /// Allows `localhost:*` bind/inbound/outbound on macOS Seatbelt when a CLI spawns
-    /// an internal loopback language server (for example Antigravity ACP).
+    /// The box starts servers on the ports of this machine and connects to them: a step whose
+    /// tests do, or a CLI that talks to itself so (Antigravity). On macOS every box shares the
+    /// ports, so without it they are closed, and with it so are those already in use. A box of
+    /// Linux has ports of its own, and this changes nothing there.
     pub loopback_ipc: bool,
     /// Loopback TCP ports explicitly denied even when [`Self::loopback_ipc`] is enabled
     /// (for example the daemon's own local web server and other runs' Compose forwarders).
@@ -158,6 +162,10 @@ pub struct Confinement {
     /// Local operator seed directory. Never accepted over the wire.
     #[serde(skip)]
     pub cache_templates: Option<CacheTemplates>,
+    /// The home that the tools find in the place of the person's. `None` in a box that hides no
+    /// home, where they find that one.
+    #[serde(default)]
+    pub tools_home: Option<ToolsHome>,
     /// Optional daemon-private directory (never exposed in `writable` or `readable`, typically
     /// `<data_dir>/bwrap-markers`) used on Linux `bwrap` to hold ephemeral read-only placeholders
     /// and crash-recovery marker manifests.
@@ -187,6 +195,7 @@ impl std::fmt::Debug for Confinement {
             helper_binary,
             session_dir,
             cache_templates,
+            tools_home,
             marker_dir,
         } = self;
         f.debug_struct("Confinement")
@@ -209,8 +218,48 @@ impl std::fmt::Debug for Confinement {
             .field("helper_binary", helper_binary)
             .field("session_dir", session_dir)
             .field("cache_templates", cache_templates)
+            .field("tools_home", tools_home)
             .field("marker_dir", marker_dir)
             .finish()
+    }
+}
+
+impl Confinement {
+    /// What the log of macOS calls this box: the mark that each of its processes carries.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.env
+            .get("YUNTA_SESSION")
+            .map_or("yunta", String::as_str)
+    }
+
+    /// The variables of the commands that run in this box: its own process when it is a command,
+    /// and the ones that the CLI of an agent starts, which keeps the home of the person for
+    /// itself. They name the home of the tools, and keep an HTTP client from asking the proxy for
+    /// a server of this machine, which the proxy never opens. What the box has already, or a cache
+    /// template gives it, stays as it is.
+    #[must_use]
+    pub fn variables_of_commands(&self) -> BTreeMap<String, String> {
+        let templates = match &self.cache_templates {
+            Some(CacheTemplates::Session(folder) | CacheTemplates::Command(folder)) => Some(folder),
+            None => None,
+        };
+        let given = |name: &str| {
+            self.env.contains_key(name) || templates.is_some_and(|dir| dir.join(name).is_dir())
+        };
+        let mut variables: BTreeMap<String, String> = self
+            .tools_home
+            .iter()
+            .filter(|_| !self.external)
+            .flat_map(|home| home.variables(given))
+            .map(|(name, path)| (name, path.to_string_lossy().into_owned()))
+            .collect();
+        if self.loopback_ipc && self.network != Network::None {
+            for name in ["NO_PROXY", "no_proxy"] {
+                variables.insert(name.to_string(), format!("{LOCALHOST},127.0.0.1,::1"));
+            }
+        }
+        variables
     }
 }
 
@@ -218,7 +267,8 @@ impl std::fmt::Debug for Confinement {
 /// and the number of arguments: the values, and on Linux the arguments that pass them to the
 /// sandbox, hold the session's secrets.
 pub struct WrappedCommand {
-    pub(crate) cache: Option<tempfile::TempDir>,
+    /// What was made on the disk for this process alone, and goes with it.
+    pub(crate) belongings: Vec<Box<dyn std::any::Any + Send + Sync>>,
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -231,7 +281,7 @@ pub struct WrappedCommand {
 impl std::fmt::Debug for WrappedCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
-            cache: _,
+            belongings: _,
             program,
             args,
             env,
@@ -940,6 +990,37 @@ pub fn wrap_command(
     crate::hardlink::verify_no_hardlink_aliases(&writable_protected)?;
     verify_no_protected_symlink_escapes(confinement)?;
 
+    let wrapped = wrap_with_caches(confinement, program, args)?;
+    #[cfg(unix)]
+    let wrapped = with_tools_home(confinement, wrapped)?;
+    Ok(wrapped)
+}
+
+/// Puts the home of the tools in its place, for as long as `wrapped` or its process lives.
+#[cfg(unix)]
+fn with_tools_home(
+    confinement: &Confinement,
+    mut wrapped: WrappedCommand,
+) -> Result<WrappedCommand, SandboxError> {
+    if let Some(home) = confinement
+        .tools_home
+        .as_ref()
+        .filter(|_| !confinement.external)
+    {
+        let furnished = yunta_blocking::run(|| home.furnish(&confinement.unreadable))?;
+        wrapped
+            .belongings
+            .extend(furnished.map(|home| Box::new(home) as _));
+    }
+    Ok(wrapped)
+}
+
+/// Wraps the command with a private copy of each cache template in its environment.
+fn wrap_with_caches(
+    confinement: &Confinement,
+    program: &Path,
+    args: &[String],
+) -> Result<WrappedCommand, SandboxError> {
     #[cfg(unix)]
     if let (Some(templates), Some(scratch)) =
         (&confinement.cache_templates, &confinement.session_dir)
@@ -959,7 +1040,9 @@ pub fn wrap_command(
             .map(|copy| copy.root.as_path())
             .filter(|path| path.is_symlink());
         let mut wrapped = wrap_prepared(&prepared, program, args, alias)?;
-        wrapped.cache = cache.map(|copy| copy.owner);
+        wrapped
+            .belongings
+            .extend(cache.map(|copy| Box::new(copy.owner) as _));
         return Ok(wrapped);
     }
     wrap_prepared(confinement, program, args, None)
@@ -974,7 +1057,7 @@ fn wrap_prepared(
     if confinement.external {
         verify_declared_paths(confinement)?;
         return Ok(WrappedCommand {
-            cache: None,
+            belongings: Vec::new(),
             program: program.to_path_buf(),
             args: args.to_vec(),
             env: confinement.env.clone(),
@@ -1126,7 +1209,7 @@ pub(crate) fn leaf_glob_matches(pattern: &str, name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1218,6 +1301,7 @@ mod tests {
             replaceable: Vec::new(),
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
             external: true,
             helper_binary: None,
@@ -1267,6 +1351,7 @@ mod tests {
             readonly_file_overlays: Vec::new(),
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
             external: true,
             helper_binary: None,
@@ -1329,7 +1414,7 @@ mod tests {
         assert!(wrap(&sibling).is_ok());
     }
 
-    fn writable_box(tree: &Path, writable: Vec<PathBuf>) -> Confinement {
+    pub(crate) fn writable_box(tree: &Path, writable: Vec<PathBuf>) -> Confinement {
         Confinement {
             tree: tree.to_path_buf(),
             writable,
@@ -1350,6 +1435,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         }
     }
@@ -1691,7 +1777,7 @@ mod tests {
     #[test]
     fn a_wrapped_command_prints_its_environment_keys_and_no_value() {
         let wrapped = WrappedCommand {
-            cache: None,
+            belongings: Vec::new(),
             program: PathBuf::from("/usr/bin/bwrap"),
             args: vec![
                 "--setenv".to_string(),

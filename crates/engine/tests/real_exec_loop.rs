@@ -10257,6 +10257,80 @@ nodes:
     assert_ne!(first_mark, second_mark);
 }
 
+/// A command reaches the server that it starts where its step, the command or the configuration
+/// says `localhost`. A step that says `none` keeps the port closed whatever the configuration says.
+/// Every command runs in the real box of this machine, and one of Linux has ports of its own.
+/// Reached by: `crates/engine/src/exec_loop/confinement.rs`, `crates/sandbox/src/seatbelt.rs`, `crates/sandbox/src/bwrap.rs`
+#[tokio::test]
+async fn a_command_reaches_the_server_it_starts_where_something_says_localhost() {
+    let everywhere = "network: { hosts: [localhost] }";
+    for (project, command, step, says_it) in [
+        ("", "", "", false),
+        ("", "", "network: [localhost]", true),
+        ("", "network: [localhost]", "", true),
+        (everywhere, "", "", true),
+        (everywhere, "network: [localhost]", "network: none", false),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let workflows = repo.join(".yunta/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            repo.join(".yunta/config.yaml"),
+            format!(
+                r#"version: 1
+{project}
+commands:
+  serve:
+    cmd: |
+      python3 -c 'import socket; server = socket.create_server(("127.0.0.1", 0)); socket.create_connection(server.getsockname(), timeout=5)'
+    {command}
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            workflows.join("serve.yaml"),
+            format!(
+                r#"version: 1
+defaults: {{on_failure: {{"*": ask}}}}
+nodes:
+  serve:
+    kind: command
+    run: serve
+    {step}
+"#
+            ),
+        )
+        .unwrap();
+        init_git_repo(&repo, tmp.path());
+        let engine = Engine::open(
+            repo,
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            false,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap();
+        let request = RunRequest {
+            workflow: "serve".into(),
+            ..Default::default()
+        };
+        let run = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        assert_eq!(
+            run.status == RunStatus::Finished,
+            says_it || cfg!(target_os = "linux"),
+            "{project} | {command} | {step}: {:#?}",
+            engine.events_for_run(&run.id).unwrap()
+        );
+    }
+}
+
 /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/sandbox/src/proxy.rs`
 #[tokio::test]
 async fn command_proxy_credentials_stay_out_of_blobs_and_events() {

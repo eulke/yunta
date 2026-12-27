@@ -39,6 +39,11 @@
 //! macOS knows two hosts, `*` and `localhost`, and `localhost` is every address of this machine. A
 //! box that may use local ports can therefore open a server that other machines reach, when the
 //! server listens on every address: no rule tells it from one on `127.0.0.1`.
+//!
+//! Every box of this machine shares its ports, with each other and with the programs of the
+//! person. One that may use local ports is for servers of its own, so the ports where somebody
+//! listens when it starts are closed to it: a database, the Docker API, a server that another box
+//! left running. A program that starts to listen later can be reached.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -49,17 +54,12 @@ use crate::confinement::{
     verify_declared_paths, verify_no_nested_writable_link, verify_no_protected_symlink_escapes,
     Confinement, Network, ProxyEndpoint, SandboxError, WrappedCommand,
 };
+use crate::ports::ports_in_use;
 use crate::refusal::Limit;
 use yunta_domain::launch::SandboxBackend;
 
 /// Path to the macOS Seatbelt launcher binary.
 pub const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
-
-/// Well-known host loopback service ports denied even when `loopback_ipc` is enabled
-/// unless explicitly owned by the session's own egress proxy or ephemeral environments.
-const DENIED_HOST_LOOPBACK_PORTS: &[u16] = &[
-    22, 80, 443, 2375, 2376, 3306, 5432, 6379, 8000, 8080, 8443, 9200, 11434, 27017,
-];
 
 /// What macOS keeps in `/var` for its own programs, readable where a box hides the rest of
 /// `/var`: the time zone, which developer tools `git` and `python3` stand for, and which shell
@@ -74,7 +74,8 @@ const SYSTEM_PLACES: [&str; 3] = [
 /// Where every program of the person leaves what it needs for a while: copies of what they work
 /// on, sockets, the work of another agent. A box has a temporary directory of its own, so it reads
 /// none of this unless a rule of the person opens a place by its name.
-const TEMPORARY_OF_ALL: [&str; 3] = ["/private/tmp", "/private/var/folders", "/private/var/tmp"];
+pub(crate) const TEMPORARY_OF_ALL: [&str; 3] =
+    ["/private/tmp", "/private/var/folders", "/private/var/tmp"];
 
 /// The list where the developer tools of macOS note which program each of them is: its file in the
 /// person's temporary directory, and the variable that puts it in another place. Every box has its
@@ -197,18 +198,22 @@ impl Places {
     }
 }
 
-/// Renders the exact Seatbelt Scheme profile for `confinement`.
+/// Renders the exact Seatbelt Scheme profile for `confinement`, on a machine where nobody listens.
 pub fn render_profile(confinement: &Confinement) -> String {
-    render_profile_for(confinement, None)
+    render_profile_for(confinement, None, &BTreeSet::new())
 }
 
 /// Renders the Seatbelt Scheme profile for `confinement`, optionally allowing read access
 /// to an absolute `program` binary (so binaries built inside `$HOME` still execute under
-/// private-home confinement without exposing `$HOME`).
-pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> String {
+/// private-home confinement without exposing `$HOME`). Somebody listens on each port of `taken`.
+pub fn render_profile_for(
+    confinement: &Confinement,
+    program: Option<&Path>,
+    taken: &BTreeSet<u16>,
+) -> String {
     let places = Places::of(confinement);
     let mut profile = Profile(SYSTEM.to_string());
-    network(&mut profile, confinement, &places);
+    network(&mut profile, confinement, &places, taken);
     writes(&mut profile, confinement, &places);
     reads(&mut profile, confinement, &places, program);
     profile.0
@@ -220,7 +225,12 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
 /// How a rule is written decides whether macOS holds it. With `localhost:*` open, a rule against
 /// one port closes it only after a rule against every address; written as one rule for all the
 /// ports, or as an exception of the opening, it closes some and says nothing about the others.
-fn network(profile: &mut Profile, confinement: &Confinement, places: &Places) {
+fn network(
+    profile: &mut Profile,
+    confinement: &Confinement,
+    places: &Places,
+    taken: &BTreeSet<u16>,
+) {
     if confinement.network != Network::None {
         let service = format!("(global-name \"{TRUST_SERVICE}\")");
         profile.allow("mach-lookup", &service);
@@ -247,11 +257,7 @@ fn network(profile: &mut Profile, confinement: &Confinement, places: &Places) {
         profile.deny(Limit::Network, "network-outbound", "(remote unix-socket)");
         profile.deny(Limit::Network, "network-outbound", "(remote ip \"*:*\")");
         profile.allow("network-outbound", &port_filter("*"));
-        let mut denied_ports: BTreeSet<u16> = DENIED_HOST_LOOPBACK_PORTS
-            .iter()
-            .copied()
-            .filter(|port| !pinned_ports.contains(port))
-            .collect();
+        let mut denied_ports: BTreeSet<u16> = taken.difference(&pinned_ports).copied().collect();
         denied_ports.extend(confinement.denied_loopback_ports.iter().copied());
         for port in denied_ports.difference(&own_ports) {
             profile.deny(Limit::Network, "network-outbound", &port_filter(port));
@@ -498,7 +504,12 @@ pub(crate) fn wrap_with_alias(
             remediation: "macOS confinement requires `/usr/bin/sandbox-exec`".to_string(),
         });
     }
-    let mut profile = render_profile_for(confinement, Some(program));
+    let taken = if confinement.loopback_ipc {
+        yunta_blocking::run(ports_in_use)?
+    } else {
+        BTreeSet::new()
+    };
+    let mut profile = render_profile_for(confinement, Some(program), &taken);
     // The link itself, and the names below it: macOS asks whether a file exists by the name it was
     // given, before it follows the link. What is read is still the target, which has its own rule.
     if let Some(alias) = cache_alias {
@@ -510,13 +521,9 @@ pub(crate) fn wrap_with_alias(
             profile.push('\n');
         }
     }
-    let name = confinement
-        .env
-        .get("YUNTA_SESSION")
-        .map_or("yunta", String::as_str);
     let mut wrapped_args = Vec::with_capacity(args.len() + 5);
     wrapped_args.push("-D".to_string());
-    wrapped_args.push(format!("{BOX}={name}"));
+    wrapped_args.push(format!("{BOX}={}", confinement.name()));
     wrapped_args.push("-p".to_string());
     wrapped_args.push(profile);
     wrapped_args.push(program.to_string_lossy().into_owned());
@@ -528,7 +535,7 @@ pub(crate) fn wrap_with_alias(
     }
 
     Ok(WrappedCommand {
-        cache: None,
+        belongings: Vec::new(),
         program: bin,
         args: wrapped_args,
         env,
@@ -665,6 +672,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -716,6 +724,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -786,6 +795,7 @@ mod tests {
             helper_binary: None,
             session_dir: Some(session.clone()),
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -809,9 +819,6 @@ mod tests {
         assert!(allow_ro > deny_data);
         assert!(allow_sock > deny_data);
         assert!(profile.contains("(hide (subpath \"/Users/alice/.ssh\"))"));
-        assert!(profile.contains(
-            "(deny network-outbound (refused \"network\") (remote ip \"localhost:22\"))"
-        ));
         assert!(profile.contains(
             "(deny network-outbound (refused \"network\") (remote ip \"localhost:19001\"))"
         ));
@@ -853,6 +860,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -947,6 +955,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -1017,6 +1026,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -1208,14 +1218,15 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let strict = render_profile(&base);
         assert!(strict.contains("(allow network-outbound (remote ip \"localhost:18787\"))"));
         assert!(!strict.contains("localhost:19000"));
 
-        // Under `loopback_ipc: true`, a pinned port (8080) is exempted from static well-known
-        // port denies, while `denied_loopback_ports` (19000) stays unconditionally denied.
+        // Where somebody listens is closed, the pinned gateway and what the launch gives aside. A
+        // denied port stays closed even when it is pinned.
         let ipc = Confinement {
             loopback_ipc: true,
             pinned_loopback: vec![
@@ -1230,7 +1241,8 @@ mod tests {
             ],
             ..base
         };
-        let ipc_profile = render_profile(&ipc);
+        let taken = BTreeSet::from([5432, 8080]);
+        let ipc_profile = render_profile_for(&ipc, None, &taken);
         assert!(!ipc_profile.contains(
             "(deny network-outbound (refused \"network\") (remote ip \"localhost:8080\"))"
         ));

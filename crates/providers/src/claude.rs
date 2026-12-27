@@ -1563,6 +1563,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
             helper_binary: None,
             session_dir: Some(sess.to_path_buf()),
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let spec_for = |id: &str,
@@ -1892,6 +1893,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 helper_binary: None,
                 session_dir: Some(case_dir.clone()),
                 cache_templates: None,
+                tools_home: None,
                 marker_dir: None,
             };
             let (_, launch) = machine.launch(

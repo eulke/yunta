@@ -28,6 +28,7 @@
 //! - `metrics`: Zero-phone-home four-quadrant organization metrics and shared flaky test quarantine rules.
 //! - `model`: What a provider offers (`Model`, grouped into families by `models`), what a runner's configuration says (`ModelRule`), what a run fixes (`ExactModel`, `RunModels`) and what a person picks for one run (`ModelPick`).
 //! - `naming`: Configurable `${...}` workspace branch and worktree naming with 7-step git ref normalization and collision fallbacks.
+//! - `network`: What a step may reach ([`network::NetworkSpec`]): its hosts, and this machine's own ports.
 //! - `network_address`: Reach classification of IP addresses and loopback host names (global, private, loopback, cloud metadata, forbidden).
 //! - `organizations`: Persistent organizations, teams, subject validation, and project ownership invariants.
 //! - `outline`: What a run does as a person reads it: one sentence, the stops of its route and the decisions a person can settle before it starts.
@@ -72,6 +73,7 @@ pub mod merge_queue;
 pub mod metrics;
 pub mod model;
 pub mod naming;
+pub mod network;
 pub mod network_address;
 pub mod organizations;
 pub mod outline;

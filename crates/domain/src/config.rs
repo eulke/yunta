@@ -40,6 +40,7 @@ use crate::merge_queue::{
     MergeQueueConfig, MergeQueueMode, StaleApprovalPolicy, DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
 };
 use crate::model::{Candidate, Fallback, FallbackModel, NotAFallback};
+use crate::network::{parse_network_words, NetworkSpec};
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
 /// Default cost-weighted token ceiling per run.
@@ -271,8 +272,11 @@ pub enum ScopeRequestMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CommandSpec {
     pub cmd: String,
-    #[serde(default)]
-    pub network: Vec<String>,
+    /// What it reaches. One that says nothing takes the `localhost` of the configuration, and an
+    /// empty list takes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<String>>")]
+    pub network: Option<NetworkSpec>,
     #[serde(default)]
     pub secrets: Vec<SecretName>,
     #[serde(default)]
@@ -956,6 +960,8 @@ pub struct RunConfig {
     pub default_ask: AskPolicy,
     pub default_loads: LoadsPolicy,
     pub limits: LimitsConfig,
+    /// Hosts every agent session reaches beyond those of its provider. `localhost` among them
+    /// opens the ports of this machine to every step and every check.
     #[serde(default)]
     pub network_hosts: Vec<String>,
     #[serde(default)]
@@ -1559,13 +1565,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         reject_unknown_keys(nmap, &["hosts", "upstream_proxy", "ca_bundle"], "network")?;
         if let Some((_, hosts)) = nmap.get("hosts") {
             layer.explicit_network_hosts = true;
-            for item in hosts.as_seq("network.hosts")? {
-                layer
-                    .config
-                    .run
-                    .network_hosts
-                    .push(item.as_str("network host")?.to_string());
-            }
+            layer.config.run.network_hosts = parse_network_words(hosts)?;
         }
         if let Some((key_span, proxy)) = nmap.get("upstream_proxy") {
             if scope == ConfigScope::Project {
@@ -1734,7 +1734,7 @@ fn parse_command_spec(node: &YamlNode) -> Result<CommandSpec, YamlError> {
     match &node.value {
         YamlValue::String(cmd) => Ok(CommandSpec {
             cmd: cmd.clone(),
-            network: Vec::new(),
+            network: None,
             secrets: Vec::new(),
             repeatable: false,
             flake_sensitive: false,
@@ -1763,12 +1763,10 @@ fn parse_command_spec(node: &YamlNode) -> Result<CommandSpec, YamlError> {
                 .1
                 .as_str("commands.<name>.cmd")?
                 .to_string();
-            let mut network = Vec::new();
-            if let Some((_, n)) = map.get("network") {
-                for item in n.as_seq("command network")? {
-                    network.push(item.as_str("network host")?.to_string());
-                }
-            }
+            let network = match map.get("network") {
+                Some((_, words)) => Some(parse_network_words(words)?.into()),
+                None => None,
+            };
             let mut secrets = Vec::new();
             if let Some((_, s)) = map.get("secrets") {
                 for item in s.as_seq("command secrets")? {
@@ -1883,8 +1881,11 @@ pub fn is_safe_provider_env_var(name: &str) -> bool {
             | "TMPDIR"
             | "TEMP"
             | "TMP"
+            | "TMPPREFIX"
+            | "CFFIXED_USER_HOME"
             | "CLAUDE_CODE_TMPDIR"
             | "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
+            | "CLAUDE_ENV_FILE"
             | "CODEX_HOME"
             | "NODE_EXTRA_CA_CERTS"
             | "SSL_CERT_FILE"
@@ -5372,6 +5373,31 @@ mod tests {
         assert_eq!(resolved.run.network_hosts, vec!["crates.io"]);
     }
 
+    /// A command that says nothing of the network takes the `localhost` of the configuration, so
+    /// an empty list has to stay apart from it, also in the record of a run.
+    #[test]
+    fn a_command_keeps_an_empty_network_apart_from_none_said() {
+        let text = "commands:\n  closed: { cmd: a, network: [] }\n  \
+                    servers: { cmd: b, network: [localhost] }\n  silent: { cmd: c }\n";
+        let commands = parse_config(text, ConfigScope::Project)
+            .unwrap()
+            .config
+            .run
+            .commands;
+        let networks: Vec<_> = commands
+            .values()
+            .map(|command| command.network.clone())
+            .collect();
+        let servers = NetworkSpec::from(vec!["localhost".to_string()]);
+        assert_eq!(
+            networks,
+            [Some(NetworkSpec::default()), Some(servers), None]
+        );
+        let kept = serde_json::to_string(&commands).unwrap();
+        let read: BTreeMap<CommandName, CommandSpec> = serde_json::from_str(&kept).unwrap();
+        assert_eq!(read, commands);
+    }
+
     #[test]
     fn rejects_sandbox_external_outside_machine_and_local_knowledge_in_project() {
         assert!(parse_config("version: 1\nsandbox: external\n", ConfigScope::Project).is_err());
@@ -6388,6 +6414,9 @@ providers:
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_MANTLE",
             "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+            "CLAUDE_ENV_FILE",
+            "CFFIXED_USER_HOME",
+            "TMPPREFIX",
             "NODE_EXTRA_CA_CERTS",
             "SSL_CERT_FILE",
             "GIT_CONFIG_PARAMETERS",

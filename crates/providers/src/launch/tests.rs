@@ -15,7 +15,10 @@ use yunta_domain::launch::SandboxBackend;
 use yunta_domain::launch::{CliHome, CredentialSource, ProviderIssue};
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
 use yunta_sandbox::ca_bundle::CaBundle;
-use yunta_sandbox::confinement::{Confinement, Network, ReplaceableFile, ResourceLimits};
+use yunta_sandbox::confinement::{
+    Confinement, Network, PinnedLoopbackEndpoint, ProxyEndpoint, ReplaceableFile, ResourceLimits,
+};
+use yunta_sandbox::tools_home::ToolsHome;
 
 use yunta_provider_catalog::ModelApi;
 
@@ -129,6 +132,7 @@ impl Machine {
             readonly_file_overlays: Vec::new(),
             session_dir: Some(self.root.join("session")),
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
             external: false,
             helper_binary: None,
@@ -1438,6 +1442,106 @@ fn antigravity_switch_follows_the_person_arguments_and_hides_its_skills() {
         .unwrap();
     assert!(!person.confinement.unreadable.contains(&skills));
     assert_eq!(person.trailing_args, vec!["--verbose"]);
+}
+
+/// A CLI that talks to itself over local ports stays off those where a person keeps services,
+/// whether one runs there now or not. A step that opened the ports for the servers of its tests
+/// keeps them, because the tests use the same ones.
+#[test]
+fn a_cli_with_local_ports_stays_off_the_services_of_the_person() {
+    let machine = Machine::new();
+    let config = Config::default();
+    let resolved = resolve(&machine, &config, "antigravity", |_| {});
+    let closed_ports = |opened_by_the_step: bool| {
+        let conversation = machine.root.join("conversation");
+        let mut confinement = machine.session_box(&[]);
+        confinement.loopback_ipc = opened_by_the_step;
+        confinement.pinned_loopback = vec![PinnedLoopbackEndpoint {
+            port: 8080,
+            socket_path: None,
+        }];
+        let site = LaunchSite {
+            confinement,
+            conversation_dir: &conversation,
+            run_token: None,
+        };
+        let launch = derive_launch(&resolved, site).unwrap();
+        launch.confinement.denied_loopback_ports
+    };
+    assert_eq!(closed_ports(true), [7311, 9000]);
+    let closed = closed_ports(false);
+    for (port, is_closed) in [(7311, true), (9000, true), (5432, true), (8080, false)] {
+        assert_eq!(closed.contains(&port), is_closed, "{port}");
+    }
+}
+
+/// The commands that an agent runs find the home of the tools, and its CLI keeps the person's,
+/// where its login and its conversations are. A CLI with no way to tell them apart gets no such
+/// home, and its commands still reach the servers of the step without the proxy.
+/// Reached by: `crates/providers/catalog/src/**`, `crates/sandbox/src/tools_home.rs`
+#[test]
+fn only_the_commands_of_an_agent_find_the_home_of_the_tools() {
+    let machine = Machine::new();
+    machine.codex_login();
+    let home = machine.root.join("session/the agent's/home");
+    let launch = |provider: &str| {
+        let mut confinement = machine.session_box(&[]);
+        confinement.loopback_ipc = true;
+        confinement.network = Network::Proxy(ProxyEndpoint::LoopbackTcp {
+            port: 7000,
+            token: "token".to_string(),
+        });
+        confinement.tools_home = Some(ToolsHome {
+            path: home.clone(),
+            person: machine.host_paths.home.clone(),
+            shown: Vec::new(),
+            downloads: true,
+        });
+        let conversation = machine.root.join("conversation");
+        let site = LaunchSite {
+            confinement,
+            conversation_dir: &conversation,
+            run_token: None,
+        };
+        let resolved = resolve(&machine, &Config::default(), provider, |_| {});
+        let launch = derive_launch(&resolved, site).unwrap();
+        let theirs = machine.host_paths.home.to_str().unwrap();
+        assert_eq!(launch.confinement.env["HOME"], theirs, "{provider}");
+        launch
+    };
+
+    let claude = launch("claude");
+    let script = machine.root.join("session/commands-env.sh");
+    let named = &claude.confinement.env["CLAUDE_ENV_FILE"];
+    assert_eq!(Path::new(named), script);
+    assert!(claude.confinement.protected.contains(&script));
+    std::fs::write(&script, file_text(&claude, &script).unwrap()).unwrap();
+    let read_back = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#". "$0" && printf '%s|%s' "$HOME" "$NO_PROXY""#,
+            named,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(read_back.stdout).unwrap(),
+        format!("{}|localhost,127.0.0.1,::1", home.display())
+    );
+
+    let codex = launch("codex");
+    let settings = codex.trailing_args.iter();
+    let named = settings
+        .filter(|arg| arg.starts_with("shell_environment_policy.set.HOME="))
+        .map(|arg| {
+            arg.parse::<toml::Table>().unwrap()["shell_environment_policy"]["set"]["HOME"].clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(named, [toml::Value::from(home.to_str().unwrap())]);
+
+    let agy = launch("antigravity").confinement;
+    assert_eq!(agy.tools_home, None);
+    assert_eq!(agy.env["NO_PROXY"], "localhost,127.0.0.1,::1");
 }
 
 /// Codex under `loads: run` gets a home built for the conversation: `config.toml` holds the file

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use yunta_sandbox::confinement::Confinement;
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::ProcessMark;
+use yunta_sandbox::proxy::EgressProxy;
 
 use crate::command::{run_confined_command, ExecError};
 
@@ -103,6 +104,8 @@ pub struct JudgeOptions<'a> {
     pub timeout: Duration,
     pub inline_limit: usize,
     pub redactor: &'a SecretRedactor,
+    /// The proxy of the box, for the hosts it did not open.
+    pub proxy: Option<&'a EgressProxy>,
     pub clone_ms: u64,
 }
 
@@ -274,6 +277,7 @@ pub async fn judge_check(
             opts.timeout,
             opts.inline_limit,
             opts.redactor,
+            opts.proxy,
         )
         .await;
 
@@ -293,13 +297,7 @@ pub async fn judge_check(
         let outcome_tuple = match exec_res {
             Ok(outcome) => {
                 total_command_ms = total_command_ms.saturating_add(outcome.duration_ms);
-                let full = if outcome.stderr.is_empty() {
-                    outcome.stdout
-                } else if outcome.stdout.is_empty() {
-                    outcome.stderr
-                } else {
-                    format!("{}\n{}", outcome.stdout, outcome.stderr)
-                };
+                let full = outcome.full_output();
                 let unavailable = unavailable_command(outcome.exit_code).or_else(|| {
                     if !spec.report_junit {
                         return None;
@@ -449,7 +447,7 @@ async fn read_bounded_redacted_report(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use tempfile::TempDir;
@@ -457,7 +455,7 @@ mod tests {
     use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
 
     #[cfg(unix)]
-    fn test_confinement(launch: &str) -> (TempDir, Confinement, ProcessMark) {
+    pub(crate) fn test_confinement(launch: &str) -> (TempDir, Confinement, ProcessMark) {
         let dir = TempDir::new().unwrap();
         let tree = dir.path().join("tree");
         let sess = dir.path().join("sess");
@@ -497,6 +495,7 @@ mod tests {
             replaceable: Vec::new(),
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
             external: false,
             helper_binary: None,
@@ -533,6 +532,7 @@ mod tests {
                 timeout: Duration::from_secs(10),
                 inline_limit: 4096,
                 redactor: &SecretRedactor::default(),
+                proxy: None,
                 clone_ms: 0,
             },
         )
@@ -569,6 +569,7 @@ mod tests {
                     timeout: Duration::from_secs(1),
                     inline_limit: 4096,
                     redactor: &SecretRedactor::default(),
+                    proxy: None,
                     clone_ms: 0,
                 },
             ),
@@ -602,6 +603,7 @@ mod tests {
                 Duration::from_secs(1),
                 4096,
                 &SecretRedactor::default(),
+                None,
             ),
         )
         .await
@@ -627,6 +629,7 @@ mod tests {
             Duration::from_secs(5),
             4096,
             &SecretRedactor::default(),
+            None,
         )
         .await
         .unwrap();
@@ -681,6 +684,7 @@ mod tests {
                     timeout: Duration::from_secs(10),
                     inline_limit: 4096,
                     redactor: &redactor,
+                    proxy: None,
                     clone_ms: 0,
                 },
             )
@@ -725,6 +729,7 @@ mod tests {
                 timeout: Duration::from_secs(10),
                 inline_limit: 4096,
                 redactor: &redactor,
+                proxy: None,
                 clone_ms: 0,
             },
         )
@@ -750,6 +755,7 @@ mod tests {
                 timeout: Duration::from_secs(10),
                 inline_limit: 4096,
                 redactor: &redactor,
+                proxy: None,
                 clone_ms: 0,
             },
         )

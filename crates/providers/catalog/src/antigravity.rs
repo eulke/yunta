@@ -27,6 +27,7 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     self_written: &[],
     skills: SkillDelivery::AcpAddDir,
     loopback_ipc: true,
+    command_env: None,
     base_url: None,
     model_api: None,
     api_base_url: None,

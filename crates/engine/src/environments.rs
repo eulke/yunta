@@ -357,6 +357,7 @@ async fn run_confined_seed_command(
         config,
         secrets: &spec_runtime.secrets,
         proxy: spec_runtime.proxy.as_ref().map(|p| p.endpoint()),
+        localhost: spec_runtime.localhost,
         external_sandbox: engine.is_external_sandbox(),
         helper_binary: resolve_helper_binary(),
         host_paths: engine.host_paths(),
@@ -378,6 +379,7 @@ async fn run_confined_seed_command(
         Duration::from_secs(SEED_COMMAND_TIMEOUT_SECS),
         crate::exec_loop::effective_inline_limit(&config.run),
         &spec_runtime.redactor,
+        spec_runtime.proxy.as_ref(),
     )
     .await
     .map_err(|e| {

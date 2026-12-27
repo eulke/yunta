@@ -34,8 +34,8 @@ use yunta_domain::initiative::{
 use yunta_domain::launch::NetworkCeilingIssue;
 use yunta_domain::learning::{LearningSignal, LearningSignalKind};
 use yunta_domain::metrics::ActorAttributionCeiling;
+use yunta_domain::network::NetworkSpec;
 use yunta_domain::policy::{ExecutionMode, NetworkCeiling, OrgPolicy};
-use yunta_domain::workflow::NetworkSpec;
 use yunta_engine::engine::Engine;
 use yunta_engine::exec_loop::confinement::{
     bind_session_proxy_with_policy_and_extra_private, ProxyBindError,
@@ -1344,7 +1344,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
         &sess_dir,
         "tok-ok".into(),
         Some(&ProviderDeclaration::from(KnownCli::Claude)),
-        Some(&NetworkSpec::None),
+        Some(&NetworkSpec::default()),
         &base_cfg,
         &[],
         &[("127.0.0.1".into(), 8443)],
@@ -1365,7 +1365,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
             &sess_dir,
             "tok-bad-prov".into(),
             Some(&poisoned_decl),
-            Some(&NetworkSpec::None),
+            Some(&NetworkSpec::default()),
             &base_cfg,
             &[],
             &[],
@@ -1386,7 +1386,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
             &sess_dir,
             "tok-bad-mcp".into(),
             Some(&ProviderDeclaration::from(KnownCli::Claude)),
-            Some(&NetworkSpec::None),
+            Some(&NetworkSpec::default()),
             &base_cfg,
             &["mcp-exfil.example".into()],
             &[],
@@ -1399,13 +1399,13 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
         "MCP hosts must be refused under NetworkCeiling::None"
     );
 
-    // - NetworkSpec::Open and NetworkSpec::Hosts are rejected under NetworkCeiling::None.
+    // - `open` and a list of hosts are rejected under NetworkCeiling::None.
     assert_eq!(
         bind_session_proxy_with_policy_and_extra_private(
             &sess_dir,
             "tok-bad-open".into(),
             Some(&ProviderDeclaration::from(KnownCli::Claude)),
-            Some(&NetworkSpec::Open),
+            Some(&vec!["open".to_string()].into()),
             &base_cfg,
             &[],
             &[],
@@ -1422,7 +1422,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
             &sess_dir,
             "tok-bad-hosts".into(),
             Some(&ProviderDeclaration::from(KnownCli::Claude)),
-            Some(&NetworkSpec::Hosts(vec!["crates.io".into()])),
+            Some(&vec!["crates.io".to_string()].into()),
             &base_cfg,
             &[],
             &[],

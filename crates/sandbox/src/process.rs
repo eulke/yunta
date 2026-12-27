@@ -344,7 +344,7 @@ pub struct ConfinedChild {
     live_pid: Arc<AtomicU32>,
     process_mark: Arc<ProcessMark>,
     swept: Arc<AtomicBool>,
-    _cache: Option<tempfile::TempDir>,
+    _belongings: Vec<Box<dyn std::any::Any + Send + Sync>>,
     cleanup_markers: Vec<PathBuf>,
 }
 
@@ -397,7 +397,7 @@ impl ConfinedChild {
             live_pid,
             process_mark: Arc::new(process_mark),
             swept,
-            _cache: wrapped.cache,
+            _belongings: wrapped.belongings,
             cleanup_markers: wrapped.cleanup_markers,
         })
     }
@@ -608,7 +608,7 @@ mod tests {
     async fn reaped_shell_is_not_a_signal_target_during_output_capture() {
         use tokio::io::AsyncReadExt;
         let wrapped = WrappedCommand {
-            cache: None,
+            belongings: Vec::new(),
             program: "/bin/sh".into(),
             args: vec!["-c".into(), "printf retained; exit 17".into()],
             env: Default::default(),

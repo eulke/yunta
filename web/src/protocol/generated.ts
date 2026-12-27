@@ -234,6 +234,7 @@ export type BoxRunParams = {
 export type BoxRunResult = {
   backend: string;
   exit_code?: number | null | undefined;
+  refused?: string | null | undefined;
   stderr: string;
   stdout: string;
 };
@@ -315,7 +316,7 @@ export type CommandSpec = {
   cmd: string;
   environment?: EnvName | null | undefined;
   flake_sensitive?: boolean | undefined;
-  network?: Array<string> | undefined;
+  network?: Array<string> | null | undefined;
   repeatable?: boolean | undefined;
   report?: CommandReportFormat | undefined;
   secrets?: Array<SecretName> | undefined;

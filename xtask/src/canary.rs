@@ -393,6 +393,7 @@ async fn prepare_canary_session(
         replaceable: Vec::new(),
         session_dir: Some(sess_dir.clone()),
         cache_templates: None,
+        tools_home: None,
         marker_dir: None,
         external: false,
         helper_binary: Some(yunta_bin.to_path_buf()),

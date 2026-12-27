@@ -3,7 +3,9 @@
 //! Runs once per process and caches the verified backend and Linux `/dev`/`/proc`
 //! mount form so preflight refuses broken hosts without adding per-session latency.
 
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, PoisonError};
 
 use crate::bwrap::DevProcMode;
 use crate::confinement::SandboxError;
@@ -94,6 +96,26 @@ pub fn probe_bwrap_mode() -> Result<DevProcMode, SandboxError> {
             remediation: remediation.clone(),
         }),
     }
+}
+
+/// Whether `bwrap` puts a layer over `folder`, which takes what a box writes there and goes with
+/// it. A `bwrap` older than 0.11 knows no layers, and some file systems take none. Asked once for
+/// each folder.
+pub(crate) fn takes_a_layer(bwrap: &Path, folder: &Path) -> bool {
+    static ANSWERS: yunta_blocking::Mutex<BTreeMap<(PathBuf, PathBuf), bool>> =
+        yunta_blocking::Mutex::new(BTreeMap::new());
+    let asked = (bwrap.to_path_buf(), folder.to_path_buf());
+    let mut answers = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+    *answers.entry(asked).or_insert_with(|| {
+        let mut layer = std::process::Command::new(bwrap);
+        layer
+            .args(["--unshare-user", "--ro-bind", "/", "/", "--overlay-src"])
+            .arg(folder)
+            .arg("--tmp-overlay")
+            .arg(folder)
+            .args(["--", "/bin/true"]);
+        yunta_blocking::run(|| layer.output()).is_ok_and(|output| output.status.success())
+    })
 }
 
 fn run_linux_probe() -> Result<DevProcMode, (String, String)> {

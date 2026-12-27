@@ -114,6 +114,15 @@ pub enum PersonalSwitch {
     HomeEnv(&'static str),
 }
 
+/// How the commands that a CLI runs for its agent get variables that the CLI itself does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandEnv {
+    /// This variable of the CLI names a shell script that it runs before each command.
+    Script(&'static str),
+    /// This table of the CLI's configuration, which the launch fills on the command line.
+    Setting(&'static str),
+}
+
 /// How a CLI holds a conversation it keeps no copy of.
 /// Not [`PersonalSwitch`]: that is what the CLI loads, this is what it leaves behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +299,9 @@ pub struct CliProfile {
     pub self_written: &'static [&'static str],
     pub skills: SkillDelivery,
     pub loopback_ipc: bool,
+    /// How the commands of the agent get variables of their own; `None` when the CLI is known to
+    /// have no way, and then they run with its environment and look for the home of the person.
+    pub command_env: Option<CommandEnv>,
     /// How the CLI is told its base URL; `None` when no setting is known, and then a gateway
     /// needs `providers.<id>.gateway.base_url_env`.
     pub base_url: Option<BaseUrlSetting>,

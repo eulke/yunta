@@ -13,12 +13,44 @@ Every confined session receives a declarative confinement specification enforced
 | Layer | Guarantee |
 | --- | --- |
 | **Filesystem writes** | Deny-by-default outside the session worktree, scratch directory, and pre-created provider state paths. Protected paths (`.git`, `.yunta/`, judges, specs, provider configs/skills) are carved back out read-only, ancestor directories resist `rename` bypasses, absent protected paths use ephemeral read-only placeholders (`<data_dir>/bwrap-markers`), and pre-session audits reject protected hardlinks (`nlink > 1`) and escaping symlinks. A file the CLI replaces by renaming a temporary sibling over it (Claude Code's `~/.claude.json`) opens only that file and its temporary siblings on macOS Seatbelt, so nothing else in its directory can be created, renamed over, or deleted; Linux `bwrap` cannot let that rename land without opening the whole directory, so there the CLI writes the file in place. A writable root never becomes a link the next launch follows: the Seatbelt profile refuses a symbolic link at each writable root's own path, and under `bwrap` an existing root is a mount point the session cannot rename or remove, while a missing one stays read-only. |
-| **Private home** | `$HOME` is unreadable by default, and so are the temporary directories that every program shares; each session has its own. A path the box hides answers that it does not exist. Only minimal declared `readable` paths (provider binaries, detected toolchains like `~/.cargo`, `~/go`, `~/.npm`, `~/.cache/uv`, `~/.local/bin`, and macOS Keychain unless the person's login is withheld) are allowed back in, ordered by path depth so deeper credential denies (`~/.m2/settings.xml`, `~/.gradle/gradle.properties`) always win. |
-| **Egress proxy & loopback gateways** | Direct outbound network access is blocked. HTTP/HTTPS traffic flows through an authenticated per-session proxy (`403` unlisted hosts, `407` unauthenticated, `:443`/`:80` for public destinations unless explicitly allowed, and cloud metadata/unspecified IP ranges unconditionally denied even on private endpoints). Local loopback provider gateways (`localhost`, `127.0.0.1`, `[::1]`) pin to their exact port on macOS Seatbelt and bridge into Linux `--unshare-net` via a `0600` Unix socket (`yunta sandbox-helper --loopback-forward <PORT>=<SOCK>`), while external private gateways cannot DNS-rebind to host loopback. |
+| **Private home** | `$HOME` is unreadable by default, and so are the temporary directories that every program shares; each session has its own. A path the box hides answers that it does not exist. Only minimal declared `readable` paths (provider binaries, detected toolchains like `~/.cargo`, `~/go`, `~/.npm`, `~/.cache/uv`, `~/.local/bin`, and macOS Keychain unless the person's login is withheld) are allowed back in, ordered by path depth so deeper credential denies (`~/.m2/settings.xml`, `~/.gradle/gradle.properties`) always win. The commands find [a home of their own](#the-home-of-the-tools). |
+| **Egress proxy & loopback gateways** | Direct outbound network access is blocked. HTTP/HTTPS traffic flows through an authenticated per-session proxy (`403` unlisted hosts, `407` unauthenticated, `:443`/`:80` for public destinations unless explicitly allowed, and cloud metadata/unspecified IP ranges unconditionally denied even on private endpoints). Local loopback provider gateways (`localhost`, `127.0.0.1`, `[::1]`) pin to their exact port on macOS Seatbelt and bridge into Linux `--unshare-net` via a `0600` Unix socket (`yunta sandbox-helper --loopback-forward <PORT>=<SOCK>`), while external private gateways cannot DNS-rebind to host loopback. A step that declares [`localhost`](../reference/language.md#what-a-step-reaches-network) also starts servers on this machine and connects to them, not to those you have running. |
 | **Socket isolation** | Only explicitly allowlisted Unix sockets (such as the per-session MCP bridge socket and Compose service forwarders) and the ones the box makes in its own directories are reachable; shared socket directories (`/run`, `/tmp`, `/var/tmp`, `/dev/shm`) are covered on Linux. |
 | **Processes & system services** | A box sees and signals only its own processes. On macOS the profile is closed: it opens the few services that common tools need, and none that starts a program, sends an event to an application, or mounts a disk from outside the box. The [threat model](../../SECURITY.md#macos-sandbox-exec) lists what stays open. |
 | **Fresh environment & redaction** | Child processes start with a minimal environment, hermetic Git config (`commit.gpgsign=false`), non-secret `env.pass`, and proxy credentials. Streaming redaction scrubs configured secrets, `forge.token`, gateway keys, worker tokens, proxy passwords, and policy regexes across voice output, stderr tails, tool activity, and JUnit XML reports. |
 | **Watchdogs & cleanup** | Each child runs in its own process group under idle timeout, wall-clock timeout, RSS ceiling, and process-count limits. On timeout or drop, Yunta sends `SIGTERM`, escalates to `SIGKILL`, sweeps surviving processes that carry the launch's mark in `YUNTA_SESSION`, and closes the egress proxy. The mark is a digest of the daemon's data directory followed by the launch's name, so two daemons on one machine never sweep or count each other's processes. A daemon that crashes sweeps nothing: on Linux `--die-with-parent` ends each box with it, and on macOS the processes its launches started keep running until you end them. |
+
+## The home of the tools
+
+The box hides the person's home, and nearly every tool writes in it: a cache, a history, a lock. So the commands of a box find a home of their own.
+
+- **It is new for each launch.** It holds nothing but what the box may read of the person's, and it goes when the process ends. What an agent leaves there never reaches the checks that judge its work.
+- **The tools of the person are in it.** Each folder and file that `permissions.read.allow` opens is where its tool looks for it, so a check finds the toolchains, and the dependencies already downloaded.
+- **The person's stays as it was.** A package manager that writes in its folder writes in a copy, or in a layer over the folder on Linux, and what it adds goes with the home.
+- **The CLI of an agent keeps the person's home,** where its login is. Only the commands it runs get the other one. Claude Code and Codex can tell the two apart. Antigravity cannot, so on macOS its commands look for the person's home, where they read what is open and write nothing.
+
+Two package managers need more on macOS, where a home is at another path each time:
+
+| Tool | What happens | What to do |
+| --- | --- | --- |
+| Cargo | It reads the crates of the person, and cannot add one | Seed `CARGO_HOME` as a [private tool cache](#private-tool-caches) |
+| pnpm | It refuses to change a `node_modules` that it installed from another home | Run it with `CI=true`, which installs it again |
+
+## What a box says when it refuses
+
+A program that meets a limit of its box prints `Operation not permitted`, or that a file does not exist, and both look like a fault of the code. So Yunta says what the box refused, below the output of a command that failed:
+
+```text
+--- sandbox ---
+While the command ran, the sandbox refused this. It may not be why the command failed.
+- A connection to `crates.io`. `network` of the step or the command opens hosts.
+- A server on port 3000. `network: [localhost]` opens the ports of this machine.
+```
+
+- **Where you read it:** in the output of a check, a criterion or a `command` step, which the agent also gets, and in `yunta doctor --box`.
+- **What it knows:** on macOS, what the log of the system says of that box. Only an account that administers the machine can read that log, and for any other this part is missing. Linux keeps no such log, so there Yunta goes by the words of the program. On both, it adds the hosts that the proxy did not open and the hidden paths that the output names.
+- **What it does not tell:** whether something is at a hidden path.
+- **What an agent knows before:** its session starts with the rules of its box: where it writes, what it reaches and what a refusal looks like. The commands it runs by itself print no explanation.
 
 ## Private tool caches
 

@@ -28,6 +28,7 @@ use yunta_domain::id::{
     Digest, GateId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
+use yunta_domain::network::NetworkSpec;
 use yunta_domain::session_model::SessionModel;
 use yunta_domain::workflow::{Independence, NodeCriterion, NodeKind, OutputType, PermissionsMode};
 use yunta_exec::prompt::HandoverDigest;
@@ -57,12 +58,12 @@ use crate::exec_loop::closing::{
 use crate::exec_loop::confinement::{
     bind_provider_network, build_session_box, exemptible_protected_patterns,
     expand_protected_paths_with_judges, hard_unconditional_protected_patterns,
-    resolve_declared_secrets, ProviderNetwork, SessionBoxInput,
+    resolve_declared_secrets, unconditional_protected_patterns, ProviderNetwork, SessionBoxInput,
 };
 use crate::exec_loop::cut::{CutSession, Next};
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
-    build_compiled_visit_prompt, build_handover_digest, build_resumed_turn_prompt,
+    build_box_rules, build_compiled_visit_prompt, build_handover_digest, build_resumed_turn_prompt,
     build_system_rules, collect_carried_notes, collect_recommended_gate_menus,
     collect_resolved_parked_context, line_of_the_step, load_and_render_prompt, load_node_skills,
     resolve_context_reads, resolve_line, resolve_scope_patterns, ResolvedRunner,
@@ -1024,7 +1025,7 @@ pub(crate) struct SessionInvocation {
     pub(crate) node_criteria: Vec<NodeCriterion>,
     pub(crate) carried_notes: Vec<CarriedNoteInfo>,
     pub(crate) max_attempts: u32,
-    pub(crate) network: Option<yunta_domain::workflow::NetworkSpec>,
+    pub(crate) network: Option<NetworkSpec>,
     pub(crate) secrets: Vec<yunta_domain::id::SecretName>,
     pub(crate) mcp_hosts: Vec<String>,
     pub(crate) skills: Vec<SkillSpec>,
@@ -3473,15 +3474,11 @@ async fn run_assigned_session(
                         .filter(|s|knowledge.sources.as_ref().is_none_or(|ids|ids.iter().any(|id|id==s.as_str())))
                         .map(|s| s.as_str().to_string())
                         .collect();
-                    let network_is_none =
-                        matches!(inv.network, Some(yunta_domain::workflow::NetworkSpec::None));
+                    let network = inv.network.as_ref();
+                    let network_is_none = network.is_some_and(NetworkSpec::is_none);
                     let node_is_edit = writes_tree
                         || !inv.secrets.is_empty()
-                        || matches!(
-                            inv.network,
-                            Some(yunta_domain::workflow::NetworkSpec::Hosts(ref h)) if !h.is_empty()
-                        )
-                        || matches!(inv.network, Some(yunta_domain::workflow::NetworkSpec::Open));
+                        || network.is_some_and(NetworkSpec::reaches_hosts);
                     let starter_actor_kind = inv.run_starter_actor_kind;
                     let allow_untrusted = active_policy
                         .as_ref()
@@ -3826,6 +3823,11 @@ async fn run_assigned_session(
                 redaction_patterns,
             );
             let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
+            let reached = super::confinement::network_of_step(
+                inv.network.as_ref(),
+                &inv.launch_config.run,
+                active_policy.as_ref(),
+            );
             // Read before anything launches: the login watch keeps the account the login file
             // names now.
             let checks = SessionChecks {
@@ -3895,6 +3897,10 @@ async fn run_assigned_session(
                     &run_env_vars,
                 );
                 session_box.pinned_loopback = pinned_loopback;
+                session_box.loopback_ipc = reached.localhost;
+                if let Some(home) = &mut session_box.tools_home {
+                    home.downloads = reached.reaches_hosts();
+                }
                 let conversation_dir = conversation_dir(
                     engine.data_dir(),
                     &inv.run_id,
@@ -3974,6 +3980,12 @@ async fn run_assigned_session(
                 engine.runtime_handle().active_policy,
                 when_flagged,
             ));
+            let mut system_rules = build_system_rules(&offered_specs);
+            system_rules.push_str(&build_box_rules(
+                &launch.confinement,
+                &reached,
+                &unconditional_protected_patterns(&inv.launch_config.run),
+            ));
             let session_spec = SessionSpec {
                 when_flagged,
                 process_mark,
@@ -3982,7 +3994,7 @@ async fn run_assigned_session(
                 launch,
                 model: runner.model.clone(),
                 effort: requested_effort.clone(),
-                system_prompt: Some(build_system_rules(&offered_specs)),
+                system_prompt: Some(system_rules),
                 tree: inv.tree.clone(),
                 session_dir: sess_dir.clone(),
                 mcp_socket: Some(tool_server.socket_path().to_path_buf()),

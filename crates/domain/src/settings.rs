@@ -723,7 +723,7 @@ fn fields(values: &Value, scope: ConfigScope, effective: Option<&Config>) -> Vec
         "network.hosts",
         "Network hosts",
         List,
-        "Destinations sessions can reach.",
+        "Hosts that sessions can reach. Add localhost to let tests start servers here.",
         json!(run.network_hosts),
     );
     add(

@@ -19,6 +19,7 @@ Check `yunta status <run-id> --json` before taking recovery actions. A **waiting
 | Preflight, `yunta provider status`, or a failure decision reports `codex_config_unreadable` | Make `~/.codex/config.toml` a readable UTF-8 TOML file within the size Yunta reads, or remove it, which means Codex's default login store. |
 | Preflight, a provider probe, or a failure decision reports `machine_base_url_undeclared` | This machine's managed settings send the CLI's model traffic to a base URL the launch does not open. A launch opens its gateway's origin (a declared gateway or Yunta's built-in one) and, on the port the egress proxy lets the scheme use (443 for `https`, 80 for `http`), each host the provider opens: its CLI's own hosts while no gateway serves it, and `providers.<id>.hosts`. A host that only `network.hosts` names does not count. Declare the URL as the provider's gateway, as the fix shows, with `access: private` for a loopback or private address. When Yunta's built-in gateway serves that CLI it takes the place of a declared gateway, and the fix says so: point the managed setting at the built-in gateway or remove it; or add the URL's host to `providers.<id>.hosts`, which the fix offers for a public URL on that port; or run the server without its built-in gateway, with neither `--gateway-upstream` nor `YUNTA_GATEWAY_UPSTREAM`, and then declare the gateway. |
 | Preflight, a provider probe, or a failure decision reports `machine_base_url_unusable` | This machine's managed settings impose a base URL Yunta cannot open. Ask the administrator to set it to an `http://` or `https://` URL with no user name, password, or query, then declare a gateway that opens it. |
+| The output of a command ends in `--- sandbox ---` | The sandbox refused what the lines below name, and each says what opens it. [How Yunta knows](../explanation/security-and-sessions.md#what-a-box-says-when-it-refuses) |
 | A runner's account runs out of quota or refuses its credential | The run waits on the node's failure decision. Restore access and answer `retry`, or change the runner in your configuration and answer `rebind` (see [Change a live run](#change-a-live-run)). |
 | Gate waits on review | Run `yunta decide <run-id>` (resuming does not answer an open gate). |
 | Old runs consume disk space | Preview cleanup with `yunta prune --dry-run` and `yunta gc --dry-run`. |
@@ -223,5 +224,7 @@ Run any command inside the exact sandbox profile a project session receives:
 ```sh
 yunta doctor --box -- env
 ```
+
+When the command fails, it also shows what the sandbox refused.
 
 [How replay works](../concepts.md#deterministic-replay-and-receipts) · [Shared storage](metrics-rag-and-learning.md) · [OS confinement details](../explanation/security-and-sessions.md)

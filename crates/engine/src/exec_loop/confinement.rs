@@ -10,7 +10,7 @@ use yunta_domain::config::{
 };
 use yunta_domain::launch::NetworkCeilingIssue;
 use yunta_domain::launch::SecretIssue;
-use yunta_domain::workflow::NetworkSpec;
+use yunta_domain::network::{is_localhost, NetworkHosts, NetworkSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_providers::launch::normalize_host;
@@ -26,6 +26,7 @@ use yunta_sandbox::env::{
 use yunta_sandbox::host_paths::HostPaths;
 use yunta_sandbox::process::ProcessMark;
 use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
+use yunta_sandbox::tools_home::ToolsHome;
 
 use crate::refusal::LaunchFailure;
 
@@ -509,11 +510,40 @@ pub async fn bind_session_proxy_with_policy(
     .await
 }
 
+/// What the session of a step reaches: what the step opens and what the configuration opens to every
+/// step, as far as the organization lets them. A step that says `none` reaches nothing. A command
+/// takes only `localhost` from the configuration, because it names its hosts itself.
+pub(crate) fn network_of_step(
+    step: Option<&NetworkSpec>,
+    config: &RunConfig,
+    policy: Option<&yunta_domain::policy::OrgPolicy>,
+) -> NetworkSpec {
+    let of_every_step = NetworkSpec::from(config.network_hosts.clone());
+    let mut network = match step {
+        None => of_every_step,
+        Some(step) if step.is_none() => return NetworkSpec::default(),
+        Some(step) => step.and(&of_every_step),
+    };
+    let Some(policy) = policy else {
+        return network;
+    };
+    network.localhost &= !policy.denies_this_machine();
+    if policy.network_ceiling == yunta_domain::policy::NetworkCeiling::None {
+        network.hosts = NetworkHosts::default();
+    }
+    if let NetworkHosts::Listed(hosts) = &mut network.hosts {
+        hosts.retain(|host| !policy.is_host_denied(host));
+    }
+    network
+}
+
 /// Resolved per-command secrets, optional live egress proxy, the CA bundle a networked command
 /// stages, and secret redactor for a configured [`yunta_domain::config::CommandSpec`].
 pub(crate) struct CommandSpecRuntime {
     pub(crate) secrets: BTreeMap<String, String>,
     pub(crate) proxy: Option<EgressProxy>,
+    /// Whether the command may start servers on this machine, as [`network_of_step`] says.
+    pub(crate) localhost: bool,
     /// The system's roots alone unless the command reaches the network.
     pub(crate) ca_bundle: CaBundle,
     pub(crate) redactor: SecretRedactor,
@@ -538,12 +568,15 @@ pub(crate) async fn prepare_command_spec_runtime(
     mut existing_redaction_secrets: Vec<String>,
 ) -> Result<CommandSpecRuntime, LaunchFailure> {
     let redaction_patterns = policy.map_or(&[][..], |p| p.redaction_patterns.as_slice());
+    let network = cmd_spec.and_then(|spec| spec.network.as_ref());
+    let localhost = network_of_step(network, &config.run, policy).localhost;
     let Some(spec) = cmd_spec else {
         let redactor =
             SecretRedactor::with_patterns(existing_redaction_secrets, redaction_patterns);
         return Ok(CommandSpecRuntime {
             secrets: BTreeMap::new(),
             proxy: None,
+            localhost,
             ca_bundle: CaBundle::default(),
             redactor,
         });
@@ -553,7 +586,7 @@ pub(crate) async fn prepare_command_spec_runtime(
         .map_err(|issue| LaunchFailure::Refused(issue.into()))?;
     existing_redaction_secrets.extend(secrets.values().cloned());
 
-    let (proxy, ca_bundle) = if spec.network.is_empty() {
+    let (proxy, ca_bundle) = if !network.is_some_and(NetworkSpec::reaches_hosts) {
         (None, CaBundle::default())
     } else {
         let ca_bundle =
@@ -566,20 +599,11 @@ pub(crate) async fn prepare_command_spec_runtime(
                 format!("cannot create command confinement dir: {e}"),
             )
         })?;
-        let net_spec = if spec
-            .network
-            .iter()
-            .any(|h| h.trim().eq_ignore_ascii_case("open"))
-        {
-            NetworkSpec::Open
-        } else {
-            NetworkSpec::Hosts(spec.network.clone())
-        };
         let proxy = bind_session_proxy_with_policy(
             session_dir,
             proxy_password()?,
             None,
-            Some(&net_spec),
+            network,
             config,
             &[],
             external_sandbox,
@@ -594,6 +618,7 @@ pub(crate) async fn prepare_command_spec_runtime(
     Ok(CommandSpecRuntime {
         secrets,
         proxy,
+        localhost,
         ca_bundle,
         redactor,
     })
@@ -741,66 +766,33 @@ async fn bind_session_proxy_with_gateway_extras(
     }
     let has_extra_endpoints = !private_endpoints.is_empty() || !allowed_public_endpoints.is_empty();
 
-    match network_spec {
-        Some(NetworkSpec::None) => {
-            // Agent sessions still reach provider + MCP hosts; commands have no provider so no proxy.
-            if declaration.is_none() && mcp_hosts.is_empty() && !has_extra_endpoints {
-                return Ok(None);
-            }
+    let mut opened: Vec<&String> = Vec::new();
+    match network_spec.map(|spec| &spec.hosts) {
+        Some(NetworkHosts::Open) if ceiling != NetworkCeiling::Open => {
+            return Err(ProxyBindError::Refused(NetworkCeilingIssue::OpenNetwork));
         }
-        Some(NetworkSpec::Open) => {
-            if ceiling != NetworkCeiling::Open {
-                return Err(ProxyBindError::Refused(NetworkCeilingIssue::OpenNetwork));
-            }
-            allow_open_public = true;
-            if declaration.is_some() {
-                for h in &config.run.network_hosts {
-                    let norm = normalize_host(h);
-                    if !norm.is_empty() {
-                        allowed.insert(norm);
-                    }
-                }
-            }
-        }
-        Some(NetworkSpec::Hosts(extra)) => {
-            if ceiling == NetworkCeiling::None {
-                if !extra.is_empty() {
-                    return Err(ProxyBindError::Refused(NetworkCeilingIssue::ExtraHosts));
-                }
-                if declaration.is_none() && !has_extra_endpoints {
-                    return Ok(None);
-                }
-            } else {
-                if declaration.is_some() {
-                    for h in &config.run.network_hosts {
-                        let norm = normalize_host(h);
-                        if !norm.is_empty() {
-                            allowed.insert(norm);
-                        }
-                    }
-                }
-                for h in extra {
-                    let norm = normalize_host(h);
-                    if !norm.is_empty() {
-                        allowed.insert(norm);
-                    }
-                }
-            }
-        }
-        None => {
-            if declaration.is_some() {
-                if ceiling != NetworkCeiling::None {
-                    for h in &config.run.network_hosts {
-                        let norm = normalize_host(h);
-                        if !norm.is_empty() {
-                            allowed.insert(norm);
-                        }
-                    }
-                }
-            } else if !has_extra_endpoints {
-                // Commands and judgments with no `network:` key receive `Network::None`.
-                return Ok(None);
-            }
+        Some(NetworkHosts::Open) => allow_open_public = true,
+        Some(NetworkHosts::Listed(hosts)) => opened.extend(hosts),
+        None => {}
+    }
+    if !opened.is_empty() && ceiling == NetworkCeiling::None {
+        return Err(ProxyBindError::Refused(NetworkCeilingIssue::ExtraHosts));
+    }
+    let is_session = declaration.is_some() || !mcp_hosts.is_empty();
+    if !is_session && !has_extra_endpoints && !allow_open_public && opened.is_empty() {
+        // A command that reaches no host has no proxy, and its box has no network.
+        return Ok(None);
+    }
+    let of_every_session =
+        ceiling != NetworkCeiling::None && !network_spec.is_some_and(NetworkSpec::is_none);
+    if declaration.is_some() && of_every_session {
+        // `localhost` among them is a permission of the box: the proxy opens no port here.
+        opened.extend(config.run.network_hosts.iter().filter(|h| !is_localhost(h)));
+    }
+    for host in opened {
+        let norm = normalize_host(host);
+        if !norm.is_empty() {
+            allowed.insert(norm);
         }
     }
 
@@ -986,6 +978,19 @@ pub(crate) async fn bind_provider_network(
     Ok(network)
 }
 
+/// The home of the tools in a box that may read `readable`. `None` where it does not hide the
+/// home of the person, or where another sandbox is around it.
+fn tools_home(
+    config: &Config,
+    external_sandbox: bool,
+    session_dir: &Path,
+    host_paths: &HostPaths,
+    readable: &[PathBuf],
+) -> Option<ToolsHome> {
+    (config.host.read.mode != ReadMode::Open && !external_sandbox)
+        .then(|| ToolsHome::new(session_dir, &host_paths.home, readable))
+}
+
 /// Parameters for building a confined command or delivery-judgment [`Confinement`].
 pub struct CommandConfinementInput<'a> {
     pub tree: &'a Path,
@@ -998,6 +1003,8 @@ pub struct CommandConfinementInput<'a> {
     pub config: &'a Config,
     pub secrets: &'a BTreeMap<String, String>,
     pub proxy: Option<&'a ProxyEndpoint>,
+    /// Whether the command may start servers on this machine, as [`network_of_step`] says.
+    pub localhost: bool,
     pub external_sandbox: bool,
     pub helper_binary: Option<PathBuf>,
     /// The daemon account: the box's `HOME` and `PATH`, and the home its read rules hide.
@@ -1046,6 +1053,16 @@ pub fn build_command_confinement(
         input.project_root,
         input.tree,
     );
+    let mut tools_home = tools_home(
+        input.config,
+        input.external_sandbox,
+        input.session_dir,
+        input.host_paths,
+        &readable,
+    );
+    if let Some(home) = &mut tools_home {
+        home.downloads = input.proxy.is_some();
+    }
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.project_root.join(".git"));
@@ -1064,7 +1081,7 @@ pub fn build_command_confinement(
         None => Network::None,
     };
 
-    Ok(Confinement {
+    let mut confinement = Confinement {
         tree: input.tree.to_path_buf(),
         writable,
         protected,
@@ -1080,7 +1097,7 @@ pub fn build_command_confinement(
             memory: input.config.run.limits.session_memory,
             processes: input.config.run.limits.session_processes,
         },
-        loopback_ipc: false,
+        loopback_ipc: input.localhost,
         denied_loopback_ports: Vec::new(),
         pinned_loopback: Vec::new(),
         readonly_file_overlays: Vec::new(),
@@ -1094,9 +1111,13 @@ pub fn build_command_confinement(
                 .data_dir
                 .join(yunta_sandbox::bwrap::BWRAP_MARKERS_DIR_NAME),
         ),
+        tools_home,
         external: input.external_sandbox,
         helper_binary: input.helper_binary.clone(),
-    })
+    };
+    let variables = confinement.variables_of_commands();
+    confinement.env.extend(variables);
+    Ok(confinement)
 }
 
 /// What a session's box is built from before any provider is added to it: the tree, the
@@ -1168,6 +1189,13 @@ pub fn build_session_box(input: &SessionBoxInput<'_>) -> Result<Confinement, std
         input.project_root,
         input.tree,
     );
+    let tools_home = tools_home(
+        input.config,
+        input.external_sandbox,
+        input.session_dir,
+        host_paths,
+        &readable,
+    );
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.knowledge_ro_dir.to_path_buf());
@@ -1220,6 +1248,7 @@ pub fn build_session_box(input: &SessionBoxInput<'_>) -> Result<Confinement, std
                 .data_dir
                 .join(yunta_sandbox::bwrap::BWRAP_MARKERS_DIR_NAME),
         ),
+        tools_home,
         external: input.external_sandbox,
         helper_binary: input.helper_binary.clone(),
     })
@@ -1568,7 +1597,7 @@ mod tests {
         let network = bind_provider_network(
             &sess,
             &resolved.network(),
-            Some(&NetworkSpec::None),
+            Some(&NetworkSpec::default()),
             &cfg,
             &[],
             false,
@@ -1869,7 +1898,7 @@ mod tests {
         cfg.run
             .network_hosts
             .push("config-only.example".to_string());
-        let spec = NetworkSpec::Hosts(vec![
+        let spec = NetworkSpec::from(vec![
             "169.254.169.254".to_string(),
             "metadata.google.internal".to_string(),
             "127.0.0.1".to_string(),
@@ -1948,7 +1977,7 @@ mod tests {
             &sess,
             "tok456".to_string(),
             None,
-            Some(&NetworkSpec::Hosts(vec!["example.com".to_string()])),
+            Some(&vec!["example.com".to_string()].into()),
             &cfg,
             &[],
             true,
@@ -2448,6 +2477,7 @@ mod tests {
                 config: &cfg,
                 secrets: &empty_secrets,
                 proxy: None,
+                localhost: false,
                 external_sandbox: false,
                 helper_binary: None,
                 host_paths: &yunta_testkit::host::host_paths(fake_home.clone()),
@@ -2768,8 +2798,112 @@ mod tests {
         );
     }
 
+    #[test]
+    fn localhost_opens_where_the_step_or_the_configuration_says_it() {
+        use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
+        let words = |words: &[&str]| -> Vec<String> { words.iter().map(|w| (*w).into()).collect() };
+        for (step, project, denied, opens) in [
+            (None, &[][..], &[][..], false),
+            (None, &["localhost"], &[], true),
+            (Some(&["localhost"][..]), &[], &[], true),
+            (Some(&["crates.io"]), &[], &[], false),
+            (Some(&["crates.io"]), &["localhost"], &[], true),
+            (Some(&[]), &["localhost"], &[], false),
+            (Some(&["localhost"]), &["localhost"], &["127.0.0.1"], false),
+            (Some(&["localhost"]), &[], &["*.example.com"], true),
+        ] {
+            let step: Option<NetworkSpec> = step.map(|step| words(step).into());
+            let config = RunConfig {
+                network_hosts: words(project),
+                ..RunConfig::default()
+            };
+            // A ceiling speaks of other machines, so the lowest one changes nothing.
+            let policy = OrgPolicy {
+                network_ceiling: NetworkCeiling::None,
+                network_hosts_deny: words(denied),
+                ..Default::default()
+            };
+            assert_eq!(
+                network_of_step(step.as_ref(), &config, Some(&policy)).localhost,
+                opens,
+                "{step:?} {project:?} {denied:?}"
+            );
+        }
+    }
+
+    /// A command that says `localhost` beside a host reaches both: the host through the proxy, and
+    /// its own server without it. One that says it alone has no proxy to keep away from.
     #[tokio::test]
-    async fn command_spec_open_network_maps_to_network_spec_open_and_obeys_org_ceiling() {
+    async fn a_command_with_localhost_asks_the_proxy_only_for_other_machines() {
+        let td = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let host_paths = yunta_testkit::host::host_paths(td.path().join("home"));
+        for (network, asks_a_proxy) in [
+            (vec!["localhost"], false),
+            (vec!["localhost", "a.example"], true),
+        ] {
+            let spec = yunta_domain::config::CommandSpec {
+                cmd: "true".into(),
+                report: yunta_domain::config::CommandReportFormat::default(),
+                flake_sensitive: false,
+                repeatable: false,
+                environment: None,
+                network: Some(
+                    network
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+                secrets: Vec::new(),
+            };
+            let session_dir = td.path().join("session");
+            let Ok(runtime) = prepare_command_spec_runtime(
+                &session_dir,
+                td.path(),
+                td.path(),
+                td.path(),
+                &host_paths,
+                Some(&spec),
+                &config,
+                false,
+                None,
+                Vec::new(),
+            )
+            .await
+            else {
+                panic!("the runtime of {network:?}");
+            };
+            let confinement = build_command_confinement(&CommandConfinementInput {
+                tree: td.path(),
+                project_root: td.path(),
+                data_dir: td.path(),
+                session_dir: &session_dir,
+                process_mark: &ProcessMark::new(td.path(), "localhost"),
+                step_id: None,
+                writable_tree: false,
+                config: &config,
+                secrets: &runtime.secrets,
+                proxy: runtime.proxy.as_ref().map(EgressProxy::endpoint),
+                localhost: runtime.localhost,
+                external_sandbox: false,
+                helper_binary: None,
+                host_paths: &host_paths,
+            })
+            .unwrap();
+            assert!(confinement.loopback_ipc, "{network:?}");
+            assert_eq!(runtime.proxy.is_some(), asks_a_proxy, "{network:?}");
+            let kept_off = confinement.env.get("NO_PROXY").map(String::as_str);
+            assert_eq!(
+                kept_off,
+                asks_a_proxy.then_some("localhost,127.0.0.1,::1"),
+                "{network:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn command_spec_open_network_opens_every_public_host_and_obeys_org_ceiling() {
         let td = tempfile::tempdir().unwrap();
         let session_dir = td.path().join("sess");
         let cfg = Config::default();
@@ -2779,7 +2913,7 @@ mod tests {
             flake_sensitive: false,
             repeatable: false,
             environment: None,
-            network: vec!["open".into()],
+            network: Some(vec!["open".to_string()].into()),
             secrets: Vec::new(),
         };
         let restricted_policy = yunta_domain::policy::OrgPolicy {
@@ -2807,7 +2941,7 @@ mod tests {
             yunta_domain::launch::LaunchIssue::NetworkCeiling {
                 issue: NetworkCeilingIssue::OpenNetwork,
             },
-            "command spec network: [\"open\"] must map to NetworkSpec::Open"
+            "command spec network: [\"open\"] must open every public host"
         );
 
         let Ok(allowed) = prepare_command_spec_runtime(

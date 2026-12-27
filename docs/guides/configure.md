@@ -69,6 +69,26 @@ Your choices apply to this run only. **Workflow default** undoes them.
 
 A setup check can find an installed CLI even when it cannot complete a turn. It cannot confirm provider access or remaining credits. A quota warning means a turn in this project exhausted that provider's quota within the past hour. It clears after a successful turn on that provider, after an hour, or when the daemon restarts. A test turn can cost money. Send one only if you want to test access to the provider. The provider can choose a different model for that test.
 
+### Let tests start servers
+
+A step reaches nothing on this machine unless something says so. When a test starts a server, or a tool talks to itself over a port, add `localhost` to the command that runs it:
+
+```yaml
+version: 1
+commands:
+  test: { cmd: "npm test", network: [localhost] }
+```
+
+To open it for every step and check of the project, put it in the configuration instead:
+
+```yaml
+version: 1
+network:
+  hosts: [localhost]
+```
+
+The servers that you have running stay out of reach on macOS and Linux. [What each value of `network` opens](../reference/language.md#what-a-step-reaches-network)
+
 ### Set up the side chat
 
 Questions about a run need no setup when the run uses Claude Code, or Codex 0.179 or later. The provider that the run already uses answers with a light model. To choose who answers and what a day can cost, edit your personal configuration (`~/.yunta/config.yaml`). On a server that others use, edit the machine or organization layer, because it reads nobody's personal file:

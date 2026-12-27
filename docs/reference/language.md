@@ -111,6 +111,22 @@ Set `limits.judgment_timeout` (default `10m`, e.g. `90s` or `15m`) to bound any 
 - **Interrupted work:** Tasks with a saved edit on the same base can finish through normal checks before spending another model turn unless an open question, reviewer note, or queued steering message remains. Shell exit codes `126` and `127` produce inconclusive results and skip remaining commands in that phase until the binary is restored.
 - **Integration repairs:** Reuse the original session allowance; exceeding it follows `on_failure.cap` rather than authorizing an unbounded session.
 
+## What a step reaches (`network`)
+
+`network` says what a step or a command may reach, besides the provider that the session of an agent talks to:
+
+| `network:` | What it opens |
+| --- | --- |
+| `none` | Nothing |
+| `[crates.io, "*.npmjs.org"]` | Those hosts, over HTTP and HTTPS |
+| `open` | Every public host |
+| `[localhost]` | The ports of this machine, for the servers that the step starts. It goes beside hosts too: `[localhost, crates.io]` |
+
+- **Where it goes:** on a step of kind `agent`, `tasks` or `command`, and on a command under `commands:`. `network.hosts` in the configuration speaks for all of them. Its hosts are open to every agent session, and its `localhost` to every step, command and check, except a step with `network: none` and a command with `network: []`.
+- **`localhost` is for tests that start a server:** a web application, a database, a browser. Some tools talk to themselves over a port and stop without it, as Gradle does. A check that runs one of the `commands:` gets what that command declares. A check written as a shell line gets `localhost` only from `network.hosts`.
+- **It opens no server of yours on macOS:** a port where somebody listens when the step starts stays closed, so a test never reaches the database you work with. A program that starts to listen later can be reached. On Linux each step has ports of its own. Declare the word for both.
+- **No port and no address:** write `localhost`, not `localhost:3000` nor `127.0.0.1`. The word opens every free port.
+
 ## Runner configuration (`model` and `effort`)
 
 A workflow names a runner and never a model. The same workflow then runs in projects that use other models, and nobody edits it when a version comes out. Three levels settle what a session runs:
