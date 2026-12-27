@@ -1,32 +1,25 @@
 //! A Jira issue that has a run in each of two projects: its commands, sent through the signed
-//! webhook to a daemon that starts and drives those runs, and the status the issue ends in.
-#![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+//! webhook to a server that starts and drives those runs, and the status the issue ends in.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::routing::post;
+use axum::Router;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::watch;
-use yunta_bridge_jira::{
-    sign_jira_webhook, JiraApiClient, JiraApiConfig, JiraBridgeConfig, JiraBridgeServer,
-};
-use yunta_client::http::{ClientCaBundle, HttpClient};
+use yunta_bridge::RunningBridge;
+use yunta_bridge_jira::{start_with_clock, JiraApiClient, JiraBridgeConfig};
 use yunta_domain::event::{RunStatus, Surface};
 use yunta_domain::id::Timestamp;
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::Engine;
 use yunta_forge::port::InMemoryForge;
-use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::methods::{EventsSincePage, Role};
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::RunView;
 use yunta_server::auth::AuthContext;
@@ -35,7 +28,13 @@ use yunta_server::http::RemoteServer;
 use yunta_testkit::agent_double::OpenHold;
 use yunta_testkit::parity::until;
 
-const SECRET: &str = "jira-ticket-secret";
+use crate::support::{
+    self, commit_project, config, connect, follow, link, token, Issue, Jira, Who, BOB, CUSTOMER,
+    DONE, NEEDS_HUMAN,
+};
+
+/// Somebody who works there and is linked to a person of Yunta.
+const ALICE: Who = ("acct-alice", "atlassian");
 
 /// The config of each project. Until a person trusts a project more, its runs edit nothing but tests.
 const CONFIG: &str = "version: 1
@@ -78,7 +77,7 @@ nodes:
     options: [{id: approve, label: Approve}]
 "#;
 
-/// What the config of the daemon adds so that a label sends a ticket to its app.
+/// What the config of the server adds so that a label sends a ticket to its app.
 const RULES: &str = "server:
   ingestion:
     routing:
@@ -89,7 +88,7 @@ const RULES: &str = "server:
 /// What the clocks say first, in Unix milliseconds. Comments are written then.
 const NOW_MS: i64 = 1_760_000_000_000;
 
-/// An hour in milliseconds, longer than the daemon keeps the work of a run from starting again.
+/// An hour in milliseconds, longer than the server keeps the work of a run from starting again.
 const HOUR_MS: i64 = 3_600_000;
 
 /// A minute in milliseconds.
@@ -98,19 +97,19 @@ const MINUTE_MS: i64 = 60_000;
 /// The method that takes new work.
 const NEW_WORK: &str = "ingestion.submit";
 
-/// The way to the daemon.
+/// The way to the server.
 #[derive(Default)]
 struct Way {
     /// The method that gets no answer now.
     refused: Mutex<Option<&'static str>>,
-    /// Whether new work is kept from the daemon until this says no.
+    /// Whether new work is kept from the server until this says no.
     held: watch::Sender<bool>,
     /// How many requests were kept.
     kept: AtomicU64,
 }
 
-/// Serves `way` to the daemon at `daemon`.
-async fn serve(way: Arc<Way>, daemon: SocketAddr) -> SocketAddr {
+/// Serves `way` to the server at `server`.
+async fn serve(way: Arc<Way>, server: SocketAddr) -> SocketAddr {
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let pass = move |headers: HeaderMap, call: String| {
         let (http, way) = (http.clone(), Arc::clone(&way));
@@ -126,7 +125,7 @@ async fn serve(way: Arc<Way>, daemon: SocketAddr) -> SocketAddr {
             if refused.is_some_and(|method| call.contains(method)) {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            let sent = http.post(format!("http://{daemon}/rpc")).headers(headers);
+            let sent = http.post(format!("http://{server}/rpc")).headers(headers);
             let answer = sent.body(call).send().await.unwrap();
             (answer.status(), answer.text().await.unwrap()).into_response()
         }
@@ -138,108 +137,20 @@ async fn serve(way: Arc<Way>, daemon: SocketAddr) -> SocketAddr {
     address
 }
 
-/// The transition to Done, as the connector is set up by default.
-const DONE: &str = "41";
-
-/// The transition that asks for a person, as the connector is set up by default.
-const NEEDS_HUMAN: &str = "21";
-
-/// What Jira holds of an issue. A transition to Done from Done is refused, as Jira does with one
-/// that does not leave the status an issue is in.
-#[derive(Default)]
-struct Issue {
-    comments: Vec<Value>,
-    /// Whether Jira answers that it gets too many requests to who reads the comments.
-    too_many_reads: bool,
-    links: Vec<Value>,
-    /// Every transition it took, in order.
-    moves: Vec<String>,
-    refused: usize,
-}
-
-impl Issue {
-    fn is_done(&self) -> bool {
-        self.moves.last().is_some_and(|last| last == DONE)
-    }
-}
-
-type Issues = Arc<Mutex<BTreeMap<String, Issue>>>;
-
-async fn read_comments(
-    State(issues): State<Issues>,
-    Path(key): Path<String>,
-) -> Result<Json<Value>, StatusCode> {
-    let mut issues = issues.lock().unwrap();
-    let issue = issues.entry(key).or_default();
-    if issue.too_many_reads {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
-    let comments = &issue.comments;
-    Ok(Json(json!({"comments": comments, "total": comments.len()})))
-}
-
-async fn add_comment(
-    State(issues): State<Issues>,
-    Path(key): Path<String>,
-    Json(comment): Json<Value>,
-) -> (StatusCode, Json<Value>) {
-    let mut issues = issues.lock().unwrap();
-    issues.entry(key).or_default().comments.push(comment);
-    (StatusCode::CREATED, Json(json!({"id": "10001"})))
-}
-
-async fn transition(
-    State(issues): State<Issues>,
-    Path(key): Path<String>,
-    Json(body): Json<Value>,
-) -> StatusCode {
-    let mut issues = issues.lock().unwrap();
-    let issue = issues.entry(key).or_default();
-    let to = body["transition"]["id"].as_str().unwrap();
-    if to == DONE && issue.is_done() {
-        issue.refused += 1;
-        return StatusCode::BAD_REQUEST;
-    }
-    issue.moves.push(to.into());
-    StatusCode::NO_CONTENT
-}
-
-async fn add_link(
-    State(issues): State<Issues>,
-    Path(key): Path<String>,
-    Json(link): Json<Value>,
-) -> (StatusCode, Json<Value>) {
-    let mut issues = issues.lock().unwrap();
-    issues.entry(key).or_default().links.push(link);
-    (StatusCode::CREATED, Json(json!({"id": 10001})))
-}
-
-/// The text of a comment, one line per block, as a person reads it.
-fn text_of(node: &Value) -> String {
-    if let Some(text) = node["text"].as_str() {
-        return text.to_owned();
-    }
-    let children = node["content"].as_array().into_iter().flatten();
-    let inline = matches!(node["type"].as_str(), Some("paragraph" | "heading"));
-    let children: Vec<String> = children.map(text_of).collect();
-    children.join(if inline { "" } else { "\n" })
-}
-
-/// A daemon with the projects `shop` and `mobile`, and a Jira to connect it to. Agents open their
+/// A server with the projects `shop` and `mobile`, and a Jira to connect it to. Agents open their
 /// session once `hold` lets them.
 struct Server {
-    _tmp: TempDir,
-    daemon: Arc<Dispatcher>,
+    folder: TempDir,
+    yunta: Arc<Dispatcher>,
     remote: RemoteServer,
+    /// The token of every bridge of Jira.
     relay: String,
     hold: OpenHold,
-    issues: Issues,
-    jira: String,
-    http: reqwest::Client,
+    jira: Jira,
     /// How many times an issue was updated, so that each update is an event of its own.
     updates: AtomicU64,
     way: Arc<Way>,
-    /// What the clocks of the daemon and of the connector say.
+    /// What the clocks of the server and of the bridge say.
     now_ms: Arc<AtomicI64>,
 }
 
@@ -248,41 +159,28 @@ impl Server {
         Self::with_rules("").await
     }
 
-    /// Starts with `rules` added to the config that the daemon reads its rules from.
+    /// Starts with `rules` added to the config that the server reads its rules from.
     async fn with_rules(rules: &str) -> Self {
-        let tmp = TempDir::new().unwrap();
-        std::fs::create_dir_all(tmp.path().join("person")).unwrap();
+        let folder = TempDir::new().unwrap();
+        std::fs::create_dir_all(folder.path().join("person")).unwrap();
         for project in ["shop", "mobile"] {
-            let root = tmp.path().join(project);
-            std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
-            // The daemon reads its rules from the project it is opened in.
+            // The server reads its rules from the project it is opened in.
             let rules = if project == "shop" { rules } else { "" };
-            let config = format!("{CONFIG}{rules}");
-            std::fs::write(root.join(".yunta/config.yaml"), config).unwrap();
-            for (name, workflow) in [("fix", FIX_WF), ("ship", SHIP_WF)] {
-                let path = root.join(format!(".yunta/workflows/{name}.yaml"));
-                std::fs::write(path, workflow).unwrap();
-            }
-            for args in [
-                &["init", "-b", "main"][..],
-                &["config", "user.email", "test@example.com"][..],
-                &["config", "user.name", "Test"][..],
-                &["add", "."][..],
-                &["commit", "-m", "init"][..],
-            ] {
-                let git = std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(&root)
-                    .output();
-                assert!(git.unwrap().status.success());
-            }
+            commit_project(
+                &folder.path().join(project),
+                &[
+                    (".yunta/config.yaml", &format!("{CONFIG}{rules}")),
+                    (".yunta/workflows/fix.yaml", FIX_WF),
+                    (".yunta/workflows/ship.yaml", SHIP_WF),
+                ],
+            );
         }
 
         let now_ms = Arc::new(AtomicI64::new(NOW_MS));
-        let data = tmp.path().join("data");
+        let data = folder.path().join("data");
         let engine = Engine::open(
-            tmp.path().join("shop"),
-            tmp.path().join("person"),
+            folder.path().join("shop"),
+            folder.path().join("person"),
             data.clone(),
             Arc::new(InMemoryForge::new()),
             Arc::new({
@@ -290,72 +188,35 @@ impl Server {
                 move || Timestamp::from_millis(now_ms.load(Ordering::Relaxed))
             }),
             true,
-            yunta_testkit::host::host_paths(tmp.path().join("home")),
+            yunta_testkit::host::host_paths(folder.path().join("home")),
         )
         .unwrap();
         let hold = OpenHold::default();
         engine.set_provider_factory(hold.factory());
-        let daemon =
+        let yunta =
             Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap();
-        let daemon = Arc::new(daemon);
-        daemon.attach_self(&daemon);
+        let yunta = Arc::new(yunta);
+        yunta.attach_self(&yunta);
         let policy = OrgPolicy {
             trusted_identity_mapping: true,
             ..OrgPolicy::default()
         };
-        // The daemon compares the age of a policy with the system's clock.
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let now = i64::try_from(now.as_millis()).unwrap();
-        let saved = daemon.policy().save_policy(policy, now, None, false);
-        saved.unwrap();
-        let engine = daemon.engine();
-        engine.set_active_policy(daemon.policy().active_policy());
-        engine
-            .set_identity_mapping("jira", "acct-alice", "alice")
-            .unwrap();
-
-        let token = |name: &str, role| {
-            let token = TokenCreateParams {
-                name: name.into(),
-                role,
-                project: None,
-                purpose: TokenPurpose::Service,
-                expires_at_ms: None,
-            };
-            daemon.tokens().create(&token).unwrap().token
-        };
-        token("alice", Role::Admin);
-        let relay = token("jira-relay", Role::BridgeRelay);
-        let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&daemon));
-
-        let issues = Issues::default();
-        let jira = Router::new()
-            .route(
-                "/rest/api/3/issue/{key}/comment",
-                get(read_comments).post(add_comment),
-            )
-            .route("/rest/api/3/issue/{key}/transitions", post(transition))
-            .route("/rest/api/3/issue/{key}/remotelink", post(add_link))
-            .with_state(Arc::clone(&issues));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, jira).await });
-
+        follow(&yunta, policy);
+        link(&yunta, ALICE.0, "alice");
+        let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&yunta));
         let server = Self {
+            relay: token(&yunta, "jira", Role::BridgeRelay),
             remote: remote.await.unwrap(),
-            jira: format!("http://{address}"),
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
-            _tmp: tmp,
-            daemon,
-            relay,
+            jira: Jira::start().await,
+            folder,
+            yunta,
             hold,
-            issues,
             updates: AtomicU64::new(0),
             way: Arc::default(),
             now_ms,
         };
         for project in ["shop", "mobile"] {
-            let path = server._tmp.path().join(project);
+            let path = server.folder.path().join(project);
             server
                 .admin("project.add", json!({"name": project, "path": path}))
                 .await;
@@ -363,45 +224,32 @@ impl Server {
         server
     }
 
-    async fn connect(&self) -> JiraBridgeServer {
-        self.connect_with(JiraBridgeConfig::default()).await
+    async fn connect(&self) -> RunningBridge {
+        self.connect_with(config()).await
     }
 
-    async fn connect_with(&self, config: JiraBridgeConfig) -> JiraBridgeServer {
-        let api = JiraApiConfig {
-            base_url: self.jira.clone(),
-            email: None,
-            api_token: "token".into(),
-        };
-        let api = JiraApiClient::new(api, &ClientCaBundle::default()).unwrap();
-        self.open(config, Some(api)).await
+    async fn connect_with(&self, config: JiraBridgeConfig) -> RunningBridge {
+        self.open(config, Some(self.jira.api())).await
     }
 
-    /// Starts a connector that reaches Jira through `api`, or that only hears from it.
-    async fn open(&self, config: JiraBridgeConfig, api: Option<JiraApiClient>) -> JiraBridgeServer {
-        let way = serve(Arc::clone(&self.way), self.remote.local_addr());
-        let address = way.await.to_string();
-        let client = HttpClient::connect(
-            &address,
-            &self.relay,
-            "jira-ticket-runs",
-            "0.1.0",
-            Surface::Bridge,
-        );
-        let config = JiraBridgeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            webhook_secret: SECRET.into(),
-            poll_interval: Duration::from_millis(25),
-            ..config
-        };
+    /// Starts a bridge that reaches Jira through `api`, or that only hears from it.
+    async fn open(&self, config: JiraBridgeConfig, api: Option<JiraApiClient>) -> RunningBridge {
+        let way = serve(Arc::clone(&self.way), self.remote.local_addr()).await;
+        let bridge = connect(&way.to_string(), &self.relay).await;
         let now_ms = Arc::clone(&self.now_ms);
         let clock = Arc::new(move || now_ms.load(Ordering::Relaxed));
-        let client = client.await.unwrap();
-        let bridge = JiraBridgeServer::bind_with_clock(config, client, api, clock);
-        bridge.await.unwrap()
+        start_with_clock(config, bridge, api, clock).await.unwrap()
     }
 
-    /// Has the daemon give no answer to `method`, or answer everything.
+    /// Has the server keep every event from now on for the reader of [`config`], as it does for a
+    /// bridge that was there before.
+    async fn keeps_events(&self) {
+        let bridge = connect(&self.remote.local_addr().to_string(), &self.relay).await;
+        let next = json!({"reader": config().reader, "limit": 1});
+        let _: EventsSincePage = bridge.call("events.since", &next).await.unwrap();
+    }
+
+    /// Has the server give no answer to `method`, or answer everything.
     fn refuse(&self, method: Option<&'static str>) {
         *self.way.refused.lock().unwrap() = method;
     }
@@ -409,7 +257,7 @@ impl Server {
     async fn admin(&self, method: &str, params: Value) -> Value {
         let request = RpcRequest::new(RpcId::Number(1), method, params);
         let admin = AuthContext::local_admin("admin".into());
-        let answer = self.daemon.handle_with_auth(request, Surface::Cli, &admin);
+        let answer = self.yunta.handle_with_auth(request, Surface::Cli, &admin);
         let answer = answer.await;
         assert!(answer.error.is_none(), "{method}: {:?}", answer.error);
         answer.result.unwrap()
@@ -432,7 +280,7 @@ impl Server {
         });
         self.admin("ingestion.submit", json!({"envelope": envelope}))
             .await;
-        let runs = self.daemon.engine().list_runs().unwrap();
+        let runs = self.yunta.engine().list_runs().unwrap();
         let mine = runs.into_iter().find(|run| {
             run.work_item_fingerprint.as_deref() == Some(&fingerprint)
                 && run.project.as_deref() == Some(project)
@@ -445,7 +293,7 @@ impl Server {
     /// Gives `run` the answer `option` once it waits for one.
     async fn decide(&self, run: &RunView, option: &str) {
         let open = || {
-            let run = self.daemon.engine().get_run(&run.id).unwrap();
+            let run = self.yunta.engine().get_run(&run.id).unwrap();
             run.decisions.into_iter().find(|decision| decision.open)
         };
         until("the run waiting for an answer", || open().is_some()).await;
@@ -469,52 +317,54 @@ impl Server {
 
     /// Every run of `issue`, the oldest first.
     fn runs(&self, issue: &str) -> Vec<RunView> {
-        let fingerprint = format!("jira:acme:{issue}");
-        let mut runs = self.daemon.engine().list_runs().unwrap();
+        self.runs_of("acme", issue)
+    }
+
+    fn runs_of(&self, site: &str, issue: &str) -> Vec<RunView> {
+        let fingerprint = format!("jira:{site}:{issue}");
+        let mut runs = self.yunta.engine().list_runs().unwrap();
         runs.retain(|run| run.work_item_fingerprint.as_deref() == Some(&fingerprint));
         runs.sort_by(|a, b| a.id.cmp(&b.id));
         runs
     }
 
     fn status(&self, run: &RunView) -> RunStatus {
-        self.daemon.engine().get_run(&run.id).unwrap().status
+        self.yunta.engine().get_run(&run.id).unwrap().status
     }
 
     /// Sends the comment `id` with `body` on `issue`, by alice, and gives back the webhook's answer.
     async fn comment(
         &self,
-        bridge: &JiraBridgeServer,
+        bridge: &RunningBridge,
         issue: &str,
         id: u64,
         body: &str,
     ) -> (u16, Value) {
-        let alice = ("acct-alice", "atlassian");
-        self.comment_by(alice, bridge, issue, id, body).await
+        self.comment_by(ALICE, bridge, issue, id, body).await
     }
 
-    /// Sends a comment by somebody, given by their account and what Jira says it is.
     async fn comment_by(
         &self,
-        author: (&str, &str),
-        bridge: &JiraBridgeServer,
+        who: Who,
+        bridge: &RunningBridge,
         issue: &str,
         id: u64,
         body: &str,
     ) -> (u16, Value) {
-        let payload = comment_created(author, issue, id, body);
-        self.send(bridge, &payload).await
+        let event = comment_created(who, issue, id, body);
+        self.jira.sends(bridge, &event).await
     }
 
-    /// Updates `issue` as [`Self::updated`] says, and gives back what the connector made of it.
+    /// Updates `issue` as [`Self::updated`] says, and gives back what the bridge made of it.
     async fn update(
         &self,
-        bridge: &JiraBridgeServer,
+        bridge: &RunningBridge,
         issue: &str,
         now: (&str, &str),
         changes: &[[&str; 3]],
     ) -> Value {
         let updated = self.updated(issue, now, changes);
-        let (status, answer) = self.send(bridge, &updated).await;
+        let (status, answer) = self.jira.sends(bridge, &updated).await;
         assert_eq!(status, 200, "{changes:?}: {answer}");
         answer
     }
@@ -523,7 +373,7 @@ impl Server {
     /// field, what it said before and what it says now.
     fn updated(&self, issue: &str, (labels, status): (&str, &str), changes: &[[&str; 3]]) -> Value {
         let item = |[field, from, to]: &[&str; 3]| json!({"field": field, "fromString": from, "toString": to});
-        let person = json!({"accountId": "acct-alice", "accountType": "atlassian"});
+        let person = json!({"accountId": ALICE.0, "accountType": ALICE.1});
         let updates = self.updates.fetch_add(1, Ordering::Relaxed);
         let mut payload = json!({
             "webhookEvent": "jira:issue_updated",
@@ -542,27 +392,8 @@ impl Server {
         payload
     }
 
-    /// Sends `payload` as Jira signs it.
-    async fn send(&self, bridge: &JiraBridgeServer, payload: &Value) -> (u16, Value) {
-        let payload = serde_json::to_vec(payload).unwrap();
-        let sent = self
-            .http
-            .post(format!("http://{}/webhook", bridge.local_addr()))
-            .header("x-hub-signature", sign_jira_webhook(SECRET, &payload))
-            .body(payload)
-            .send()
-            .await
-            .unwrap();
-        (sent.status().as_u16(), sent.json().await.unwrap())
-    }
-
-    /// The comments of `issue` that say `words`, as a person reads them.
     fn comments_that_say(&self, issue: &str, words: &str) -> Vec<String> {
-        let mut issues = self.issues.lock().unwrap();
-        let comments = issues.entry(issue.to_owned()).or_default().comments.iter();
-        let mut comments: Vec<_> = comments.map(|comment| text_of(&comment["body"])).collect();
-        comments.retain(|comment| comment.contains(words));
-        comments
+        self.jira.comments_that_say(issue, words)
     }
 
     /// The `count` answers on `issue` to commands that went to no run, once they are there: the
@@ -576,29 +407,20 @@ impl Server {
     }
 
     fn is_done(&self, issue: &str) -> bool {
-        let issues = self.issues.lock().unwrap();
-        issues.get(issue).is_some_and(Issue::is_done)
+        self.jira.issue(issue, |issue| issue.is_done())
     }
 
-    async fn stop(self, bridge: JiraBridgeServer) {
+    async fn stop(self, bridge: RunningBridge) {
         bridge.stop().await;
         self.remote.stop().await;
     }
 }
 
-/// The event of a comment by somebody, given by their account and what Jira says it is.
-fn comment_created((account, kind): (&str, &str), issue: &str, id: u64, body: &str) -> Value {
-    json!({
-        "webhookEvent": "comment_created",
-        "timestamp": NOW_MS,
-        "issue": {"key": issue, "fields": {
-            "summary": "Fix the cart", "description": "It is empty on Mondays",
-        }},
-        "comment": {
-            "id": id.to_string(), "body": body,
-            "author": {"accountId": account, "accountType": kind},
-        },
-    })
+/// The event of the comment `id`, stamped with when it was written.
+fn comment_created(who: Who, issue: &str, id: u64, body: &str) -> Value {
+    let mut event = support::comment(issue, id, body, who);
+    event["timestamp"] = json!(NOW_MS);
+    event
 }
 
 /// How a comment names `run`.
@@ -622,8 +444,8 @@ fn sent(verb: &str) -> (u16, Value) {
 }
 
 /// Each comment starts a run in the project it names, which works from the words of the comment, or
-/// from the issue when it has none. Only somebody the connector or the server knows chooses it.
-/// Reached by: `crates/client/src/command_words.rs`, `crates/server/src/dispatch/ingestion.rs`
+/// from the issue when it has none. Only somebody the bridge or the server knows chooses it.
+/// Reached by: `crates/bridge/src/command_words.rs`, `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn a_comment_starts_work_in_the_project_it_names() {
     let server = Server::start().await;
@@ -640,9 +462,8 @@ async fn a_comment_starts_work_in_the_project_it_names() {
     ];
     assert_eq!(works, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
 
-    let customer = ("acct-mallory", "customer");
     let body = "/yunta run fix Send me the cart --project mobile";
-    let sent = server.comment_by(customer, &bridge, "PAY-7", 3, body);
+    let sent = server.comment_by(CUSTOMER, &bridge, "PAY-7", 3, body);
     let (status, answer) = sent.await;
     assert_eq!(status, 403, "{answer}");
     assert_eq!(answer["error"]["rule"], "untrusted_destination");
@@ -650,9 +471,9 @@ async fn a_comment_starts_work_in_the_project_it_names() {
     server.stop(bridge).await;
 }
 
-/// A comment whose work a run already has is answered once, also after a restart of the connector.
+/// A comment whose work a run already has is answered once, also after a restart of the bridge.
 /// A customer of a service desk hears nothing.
-/// Reached by: `crates/client/src/not_started.rs`, `crates/server/src/dispatch/ingestion.rs`
+/// Reached by: `crates/bridge/src/work.rs`, `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn a_comment_that_starts_nothing_new_is_answered_once() {
     let server = Server::start().await;
@@ -660,9 +481,8 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
     let run = "/yunta run fix --project shop";
     let answers = || server.comments_that_say("PAY-1", "nothing new started");
     server.comment(&bridge, "PAY-1", 1, run).await;
-    let customer = ("acct-mallory", "customer");
     server
-        .comment_by(customer, &bridge, "PAY-1", 2, "/yunta run fix")
+        .comment_by(CUSTOMER, &bridge, "PAY-1", 2, "/yunta run fix")
         .await;
     assert_eq!(answers(), [""; 0]);
 
@@ -681,10 +501,9 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answers(), [joined.as_str()]);
 
-    // The connector alone knows bob, who works there.
-    let bob = ("acct-bob", "atlassian");
+    // The bridge alone knows bob, who works there.
     let nothing = "/yunta run nothing --project mobile";
-    let sent = server.comment_by(bob, &bridge, "PAY-1", 4, nothing);
+    let sent = server.comment_by(BOB, &bridge, "PAY-1", 4, nothing);
     let (status, answer) = sent.await;
     let refused = (status, &answer["refused"]["rule"]);
     assert_eq!(refused, (200, &json!("not_found")), "{answer}");
@@ -701,11 +520,11 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
 }
 
 /// Jira stamps and signs a delivery once, and sends it again for as long as 90 minutes, also to a
-/// connector that started again since. It counts once the daemon takes it, and nothing is said of it
+/// bridge that started again since. It counts once the server takes it, and nothing is said of it
 /// before. One that is a lot older or stamped ahead of the clock is turned away.
-/// Reached by: `crates/client/src/not_started.rs`, `crates/client/src/bridge.rs`
+/// Reached by: `crates/bridge/src/work.rs`, `crates/bridge/src/refusal.rs`
 #[tokio::test]
-async fn a_delivery_the_daemon_cannot_take_now_counts_when_jira_sends_it_again() {
+async fn a_delivery_the_server_cannot_take_now_counts_when_jira_sends_it_again() {
     let server = Server::start().await;
     let bridge = server.connect().await;
     let run = "/yunta run fix --project shop";
@@ -729,23 +548,22 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_jira_sends_it_again()
     server.stop(bridge).await;
 }
 
-/// A connector with no access to Jira's API can tell nobody that there is no room for a run. So Jira
+/// A bridge with no access to Jira's API can tell nobody that there is no room for a run. So Jira
 /// has to send the comment again, and the run starts then.
-/// Reached by: `crates/client/src/not_started.rs`
+/// Reached by: `crates/bridge/src/work.rs`
 #[tokio::test]
 async fn a_request_that_nobody_is_told_about_comes_again() {
     let server = Server::start().await;
-    let bridge = server.open(JiraBridgeConfig::default(), None).await;
-    let alice = ("acct-alice", "atlassian");
+    let bridge = server.open(config(), None).await;
     let run = "/yunta run fix --project shop";
-    let mut payload = comment_created(alice, "PAY-1", 1, run);
+    let mut payload = comment_created(ALICE, "PAY-1", 1, run);
     // Work of the organization's own starts at once, so it needs room.
     payload["issue"]["fields"]["reporter"] = json!({"accountType": "atlassian"});
     for (room, answered, runs) in [(0, 503, 0), (1, 200, 1)] {
         let config = format!("{CONFIG}limits: {{parallel_runs: {room}}}\n");
-        let shop = server._tmp.path().join("shop/.yunta/config.yaml");
+        let shop = server.folder.path().join("shop/.yunta/config.yaml");
         std::fs::write(shop, config).unwrap();
-        let (status, answer) = server.send(&bridge, &payload).await;
+        let (status, answer) = server.jira.sends(&bridge, &payload).await;
         assert_eq!(status, answered, "{answer}");
         assert_eq!(server.runs("PAY-1").len(), runs);
     }
@@ -754,16 +572,13 @@ async fn a_request_that_nobody_is_told_about_comes_again() {
 
 /// Jira can refuse to say which comments an issue has. The answer goes on it all the same, because
 /// two are better than none.
-/// Reached by: `crates/client/src/not_started.rs`
+/// Reached by: `crates/bridge/src/work.rs`
 #[tokio::test]
 async fn an_answer_goes_on_an_issue_whose_comments_jira_does_not_tell() {
     let server = Server::start().await;
     let bridge = server.connect().await;
-    let issue = Issue {
-        too_many_reads: true,
-        ..Issue::default()
-    };
-    server.issues.lock().unwrap().insert("PAY-1".into(), issue);
+    let too_many = |issue: &mut Issue| issue.too_many_reads = true;
+    server.jira.issue("PAY-1", too_many);
     server.run_for("PAY-1", "shop").await;
     for (id, workflow, says) in [
         (1, "nothing", "'workflow' identifier 'nothing'"),
@@ -780,28 +595,28 @@ async fn an_answer_goes_on_an_issue_whose_comments_jira_does_not_tell() {
     server.stop(bridge).await;
 }
 
-/// A connector without a trigger asks the daemon whether it sends issues to teams. With no answer
+/// A bridge without a trigger asks the server whether it sends issues to teams. With no answer
 /// it cannot leave the issue out, so Jira has to send it again.
-/// Reached by: `crates/client/src/bridge.rs`
+/// Reached by: `crates/bridge/src/connection.rs`
 #[tokio::test]
-async fn an_issue_is_not_left_out_while_the_daemon_does_not_answer() {
+async fn an_issue_is_not_left_out_while_the_server_does_not_answer() {
     let server = Server::start().await;
     let no_trigger = JiraBridgeConfig {
         trigger_label: String::new(),
-        ..JiraBridgeConfig::default()
+        ..config()
     };
     let bridge = server.connect_with(no_trigger).await;
     let updated = server.updated("PAY-1", ("app-shop", "Open"), &[]);
     server.refuse(Some("workspace.enabled"));
-    let (status, answer) = server.send(&bridge, &updated).await;
+    let (status, answer) = server.jira.sends(&bridge, &updated).await;
     assert_eq!(status, 503, "{answer}");
     server.refuse(None);
-    let (status, answer) = server.send(&bridge, &updated).await;
+    let (status, answer) = server.jira.sends(&bridge, &updated).await;
     assert_eq!((status, &answer["ignored"]), (200, &json!("no_trigger")));
     server.stop(bridge).await;
 }
 
-/// Either trigger of a connector that has two brings an issue in. The other one brings nothing to an
+/// Either trigger of a bridge that has two brings an issue in. The other one brings nothing to an
 /// issue that is in already, also when its run is over.
 /// Reached by: `crates/domain/src/ingestion.rs`
 #[tokio::test]
@@ -809,7 +624,7 @@ async fn the_second_trigger_of_an_issue_starts_nothing() {
     let server = Server::with_rules(RULES).await;
     let two_triggers = JiraBridgeConfig {
         trigger_status: Some("Ready".into()),
-        ..JiraBridgeConfig::default()
+        ..config()
     };
     let bridge = server.connect_with(two_triggers).await;
     let label = ["labels", "app-shop", "app-shop ai-ready"];
@@ -841,8 +656,8 @@ async fn an_update_starts_the_work_it_brings() {
     let by_status = JiraBridgeConfig {
         trigger_label: String::new(),
         trigger_status: Some("Ready".into()),
-        reader_name: "by-status".into(),
-        ..JiraBridgeConfig::default()
+        reader: "by-status".into(),
+        ..config()
     };
     let by_status = server.connect_with(by_status).await;
     let projects = |issue: &str| {
@@ -918,7 +733,7 @@ async fn an_update_starts_the_work_it_brings() {
 /// With a run in each of two projects, a command on the issue goes to the run it names or to the
 /// only one whose state it fits. Otherwise it goes to none, and the issue gets one answer with the
 /// command for each run.
-/// Reached by: `crates/client/src/written_command.rs`, `crates/client/src/bridge.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+/// Reached by: `crates/bridge/src/written_command.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     let server = Server::start().await;
@@ -941,9 +756,13 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     assert_eq!(server.status(&shop), RunStatus::Waiting);
     assert_eq!(server.status(&mobile), RunStatus::Waiting);
 
-    // The same delivery again leaves one answer, also when the connector has forgotten the first.
+    // The same delivery again leaves one answer, also when the bridge has forgotten the first.
     assert_eq!(say(1, "/yunta stop").await.0, 409);
-    let restarted = server.connect().await;
+    let restarted = JiraBridgeConfig {
+        reader: "restarted".into(),
+        ..config()
+    };
+    let restarted = server.connect_with(restarted).await;
     let (status, answer) = server.comment(&restarted, "PAY-7", 1, "/yunta stop").await;
     assert_eq!(status, 409, "{answer}");
     restarted.stop().await;
@@ -980,7 +799,7 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     let words = "/yunta say Keep the old API";
     assert_eq!(say(6, words).await, not_sent("several_runs"));
 
-    // Somebody the daemon would not let act is told nothing of the runs.
+    // Somebody the server would not let act is told nothing of the runs.
     server.questions("PAY-7", 4).await;
     let stranger = ("acct-mallory", "atlassian");
     let stranger = server.comment_by(stranger, &bridge, "PAY-7", 8, "/yunta stop");
@@ -994,10 +813,10 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     server.stop(bridge).await;
 }
 
-/// A comment that got a question comes again when one of the runs is over, from a connector that has
+/// A comment that got a question comes again when one of the runs is over, from a bridge that has
 /// forgotten it. Its command would fit the other run now, and still goes to none: its writer did not
 /// choose that run.
-/// Reached by: `crates/client/src/bridge.rs`, `crates/server/src/dispatch.rs`
+/// Reached by: `crates/bridge/src/written_command.rs`, `crates/server/src/dispatch/bridges.rs`
 #[tokio::test]
 async fn a_question_is_the_last_word_about_its_comment() {
     let server = Server::start().await;
@@ -1029,7 +848,7 @@ async fn a_question_is_the_last_word_about_its_comment() {
 
 /// The issue is done when the last of its runs is over and one of them finished. Until then the
 /// comment of a run that finished says which one is still open.
-/// Reached by: `crates/engine/src/engine.rs`, `crates/client/src/written_command.rs`
+/// Reached by: `crates/engine/src/engine.rs`, `crates/bridge/src/written_command.rs`
 #[tokio::test]
 async fn an_issue_is_done_when_its_last_run_is_over() {
     let server = Server::start().await;
@@ -1081,11 +900,12 @@ async fn an_issue_is_done_when_its_last_run_is_over() {
 }
 
 /// Two runs that finish one right after the other both find that no other is open. Jira refuses the
-/// second Done, and the connector goes on with the next event.
+/// second Done, and the bridge goes on with the next event.
 /// Reached by: `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn two_runs_that_finish_together_leave_the_issue_done() {
     let server = Server::start().await;
+    server.keeps_events().await;
     let shop = server.run_for("PAY-1", "shop").await;
     let mobile = server.run_for("PAY-1", "mobile").await;
     server.finish(&shop).await;
@@ -1102,16 +922,17 @@ async fn two_runs_that_finish_together_leave_the_issue_done() {
         let end = format!("Run {} finished.", name(run));
         assert_eq!(server.comments_that_say("PAY-1", &end).len(), 1, "{end}");
     }
-    assert_eq!(server.issues.lock().unwrap()["PAY-1"].refused, 1);
+    assert_eq!(server.jira.issue("PAY-1", |issue| issue.refused), 1);
     server.stop(bridge).await;
 }
 
-/// A connector can read what a run did long after the run is over. The issue is told, with the link
+/// A bridge can read what a run did long after the run is over. The issue is told, with the link
 /// to the pull request, and stays done.
 /// Reached by: `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn what_a_run_did_before_its_end_does_not_take_its_issue_back_from_done() {
     let server = Server::start().await;
+    server.keeps_events().await;
     let ships = server.run_of("ship", "PAY-1", "mobile").await;
     let shop = server.run_for("PAY-1", "shop").await;
     server.finish(&shop).await;
@@ -1130,11 +951,18 @@ async fn what_a_run_did_before_its_end_does_not_take_its_issue_back_from_done() 
     .await;
     let opened = format!("Yunta opened a pull request for run {}.", name(&ships));
     assert_eq!(server.comments_that_say("PAY-1", &opened).len(), 1);
-    let issues = Arc::clone(&server.issues);
+    let opened = server.yunta.engine().get_run(&ships.id).unwrap();
+    let opened = json!(opened.pull_request.unwrap().url);
+    server.jira.issue("PAY-1", |issue| {
+        let links: Vec<_> = issue
+            .links
+            .iter()
+            .map(|link| &link["object"]["url"])
+            .collect();
+        assert_eq!(links, [&opened]);
+        assert_eq!(issue.moves, [DONE]);
+    });
     server.stop(bridge).await;
-    let issue = &issues.lock().unwrap()["PAY-1"];
-    assert_eq!(issue.links.len(), 1);
-    assert_eq!(issue.moves, [DONE]);
 }
 
 /// The merge queue only takes a run that is over, so a pull request it gives up is news. The issue
@@ -1149,7 +977,7 @@ async fn a_pull_request_the_queue_gives_up_takes_its_issue_back_from_done() {
     server.decide(&run, "approve").await;
     until("the issue being done", || server.is_done("PAY-1")).await;
 
-    let opened = server.daemon.engine().get_run(&run.id).unwrap();
+    let opened = server.yunta.engine().get_run(&run.id).unwrap();
     let opened = opened.pull_request.unwrap();
     let queued = json!({
         "project_id": "shop", "run_id": run.id, "pr_number": opened.number,
@@ -1164,10 +992,12 @@ async fn a_pull_request_the_queue_gives_up_takes_its_issue_back_from_done() {
         server.comments_that_say("PAY-1", &told).len() == 1
     })
     .await;
-    let issues = Arc::clone(&server.issues);
+    until("the issue asking for a person", || {
+        let last = |issue: &mut Issue| issue.moves.last().is_some_and(|last| last == NEEDS_HUMAN);
+        server.jira.issue("PAY-1", last)
+    })
+    .await;
     server.stop(bridge).await;
-    let issue = &issues.lock().unwrap()["PAY-1"];
-    assert_eq!(issue.moves.last().unwrap(), NEEDS_HUMAN);
 }
 
 /// Somebody opens a done issue again, starts a run and closes it. The run that finished before does
@@ -1182,7 +1012,7 @@ async fn an_issue_opened_again_stays_open_when_its_new_run_is_closed() {
     until("the issue being done", || server.is_done("PAY-1")).await;
 
     let open_again = |issue: &mut Issue| issue.moves.push("11".into());
-    open_again(server.issues.lock().unwrap().get_mut("PAY-1").unwrap());
+    server.jira.issue("PAY-1", open_again);
     server.now_ms.fetch_add(HOUR_MS, Ordering::Relaxed);
     let second = server.run_for("PAY-1", "mobile").await;
     let close = async |run: &RunView| {
@@ -1190,7 +1020,7 @@ async fn an_issue_opened_again_stays_open_when_its_new_run_is_closed() {
     };
     close(&second).await;
 
-    // The connector reads events in order, so this one comes after the end of the closed run.
+    // The bridge reads events in order, so this one comes after the end of the closed run.
     server.run_for("PAY-2", "shop").await;
     until("an event after the closed run", || {
         server.comments_that_say("PAY-2", "gate waiting").len() == 1
@@ -1209,10 +1039,10 @@ async fn an_issue_opened_again_stays_open_when_its_new_run_is_closed() {
     server.stop(bridge).await;
 }
 
-/// While a request of the issue waits for the daemon, the end of its only run does not say that the
-/// issue is done: the request can bring another. Its end does, or a daemon that refuses it. Nothing
+/// While a request of the issue waits for the server, the end of its only run does not say that the
+/// issue is done: the request can bring another. Its end does, or a server that refuses it. Nothing
 /// else waits.
-/// Reached by: `crates/client/src/not_started.rs`, `crates/client/src/bridge.rs`
+/// Reached by: `crates/bridge/src/work.rs`, `crates/bridge/src/refusal.rs`
 #[tokio::test]
 async fn an_issue_is_not_done_while_a_request_of_it_waits_for_an_answer() {
     let server = Server::start().await;
@@ -1262,7 +1092,7 @@ async fn an_issue_is_not_done_while_a_request_of_it_waits_for_an_answer() {
 
 /// Jira shows a comment to one group, and a service desk to its own people. The answer is for
 /// everybody who sees the issue, so it holds nothing of what such a comment says.
-/// Reached by: `crates/client/src/written_command.rs`, `crates/client/src/not_started.rs`
+/// Reached by: `crates/bridge/src/written_command.rs`, `crates/bridge/src/work.rs`
 #[tokio::test]
 async fn a_restricted_comment_is_not_repeated_on_its_issue() {
     let server = Server::start().await;
@@ -1278,12 +1108,11 @@ async fn a_restricted_comment_is_not_repeated_on_its_issue() {
         json!({"jsdPublic": true, "visibility": null}),
     ];
     for (id, mark) in (1..).zip(&restricted) {
-        let alice = ("acct-alice", "atlassian");
         let send = async |id: u64, body: &str| {
-            let mut payload = comment_created(alice, "PAY-1", id, body);
+            let mut payload = comment_created(ALICE, "PAY-1", id, body);
             let comment = payload["comment"].as_object_mut().unwrap();
             comment.extend(mark.as_object().unwrap().clone());
-            server.send(&bridge, &payload).await
+            server.jira.sends(&bridge, &payload).await
         };
         let is_open = id == 3;
         let asked = send(id, "/yunta say The key leaks in cart.rs").await;
@@ -1325,5 +1154,56 @@ async fn a_restricted_comment_is_not_repeated_on_its_issue() {
     }
     let granted = server.comments_that_say("PAY-1", "Granted");
     assert_eq!(granted.len(), 1, "{granted:?}");
+    server.stop(bridge).await;
+}
+
+/// A company can have two sites, and each has its own program with the same token, so Yunta knows one
+/// bridge. The site is in the reference of an issue: two issues of one key have a run each, and each
+/// is told in its own site alone. Comments are numbered in each site, so those of one never use up
+/// the numbers of the other.
+/// Reached by: `crates/bridge/src/connection.rs`, `crates/bridge/src/events.rs`, `crates/server/src/dispatch/bridges.rs`
+#[tokio::test]
+async fn two_sites_with_one_token_keep_to_their_own_issues() {
+    let server = Server::start().await;
+    let other = Jira::start().await;
+    let of_other = JiraBridgeConfig {
+        site_id: "globex".into(),
+        reader: "jira-globex".into(),
+        ..config()
+    };
+    let bridge = server.connect().await;
+    let of_other = server.open(of_other, Some(other.api())).await;
+    let sites = [
+        ("acme", &server.jira, &bridge),
+        ("globex", &other, &of_other),
+    ];
+    let mut runs = Vec::new();
+    for (site, jira, bridge) in sites {
+        let ask = comment_created(ALICE, "PAY-1", 1, "/yunta run fix --project shop");
+        let (status, answer) = jira.sends(bridge, &ask).await;
+        assert_eq!(status, 200, "{site}: {answer}");
+        let mut of_site = server.runs_of(site, "PAY-1");
+        assert_eq!(of_site.len(), 1, "{site}: {answer}");
+        runs.push(of_site.remove(0));
+    }
+    // A program hears of the runs in order, so each has heard of both once it tells of its last one.
+    let last = server.run_for("PAY-2", "mobile").await;
+    until("the question about the last run of each site", || {
+        let told = |jira: &Jira, issue: &str, run: &RunView| {
+            let asked = jira.comments_that_say(issue, "gate waiting");
+            asked.iter().any(|asked| asked.contains(&name(run)))
+        };
+        told(&server.jira, "PAY-2", &last) && told(&other, "PAY-1", &runs[1])
+    })
+    .await;
+    for ((site, jira, bridge), run) in sites.iter().zip(&runs) {
+        let asked = jira.comments_that_say("PAY-1", "gate waiting");
+        assert_eq!(asked.len(), 1, "{site}: {asked:?}");
+        assert!(asked[0].contains(&name(run)), "{site}: {asked:?}");
+        let close = comment_created(ALICE, "PAY-1", 2, "/yunta close");
+        assert_eq!(jira.sends(bridge, &close).await, sent("close"), "{site}");
+        assert!(server.status(run).is_final(), "{site}");
+    }
+    of_other.stop().await;
     server.stop(bridge).await;
 }

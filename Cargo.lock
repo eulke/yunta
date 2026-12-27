@@ -7075,6 +7075,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "backon",
+ "clap",
  "const-hex",
  "jsonwebtoken",
  "percent-encoding",
@@ -7089,12 +7090,12 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "yunta-bridge",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
  "yunta-forge",
  "yunta-protocol",
- "yunta-render",
  "yunta-server",
  "yunta-testkit",
 ]

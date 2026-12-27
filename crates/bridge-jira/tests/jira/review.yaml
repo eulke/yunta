@@ -1,0 +1,15 @@
+version: 1
+description: Ask before the check
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  review:
+    kind: gate
+    ask: always
+    options:
+      - { id: approve, label: Approve }
+      - { id: stop, label: Stop }
+  apply:
+    kind: command
+    after: [review]
+    run: ok
