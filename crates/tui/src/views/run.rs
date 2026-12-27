@@ -692,9 +692,9 @@ impl Window<'_, '_> {
         };
         pane.top = (self.screen.position).top(&pane.roll, pane.height, starts_at.as_deref());
         if self.screen.keeps_in_view {
-            let written = pane.roll.cursor().map(|(row, _)| row);
-            let row = on.and_then(|on| pane.roll.row_with(&on));
-            if let Some(top) = row.or(written).and_then(|row| top_that_shows(&pane, row)) {
+            let written = pane.roll.cursor().map(|(row, _)| row..row + 1);
+            let rows = on.and_then(|on| pane.roll.rows_with(&on)).or(written);
+            if let Some(top) = rows.and_then(|rows| top_that_shows(&pane, &rows)) {
                 self.screen.position = Position::at(&pane, top, &self.screen.position);
                 pane.top = top;
             }
@@ -835,9 +835,9 @@ impl Window<'_, '_> {
         pane.top = self.screen.desk_top.min(pane.last_top());
         if self.screen.keeps_in_view && height > 0 {
             let on = self.screen.on.as_ref();
-            let row = on.and_then(|on| pane.roll.row_with(on));
-            let written = pane.roll.cursor().map(|(row, _)| row);
-            if let Some(top) = written.or(row).and_then(|row| top_that_shows(&pane, row)) {
+            let written = pane.roll.cursor().map(|(row, _)| row..row + 1);
+            let rows = written.or_else(|| on.and_then(|on| pane.roll.rows_with(on)));
+            if let Some(top) = rows.and_then(|rows| top_that_shows(&pane, &rows)) {
                 pane.top = top;
             }
         }
@@ -1109,8 +1109,8 @@ impl Window<'_, '_> {
         pane.top =
             (self.screen.chat_position).top(&pane.roll, pane.height, chat.starts_at.as_deref());
         if self.screen.keeps_in_view && has_keys {
-            let row = pane.roll.row_with(&self.screen.chat_on);
-            if let Some(top) = row.and_then(|row| top_that_shows(&pane, row)) {
+            let rows = pane.roll.rows_with(&self.screen.chat_on);
+            if let Some(top) = rows.and_then(|rows| top_that_shows(&pane, &rows)) {
                 self.screen.chat_position = Position::at(&pane, top, &self.screen.chat_position);
                 pane.top = top;
             }
@@ -1161,14 +1161,15 @@ impl Window<'_, '_> {
     }
 }
 
-/// The nearest top of `pane` that shows `row`, or nothing when it shows already.
-fn top_that_shows(pane: &Pane, row: usize) -> Option<usize> {
-    if row < pane.top {
+/// The nearest top of `pane` that shows `rows`, or nothing when they show already. Where they do
+/// not fit, the first ones do.
+fn top_that_shows(pane: &Pane, rows: &Range<usize>) -> Option<usize> {
+    if rows.start < pane.top {
         // A row of what is over it tells where one is.
-        return Some(row.saturating_sub(1));
+        return Some(rows.start.saturating_sub(1));
     }
     let shown = pane.top + pane.height;
-    (row >= shown).then(|| (row + 1).saturating_sub(pane.height))
+    (rows.end > shown).then(|| rows.end.saturating_sub(pane.height).min(rows.start))
 }
 
 const fn standing_tone(standing: Standing) -> Tone {

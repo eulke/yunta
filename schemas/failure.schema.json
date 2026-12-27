@@ -1402,6 +1402,46 @@
         }
       ]
     },
+    "RelayCause": {
+      "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+      "oneOf": [
+        {
+          "const": "flagged",
+          "description": "A request was flagged as unsafe, and the model does not take those.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "The account cannot use the model.",
+          "type": "string"
+        },
+        {
+          "const": "overloaded",
+          "description": "The model has more requests than it can answer.",
+          "type": "string"
+        },
+        {
+          "const": "down",
+          "description": "The model did not answer, or its server failed.",
+          "type": "string"
+        },
+        {
+          "const": "out_of_quota",
+          "description": "The account has no quota left.",
+          "type": "string"
+        },
+        {
+          "const": "not_allowed",
+          "description": "The organization does not allow the model.",
+          "type": "string"
+        },
+        {
+          "const": "could_not_start",
+          "description": "The session ended on anything else.",
+          "type": "string"
+        }
+      ]
+    },
     "SandboxBackend": {
       "description": "The sandbox that confines a launched process.",
       "oneOf": [
@@ -1576,6 +1616,40 @@
           "type": "object"
         },
         {
+          "description": "The model does not take a request that was flagged as unsafe, and the work goes to\nwhoever comes after it.",
+          "properties": {
+            "cause": {
+              "const": "flagged_request",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The CLI moved to `stand_in`, a model that the organization does not allow. `detail` says it\nin whole sentences, with the rule.",
+          "properties": {
+            "cause": {
+              "const": "disallowed_model",
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            },
+            "stand_in": {
+              "$ref": "#/$defs/StandInView"
+            }
+          },
+          "required": [
+            "cause",
+            "stand_in",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The CLI's own words for why it stopped, as it said them, followed by what the egress\nproxy recorded for the provider's hosts. Nothing in the words decides a cause.",
           "properties": {
             "cause": {
@@ -1689,6 +1763,42 @@
           "type": "object"
         }
       ]
+    },
+    "StandInView": {
+      "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
+      "properties": {
+        "because": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelayCause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What kept that one from answering. Absent when the CLI gave no reason."
+        },
+        "effort": {
+          "description": "The level it runs at. Absent when nobody knows it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "description": "What people call the one it replaced: `Fable 5.2`.",
+          "type": "string"
+        },
+        "model_name": {
+          "description": "What people call it: `Opus 4.8`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model_name",
+        "from"
+      ],
+      "type": "object"
     },
     "StepId": {
       "description": "Deterministic idempotency identifier computed by `next` for every step (`YUNTA_STEP` and `Yunta-Step`).",
@@ -2051,6 +2161,24 @@
       "required": [
         "kind",
         "cause"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The reviews of a step are not by the different models or providers its `independence` asks\nfor, or nobody can tell. Not `Guards`: no check of the project broke.",
+      "properties": {
+        "kind": {
+          "const": "independence",
+          "type": "string"
+        },
+        "reason": {
+          "description": "In words that follow `review failed: `, such as `both logic and compatibility ran on\nHaiku 5.5, and this step asks for different models.`",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "reason"
       ],
       "type": "object"
     },

@@ -11,10 +11,11 @@ import {
 import { draftsOf } from "../new-run/drafts";
 import { TEXT } from "../new-run/newRun";
 import type { LiveRun } from "./liveRun";
+import type { LiveRuns } from "./liveRuns";
 import type { MenuAct, Opens } from "./runWindow";
 
 /** Where the window leads: another run, New run with what the person wrote, the list, the editor. */
-export function useWaysOut(live: LiveRun) {
+export function useWaysOut(live: LiveRun, runs: LiveRuns) {
   const navigate = useNavigate();
   const queries = useQueryClient();
   const actor = useInitialize().data?.actor_id;
@@ -26,6 +27,7 @@ export function useWaysOut(live: LiveRun) {
         void navigate({ to: "/work" });
         return;
       case "run":
+        runs.began(opens.run, opens.warnings);
         void navigate({
           to: "/runs/$runId",
           params: { runId: opens.run },

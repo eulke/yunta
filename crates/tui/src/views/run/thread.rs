@@ -11,6 +11,8 @@
 
 use std::sync::Arc;
 
+use ratatui::style::Style;
+use ratatui::text::Span;
 use surco_tokens::Tone;
 use yunta_domain::document::{FindingSeverity, PlanChoice};
 use yunta_domain::event::RunFollows;
@@ -20,6 +22,7 @@ use yunta_protocol::thread::{
     ThreadEntry, ThreadEntryBody, ThreadTask, ThreadTaskState,
 };
 use yunta_protocol::views::FindingView;
+use yunta_render::relay::{Along, Relay, CHOOSE_WHO_TAKES_OVER};
 use yunta_render::run_window::evidence::{
     choice_adds, earlier_attempts, empty_says, recovery_says, rest_says, short_commit,
     PRINTED_NOTHING,
@@ -27,15 +30,16 @@ use yunta_render::run_window::evidence::{
 use yunta_render::run_window::{
     checks_say, decision_says, failure_says, files_say, followed_says, follows_say, lines_changed,
     message_says, moved_says, opened_says, outcome_rows, plan_says, span, LineTone, MessageState,
-    QuestionControl, QuestionRow, QuestionsCard, Said, Ticket, TonedLine, ToolGroup, ToolRow,
-    ANSWER, SEND_AGAIN, TAKE_BACK,
+    QuestionControl, QuestionRow, QuestionsCard, Said, TalkLine, Ticket, TonedLine, ToolGroup,
+    ToolRow, ANSWER, SEND_AGAIN, TAKE_BACK,
 };
 use yunta_render::voice::CallStatus;
 
+use super::super::figure::{explained, Inks};
 use super::super::text_box::written_text;
-use super::pen::{after, flow, indented, pressing, rows, Pen, RowInk};
-use crate::geometry::display_width;
-use crate::state::run::laid::{How, Memo, Piece, PieceId, Roll, Row, Stop};
+use super::pen::{after, behind, flow, indented, pressing, rows, Pen, RowInk, SIDES_GAP};
+use crate::geometry::{display_width, keep_end};
+use crate::state::run::laid::{How, Memo, Piece, PieceId, RelayAt, Roll, Row, Stop};
 use crate::state::run::{Fold, RunScreen};
 
 /// The rows of a request or a message that show before anybody asks for the rest: what it is
@@ -103,17 +107,19 @@ pub(super) fn why_there_is_none(screen: &RunScreen) -> Vec<TonedLine> {
     lines.filter(|line| line.tone == LineTone::Bad).collect()
 }
 
-/// What one session said and did, for whoever reads about the task it worked on.
+/// What one session said and did, for whoever reads about the task it worked on with the others
+/// of `row`.
 pub(super) fn talk(
     screen: &RunScreen,
     memo: &mut Memo,
     pen: Pen<'_>,
+    row: &[SessionId],
     session: &SessionId,
     working: bool,
 ) -> Vec<Arc<Piece>> {
     let mut pieces = Vec::new();
     let telling = Telling { screen, pen };
-    telling.talk("evidence", session, working, memo, &mut pieces);
+    telling.talk("evidence", row, session, working, memo, &mut pieces);
     pieces
 }
 
@@ -338,6 +344,7 @@ impl Telling<'_> {
             state,
             summary,
             ended_at,
+            model_changed,
             ..
         } = &entry.body
         {
@@ -363,7 +370,13 @@ impl Telling<'_> {
                 }
                 (None, _) => None,
             };
-            let right = self.time(took).say(self.fold_sign(open), theme.muted());
+            let mut right = self.pen.row();
+            // Where the row says who works in it, it says both models.
+            if *model_changed && !open && !summary.is_empty() {
+                right = right.say(theme.relay_glyph(), theme.muted()).gap(1);
+            }
+            let right = right.then(self.time(took));
+            let right = right.say(self.fold_sign(open), theme.muted());
             rows.push(self.pen.between(left, right));
         }
         Piece::new(PieceId::Entry(entry.id.clone()), rows).counted()
@@ -396,6 +409,7 @@ impl Telling<'_> {
             sessions,
             output,
             findings,
+            why,
             ..
         } = &entry.body
         else {
@@ -403,6 +417,12 @@ impl Telling<'_> {
         };
         let theme = self.pen.theme;
         let pen = self.pen.narrower(INSIDE);
+        let marked = |state: StepState, says: &str| {
+            let (sign, tone) = mark_of(state);
+            let sign = format!("{} ", theme.node_glyph(sign));
+            let sign = ratatui::text::Span::styled(sign, theme.tone(tone));
+            shifted(after(sign, pen.narrower(INSIDE).muted(says)))
+        };
         let mut add = |name: String, rows: Vec<Row>| {
             pieces.push(Arc::new(Piece::new(PieceId::part(&entry.id, name), rows)));
         };
@@ -411,15 +431,12 @@ impl Telling<'_> {
             .map(|run| earlier_attempts(run, node, *visit, *state))
             .unwrap_or_default();
         for (at, says) in attempts.iter().enumerate() {
-            let sign = format!("{} ", theme.node_glyph("failed"));
-            let sign = ratatui::text::Span::styled(sign, theme.tone(Tone::Danger));
-            let lines = pen.narrower(INSIDE).muted(says);
-            add(format!("attempt {at}"), shifted(after(sign, lines)));
+            add(format!("attempt {at}"), marked(StepState::Failed, says));
         }
         for (at, session) in sessions.iter().enumerate() {
             let last = at + 1 == sessions.len();
             let working = *state == StepState::Working && last;
-            self.talk(&entry.id, session, working, memo, &mut pieces);
+            self.talk(&entry.id, sessions, session, working, memo, &mut pieces);
         }
         let mut add = |name: &str, rows: Vec<Row>| {
             pieces.push(Arc::new(Piece::new(PieceId::part(&entry.id, name), rows)));
@@ -438,13 +455,18 @@ impl Telling<'_> {
             let says = pen.muted(empty_says(*does, *state));
             add("nothing", indented(INSIDE, says));
         }
+        if let Some(why) = why {
+            add("why", marked(*state, why));
+        }
         pieces
     }
 
-    /// What one session said and did, oldest first, and what it is at while it works.
+    /// What one session said and did, oldest first, and what it is at while it works. `row` has
+    /// the sessions that `entry` shows one after the other.
     fn talk(
         &self,
         entry: &str,
+        row: &[SessionId],
         session: &SessionId,
         working: bool,
         memo: &mut Memo,
@@ -473,55 +495,118 @@ impl Telling<'_> {
                 indented(INSIDE, lines),
             )));
         }
-        let said = window.said(session);
-        let last = said.len();
-        for (at, said) in said.iter().enumerate() {
-            let seq = match said {
-                Said::Prose { seq, .. } | Said::Output { seq, .. } => *seq,
-                Said::Tools(group) => group.calls.first().map_or(0, |row| row.call.id),
-            };
-            let id = PieceId::Said {
-                entry: entry.to_string(),
-                session: session.clone(),
-                seq,
-            };
+        let talk = window.talk(row, session);
+        let last = talk.len();
+        for (at, line) in talk.iter().enumerate() {
             let at_work = working && at + 1 == last;
-            let how = match said {
-                Said::Tools(group) => {
-                    let (open, calls) = self.opened(session, group);
-                    How::Tools {
-                        counts: working,
-                        at_work,
-                        open,
-                        calls,
-                    }
+            let (id, how) = match line {
+                TalkLine::Relay(relay, _) => {
+                    let at = RelayAt::of(relay, entry);
+                    let open = self.screen.is_open(&Fold::Relay(at.clone()), false);
+                    let counts = working;
+                    (PieceId::Relay(at), How::Relay { counts, open })
                 }
-                Said::Prose { .. } | Said::Output { .. } => How::Words { counts: working },
+                TalkLine::Said { said, .. } => {
+                    self.how_said(entry, session, said, working, at_work)
+                }
             };
             let paint = || {
-                let rows = match said {
-                    Said::Prose { text, .. } => indented(INSIDE, pen.body(text.trim())),
-                    Said::Output { text, .. } => {
-                        indented(INSIDE, pen.verbatim(text, theme.muted()))
+                let painted = match line {
+                    TalkLine::Relay(relay, _) => self.relay(pen, relay, entry),
+                    TalkLine::Said { said, by, along } => {
+                        let said = match said {
+                            Said::Prose { text, .. } => signed(pen, text.trim(), by.as_deref()),
+                            Said::Output { text, .. } => rows(pen.verbatim(text, theme.muted())),
+                            Said::Tools(group) => self.tools(pen, session, group, at_work),
+                        };
+                        self.along(along.is_some(), said)
                     }
-                    Said::Tools(group) => shifted(self.tools(pen, session, group, at_work)),
                 };
-                let piece = Piece::new(id.clone(), rows);
+                let piece = Piece::new(id.clone(), painted);
                 vec![if working { piece.counted() } else { piece }]
             };
-            let painted = memo.said(id.clone(), said, how, paint);
+            let painted = memo.talk(id.clone(), line, how, paint);
             pieces.extend(painted.iter().cloned());
         }
         let line = working.then(|| window.live_line(session, self.screen.now));
         if let Some(line) = line.flatten() {
-            let left = (pen.row().gap(INSIDE))
+            let left = (pen.row())
                 .say(theme.sep(), theme.tone(Tone::Accent))
                 .gap(1)
                 .say(pen.clean(line.says()), theme.body());
             let right = pen.row().say(pen.clean(&line.beat), theme.muted());
-            let rows = vec![self.pen.between(left, right)];
+            let along = talk.last().and_then(TalkLine::along);
+            let is_another = along == Some(Along::GoesOn);
+            let rows = self.along(is_another, vec![pen.between(left, right)]);
             pieces.push(Arc::new(Piece::new(part("live"), rows)));
         }
+    }
+
+    /// What a session said or is at, with the line of another model at its side when it `is` one.
+    fn along(&self, is: bool, said: Vec<Row>) -> Vec<Row> {
+        let theme = self.pen.theme;
+        if is {
+            beside(&side(theme.along_glyph(), theme.muted()), said)
+        } else {
+            shifted(said)
+        }
+    }
+
+    /// The piece of something `session` said in `entry`, and what decides how it looks.
+    fn how_said(
+        &self,
+        entry: &str,
+        session: &SessionId,
+        said: &Said,
+        counts: bool,
+        at_work: bool,
+    ) -> (PieceId, How) {
+        let (seq, how) = match said {
+            Said::Prose { seq, .. } | Said::Output { seq, .. } => (*seq, How::Words { counts }),
+            Said::Tools(group) => {
+                let (open, calls) = self.opened(session, group);
+                let first = group.calls.first().map_or(0, |row| row.call.id);
+                let how = How::Tools {
+                    counts,
+                    at_work,
+                    open,
+                    calls,
+                };
+                (first, how)
+            }
+        };
+        let id = PieceId::Said {
+            entry: entry.to_string(),
+            session: session.clone(),
+            seq,
+        };
+        (id, how)
+    }
+
+    /// The line where another model comes in. Open, it says why, and offers who takes over the
+    /// next time to a person who can choose it.
+    fn relay(&self, pen: Pen<'_>, relay: &Relay, entry: &str) -> Vec<Row> {
+        let theme = pen.theme;
+        let at = RelayAt::of(relay, entry);
+        let open = self.screen.is_open(&Fold::Relay(at.clone()), false);
+        let sign = Span::styled(self.fold_sign(open), theme.muted());
+        let figure = explained(&relay.figure, sign, pen.cells, Inks::of(theme), theme);
+        let mut painted = rows(figure);
+        if let Some(first) = painted.first_mut() {
+            *first = pressing(Stop::Relay(at.clone()), std::mem::take(first));
+        }
+        if open {
+            painted.extend(rows(pen.muted(&relay.sentence)));
+            painted.extend(relay.list_of.clone().map(|runner| {
+                let stop = Stop::TakesOver { at, runner };
+                let link = theme.tone(Tone::Accent);
+                pen.end(pen.row().stop(stop, CHOOSE_WHO_TAKES_OVER, link))
+            }));
+        }
+        let under = painted.split_off(1.min(painted.len()));
+        let mut painted = beside(&side(theme.relay_glyph(), theme.primary()), painted);
+        painted.extend(beside(&side(theme.along_glyph(), theme.muted()), under));
+        painted
     }
 
     /// What is open of a group of tool calls: the group, and each call.
@@ -710,7 +795,7 @@ impl Telling<'_> {
         let works = works.filter(|_| task.state == ThreadTaskState::Working);
         let works = works.map(|by| self.pen.clean(by));
         // Who builds it goes under a title that it would cut.
-        let room = self.pen.cells.saturating_sub(left.used + 2);
+        let room = self.pen.cells.saturating_sub(left.used + SIDES_GAP);
         let (beside, under) = match works {
             Some(by) if display_width(&by) > room => (None, by),
             by => (by, String::new()),
@@ -1283,14 +1368,31 @@ fn shifted(rows: Vec<Row>) -> Vec<Row> {
 }
 
 pub(super) fn shifted_by(by: usize, rows: Vec<Row>) -> Vec<Row> {
-    let rows = rows.into_iter().map(|mut row| {
-        row.line
-            .spans
-            .insert(0, ratatui::text::Span::raw(" ".repeat(by)));
-        for spot in &mut row.spots {
-            spot.column += by;
-        }
-        row
-    });
-    rows.collect()
+    beside(&Span::raw(" ".repeat(by)), rows)
+}
+
+/// What stands at the left of a row that is a step further in.
+fn side(sign: &str, style: Style) -> Span<'static> {
+    Span::styled(format!("{sign:<INSIDE$}"), style)
+}
+
+fn beside(side: &Span<'static>, rows: Vec<Row>) -> Vec<Row> {
+    let rows = rows.into_iter();
+    rows.map(|row| behind(side.clone(), row)).collect()
+}
+
+/// The words of an answer, and at the end of them the model that wrote it where the person picked
+/// another one.
+fn signed(pen: Pen<'_>, text: &str, by: Option<&str>) -> Vec<Row> {
+    let mut painted = rows(pen.body(text));
+    let Some(by) = by else {
+        return painted;
+    };
+    let theme = pen.theme;
+    let name = keep_end(&theme.words(by), pen.cells, theme.ellipsis());
+    let name = pen.row().say(name, theme.muted());
+    let fits = |last: &mut Row| last.line.width() + SIDES_GAP + name.used <= pen.cells;
+    let ends = painted.pop_if(fits).unwrap_or_default();
+    painted.push(pen.between(pen.row().all(ends.line.spans), name));
+    painted
 }

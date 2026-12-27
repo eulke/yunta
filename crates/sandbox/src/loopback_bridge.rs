@@ -390,15 +390,11 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
 
         // Put an unreachable IPv6 loopback port first and the listening IPv4 target second.
-        let unused_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_port = unused_srv.local_addr().unwrap().port();
-        drop(unused_srv);
-
         let bridge = LoopbackBridge::bind(
             &deep,
             port,
             vec![
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), dead_port),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
             ],
             &[],

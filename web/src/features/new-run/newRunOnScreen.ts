@@ -17,6 +17,7 @@ import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { onScreenOf, settle } from "../../lib/onScreen";
+import type { RunView } from "../../protocol/generated";
 import {
   asRead,
   atTheMoment,
@@ -57,6 +58,9 @@ export const NARROW: Way = { name: "a narrow screen, with the keys", width: 390,
 
 type PillName = "Workflow" | "Model" | "Decisions" | "Options";
 
+/** The control that starts the run. A sheet hides it, with the page under it, from a screen reader. */
+const START = { name: /^(Start run|Starting)/, hidden: true };
+
 /** Text `user.type` types as written: `{` and `[` open key names unless doubled. */
 function typed(text: string): string {
   return text.replaceAll("{", "{{").replaceAll("[", "[[");
@@ -84,12 +88,13 @@ class Driver {
 
   // What is on screen.
 
+  /** Whether New run is on screen, and not the page of the run it became. */
+  isOpen(): boolean {
+    return screen.queryByRole("button", START) !== null;
+  }
+
   startButton(): HTMLButtonElement {
-    // A sheet hides the page under it from a screen reader, and the start with it.
-    const button = screen.getByRole<HTMLButtonElement>("button", {
-      name: /^(Start run|Starting)/,
-      hidden: true,
-    });
+    const button = screen.getByRole<HTMLButtonElement>("button", START);
     expect(button.disabled, "the start leaves the Tab order").toBe(false);
     return button;
   }
@@ -437,9 +442,22 @@ class Driver {
       }
       case "run_started": {
         const { params, resolve } = this.answered("run.start", 1);
-        resolve({ id: "01JSCRIPTRUN000000000000001", workflow: params.workflow, revision: 1 });
+        const { warnings = [], says = [] } = step;
+        const [before] = SCRIPT.recent_runs;
+        if (!before) throw new Error("the script has no run to start one like");
+        const run: RunView = {
+          ...before,
+          id: "01JSCRIPTRUN000000000000001",
+          workflow: params.workflow,
+          revision: 1,
+          status: "running",
+        };
+        this.daemon.runs(run);
+        resolve({ ...run, warnings });
         await settle();
-        expect(screen.getByText("/runs/$runId"), "the run's page opens").toBeTruthy();
+        expect(screen.getByRole("region", { name: "Thread" }), "its window opens").toBeTruthy();
+        const told = [...document.querySelectorAll(".run-done .run-line")].map(wordsOf);
+        expect(told).toEqual(says.map(asRead));
         break;
       }
       case "preflight_sent":
@@ -572,7 +590,7 @@ class Driver {
         expect(this.startButton().ariaLabel).toBe(step.words);
         break;
       case "screen_open":
-        expect(screen.queryByRole("main") !== null).toBe(step.open);
+        expect(this.isOpen()).toBe(step.open);
         break;
       default:
         await runInPicker(this.user, step);

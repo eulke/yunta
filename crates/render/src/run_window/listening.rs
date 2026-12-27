@@ -6,11 +6,17 @@
 //! changes nothing. What is missing between the two is read again.
 //!
 //! Only an open row listens. A closed one keeps what it had and asks for nothing.
+//!
+//! Who wrote each thing, and the relay that goes before it where another model comes in, is
+//! `crate::relay`'s. A row can have several sessions of one conversation, as when a step begins
+//! again, so [`RunWindow::talk`] reads each of them among the others of its row.
 
+use yunta_domain::session_model::StandInView;
 use yunta_protocol::views::{Page, ToolCallView, VoiceMessage};
 
 use super::evidence::PRINTED_NOTHING;
 use super::*;
+use crate::relay::{self, conversation_of, Along, Entry, Relay, Shown, Writer};
 use crate::voice::{duration, preview, CallStatus, Group};
 
 /// A session that works and says nothing for five seconds may be talking to another daemon of
@@ -92,8 +98,9 @@ impl Listening {
         first.is_some_and(|frame| frame.seq > self.last_kept() + 1)
     }
 
-    /// The conversation: prose joined where nothing interrupts it, and the calls of a turn that
-    /// follow each other in one group. A call shows once, in its latest state, where it started.
+    /// The conversation: prose joined where nothing interrupts it, and the calls that one model made
+    /// in a turn, one after another, in one group. A call shows once, in its latest state, where it
+    /// started.
     fn said(&self) -> Vec<Said> {
         let mut said: Vec<Said> = Vec::new();
         let mut last: Option<yunta_protocol::views::VoiceCursor> = None;
@@ -133,6 +140,7 @@ impl Listening {
                     seq: frame.first_seq,
                     at: frame.at,
                     text: frame.text.clone(),
+                    stand_in: frame.stand_in.as_deref().cloned(),
                 }),
                 _ => said.push(Said::Output {
                     seq: frame.seq,
@@ -152,6 +160,9 @@ pub enum Said {
         seq: u64,
         at: Timestamp,
         text: String,
+        /// The model that wrote it, when the CLI put it in the place of the one that its session
+        /// was asked to run.
+        stand_in: Option<StandInView>,
     },
     Tools(ToolGroup),
     /// What a command of a remote worker prints.
@@ -161,7 +172,65 @@ pub enum Said {
     },
 }
 
-/// The calls of one turn with nothing said between them.
+impl Said {
+    /// Which model of its session wrote it or ran it.
+    fn writer(&self) -> Writer<'_> {
+        let stand_in = match self {
+            Self::Prose { stand_in, .. } => stand_in.as_ref(),
+            Self::Tools(group) => group.stand_in(),
+            // A remote worker runs that command itself, in a session where no model says a word.
+            Self::Output { .. } => None,
+        };
+        stand_in.into()
+    }
+
+    /// Whether it says who wrote it. The line along a stretch tells its tools.
+    const fn is_signed(&self) -> bool {
+        matches!(self, Self::Prose { .. })
+    }
+}
+
+/// A line of what a row shows of one of its sessions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TalkLine {
+    /// Another model comes in here, or came in before the row began.
+    Relay(Relay, Along),
+    Said {
+        said: Said,
+        /// The model that wrote it, when it is not the one a person picked.
+        by: Option<String>,
+        /// How far the line of its stretch goes beside it. Absent where the model a person picked
+        /// is at work.
+        along: Option<Along>,
+    },
+}
+
+impl TalkLine {
+    /// How far the line of a stretch of another model goes beside it. What a session is at has it
+    /// too, where the last thing it said has a line that goes on.
+    #[must_use]
+    pub const fn along(&self) -> Option<Along> {
+        match self {
+            Self::Relay(_, along) => Some(*along),
+            Self::Said { along, .. } => *along,
+        }
+    }
+
+    /// Something of a session that the run on screen does not have yet.
+    fn before_its_run(said: Said) -> Self {
+        let by = match said.writer() {
+            Writer::StandIn(stand_in) if said.is_signed() => Some(stand_in.model_name.clone()),
+            Writer::StandIn(_) | Writer::OwnModel => None,
+        };
+        Self::Said {
+            said,
+            by,
+            along: None,
+        }
+    }
+}
+
+/// The calls that one model made in a turn with nothing said between them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolGroup {
     pub calls: Vec<ToolRow>,
@@ -233,6 +302,12 @@ impl ToolRow {
 }
 
 impl ToolGroup {
+    /// The model that its CLI put there to run it, as the last call says it: the reason can come
+    /// after the first one.
+    fn stand_in(&self) -> Option<&StandInView> {
+        self.calls.last()?.cursor.stand_in()
+    }
+
     /// `7 tools · 1 failed · 6 finished`, or `None` for a call alone.
     #[must_use]
     pub fn summary(&self) -> Option<String> {
@@ -423,9 +498,54 @@ impl RunWindow {
 
     // What it says.
 
-    /// What `session` said and did, oldest first.
+    /// What a row shows of `session`, oldest first. `row` has the sessions that it shows one after
+    /// the other, `session` among them. Only who can write a configuration chooses who takes over.
     #[must_use]
-    pub fn said(&self, session: &SessionId) -> Vec<Said> {
+    pub fn talk(&self, row: &[SessionId], session: &SessionId) -> Vec<TalkLine> {
+        let sessions = self.run.as_ref().map_or(&[][..], |run| &run.sessions);
+        let Some(conversation) = conversation_of(sessions, session) else {
+            let said = self.said(session).into_iter();
+            return said.map(TalkLine::before_its_run).collect();
+        };
+        let of_it = row.iter().filter(|id| conversation.has(id));
+        let said = of_it.flat_map(|of| self.said(of).into_iter().map(move |said| (of, said)));
+        let said: Vec<_> = said.collect();
+        let entries = said.iter().enumerate().map(|(at, (of, said))| Entry {
+            at,
+            session: of,
+            seq: at as u64,
+            writer: said.writer(),
+        });
+        let entries: Vec<_> = entries.collect();
+        let shown = Shown::in_a_row(&conversation, &entries, |id| row.contains(id));
+
+        // A relay of an earlier row goes before the first thing said in this one.
+        let first = said.first().map(|(of, _)| *of);
+        let is_here = |relay: &Relay| {
+            let of = Some(&relay.session).filter(|of| row.contains(of));
+            of.or(first) == Some(session)
+        };
+        let chooses = self.role.can_invoke(Method::ConfigSave);
+        let mut said: Vec<_> = said.into_iter().map(Some).collect();
+        let lines = shown.into_iter().filter_map(|line| match line {
+            Shown::Relay(mut relay, along) => {
+                relay.list_of = relay.list_of.filter(|_| chooses);
+                is_here(&relay).then_some(TalkLine::Relay(relay, along))
+            }
+            Shown::Said(relay::Said { at, author, .. }, along) => {
+                let (of, said) = said.get_mut(at)?.take()?;
+                let is_marked = said.is_signed() && !author.is_pick;
+                (of == session).then(|| TalkLine::Said {
+                    said,
+                    by: is_marked.then_some(author.name),
+                    along,
+                })
+            }
+        });
+        lines.collect()
+    }
+
+    fn said(&self, session: &SessionId) -> Vec<Said> {
         self.listening
             .get(session)
             .map(Listening::said)

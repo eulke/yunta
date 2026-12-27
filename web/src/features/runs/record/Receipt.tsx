@@ -5,6 +5,8 @@ import { shortRunId } from "../../../lib/format";
 import { YuntaRpcError } from "../../../protocol/client";
 import type { Receipt, RunView } from "../../../protocol/generated";
 import { useRunReceipt, useRunVerify } from "../../../protocol/queries";
+import { ExplainedFigure } from "../../models/ModelFigure";
+import { conversations, type Figure, figureOf, plainFigure } from "../../models/relay";
 import { CopyValue } from "../CopyValue";
 import { Reading } from "../evidence/Reading";
 import { Lines } from "../Lines";
@@ -115,6 +117,7 @@ function Issued({ run, receipt }: { run: RunView; receipt: Receipt }) {
           </ul>
         </section>
       ) : null}
+      <Models receipt={receipt} />
       <Paths title="Paths it audited" paths={(target ?? run.target)?.changed_paths} />
       <Paths title="Attempts it rejected" paths={(target ?? run.target)?.rejected_paths} />
       <section>
@@ -125,6 +128,29 @@ function Issued({ run, receipt }: { run: RunView; receipt: Receipt }) {
         <pre className="run-output">{json}</pre>
       </section>
     </>
+  );
+}
+
+/** Who answered in the conversations of the run, each figure once: many of them share one. */
+function Models({ receipt: { sessions = [] } }: { receipt: Receipt }) {
+  if (sessions.length === 0) return null;
+  const figures = new Map<string, Figure>();
+  for (const conversation of conversations(sessions)) {
+    const figure = figureOf(conversation);
+    const marks = figure.parts.map(({ cli }) => cli).join();
+    figures.set(`${marks} ${plainFigure(figure)}`, figure);
+  }
+  return (
+    <section>
+      <h3>Models</h3>
+      <ul className="run-items">
+        {[...figures].map(([key, figure]) => (
+          <li key={key}>
+            <ExplainedFigure of={figure} />
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 

@@ -11,6 +11,7 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use surco_tokens::Tone;
+use yunta_domain::id::ProviderId;
 use yunta_render::model_picker::{
     About, EffortNote, EffortView, Footer, Row, Section, EFFORT, LOOK_FOR_NEW_MODELS,
 };
@@ -18,6 +19,7 @@ use yunta_render::model_picker::{
 use super::popup::{ends, flow, on_border, rule, Popup, Region};
 use super::text_box::{wrapped, written_text};
 use crate::geometry::{display_width, pad_to_width, truncate_to_width};
+use crate::intent::TextEditBuffer;
 use crate::state::model_picker::{ModelKeys, OpenModels, Spot};
 use crate::state::new_run::picker_cells;
 use crate::theme::TuiTheme;
@@ -26,9 +28,10 @@ use crate::theme::TuiTheme;
 /// levels of today takes one row.
 const MODEL_CELLS: usize = 56;
 
-/// The rows of the list it keeps when it opens beside what opened it: a provider with its models,
-/// and the start of the next one.
-const LIST_ROWS: usize = 8;
+/// The rows of a list that stay in view beside what opened it: a provider with its models, and the
+/// start of the next one. Who takes over from a runner has as many, which hold what an empty list
+/// says and what it can take.
+pub(super) const LIST_ROWS: usize = 8;
 
 /// The rows what a model is for takes. Most models say it in one, and the dock keeps its place
 /// when the next one needs two.
@@ -122,7 +125,14 @@ pub(super) fn popup<P>(
     }
     head.lines.extend(extras.head);
     if let Some(placeholder) = open.search {
-        head.append(picker.search(keys, placeholder));
+        let writes = picker.spot == Spot::Search;
+        head.append(search(
+            &keys.search,
+            placeholder,
+            writes,
+            picker.width,
+            theme,
+        ));
     }
     if !head.lines.is_empty() {
         head.push(rule(picker.width, theme));
@@ -146,54 +156,64 @@ pub(super) fn popup<P>(
     }
 }
 
-struct Painter<'a, P> {
-    open: &'a OpenModels<'a, P>,
-    spot: Spot,
-    theme: &'a TuiTheme,
+/// The line of a search, whose text cursor shows while the person `writes` there.
+pub(super) fn search(
+    text: &TextEditBuffer,
+    placeholder: &str,
+    writes: bool,
     width: usize,
+    theme: &TuiTheme,
+) -> Region {
+    let sign = "/ ";
+    let column = display_width(sign);
+    let text = written_text(text, placeholder, width.saturating_sub(column), 1, theme);
+    let style = if writes {
+        theme.border(true)
+    } else {
+        theme.muted()
+    };
+    let mut lines = text.lines;
+    for line in &mut lines {
+        line.spans.insert(0, Span::styled(sign, style));
+    }
+    let (row, at) = text.cursor;
+    Region {
+        lines,
+        cursor: writes.then_some((row, column + at)),
+        ..Region::default()
+    }
 }
 
-impl<P> Painter<'_, P> {
-    /// The words of an action, which Enter takes while the keys are on it.
-    fn action(&self, spot: &Spot, words: &str) -> Span<'static> {
-        let style = if self.spot == *spot {
-            self.theme.selected()
-        } else {
-            self.theme.changed()
-        };
-        Span::styled(self.theme.words(words), style)
-    }
+/// How a model stands in its list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
+    None,
+    /// It is the choice in force, and `keys` says whether the arrows go on from it.
+    Picked {
+        keys: bool,
+    },
+    /// The keys are on it and nothing is chosen yet.
+    Cursor,
+}
 
-    fn search(&self, keys: &ModelKeys, placeholder: &str) -> Region {
-        let sign = "/ ";
-        let column = display_width(sign);
-        let width = self.width.saturating_sub(column);
-        let text = written_text(&keys.search, placeholder, width, 1, self.theme);
-        let writes = self.spot == Spot::Search;
-        let mut lines = text.lines;
-        for line in &mut lines {
-            let style = if writes {
-                self.theme.border(true)
-            } else {
-                self.theme.muted()
-            };
-            line.spans.insert(0, Span::styled(sign, style));
-        }
-        let (row, at) = text.cursor;
-        Region {
-            lines,
-            cursor: writes.then_some((row, column + at)),
-            ..Region::default()
-        }
-    }
+/// The providers of a list with their models, which every place paints the same.
+pub(super) struct Sections<'a, P> {
+    pub(super) marks: &'a dyn Fn(&Row<P>) -> Mark,
+    /// The provider whose fold of older versions the keys are on.
+    pub(super) on_fold: Option<&'a ProviderId>,
+    pub(super) theme: &'a TuiTheme,
+    pub(super) width: usize,
+}
 
-    fn list(&self) -> Region {
+impl<P> Sections<'_, P> {
+    /// `sections`, or the words of `no_match` in their place.
+    pub(super) fn paint(&self, sections: &[Section<P>], no_match: Option<&str>) -> Region {
         let mut list = Region::default();
-        if let Some(words) = self.open.no_match {
+        if let Some(words) = no_match {
             let rows = wrapped(&self.theme.words(words), self.width);
             list.extend(rows, self.theme.muted());
         }
-        for (at, section) in self.open.sections.iter().enumerate() {
+        for (at, section) in sections.iter().enumerate() {
             if at > 0 {
                 list.gap();
             }
@@ -222,7 +242,7 @@ impl<P> Painter<'_, P> {
             region.append(self.row(row));
         }
         if let Some(older) = &section.older {
-            let on = self.spot == Spot::Older(section.provider.clone());
+            let on = self.on_fold == Some(&section.provider);
             let sign = match (on, older.open) {
                 (true, _) => theme.cursor_glyph(),
                 (false, true) => "-",
@@ -249,12 +269,13 @@ impl<P> Painter<'_, P> {
 
     fn row(&self, row: &Row<P>) -> Region {
         let theme = self.theme;
-        let on = row.picked && self.spot == Spot::List;
-        let sign = if row.picked {
-            theme.in_force_glyph()
-        } else {
-            " "
+        let mark = (self.marks)(row);
+        let sign = match mark {
+            Mark::None => " ",
+            Mark::Picked { .. } => theme.in_force_glyph(),
+            Mark::Cursor => theme.cursor_glyph(),
         };
+        let on = matches!(mark, Mark::Picked { keys: true } | Mark::Cursor);
         let room = self.width - SIGN_CELLS;
         let tag = theme.words(row.tag.as_deref().unwrap_or_default());
         let tag = truncate_to_width(&tag, room / 2, theme.ellipsis());
@@ -282,10 +303,53 @@ impl<P> Painter<'_, P> {
             let rows = wrapped(&theme.words(why), room - SIGN_CELLS).into_iter();
             region.extend(rows.map(|row| format!("{indent}{row}")), theme.muted());
         }
-        if row.picked && self.spot != Spot::Search && !matches!(self.spot, Spot::Older(_)) {
+        if mark != Mark::None && self.on_fold.is_none() {
             region.focus = Some(0..region.lines.len());
         }
         region
+    }
+}
+
+struct Painter<'a, P> {
+    open: &'a OpenModels<'a, P>,
+    spot: Spot,
+    theme: &'a TuiTheme,
+    width: usize,
+}
+
+impl<P> Painter<'_, P> {
+    /// The words of an action, which Enter takes while the keys are on it.
+    fn action(&self, spot: &Spot, words: &str) -> Span<'static> {
+        let style = if self.spot == *spot {
+            self.theme.selected()
+        } else {
+            self.theme.changed()
+        };
+        Span::styled(self.theme.words(words), style)
+    }
+
+    fn list(&self) -> Region {
+        let marks = |row: &Row<P>| match (row.picked, &self.spot) {
+            (false, _) => Mark::None,
+            (true, Spot::List) => Mark::Picked { keys: true },
+            (true, _) => Mark::Picked { keys: false },
+        };
+        let on_fold = match &self.spot {
+            Spot::Older(provider) => Some(provider),
+            _ => None,
+        };
+        let sections = Sections {
+            marks: &marks,
+            on_fold,
+            theme: self.theme,
+            width: self.width,
+        };
+        let mut list = sections.paint(self.open.sections, self.open.no_match);
+        // A person who writes reads from the top, whatever is picked.
+        if self.spot == Spot::Search {
+            list.focus = None;
+        }
+        list
     }
 
     /// What the picked model is for, and the way back to its family.

@@ -62,12 +62,22 @@ pub enum ThreadEntryBody {
         /// The step as a person knows it: `plan`, `review · reviewer-alt`, `overflow`,
         /// `repair / plan`.
         label: String,
-        /// Who works: `builder · opus`. Absent for a command.
+        /// Who works: `builder · Opus 5.6 · High`, or `builder · Opus 5.6 → Opus 4.8` where another
+        /// model came in. Absent for a command.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        /// Whether another model than the one a person picked answered too. A row that is closed
+        /// says what came of it and not who works, so it has a sign of this.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        model_changed: bool,
         state: StepState,
         /// What came of it, in one line. Empty while it works.
         summary: String,
+        /// Why its work is not done, which a row that is open says last: its line says who works in
+        /// it then. Absent where the line always says `summary`, and while an open question tells
+        /// it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
         /// The task the step builds, when it is one of a plan's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<TaskId>,

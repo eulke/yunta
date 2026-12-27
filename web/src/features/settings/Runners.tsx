@@ -1,4 +1,13 @@
-import { ArrowDown, ArrowUp, ChevronDown, Plus, Trash2, X } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -13,13 +22,15 @@ import { Picker, PickerList } from "../../components/Picker";
 import { Button } from "../../components/ui";
 import { useNow } from "../../lib/useNow";
 import { useProviders } from "../../protocol/queries";
-import { LookForNew, ModelList } from "../models/ModelList";
-import { CHOOSE_A_MODEL } from "../models/modelPicker";
+import { LookForNew, ModelList, ModelSection } from "../models/ModelList";
+import { CHOOSE_A_MODEL, type PickerAction, SEARCH_MODELS, shownRows } from "../models/modelPicker";
 import { ProviderMark } from "../models/ProviderMark";
 import {
   ADD_RUNNER,
+  ANOTHER_MODEL,
   FALLBACKS_IN_ORDER,
   type FallbackList,
+  type FallbackModels,
   type FallbackRow,
   FROM_OTHER_LAYERS,
   IF_IT_CANNOT_RUN,
@@ -366,28 +377,35 @@ function Rule({ view, act }: { view: RulePicker; act: Act }) {
   );
 }
 
+/** The control of a `FallbackList` that opens its models. */
+const OPENS_MODELS = "models";
+
 /** What takes over from a runner, in order. */
 function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
   const id = useId();
   const list = useRef<HTMLDivElement>(null);
   /** The controls one of which takes the focus once the step is on screen, best first. */
   const lands = useRef<string[]>([]);
+  const find = (which: string) =>
+    list.current?.querySelector<HTMLElement>(`[data-control=${JSON.stringify(which)}]`) ?? [];
   useLayoutEffect(() => {
-    const controls = lands.current.flatMap(
-      (which) =>
-        list.current?.querySelector<HTMLElement>(`[data-control=${JSON.stringify(which)}]`) ?? [],
-    );
-    controls[0]?.focus();
+    const [control] = lands.current.flatMap(find);
     lands.current = [];
+    control?.focus();
+    // The models open under it, where the edge of the picker would hide them.
+    if (control?.ariaExpanded === "true") control.scrollIntoView?.({ block: "start" });
   });
-  const { title, entries, empty, add, others } = view;
+  const { title, entries, moves, empty, add, others, models } = view;
   const last = entries.length - 1;
+  /** The button of the entry that comes in last. */
+  const added = `remove ${entries.length}`;
   const take = (action: RunnersAction, ...controls: (string | undefined)[]) => {
     lands.current = controls.filter((which) => which !== undefined);
     act(action);
   };
+  // The buttons of an entry go by its place, because two entries of a list can read the same.
   const control = (
-    { name }: FallbackRow,
+    at: number,
     what: "up" | "down" | "remove",
     label: string,
     icon: ReactNode,
@@ -398,7 +416,7 @@ function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
     <button
       type="button"
       className="picker-icon"
-      data-control={`${what} ${name}`}
+      data-control={`${what} ${at}`}
       aria-label={label}
       aria-disabled={!can}
       onClick={() => can && press()}
@@ -416,87 +434,180 @@ function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
               <li key={`${entry.name} ${countBefore(entries, at)}`}>
                 <span aria-hidden>{at + 1}</span>
                 <div>
-                  <b>{entry.name}</b>
+                  {entry.kind === "runner" ? <b>{entry.name}</b> : null}
                   {entry.model ? (
-                    <small>
+                    <small className={entry.kind === "model" ? "fallback-model" : undefined}>
                       <ProviderMark cli={entry.model.cli} /> {entry.model.label}
                     </small>
                   ) : null}
                   {entry.problem ? <em>{entry.problem}</em> : null}
                 </div>
-                {control(
-                  entry,
-                  "up",
-                  `Move ${entry.name} up`,
-                  <ArrowUp aria-hidden />,
-                  at > 0,
-                  () => take({ kind: "move_fallback_up", at }, `up ${entry.name}`),
-                )}
-                {control(
-                  entry,
-                  "down",
-                  `Move ${entry.name} down`,
-                  <ArrowDown aria-hidden />,
-                  at < last,
-                  () => take({ kind: "move_fallback_down", at }, `down ${entry.name}`),
-                )}
-                {control(entry, "remove", `Remove ${entry.name}`, <X aria-hidden />, true, () => {
-                  const next = entries[at + 1] ?? entries[at - 1];
+                {moves ? (
+                  <>
+                    {control(
+                      at,
+                      "up",
+                      `Move ${entry.name} up`,
+                      <ArrowUp aria-hidden />,
+                      at > 0,
+                      () => take({ kind: "move_fallback_up", at }, `up ${at - 1}`),
+                    )}
+                    {control(
+                      at,
+                      "down",
+                      `Move ${entry.name} down`,
+                      <ArrowDown aria-hidden />,
+                      at < last,
+                      () => take({ kind: "move_fallback_down", at }, `down ${at + 1}`),
+                    )}
+                  </>
+                ) : null}
+                {control(at, "remove", `Remove ${entry.name}`, <X aria-hidden />, true, () =>
                   take(
                     { kind: "remove_fallback", at },
-                    next && `remove ${next.name}`,
+                    // The next one takes its place. The last one leaves the one before it.
+                    `remove ${at}`,
+                    `remove ${at - 1}`,
                     `add ${entry.name}`,
                     others[0] && `add ${others[0].name}`,
-                  );
-                })}
+                    OPENS_MODELS,
+                  ),
+                )}
               </li>
             ))}
           </ol>
           {empty === null ? null : <p className="picker-heading">{empty}</p>}
-          {others.length > 0 ? (
-            <>
-              <hr />
-              {/* biome-ignore lint/a11y/useSemanticElements: a field set is for a form */}
-              <div role="group" aria-labelledby={`${id}-add`}>
-                <p className="picker-heading" id={`${id}-add`}>
-                  {add}
-                </p>
-                {others.map((other, at) => {
-                  const next = others[at + 1] ?? others[at - 1];
-                  return (
-                    <button
-                      type="button"
-                      className="fallback-add"
-                      key={other.name}
-                      data-control={`add ${other.name}`}
-                      onClick={() =>
-                        take(
-                          { kind: "add_fallback", runner: other.name },
-                          next && `add ${next.name}`,
-                          `remove ${other.name}`,
-                        )
-                      }
-                    >
-                      <b>{other.name}</b>{" "}
-                      <span>
-                        {other.model ? (
-                          <>
-                            <ProviderMark cli={other.model.cli} /> {other.model.label}
-                          </>
-                        ) : null}
-                      </span>
-                      <Plus aria-hidden />
-                    </button>
-                  );
-                })}
-              </div>
-            </>
-          ) : null}
+          <hr />
+          {/* biome-ignore lint/a11y/useSemanticElements: a field set is for a form */}
+          <div role="group" aria-labelledby={`${id}-add`}>
+            <p className="picker-heading" id={`${id}-add`}>
+              {add}
+            </p>
+            {others.map((other, at) => {
+              const next = others[at + 1] ?? others[at - 1];
+              return (
+                <button
+                  type="button"
+                  className="fallback-add"
+                  key={other.name}
+                  data-control={`add ${other.name}`}
+                  onClick={() =>
+                    take(
+                      { kind: "add_fallback", runner: other.name },
+                      next && `add ${next.name}`,
+                      added,
+                    )
+                  }
+                >
+                  <b>{other.name}</b>{" "}
+                  <span>
+                    {other.model ? (
+                      <>
+                        <ProviderMark cli={other.model.cli} /> {other.model.label}
+                      </>
+                    ) : null}
+                  </span>
+                  <Plus aria-hidden />
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              className="fallback-another"
+              data-control={OPENS_MODELS}
+              aria-expanded={models !== null}
+              onClick={() => take({ kind: "another_model" }, OPENS_MODELS)}
+            >
+              {ANOTHER_MODEL}
+              <ChevronRight aria-hidden />
+            </button>
+          </div>
+          {models === null ? null : (
+            <ModelsToAdd
+              models={models}
+              onAct={(action) => act({ kind: "fallback_models", action })}
+              onAdd={(action) => take({ kind: "fallback_models", action }, added, OPENS_MODELS)}
+            />
+          )}
         </div>
       </PickerList>
       <p className="picker-foot">{FALLBACKS_IN_ORDER}</p>
     </>
   );
+}
+
+/** The models a list can take, under the row that opened them. The arrows walk them and add none. */
+function ModelsToAdd({
+  models: { search, sections, noMatch },
+  onAct,
+  onAdd,
+}: {
+  models: FallbackModels;
+  onAct: (action: PickerAction) => void;
+  /** The person takes one, and the models close. */
+  onAdd: (action: PickerAction) => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const [held, setHeld] = useState<number>();
+  const enters = sections.flatMap(shownRows).find((row) => row.forbidden === null);
+  const keys = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+    const at = event.target as HTMLElement;
+    const field = box.current?.querySelector("input");
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (event.key === "/" && at !== field) {
+      field?.focus();
+      field?.select();
+    } else if (event.key === "Enter" && at === field) {
+      if (enters && search.trim()) onAdd({ kind: "take_first_match" });
+    } else if (step) {
+      const rows = [...(box.current?.querySelectorAll<HTMLElement>("[role=radio]") ?? [])];
+      const next = rows.indexOf(at) + step;
+      rows[at === field ? 0 : (next + rows.length) % rows.length]?.focus();
+    } else return;
+    event.preventDefault();
+  };
+  return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: it hears the keys of the controls in it
+    <div ref={box} className="fallback-models" style={{ minHeight: held }} onKeyDown={keys}>
+      <div className="picker-search">
+        <Search aria-hidden />
+        <input
+          aria-label={SEARCH_MODELS}
+          placeholder={SEARCH_MODELS}
+          autoComplete="off"
+          spellCheck={false}
+          value={search}
+          onChange={(event) => {
+            const text = event.target.value;
+            // What a search leaves out would move the field under the hand that types.
+            if (!text) setHeld(undefined);
+            else if (!search && box.current) setHeld(heightToHold(box.current));
+            onAct({ kind: "search", text });
+          }}
+        />
+      </div>
+      <div role="radiogroup" aria-label="Model">
+        {sections.map((section) => (
+          <ModelSection
+            key={section.provider}
+            section={section}
+            enters={enters}
+            adds
+            onFold={() => onAct({ kind: "fold_older", provider: section.provider })}
+            onPick={(picks) => onAdd({ kind: "pick", picks })}
+          />
+        ))}
+        {noMatch === null ? null : <p className="picker-empty">{noMatch}</p>}
+      </div>
+    </div>
+  );
+}
+
+/** How tall `models` is, up to what its picker shows of it at once. */
+function heightToHold(models: HTMLElement): number {
+  const shows = models.closest(".picker-list")?.clientHeight ?? 0;
+  return Math.min(models.offsetHeight, shows);
 }
 
 /** How many entries before `at` have its name, which a list can hold twice. */

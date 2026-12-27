@@ -13,7 +13,7 @@ use super::plan::Written;
 use super::words::{self, Reads};
 use super::{Place, Sources};
 use crate::answers;
-use crate::model_views::OutOfQuota;
+use crate::model_views::NobodyLeft;
 
 pub(super) struct Asked {
     pub(super) place: Place,
@@ -54,7 +54,7 @@ pub(super) enum About {
     Failure {
         cause: Option<Failure>,
         attempt: u32,
-        out_of_quota: Option<OutOfQuota>,
+        nobody_left: Option<NobodyLeft>,
     },
     /// The run's own checks, by what they go by, which failed before the step started.
     RedChecks(String),
@@ -146,9 +146,9 @@ impl Asked {
                 }
             }
             About::Failure {
-                out_of_quota: Some(out),
+                nobody_left: Some(left),
                 ..
-            } => words::how_to_go_on(&out.account),
+            } => words::how_to_go_on(&left.what),
             About::Failure { .. } | About::RedChecks(_) => words::failure_asks(&whom),
         }
     }
@@ -196,11 +196,11 @@ impl Asked {
             About::Failure {
                 cause,
                 attempt,
-                out_of_quota,
+                nobody_left,
             } => {
                 let mut said = Vec::new();
-                if let Some(out) = out_of_quota {
-                    said.push(out.step.clone());
+                if let Some(left) = nobody_left {
+                    said.push(left.step.clone());
                 } else if let Some(cause) = cause {
                     said.push(words::sentence(&words::failure(
                         cause,
@@ -231,7 +231,7 @@ impl Asked {
                 let is_told = matches!(
                     &self.about,
                     About::Failure {
-                        out_of_quota: Some(_),
+                        nobody_left: Some(_),
                         ..
                     }
                 );

@@ -60,10 +60,11 @@ A run opens in one window, with the same thread, box and side chat as [in the br
 4. Choose an option. The confirmation takes the place of the box. Read it to its last line and choose its button, or press **Cmd+Enter**. Plain **Enter** signs nothing, and neither does a key that you hold down.
 5. Press **Cmd+Shift+I** to return to the tab you left.
 
-[Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit), [go on with another model](web.md#go-on-with-another-model), and [ask about a run](web.md#ask-about-a-run) say what each button does. These points are different on Desktop:
+[Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit), [go on with another model](web.md#go-on-with-another-model), [read a change of model](web.md#when-another-model-answers), and [ask about a run](web.md#ask-about-a-run) say what each button does. These points are different on Desktop:
 
 - What you write stays while the app is open. Quitting the app drops it.
 - When you come back to the window from another one, it reads the open decision again. A change to your configuration shows without a restart.
+- **Choose who takes over** opens **Settings** in the main window, also from a run in a window of its own. To return, choose the run in the sidebar. The window is as you left it, with the same rows open.
 - **⋯ › Copy link** is there when you are connected to a server. A local daemon has no address to share.
 - If a start over is refused, choose **Set it up in New run** to open the full form with your words. **Continue correction** in **Inbox** returns to that form.
 
@@ -118,6 +119,7 @@ The line under the box says what the run does and when it asks you. The steps be
 - When a model, or one it falls back to, cannot launch on the daemon's machine, or a step names a runner the configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. **System** opens **Providers**, which lists the models of each one by family, its default and the runners that use it. There, **Probe** checks a provider's setup and **Test with one turn** sends it one paid turn after you confirm.
 - When an administrator adds a runner in Settings, **Back to New run** returns to the request and checks it again.
 - The run takes the place of the screen as soon as the daemon accepts the request, with its box ready to write to its agent. You can leave the screen or switch daemons meanwhile.
+- A start checks everything again, and can find what the screen had not said, such as a model its provider does not list. The run says it over the box.
 - While the app runs, each daemon, workspace and project keeps its own text and choices. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
 
 ### Choose the models of a run
@@ -144,7 +146,7 @@ Open **Settings** with **Cmd+,** or **Ctrl+,**. **Project** follows the project 
 Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. A workflow asks for a runner by name, so this is where a project decides its models.
 
 - Open the model of a runner to change it. **Latest version** holds the rules: **Default** leaves the choice to the CLI, and a family such as **Opus** moves to each new version your organization allows. **Fixed version** stays on one version until you change it, and takes an ID you type when the provider does not list it. **Effort** offers the levels of the model the rule stands for. The last line of the panel shows what is written in the file.
-- Open **If it can't run** to choose the runners or providers that take over, in order. Move one with the arrows of its row. With none, the run stops and waits for you. These take over when a provider refuses the account, out of quota for example.
+- Open **If it can't run** to choose who takes over, in order: other runners, or a model of any provider. **Another model** opens the models, with a search. Pick one to add it at the end of the list, at the [level of the runner](../reference/language.md#fallbacks-and-picks). From two on, the arrows of a row move it. They take over when a provider refuses the account, out of quota for example, and when a request is flagged. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
 - **Add runner** asks for a name and a model. The **×** of a row removes a runner of this layer, and asks first when another runner falls back to it.
 - A row says when a newer version than its fixed one is out.
 

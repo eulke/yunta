@@ -38,12 +38,13 @@ pub(crate) fn is_arriving(since: Instant, cx: &App) -> bool {
 /// How much of its way what started at `since` went, or `None` when nothing moves: it arrived, or
 /// the person asked their system for less motion.
 pub(crate) fn way_gone(since: Option<Instant>, t: &DesktopTheme, cx: &App) -> Option<f32> {
-    let since = since.filter(|since| !cx.reduce_motion() && is_arriving(*since, cx))?;
-    let gone = cx.background_executor().now().duration_since(since);
-    Some(eased(
-        t.tokens.motion.standard,
-        gone.div_duration_f32(TRAVEL),
-    ))
+    time_gone(since, TRAVEL, cx).map(|gone| eased(t.tokens.motion.standard, gone))
+}
+
+/// How much of the time that something `takes` went since it started, or `None` when nothing moves.
+pub(crate) fn time_gone(since: Option<Instant>, takes: Duration, cx: &App) -> Option<f32> {
+    let gone = cx.background_executor().now().duration_since(since?);
+    (gone < takes && !cx.reduce_motion()).then(|| gone.div_duration_f32(takes))
 }
 
 impl LastPlace {

@@ -1322,7 +1322,7 @@ async fn an_answer_about_to_be_sent_says_where_each_note_goes() {
 async fn the_text_of_a_retry_reaches_the_step_that_failed() {
     let at = PlanAtItsGate::open_with(
         "planned",
-        ProtocolTestMode::TurnErrorOnly {
+        ProtocolTestMode::FailsFirst {
             message: "the model stopped".into(),
             fail_count: 1,
         },

@@ -729,10 +729,13 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
                         Actor::engine(),
                         EventBody::RunResumed {
                             runner_override: None,
+                            step: None,
+                            versions: BTreeMap::new(),
                         },
                     ),
                 ],
                 1,
+                None,
             )
         });
         barrier.wait();
@@ -742,6 +745,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
             at,
             vec![(Actor::engine(), run_created_event(&third).body)],
             1,
+            None,
         );
         (resume.join().unwrap(), start)
     });
@@ -774,11 +778,13 @@ fn check_who_takes_a_place(store: &yunta_store::backend::ControlStore) {
     let writes = |run: &RunId, last_seq: u64, bodies: Vec<EventBody>| {
         let batch = bodies.into_iter().map(|body| (Actor::engine(), body));
         let at = Timestamp::from_millis(1_700_000_320_000);
-        store.append_admitted_batch(run, last_seq, at, batch.collect(), 1)
+        store.append_admitted_batch(run, last_seq, at, batch.collect(), 1, None)
     };
     let created = |run: &RunId| vec![run_created_event(run).body];
     let resumed = || EventBody::RunResumed {
         runner_override: None,
+        step: None,
+        versions: BTreeMap::new(),
     };
     let opened = || EventBody::DecisionOpened {
         decision: DecisionId::example(),
@@ -825,6 +831,45 @@ fn check_who_takes_a_place(store: &yunta_store::backend::ControlStore) {
             Ok((IncidentCheck::Accepted, _))
         ]
     ));
+}
+
+/// The delivery of a bridge is spent by the batch it brings, also by one that has nothing to
+/// write. A batch the store turns down leaves it for the next try.
+fn check_what_spends_a_delivery(store: &yunta_store::backend::ControlStore) {
+    let [goes_on, waits] = [1, 2].map(|nth| RunId::from_parts(1_700_000_330_000, nth));
+    let writes = |run: &RunId, last_seq: u64, bodies: Vec<EventBody>, delivery: Option<&str>| {
+        let batch = bodies.into_iter().map(|body| (Actor::engine(), body));
+        let at = Timestamp::from_millis(1_700_000_330_000);
+        let key = delivery.map(str::to_owned);
+        store.append_admitted_batch(run, last_seq, at, batch.collect(), 1, key)
+    };
+    let created = |run: &RunId| vec![run_created_event(run).body];
+    let is_spent = |delivery| {
+        let answered = writes(&goes_on, 1, Vec::new(), Some(delivery));
+        matches!(answered, Err(StoreError::DelegatedReplay))
+    };
+    writes(&goes_on, 0, created(&goes_on), None).unwrap();
+
+    let no_place = writes(&waits, 0, created(&waits), Some("turned down"));
+    assert!(matches!(no_place, Err(StoreError::ParallelRuns)));
+    let moved = writes(&goes_on, 9, Vec::new(), Some("turned down"));
+    assert!(matches!(moved, Err(StoreError::SequenceMismatch { .. })));
+    let nothing = writes(&goes_on, 1, Vec::new(), Some("turned down"));
+    assert_eq!(nothing.unwrap(), Some(Vec::new()));
+    assert!(is_spent("turned down"));
+
+    assert_eq!(store.events_for_run(&goes_on).unwrap().len(), 1);
+    assert!(store.events_for_run(&waits).unwrap().is_empty());
+}
+
+#[test]
+fn sqlite_a_delivery_is_spent_with_what_it_brings() {
+    on_sqlite(check_what_spends_a_delivery);
+}
+
+#[test]
+fn postgres_a_delivery_is_spent_with_what_it_brings() {
+    on_postgres("deliveries", check_what_spends_a_delivery);
 }
 
 /// Runs `check` on a store in memory.
@@ -878,6 +923,7 @@ fn postgres_a_run_that_stops_meanwhile_leaves_no_place_under_a_lowered_limit() {
             at,
             vec![(Actor::engine(), body)],
             parallel_runs,
+            None,
         )
     };
     writes(resumes, 0, run_created_event(resumes).body, 2).unwrap();
@@ -912,6 +958,8 @@ fn postgres_a_run_that_stops_meanwhile_leaves_no_place_under_a_lowered_limit() {
             let holder: i32 = held.unwrap().get(0);
             let resumed = EventBody::RunResumed {
                 runner_override: None,
+                step: None,
+                versions: BTreeMap::new(),
             };
             let resuming = scope.spawn(|| writes(resumes, 2, resumed, 1));
 
@@ -1867,6 +1915,7 @@ fn confined_runs_follow_the_launch_record(store: &yunta_store::backend::ControlS
         at: Timestamp::from_millis(1_700_000_000_000 + i64::try_from(seq).unwrap()),
         actor: Actor::engine(),
         body: EventBody::SessionOpened {
+            goes_on_from: None,
             session: SessionId::from_parts(1_700_000_000_000, n),
             task: None,
             node: NodePath::parse("implement").unwrap(),
@@ -1874,7 +1923,6 @@ fn confined_runs_follow_the_launch_record(store: &yunta_store::backend::ControlS
             provider: ProviderId::parse("claude").unwrap(),
             model: "sonnet".into(),
             resume_handle: None,
-            requested_model: None,
             model_name: None,
             cli: None,
             effort: None,

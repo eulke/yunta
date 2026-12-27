@@ -20,9 +20,11 @@ use yunta_domain::launch::SandboxBackend;
 use yunta_protocol::views::VoiceMessage;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
-    BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase, Turn, Usage,
+    BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
+    SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase, Turn,
+    Usage,
 };
+use yunta_testkit::agent_double::says_model;
 
 pub enum Act {
     Says(String),
@@ -36,6 +38,8 @@ pub enum Act {
     /// Leaves this text in a file of the worktree, or takes the file away.
     Writes(&'static str, Option<String>),
     Calls(&'static str, Value),
+    /// The CLI says that this model answers from here on, its own or one in its place.
+    AnswersAs(&'static str),
     Fails(SessionFailureCause),
 }
 
@@ -214,6 +218,7 @@ impl Cast {
                     let socket = stage.socket.as_deref().expect("a session has its tools");
                     calls(socket, tool, arguments).await;
                 }
+                Act::AnswersAs(model) => stage.shows(says_model(ModelReport::of(model))).await,
                 Act::Fails(cause) => return Err(cause),
             }
         }

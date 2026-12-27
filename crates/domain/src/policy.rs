@@ -23,7 +23,7 @@ use crate::config::provider_name;
 use crate::id::ProviderId;
 use crate::ingestion::{UntrustedMode, MAX_ADOPTION_LEVEL};
 use crate::metrics::ActorAttributionCeiling;
-use crate::model::{is_of_family, says_default, Model};
+use crate::model::{is_of_family, is_written_as, says_default, Model};
 
 /// The one entry of an allowlist that allows nothing. No provider, model, publisher or registry
 /// has a name with a parenthesis.
@@ -446,10 +446,15 @@ impl<'a> ModelEntry<'a> {
             })
     }
 
-    /// Whether `model` of a provider that runs `cli` is one the entry names. `None` is a model
-    /// nobody knows, which only an entry for every one names.
+    /// Whether `model` of a provider that runs `cli` is one the entry names, however a cloud or a
+    /// gateway writes its ID. `None` is a model nobody knows, which only an entry for every one
+    /// names.
     fn names(&self, cli: Option<KnownCli>, model: Option<&str>) -> bool {
-        let is_named = |id| id == self.model || is_of_family(cli, id, self.model);
+        let is_named = |id| {
+            id == self.model
+                || is_written_as(cli, id, self.model)
+                || is_of_family(cli, id, self.model)
+        };
         self.model == ANY_MODEL || model.is_some_and(is_named)
     }
 }
@@ -1092,6 +1097,8 @@ mod tests {
     #[test]
     fn an_entry_names_a_family_an_id_or_everything_of_a_provider() {
         let opus = Some("claude-opus-5-6");
+        let dated_haiku = "claude-haiku-4-5-20251001";
+        let haiku_in_a_cloud = Some("us.anthropic.claude-haiku-4-5-20251001-v1:0");
         for (entry, provider, cli, model, allowed) in [
             ("claude-opus-5-6", "claude", CLAUDE, opus, true),
             ("claude-opus-5-5", "claude", CLAUDE, opus, false),
@@ -1117,6 +1124,37 @@ mod tests {
             ("claude/*", "codex", CODEX, Some("claude/*"), false),
             ("claude/*", "claude", CODEX, Some("gpt-6.3-astra"), false),
             ("claude/*", "claude", None, Some("opus"), false),
+            ("haiku", "claude", CLAUDE, haiku_in_a_cloud, true),
+            ("opus", "claude", CLAUDE, haiku_in_a_cloud, false),
+            (dated_haiku, "claude", CLAUDE, haiku_in_a_cloud, true),
+            (
+                "opus",
+                "claude",
+                CLAUDE,
+                Some("anthropic/claude-opus-5-6"),
+                true,
+            ),
+            (
+                "claude-opus-5-6",
+                "claude",
+                CLAUDE,
+                Some("claude-opus-5-6@20260115"),
+                true,
+            ),
+            (
+                "claude-opus-5-5",
+                "claude",
+                CLAUDE,
+                Some("anthropic/claude-opus-5-6"),
+                false,
+            ),
+            (
+                "codex/gpt-6.3-astra",
+                "codex",
+                CODEX,
+                Some("openai/gpt-6.3-astra"),
+                true,
+            ),
         ] {
             let checked = allowing(&[entry]).check_provider_and_model(provider, cli, model);
             assert_eq!(checked.is_ok(), allowed, "{entry} for {provider} {model:?}");

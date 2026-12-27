@@ -37,6 +37,7 @@ fn main() -> ExitCode {
     let mut bridge_cfg: Option<(PathBuf, PathBuf)> = None;
     let mut observed_effort: Option<String> = None;
     let mut observed_model: Option<String> = None;
+    let mut runs = AcpOptions::of(&script);
     let mut turn_idx = 0usize;
     let mut server_req_id = 2000u64;
     let mut cum_input = 0u64;
@@ -90,7 +91,7 @@ fn main() -> ExitCode {
                 bridge_cfg = extract_acp_bridge(&params);
                 if let Some(req_id) = id {
                     let mut result = json!({ "sessionId": session_id });
-                    if let Some(opts) = build_acp_config_options(&script) {
+                    if let Some(opts) = runs.config_options(&script) {
                         if let Some(obj) = result.as_object_mut() {
                             obj.insert("configOptions".to_string(), opts);
                         }
@@ -122,7 +123,7 @@ fn main() -> ExitCode {
                 }
                 if let Some(req_id) = id {
                     let mut result = json!({ "sessionId": session_id });
-                    if let Some(opts) = build_acp_config_options(&script) {
+                    if let Some(opts) = runs.config_options(&script) {
                         if let Some(obj) = result.as_object_mut() {
                             obj.insert("configOptions".to_string(), opts);
                         }
@@ -161,7 +162,7 @@ fn main() -> ExitCode {
                 );
                 turn_idx += 1;
 
-                let mut interrupted = false;
+                let mut stop_reason = "end_turn";
                 let mut failed_msg: Option<String> = None;
 
                 for action in actions {
@@ -513,7 +514,7 @@ fn main() -> ExitCode {
                                     if v.get("method").and_then(Value::as_str)
                                         == Some("session/cancel")
                                     {
-                                        interrupted = true;
+                                        stop_reason = "cancelled";
                                         break;
                                     }
                                 }
@@ -522,8 +523,13 @@ fn main() -> ExitCode {
                         TurnAction::FailTurn { message } => {
                             failed_msg = Some(message);
                         }
+                        TurnAction::RefuseRequest => stop_reason = "refusal",
                         // Refused before any turn, by `session/set_model`.
                         TurnAction::RefuseModel => {}
+                        TurnAction::SwapModel { to, .. } => {
+                            runs.model = Some(to);
+                            emit(&mut stdout, &runs.update(&script, &session_id));
+                        }
                         TurnAction::ExitWithCode { code, stderr } => {
                             if !stderr.is_empty() {
                                 eprintln!("{stderr}");
@@ -549,9 +555,7 @@ fn main() -> ExitCode {
                             &json!({
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "result": {
-                                    "stopReason": if interrupted { "cancelled" } else { "end_turn" }
-                                }
+                                "result": { "stopReason": stop_reason }
                             }),
                         );
                     }
@@ -565,31 +569,44 @@ fn main() -> ExitCode {
                 if let Some(req_id) = id {
                     let asked = params.get("modelId").and_then(Value::as_str);
                     observed_model = asked.map(str::to_string);
-                    let runs = |model: &DoubleModel| Some(model.id.as_str()) == asked;
-                    let runs = script.models.is_empty() || script.models.iter().any(runs);
-                    let answer = if runs {
-                        json!({ "jsonrpc": "2.0", "id": req_id, "result": { "ok": true } })
+                    let asked_for = |model: &DoubleModel| Some(model.id.as_str()) == asked;
+                    if script.models.is_empty() || script.models.iter().any(asked_for) {
+                        emit(
+                            &mut stdout,
+                            &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "ok": true } }),
+                        );
+                        if runs.model.is_some() {
+                            runs.model = asked.map(str::to_string);
+                            emit(&mut stdout, &runs.update(&script, &session_id));
+                        }
                     } else {
                         let error = json!({ "code": -32602, "message": "unknown model" });
-                        json!({ "jsonrpc": "2.0", "id": req_id, "error": error })
-                    };
-                    emit(&mut stdout, &answer);
+                        emit(
+                            &mut stdout,
+                            &json!({ "jsonrpc": "2.0", "id": req_id, "error": error }),
+                        );
+                    }
                 }
             }
             "session/set_config_option" => {
                 let config_id = params.get("configId").and_then(Value::as_str);
-                let value = params.get("value").and_then(Value::as_str);
-                if config_id == Some("thought_level") {
-                    observed_effort = value.map(str::to_string);
-                }
-                if let Some(req_id) = id {
+                let level = params.get("value").and_then(Value::as_str);
+                let level = level.filter(|_| config_id == Some("thought_level"));
+                observed_effort = level.map(str::to_string).or(observed_effort);
+                let offered = level.filter(|level| runs.level.is_some() && LEVELS.contains(level));
+                if let (Some(level), Some(req_id)) = (offered, &id) {
+                    runs.level = Some(level.to_string());
+                    let all = json!({ "configOptions": runs.config_options(&script) });
                     emit(
                         &mut stdout,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": { "ok": true }
-                        }),
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": all }),
+                    );
+                    emit(&mut stdout, &runs.update(&script, &session_id));
+                } else if let Some(req_id) = id {
+                    let error = json!({ "code": -32602, "message": "not offered" });
+                    emit(
+                        &mut stdout,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "error": error }),
                     );
                 }
             }
@@ -665,48 +682,75 @@ fn extract_acp_bridge(params: &Value) -> Option<(PathBuf, PathBuf)> {
     Some((bin, PathBuf::from(sock)))
 }
 
-fn build_acp_config_options(script: &DoubleScript) -> Option<Value> {
-    let mut options: Vec<Value> = Vec::new();
-    if script.resolved_model.is_some() || !script.models.is_empty() {
-        let first = script.models.first();
-        let current = script.resolved_model.clone();
-        let current = current
-            .or_else(|| Some(first?.id.clone()))
-            .unwrap_or_default();
-        let listed = script.models.iter().map(
-            |model| json!({ "value": model.id, "name": model.name.as_ref().unwrap_or(&model.id) }),
-        );
-        let mut select_opts: Vec<Value> = listed.collect();
-        if !current.is_empty() && !script.models.iter().any(|model| model.id == current) {
-            select_opts.insert(0, json!({ "value": current, "name": current }));
+/// The levels a session of the agent offers.
+const LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+/// What the agent runs now, in the options a session of it offers. It says every one of them
+/// again, by `config_option_update`, each time one changes.
+struct AcpOptions {
+    /// `None` when it offers no models.
+    model: Option<String>,
+    /// `None` when it offers no levels.
+    level: Option<String>,
+}
+
+impl AcpOptions {
+    fn of(script: &DoubleScript) -> Self {
+        let first = || Some(script.models.first()?.id.clone());
+        Self {
+            model: script.resolved_model.clone().or_else(first),
+            level: script.expect_effort.as_ref().map(|_| "medium".to_string()),
         }
-        options.push(json!({
-            "id": "model",
-            "name": "Model",
-            "category": "model",
-            "type": "select",
-            "currentValue": current,
-            "options": select_opts,
-        }));
     }
-    if script.expect_effort.is_some() {
-        let levels: Vec<Value> = ["low", "medium", "high", "xhigh"]
-            .iter()
-            .map(|lvl| json!({ "value": lvl, "name": lvl }))
-            .collect();
-        options.push(json!({
-            "id": "thought_level",
-            "name": "Thought Level",
-            "category": "thought_level",
-            "type": "select",
-            "currentValue": "medium",
-            "options": levels,
-        }));
+
+    fn config_options(&self, script: &DoubleScript) -> Option<Value> {
+        let mut options: Vec<Value> = Vec::new();
+        if let Some(current) = &self.model {
+            let listed = script.models.iter().map(
+                |model| json!({ "value": model.id, "name": model.name.as_ref().unwrap_or(&model.id) }),
+            );
+            let mut select_opts: Vec<Value> = listed.collect();
+            if !script.models.iter().any(|model| model.id == *current) {
+                select_opts.insert(0, json!({ "value": current, "name": current }));
+            }
+            options.push(json!({
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": current,
+                "options": select_opts,
+            }));
+        }
+        if let Some(level) = &self.level {
+            let levels: Vec<Value> = LEVELS
+                .iter()
+                .map(|lvl| json!({ "value": lvl, "name": lvl }))
+                .collect();
+            options.push(json!({
+                "id": "thought_level",
+                "name": "Thought Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": level,
+                "options": levels,
+            }));
+        }
+        (!options.is_empty()).then_some(Value::Array(options))
     }
-    if options.is_empty() {
-        None
-    } else {
-        Some(Value::Array(options))
+
+    fn update(&self, script: &DoubleScript, session_id: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": self.config_options(script).unwrap_or_else(|| json!([])),
+                }
+            }
+        })
     }
 }
 

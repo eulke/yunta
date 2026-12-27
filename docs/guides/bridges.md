@@ -119,9 +119,27 @@ Check the run revision on a decision notification and open the linked review for
 
 - Add a live instruction with `/yunta say Keep the existing currency rounding`. If several sessions are active, identify one with `--session`.
 - Use `/yunta note <address> <text>` for a review note. A note stays attached to the selected passage. If several decisions are open, use `--decision` with the ID the bridge lists.
-- Read the available options before using `/yunta decide <option>`. The same workflow checks apply to every client. A bridge cannot accept a change while the engine offers only retry and stop. A bridge's answer to a decision, the Slack modal's included, does not say what a `rebind` or a `grant` applied; read it in the run's events (`yunta events <run-id>`) or on a screen.
-- Go on with a stopped run with `/yunta resume`, and with a failed step with `/yunta decide retry`. Add `--model codex/gpt-6.3-astra:high` to either for another model, written [as in the shell](../reference/cli-and-config.md#pick-the-models-of-one-run). `resume` also takes `--runner <name>` for another configured runner. A wrong model gets the same answer the shell gives, and nothing changes.
-- Raise a cap with `/yunta grant <amount> [--cap <cap>] [--node <path>]`, in the notation `yunta grant` takes. In Slack, the slash command's reply says what the engine granted, such as `Granted the run 5 more visits`.
+- Read the available options before using `/yunta decide <option>`. The same workflow checks apply to every client. A bridge cannot accept a change while the engine offers only retry and stop.
+- Go on with a stopped run with `/yunta resume`, and with a failed step with `/yunta decide retry`. Add `--model codex/gpt-6.3-astra:high` to either for another model, written [as in the shell](../reference/cli-and-config.md#pick-the-models-of-one-run). `resume` also takes `--runner <name>` for another configured runner. With a model that cannot be used, nothing changes and the bridge tells you why.
+- Raise a cap with `/yunta grant <amount> [--cap <cap>] [--node <path>]`, in the notation `yunta grant` takes.
+
+After a decision, a resume or a grant, the bridge says what the engine applied, such as `Granted the run 5 more visits` or the model the run goes on with, and warns you as a start would. It says so without waiting for the run.
+
+When a command is refused, the bridge names the command and says why, in the words the shell prints:
+
+```text
+invalid [unknown_provider]: /yunta decide retry --model acme/haiku
+fix: There is no provider 'acme'. Use one of: claude, codex, antigravity.
+```
+
+Either answer comes where you wrote the command:
+
+- In Slack you read it in the reply to the slash command, in the dialog after you confirm a decision, or in a private message in the run's thread.
+- On GitHub and Jira you read it in one comment on the issue or pull request.
+
+An accepted command that changes none of that, such as a note, gets no message.
+
+The bridge answers a refused command once, also when the service delivers it again. To try again, write the command again. A person Yunta does not know, or who may not give that command, gets no answer. Neither does a command that Yunta fails to handle: the webhook gets an error status, so the service can deliver it again.
 
 ## Connect a bridge to a team server
 
@@ -201,7 +219,7 @@ On a server without workspaces, a failure card shows the step and its last avail
 
 ## Check the round trip
 
-Use a test issue on a connected project, inspect the run ID and wait for a decision. If it never appears, check webhook delivery and signatures, then inspect routing and trust. If a comment fails to resolve a decision, check the actor mapping, decision ID and allowed choices. A repeated delivery can refer to an existing run.
+Use a test issue on a connected project, inspect the run ID and wait for a decision. If it never appears, check webhook delivery and signatures, then inspect routing and trust. If a command changes nothing, read the bridge's answer to it. With no answer, check the actor mapping and what that person may do. A repeated delivery can refer to an existing run.
 
 For a custom consumer, read public events with a named cursor. Acknowledge only the last position your consumer processes successfully. Replace `42` with that position.
 

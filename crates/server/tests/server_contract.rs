@@ -192,6 +192,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             run_changed_digest: None,
         },
         EventBody::SessionOpened {
+            goes_on_from: None,
             review_role: None,
             session: session.clone(),
             task: None,
@@ -200,7 +201,6 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             provider: ProviderId::example(),
             model: "test".into(),
             resume_handle: None,
-            requested_model: None,
             model_name: None,
             cli: None,
             effort: None,

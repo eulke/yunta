@@ -8,6 +8,7 @@
 //! A draft is words for the box. Taking it puts them there, after what the person wrote, and
 //! sends nothing.
 
+use yunta_domain::relay::Figure;
 use yunta_protocol::side_chat::{
     ExchangeState, ReferenceTarget, RunReference, SideChat, SideChatExchange,
 };
@@ -133,7 +134,7 @@ impl SideChatPane {
 pub enum ChatRow {
     /// Where the run was from here on.
     Moment(String),
-    Exchange(ExchangeView),
+    Exchange(Box<ExchangeView>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +147,8 @@ pub struct ExchangeView {
     /// `Reading the diff`, while nothing is written yet.
     pub reading: Option<String>,
     pub answer: String,
+    /// Who wrote it, when that is not the model that answers the chat now.
+    pub by: Option<String>,
     pub cites: Vec<RunReference>,
     /// `Add to my note`, or what it does with what the box takes. Absent without a draft or a
     /// box.
@@ -447,19 +450,20 @@ impl RunWindow {
                 rows.push(ChatRow::Moment(exchange.moment.clone()));
             }
             at = Some(&exchange.moment);
-            rows.push(ChatRow::Exchange(self.exchange_view(exchange)));
+            rows.push(ChatRow::Exchange(Box::new(self.exchange_view(exchange))));
         }
         let moment = self.thread.as_ref().map(|thread| thread.moment.as_str());
         if let Some(moment) = moment.filter(|moment| at.is_some_and(|at| at != *moment)) {
             rows.push(ChatRow::Moment(moment.to_string()));
         }
         if let Some(asked) = &self.chat.asked {
-            rows.push(ChatRow::Exchange(ExchangeView {
+            rows.push(ChatRow::Exchange(Box::new(ExchangeView {
                 id: None,
                 about: asked.about.as_ref().map(|about| about.label.clone()),
                 question: asked.question.clone(),
                 reading: Some("Reading the run".to_string()),
                 answer: String::new(),
+                by: None,
                 cites: Vec::new(),
                 draft: None,
                 used: None,
@@ -467,7 +471,7 @@ impl RunWindow {
                 stops: false,
                 asks_again: false,
                 copies: false,
-            }));
+            })));
         }
         rows
     }
@@ -488,6 +492,7 @@ impl RunWindow {
                 _ => None,
             },
             answer: exchange.answer.clone(),
+            by: (self.chat.chat.as_ref()).and_then(|chat| written_by(chat, exchange)),
             cites: exchange.cites.clone(),
             draft: offered
                 .and_then(|_| self.draft_goes())
@@ -538,6 +543,20 @@ const fn can_ask_again(exchange: &SideChatExchange) -> bool {
         exchange.state,
         ExchangeState::Failed { .. } | ExchangeState::Stopped
     )
+}
+
+/// Who wrote the answer of `exchange`, when it is not the model that answers `chat` now:
+/// `Haiku 5.5 → Opus 4.8 (flagged request)` where the CLI put another one in its place, and
+/// `Haiku 5.5` where the chat answers with another one since then.
+pub(crate) fn written_by(chat: &SideChat, exchange: &SideChatExchange) -> Option<String> {
+    if let Some(stand_in) = &exchange.stand_in {
+        return Some(Figure::of_stand_in(stand_in, None).to_string());
+    }
+    let asked = exchange.model_name.as_ref();
+    let asked = asked.filter(|_| !exchange.answer.is_empty());
+    asked
+        .filter(|asked| chat.answered_by.as_ref() != Some(*asked))
+        .cloned()
 }
 
 /// `haiku · about $0.01, outside the run's budget`. Empty when nothing can answer.

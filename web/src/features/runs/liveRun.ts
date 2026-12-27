@@ -13,6 +13,7 @@ import type {
 } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
 import { latest } from "../../protocol/toldRuns";
+import type { LeftPlace } from "./leftPlace";
 import type { Action, Call, Focus, Link, Opens, Reaction, RunWindow, Written } from "./runWindow";
 
 /** A place nobody recorded as opened is told to the daemon again this many times: 2, 4 and 8 s. */
@@ -59,6 +60,8 @@ class Painted {
  * message on its way arrives after they leave. `keep` holds it over a reload too.
  */
 export class LiveRun {
+  /** Where the person left by a link, until they are back. */
+  left: LeftPlace | null = null;
   readonly window = new Painted();
   readonly clock = new Painted();
   private readonly voices = new Map<string, Painted>();
@@ -351,7 +354,15 @@ export class LiveRun {
         this.ask("run.close", call.params, acted, refused);
         break;
       case "resume":
-        this.ask("run.resume", call.params, acted, refused);
+        this.ask(
+          "run.resume",
+          call.params,
+          (result) => {
+            this.runMoved(result.run);
+            return model.resumed(result, Date.now());
+          },
+          refused,
+        );
         break;
       case "grant":
         this.ask(
@@ -449,11 +460,12 @@ export class LiveRun {
     this.ask(
       "run.start",
       params,
-      (run) => {
+      (result) => {
+        const { warnings: _, ...run } = result;
         // The next run's window paints whole at once.
         this.queries.setQueryData<RunView>(queryKeys.run(run.id), (held) => latest(run, held));
         void this.queries.invalidateQueries({ queryKey: ["runs"] });
-        return this.model.started(run.id);
+        return this.model.started(result);
       },
       (error) => this.model.refused(error),
     );

@@ -925,7 +925,7 @@ nodes:
         );
         let saw_resolved_model = events.iter().any(|e| match &e.body {
             EventBody::SessionOpened { model, .. } => model == RESOLVED_AUTO_MODEL,
-            EventBody::SessionModelResolved { model, .. } => model == RESOLVED_AUTO_MODEL,
+            EventBody::SessionModelResolved { said, .. } => said.model == RESOLVED_AUTO_MODEL,
             _ => false,
         });
         assert!(

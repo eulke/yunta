@@ -17,9 +17,9 @@ use yunta_protocol::thread::{
     PlanStanding, TaskProof, ThreadEntryBody, ThreadTask, ThreadTaskState,
 };
 
-use super::step::Agent;
 use super::words::{self, Reads};
 use super::{Place, Sources};
+use crate::model_views::Worker;
 use crate::notes::task_of_part;
 
 /// A plan an agent wrote.
@@ -56,7 +56,7 @@ pub(super) struct Building {
 pub(super) struct TaskWork {
     pub(super) stage: Stage,
     pub(super) commit: Option<String>,
-    pub(super) by: Option<Agent>,
+    pub(super) by: Option<Worker>,
     pub(super) sessions: Vec<SessionId>,
     /// The checks that failed on the commit the work starts from.
     red_on_base: BTreeSet<String>,
@@ -302,7 +302,7 @@ impl Written {
             },
             proof: proof(&proofs, work),
             commit: work.and_then(|work| work.commit.clone()),
-            by: work.and_then(|work| work.by.as_ref().map(Agent::to_string)),
+            by: work.and_then(|work| work.by.as_ref().map(Worker::to_string)),
             change: self.change(&task.id, reads),
             sessions: work.map_or_else(Vec::new, |work| work.sessions.clone()),
         }

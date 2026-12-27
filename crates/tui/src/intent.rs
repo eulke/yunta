@@ -30,9 +30,9 @@ use yunta_protocol::methods::{
     MetricsFlakyResult, ModelRefresh, PackParams, PolicyStatusView, ProjectInitParams,
     ProjectParams, ProviderModelsParams, ProviderProbeParams, ProviderProbeResult,
     ResumeSubmission, Role, RunDeleteParams, RunGrantParams, RunGrantResult, RunListParams,
-    RunPreflightParams, RunPruneParams, RunPruneResult, RunResumeParams, RunStartParams,
-    RunSyncParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowListParams,
-    WorkflowSaveParams, WorkflowSaveResult,
+    RunPreflightParams, RunPruneParams, RunPruneResult, RunResumeParams, RunResumeResult,
+    RunStartParams, RunStartResult, RunSyncParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -630,21 +630,22 @@ impl Effect {
                     },
                 )
             }
-            Self::StartRun { screen, .. } => decode_or_map::<RunView>(
+            Self::StartRun { screen, .. } => decode_or_map::<RunStartResult>(
                 val,
-                |run| News::RunStarted {
+                |started| News::RunStarted {
                     screen: screen.clone(),
-                    run,
+                    run: started.run,
+                    warnings: started.warnings,
                 },
                 |error| News::StartRunFailed {
                     screen: screen.clone(),
                     error,
                 },
             ),
-            Self::StopRun { .. }
-            | Self::ResumeRun { .. }
-            | Self::CloseRun { .. }
-            | Self::SyncRun { .. } => decode_or_err::<RunView>(val, News::RunUpdated),
+            Self::StopRun { .. } | Self::CloseRun { .. } | Self::SyncRun { .. } => {
+                decode_or_err::<RunView>(val, News::RunUpdated)
+            }
+            Self::ResumeRun { .. } => decode_or_err::<RunResumeResult>(val, News::RunResumed),
             Self::GrantRun { .. } => decode_or_err::<RunGrantResult>(val, News::RunGranted),
             Self::DeleteRun { run_id, .. } => News::RunDeleted(run_id.clone()),
             Self::PruneRuns { .. } => decode_or_err::<RunPruneResult>(val, News::PruneCompleted),
@@ -906,6 +907,8 @@ pub enum News {
     RunStarted {
         screen: NewRunId,
         run: RunView,
+        /// What the check of the start warns of, which its screen can have shown already.
+        warnings: Vec<String>,
     },
     /// The daemon answered a call of the window of `run_id`, or refused it.
     RunAnswered {
@@ -914,6 +917,8 @@ pub enum News {
         answer: Result<Value, ProtocolError>,
     },
     RunUpdated(RunView),
+    /// A resume recorded, with what the run goes on with.
+    RunResumed(RunResumeResult),
     /// A grant recorded, with the engine's sentence for what it raised.
     RunGranted(RunGrantResult),
     RunDeleted(RunId),

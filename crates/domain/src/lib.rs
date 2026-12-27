@@ -15,6 +15,7 @@
 //! - `initiative`: Multi-repository initiative DAG model, static checking, transitive skip propagation, and abort compensation.
 //! - `expr`: Closed typed expression lexer, parser, static type checker, evaluator, and three-valued `fits`.
 //! - `config`: Layered configuration parser and ceiling-preserving resolver.
+//! - `session_model`: The model of one session as its CLI tells it: its own, a stand-in, and why (`SessionModel`).
 //! - `settings`: Field controls, inherited values and edits to a single configuration layer.
 //! - `launch`: How a provider CLI launches on this machine (`CliHome`, `CredentialSource`, `SessionLaunch`) and why it cannot (`ProviderIssue`).
 //! - `edit`: Span-preserving structural YAML edit operations (`WorkflowEdit`) keeping comments and formatting intact.
@@ -32,6 +33,7 @@
 //! - `outline`: What a run does as a person reads it: one sentence, the stops of its route and the decisions a person can settle before it starts.
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
+//! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
 //! - `routing`: Declarative workspace automation rules, pure routing matchers, workflow catalog views, and read-only diagnosis.
 //! - `shell`: POSIX/bash shell AST analyzer (`brush-parser`) and precompiled command policy matcher (`globset::GlobSet`).
 //! - `workspaces`: Project grants, channel bindings and work request resolution.
@@ -75,9 +77,11 @@ pub mod organizations;
 pub mod outline;
 pub mod policy;
 pub mod rag;
+pub mod relay;
 pub mod resolution;
 pub mod routing;
 pub mod scheduler;
+pub mod session_model;
 pub mod settings;
 #[cfg(feature = "full")]
 pub mod shell;

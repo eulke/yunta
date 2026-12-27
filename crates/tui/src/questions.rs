@@ -163,6 +163,7 @@ impl Question {
             }
             News::RunUpdated(run) => told.corrects(run),
             News::RunGranted(granted) => told.corrects(&mut granted.run),
+            News::RunResumed(resumed) => told.corrects(&mut resumed.run),
             // The screen that started a run hears so all the same.
             News::RunStarted { run, .. } => {
                 gone = (!told.corrects(run)).then(|| run.id.clone());
@@ -203,7 +204,7 @@ mod tests {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
     use yunta_domain::initiative::{InitiativeState, InitiativeView};
     use yunta_domain::merge_queue::MergeQueueMode;
-    use yunta_protocol::methods::RunGrantResult;
+    use yunta_protocol::methods::{RunGrantResult, RunResumeResult};
 
     use super::*;
     use crate::intent::NewRunId;
@@ -271,17 +272,26 @@ mod tests {
             let granted = "500 more tokens".to_owned();
             News::RunGranted(RunGrantResult { run, granted })
         };
+        let resumes = |run| {
+            News::RunResumed(RunResumeResult {
+                run,
+                model: None,
+                warnings: Vec::new(),
+            })
+        };
         let starts = |run| News::RunStarted {
             screen: NewRunId::Project(None),
             run,
+            warnings: Vec::new(),
         };
         let of_a_project = |run| News::ProjectRunsLoaded {
             project: "payments-api".into(),
             runs: vec![run],
         };
-        let brings: [Brings; 4] = [
+        let brings: [Brings; 5] = [
             (&News::RunUpdated, &[]),
             (&grants, &[]),
+            (&resumes, &[]),
             (&of_a_project, &["no run"]),
             // Its screen hears that it started, and then that it is gone.
             (&starts, &["run at 4", "deleted"]),
@@ -291,6 +301,7 @@ mod tests {
                 format!("run at {}", run.revision)
             }
             News::RunGranted(granted) => format!("run at {}", granted.run.revision),
+            News::RunResumed(resumed) => format!("run at {}", resumed.run.revision),
             News::ProjectRunsLoaded { runs, .. } => {
                 let run = runs.first().map(|run| format!("run at {}", run.revision));
                 run.unwrap_or_else(|| "no run".to_owned())

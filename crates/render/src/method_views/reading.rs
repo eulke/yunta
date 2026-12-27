@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use surco_core::{Block, CodeLine, CodeLineRole, Document, RichText, TableRow};
 use surco_tokens::Tone;
 use yunta_domain::id::SessionId;
+use yunta_domain::relay::{conversations, Figure};
+use yunta_domain::session_model::StandInView;
 use yunta_protocol::thread::{ChangedLine, ChangedLineKind, FileChange, RunChanges, RunPlan};
 use yunta_protocol::views::{SessionView, ToolCallView, VoiceMessage};
 
@@ -13,36 +15,115 @@ use crate::blocks::{
     cell_plain, cell_toned, col_left, col_right, note, prose, section, table_block, titled_doc,
 };
 use crate::plan::{append_plan_places, BesidePlan};
-use crate::views::session_model;
+use crate::relay::{role_of, Entry, Shown};
 use crate::voice::{self, CallStatus};
 
-/// Renders what agents said and did, one section for each session, in the order they began. A
-/// session of `sessions` is named after who worked; any other by its id.
+/// Renders what agents said and did, one section for each conversation, in the order they began.
+/// The reader opened the ones of `sessions` that `opened` says, and a conversation is told as far
+/// as they go. A session that `sessions` does not have goes by its id.
 #[must_use]
-pub fn render_run_voice(messages: &[VoiceMessage], sessions: &[SessionView]) -> Document {
+pub fn render_run_voice(
+    messages: &[VoiceMessage],
+    sessions: &[SessionView],
+    opened: impl Fn(&SessionView) -> bool,
+) -> Document {
     let doc = titled_doc("What the agent said");
     if messages.is_empty() {
         return doc.with(prose("Nothing was said here."));
     }
-    let mut spoken: BTreeMap<&SessionId, Vec<&VoiceMessage>> = BTreeMap::new();
+    let entries = messages.iter().enumerate();
+    let entries: Vec<_> = entries
+        .map(|(at, message)| Entry::of_message(at, message))
+        .collect();
+    let is_open = |id: &SessionId| sessions.iter().any(|it| it.id == *id && opened(it));
+    let mut spoken: Vec<_> = conversations(sessions)
+        .iter()
+        .filter_map(|conversation| {
+            let so_far = conversation.as_it_grew();
+            let conversation = so_far.filter(|it| opened(it.last())).last()?;
+            let first = messages
+                .iter()
+                .find(|it| conversation.has(&it.session_id))?;
+            let figure = conversation.figure_in(&opened).to_string();
+            let title = format!("{} · {figure}", role_of(&conversation));
+            let shown = Shown::in_a_row(&conversation, &entries, is_open);
+            Some((first.at, title, told(messages, shown, &figure)))
+        })
+        .collect();
+    let mut unknown: BTreeMap<&SessionId, Vec<&VoiceMessage>> = BTreeMap::new();
     for message in messages {
-        spoken.entry(&message.session_id).or_default().push(message);
+        if !sessions.iter().any(|it| it.id == message.session_id) {
+            unknown
+                .entry(&message.session_id)
+                .or_default()
+                .push(message);
+        }
     }
-    let mut spoken: Vec<_> = spoken.into_iter().collect();
-    spoken.sort_by_key(|(_, said)| said.first().map(|message| message.at));
-    spoken.into_iter().fold(doc, |doc, (id, said)| {
-        let title = sessions
-            .iter()
-            .find(|session| session.id == *id)
-            .map_or_else(
-                || format!("session {id}"),
-                |session| format!("{} · {}", session.runner, session_model(session)),
-            );
-        doc.with(section(
-            title,
-            said.into_iter().flat_map(spoken_blocks).collect(),
-        ))
-    })
+    spoken.extend(unknown.into_iter().filter_map(|(id, said)| {
+        let first = said.first()?.at;
+        Some((first, format!("session {id}"), told_alone(&said)))
+    }));
+    spoken.sort_by_key(|(first, ..)| *first);
+    let sections = spoken.into_iter();
+    sections.fold(doc, |doc, (_, title, said)| doc.with(section(title, said)))
+}
+
+/// What the reader sees of `messages` in a conversation, with a line wherever somebody else works
+/// from there on: the relay another model comes in by, or the name of the one that is back. The
+/// title says `figure`, and a relay right under it does not say it again.
+fn told(messages: &[VoiceMessage], shown: Vec<Shown>, figure: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut works: Option<String> = None;
+    for line in shown {
+        match line {
+            Shown::Relay(relay, _) => {
+                works = relay
+                    .figure
+                    .parts()
+                    .last()
+                    .map(|(_, part)| part.name.clone());
+                let relay = relay.figure.to_string();
+                if !blocks.is_empty() || relay != figure {
+                    blocks.push(note(relay));
+                }
+            }
+            Shown::Said(said, _) => {
+                let name = said.author.name;
+                let before = works.replace(name.clone());
+                if before.is_some_and(|before| before != name) {
+                    blocks.push(note(name));
+                }
+                blocks.extend(messages.get(said.at).into_iter().flat_map(spoken_blocks));
+            }
+        }
+    }
+    blocks
+}
+
+/// The same for the messages of a session nobody described: each says which model it is of, when
+/// it is not the one of the session.
+fn told_alone(messages: &[&VoiceMessage]) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut works: Option<&StandInView> = None;
+    for (at, message) in messages.iter().enumerate() {
+        let by = message.stand_in.as_deref();
+        match (works, by) {
+            (Some(before), Some(by)) if before.is_same_model(by) => {}
+            (_, Some(by)) => {
+                // The CLI can say why after the first of it.
+                let same = |it: &&StandInView| it.is_same_model(by);
+                let stretch = messages.iter().skip(at);
+                let mut stretch = stretch.map_while(|it| it.stand_in.as_deref().filter(same));
+                let by = stretch.find(|it| it.because.is_some()).unwrap_or(by);
+                blocks.push(note(Figure::of_stand_in(by, None).to_string()));
+            }
+            (Some(before), None) => blocks.push(note(before.from.clone())),
+            (None, None) => {}
+        }
+        works = by;
+        blocks.extend(spoken_blocks(message));
+    }
+    blocks
 }
 
 fn spoken_blocks(message: &VoiceMessage) -> Vec<Block> {

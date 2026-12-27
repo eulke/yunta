@@ -42,11 +42,8 @@ pub(super) fn task(tell: &mut Telling, desk: &mut Desk, document: &Digest, task:
         return;
     }
     tell.heading("said", SECTION, "What its agent said");
-    let last = task.sessions.last();
-    for session in &task.sessions {
-        let works = task.state == ThreadTaskState::Working && Some(session) == last;
-        desk.talks.tell(tell, session, works, 8.);
-    }
+    let works = task.state == ThreadTaskState::Working;
+    desk.talks.tell(tell, &task.sessions, works, 8.);
 }
 
 fn item<'a>(plan: &'a RunPlan, task: &TaskId) -> Option<&'a TaskItem> {

@@ -16,7 +16,7 @@ import type { KnowledgeSearchParams, KnowledgeTab } from "../features/knowledge/
 import type { NewRunSearch } from "../features/new-run/NewRunPage";
 import { type EvidenceSearch, RECORD_SECTIONS } from "../features/runs/evidence/evidence";
 import { RunPage } from "../features/runs/runPage";
-import type { SettingsScope } from "../features/settings/SettingsPage";
+import type { SettingsScope, SettingsSearchParams } from "../features/settings/SettingsPage";
 import type { RunStatusFilter, WorkSearchParams, WorkTab } from "../features/work/WorkPage";
 import type { WorkspaceSearchParams, WorkspaceTab } from "../features/workspace/WorkspacePage";
 
@@ -383,6 +383,10 @@ const settingsIndexRoute = createRoute({
 const settingsScopeRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings/$scope",
+  validateSearch: (search: Record<string, unknown>): SettingsSearchParams => {
+    const runner = coerceStringParam(search.takes_over_from);
+    return runner ? { takes_over_from: runner } : {};
+  },
   component: function SettingsScopeRouteView() {
     const { scope } = settingsScopeRoute.useParams();
     const valid: SettingsScope = scope === "project" || scope === "organization" ? scope : "person";

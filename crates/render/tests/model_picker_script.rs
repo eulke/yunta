@@ -15,11 +15,11 @@ use yunta_domain::id::Timestamp;
 use yunta_domain::settings::{form, ConfigEdit};
 use yunta_protocol::methods::ModelRefresh;
 use yunta_protocol::views::ProviderModelsView;
-use yunta_render::model_picker::{Dock, ModelsView, PickerAction, Section};
+use yunta_render::model_picker::{About, Dock, EffortView, ModelsView, PickerAction, Section};
 use yunta_render::next_model::NextModel;
 use yunta_render::runner_settings::{
-    FallbackList, FallbackRow, OpenView, RulePicker, RuleState, RunnerRef, RunnerRow,
-    RunnerSettings, RunnersAction, Tab,
+    FallbackKind, FallbackList, FallbackModels, FallbackRow, OpenView, RulePicker, RuleState,
+    RunnerRef, RunnerRow, RunnerSettings, RunnersAction, Tab, FALLBACKS_IN_ORDER,
 };
 use yunta_testkit::model_picker::{
     ListChange, ModelPickerScript, Place, ScriptCase, SettingsPlace, ShownFallback, ShownFallbacks,
@@ -169,6 +169,7 @@ impl<'a, M: Model> Screen<'a, M> {
             | Step::OpenFallbacks { .. }
             | Step::CloseFallbacks {}
             | Step::AddFallback { .. }
+            | Step::AnotherModel {}
             | Step::MoveFallbackUp { .. }
             | Step::MoveFallbackDown { .. }
             | Step::RemoveFallback { .. }
@@ -246,6 +247,12 @@ impl Model for NextModel {
     }
 }
 
+/// The models a list can take have nothing under them.
+const NO_DOCK: Dock = Dock {
+    about: About::Words(String::new()),
+    effort: EffortView::Unsaid,
+};
+
 /// The runners of a layer, with its draft as a screen keeps it.
 struct Settings<'a> {
     script: &'a ModelPickerScript,
@@ -314,6 +321,11 @@ impl<'a> Settings<'a> {
         }
     }
 
+    /// The models open under a list of fallbacks.
+    fn models_to_add(&self, now: Timestamp) -> Option<FallbackModels> {
+        self.fallbacks(now).ok()?.models
+    }
+
     /// The action of `step`, found in what the screen offers.
     fn action(&self, step: &Step, now: Timestamp) -> Result<RunnersAction, String> {
         let at = |name: &String| {
@@ -357,9 +369,13 @@ impl<'a> Settings<'a> {
                 let offered = others.into_iter().find(|other| other.name == *runner);
                 RunnersAction::AddFallback(offered.ok_or("the list does not offer it")?.name)
             }
-            Step::MoveFallbackUp { runner } => RunnersAction::MoveFallbackUp(at(runner)?),
-            Step::MoveFallbackDown { runner } => RunnersAction::MoveFallbackDown(at(runner)?),
-            Step::RemoveFallback { runner } => RunnersAction::RemoveFallback(at(runner)?),
+            Step::AnotherModel {} => {
+                self.fallbacks(now)?;
+                RunnersAction::AnotherModel
+            }
+            Step::MoveFallbackUp { entry } => RunnersAction::MoveFallbackUp(at(entry)?),
+            Step::MoveFallbackDown { entry } => RunnersAction::MoveFallbackDown(at(entry)?),
+            Step::RemoveFallback { entry } => RunnersAction::RemoveFallback(at(entry)?),
             Step::RemoveRunner { runner } => {
                 same(&row(runner)?.inherited, &false)?;
                 RunnersAction::RemoveRunner(runner.clone())
@@ -371,10 +387,16 @@ impl<'a> Settings<'a> {
             }
             Step::CreateRunner {} => RunnersAction::CreateRunner,
             Step::CancelRunner {} => RunnersAction::CancelRunner,
-            in_picker => {
-                let rule = self.rule(now)?;
-                RunnersAction::Picker(taken(in_picker, &rule.sections, &rule.dock)?)
-            }
+            in_picker => match self.models_to_add(now) {
+                Some(models) => {
+                    let taken = taken(in_picker, &models.sections, &NO_DOCK)?;
+                    RunnersAction::FallbackModels(taken)
+                }
+                None => {
+                    let rule = self.rule(now)?;
+                    RunnersAction::Picker(taken(in_picker, &rule.sections, &rule.dock)?)
+                }
+            },
         })
     }
 }
@@ -394,9 +416,10 @@ impl Model for Settings<'_> {
 
     fn act(&mut self, step: &Step, now: Timestamp) -> Result<Option<ModelRefresh>, String> {
         let action = self.action(step, now)?;
+        let in_a_rule = self.rule(now).is_ok();
         let reaction = self.model.act(action);
         self.edit(reaction.edits)?;
-        if matches!(step, Step::EnterInSearch {}) {
+        if in_a_rule && matches!(step, Step::EnterInSearch {}) {
             let closed = self.model.act(RunnersAction::Close);
             self.edit(closed.edits)?;
         }
@@ -406,8 +429,8 @@ impl Model for Settings<'_> {
     fn observe(&mut self, step: &Step, now: Timestamp) -> Outcome {
         match step {
             Step::ModelsOpen { open } => {
-                let view = self.model.open_view(now);
-                same(&matches!(view, Some(OpenView::Rule(_))), open)
+                let is_open = self.rule(now).is_ok() || self.models_to_add(now).is_some();
+                same(&is_open, open)
             }
             Step::LeadSays { words } => same(&self.model.lead(), words),
             Step::RunnersShow { runners } => {
@@ -440,18 +463,23 @@ impl Model for Settings<'_> {
                 let shown = ShownFallbacks {
                     title: list.title,
                     entries: rows(list.entries),
-                    empty: list.empty.map(str::to_owned),
+                    moves: list.moves,
+                    empty: list.empty,
                     add: list.add.to_owned(),
                     others: rows(list.others),
+                    foot: FALLBACKS_IN_ORDER.to_owned(),
                 };
                 same(&shown, stated)
             }
             Step::CanSave { can } => same(&self.model.can_save(), can),
             Step::EditsMade { edits } => same(&std::mem::take(&mut self.edits), edits),
-            in_picker => {
-                let rule = self.rule(now)?;
-                shows(in_picker, &rule.sections, rule.no_match, &rule.dock)
-            }
+            in_picker => match self.models_to_add(now) {
+                Some(models) => shows(in_picker, &models.sections, models.no_match, &NO_DOCK),
+                None => {
+                    let rule = self.rule(now)?;
+                    shows(in_picker, &rule.sections, rule.no_match, &rule.dock)
+                }
+            },
         }
     }
 
@@ -482,7 +510,7 @@ fn shown_runner(row: RunnerRow) -> ShownRunner {
 
 fn shown_fallback(row: FallbackRow) -> ShownFallback {
     ShownFallback {
-        name: row.name,
+        name: (row.kind == FallbackKind::Runner).then_some(row.name),
         model: row.model.map(|model| model.label),
         problem: row.problem,
     }

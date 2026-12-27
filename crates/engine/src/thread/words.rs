@@ -278,6 +278,7 @@ pub(super) fn failure(failure: &Failure, attempt: u32, remote: bool) -> String {
             action, response, ..
         } => format!("The forge refused to {action}: {response}"),
         Failure::Session { cause } => session_failure(cause),
+        Failure::Independence { reason } => reason.clone(),
         Failure::Contested { criterion, reason } => format!("Contests {criterion}: {reason}"),
         Failure::Cap { cap, used, allowed } => at_cap(*cap, *used, *allowed),
         Failure::Checkout { expected, found } => {
@@ -294,7 +295,7 @@ pub(super) fn failure(failure: &Failure, attempt: u32, remote: bool) -> String {
     }
 }
 
-fn session_failure(cause: &SessionFailureCause) -> String {
+pub(super) fn session_failure(cause: &SessionFailureCause) -> String {
     capitalized(&cause.message())
 }
 

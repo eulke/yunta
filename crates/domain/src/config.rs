@@ -18,7 +18,7 @@
 
 pub use yunta_provider_catalog::KnownCli;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 
 use schemars::JsonSchema;
@@ -39,7 +39,7 @@ use crate::ingestion::{
 use crate::merge_queue::{
     MergeQueueConfig, MergeQueueMode, StaleApprovalPolicy, DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
 };
-use crate::model::Candidate;
+use crate::model::{Candidate, Fallback, FallbackModel, NotAFallback};
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
 /// Default cost-weighted token ceiling per run.
@@ -473,6 +473,12 @@ pub fn credential_secrets(
         .filter_map(|var| secrets.get(*var).map(|name| (*var, name)))
 }
 
+/// Whether `cli` takes `level`, whatever the model.
+#[must_use]
+pub fn knows_effort(cli: KnownCli, level: &str) -> bool {
+    effort_choices(cli).any(|known| known == level)
+}
+
 pub(crate) fn effort_choices(cli: KnownCli) -> impl Iterator<Item = &'static str> {
     let levels = cli.profile().efforts;
     let adaptive = levels.contains(&"medium") && !levels.contains(&"adaptive");
@@ -506,7 +512,7 @@ pub fn validate_runner_effort(
     }
     if let Some(cli) = resolve_cli(provider, configured) {
         let normalized = trimmed.to_ascii_lowercase();
-        if effort_choices(cli).any(|level| level == normalized) {
+        if knows_effort(cli, &normalized) {
             Ok(normalized)
         } else {
             let options = effort_choices(cli).collect::<Vec<_>>().join(", ");
@@ -522,10 +528,38 @@ pub fn validate_runner_effort(
     }
 }
 
+/// [`validate_runner_effort`] for the level `model` asks for in the list of a runner. The level
+/// it takes from the runner is no mistake of the list, and is left out where the model lacks it.
+pub fn validate_fallback_effort(
+    model: &FallbackModel,
+    configured: Option<&ProviderConfig>,
+) -> Result<(), (String, String)> {
+    let provider = model.provider.as_str();
+    let valid = (model.level()).map(|level| validate_runner_effort(provider, configured, level));
+    valid.transpose().map(drop)
+}
+
 impl RunnerConfig {
     /// Resolve named provider profiles before interpreting provider-specific aliases.
     pub fn known_cli(&self, config: &Config) -> Option<KnownCli> {
         config.host.cli_of(&self.provider)
+    }
+
+    /// What is wrong with the levels that it and the models of its list ask for, each with its
+    /// fix. The profile that says which CLI a provider is can be of another layer, so a layer
+    /// alone does not tell: `providers` are the merged ones.
+    pub fn level_mistakes<'a>(
+        &'a self,
+        providers: &'a BTreeMap<ProviderId, ProviderConfig>,
+    ) -> impl Iterator<Item = (String, String)> + 'a {
+        let own = self.effort.as_deref().and_then(|level| {
+            let configured = providers.get(&self.provider);
+            validate_runner_effort(self.provider.as_str(), configured, level).err()
+        });
+        let listed = self.fallback_models().filter_map(|model| {
+            validate_fallback_effort(model, providers.get(&model.provider)).err()
+        });
+        own.into_iter().chain(listed)
     }
 }
 
@@ -541,9 +575,9 @@ pub struct RunnerConfig {
     /// A level of the model it stands for, or `adaptive` for a model that adapts its own.
     #[serde(default)]
     pub effort: Option<String>,
-    /// The runners that take over in order when the account of this one is refused.
+    /// What takes over, in order, when the account of this one is refused.
     #[serde(default)]
-    pub fallback: Vec<RunnerName>,
+    pub fallback: Vec<Fallback>,
 }
 
 /// MCP server definition in `mcp:`.
@@ -951,6 +985,45 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
+    /// The runners that a session which starts from any of `roots` can go through, each once:
+    /// those, then the ones in their lists, then the ones in the lists of these. A name of no
+    /// runner is left out.
+    #[must_use]
+    pub fn runners_from<'a>(
+        &'a self,
+        roots: impl IntoIterator<Item = &'a RunnerName>,
+    ) -> Vec<(&'a RunnerName, &'a RunnerConfig)> {
+        let mut found: Vec<(&RunnerName, &RunnerConfig)> = Vec::new();
+        let mut names: VecDeque<&RunnerName> = roots.into_iter().collect();
+        while let Some(name) = names.pop_front() {
+            if found.iter().any(|(known, _)| *known == name) {
+                continue;
+            }
+            if let Some(runner) = self.runners.get_key_value(name) {
+                names.extend(runner.1.fallback_runners());
+                found.push(runner);
+            }
+        }
+        found
+    }
+
+    /// What `name` is of when a step, a resume or a list asks for it: the runner called so, or
+    /// the provider called so with its own model and level. `None` for a name no provider can
+    /// have.
+    #[must_use]
+    pub fn definition_of(&self, name: &RunnerName) -> Option<RunnerConfig> {
+        let of_a_provider = || {
+            let provider = ProviderId::parse(name.as_str()).ok()?;
+            Some(RunnerConfig {
+                provider,
+                model: None,
+                effort: None,
+                fallback: Vec::new(),
+            })
+        };
+        self.runners.get(name).cloned().or_else(of_a_provider)
+    }
+
     /// Returns a clone safe to expose over RPC or persist in event logs, redacting any
     /// embedded credentials or local paths in repository URLs and remote names.
     #[must_use]
@@ -1085,6 +1158,23 @@ impl HostConfig {
     pub fn cli_of(&self, provider: &ProviderId) -> Option<KnownCli> {
         let bound = self.resolve_provider_config(provider).ok().flatten();
         resolve_cli(provider.as_str(), bound.map(|(_, profile)| profile))
+    }
+
+    /// Whether a session of `provider` can be asked for `level`, whatever its model. An agent
+    /// Yunta knows nothing about takes any.
+    #[must_use]
+    pub fn knows_effort(&self, provider: &ProviderId, level: &str) -> bool {
+        self.cli_of(provider)
+            .is_none_or(|cli| knows_effort(cli, level))
+    }
+
+    /// The provider that has `name`, also when several profiles bind it and its launch has to
+    /// say so. `None` when no provider has it.
+    fn provider_called(&self, name: &RunnerName) -> Option<ProviderId> {
+        let id = ProviderId::parse(name.as_str()).ok()?;
+        let resolved = self.resolve_provider_config(&id);
+        let is_one = !matches!(resolved, Err(ProviderLookupError::UnknownProvider(_)));
+        is_one.then_some(id)
     }
 
     /// Returns a clone safe to expose over RPC, redacting any embedded username/password
@@ -2381,10 +2471,16 @@ fn parse_runner_config(
     let mut fallback = Vec::new();
     if let Some((_, fb)) = map.get("fallback") {
         for item in fb.as_seq("runner.fallback")? {
-            fallback.push(
-                RunnerName::parse(item.as_str("fallback runner")?)
-                    .map_err(|e| YamlError::at("invalid-id", item.span, e.to_string(), None))?,
-            );
+            let each: Fallback =
+                (item.as_str("runner.fallback")?.parse()).map_err(|e: NotAFallback| {
+                    YamlError::at("invalid-fallback", item.span, e.to_string(), None)
+                })?;
+            if let Fallback::Model(model) = &each {
+                validate_fallback_effort(model, providers.get(&model.provider)).map_err(
+                    |(msg, fix)| YamlError::at("invalid-effort", item.span, msg, Some(fix)),
+                )?;
+            }
+            fallback.push(each);
         }
     }
     Ok(RunnerConfig {
@@ -4884,6 +4980,19 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         }
     }
 
+    // Any layer can define a runner, so it is known here which names of a list are of none.
+    let names: BTreeSet<RunnerName> = out.run.runners.keys().cloned().collect();
+    let lists = (out.run.runners.values_mut()).flat_map(|runner| &mut runner.fallback);
+    for each in lists {
+        let Fallback::Runner(name) = &*each else {
+            continue;
+        };
+        let provider = out.host.provider_called(name);
+        if let Some(provider) = provider.filter(|_| !names.contains(name)) {
+            *each = Fallback::Model(FallbackModel::default_of(provider));
+        }
+    }
+
     out
 }
 
@@ -4990,25 +5099,16 @@ pub fn validate_effective_config_gateways(
             });
         }
         for (runner_name, runner_cfg) in &config.run.runners {
-            if let Err(err) = config.host.resolve_provider_config(&runner_cfg.provider) {
-                return Err(provider_lookup_error_to_issue(runner_name, err));
-            }
-            for fb in &runner_cfg.fallback {
-                if !config.run.runners.contains_key(fb) {
-                    let fb_pid = ProviderId::parse(fb.as_str()).map_err(|e| ConfigGatewayIssue {
-                        rule: "unknown_provider",
-                        message: format!(
-                            "runner `{runner_name}` fallback `{fb}` is not a valid provider id: {e}"
-                        ),
-                        fix: "declare the fallback runner under `runners:` or use a valid provider id"
-                                .to_string(),
-                        provider: fb.to_string(),
-                        runner: Some(runner_name.clone()),
-                    })?;
-                    if let Err(err) = config.host.resolve_provider_config(&fb_pid) {
-                        return Err(provider_lookup_error_to_issue(runner_name, err));
-                    }
+            let listed = runner_cfg.fallback_models().map(|model| &model.provider);
+            for provider in std::iter::once(&runner_cfg.provider).chain(listed) {
+                if let Err(err) = config.host.resolve_provider_config(provider) {
+                    return Err(provider_lookup_error_to_issue(runner_name, err));
                 }
+            }
+            let mut names = runner_cfg.fallback_runners();
+            if let Some(nobody) = names.find(|name| !config.run.runners.contains_key(*name)) {
+                let unknown = ProviderLookupError::UnknownProvider(nobody.to_string());
+                return Err(provider_lookup_error_to_issue(runner_name, unknown));
             }
         }
         for (pid, pcfg) in &config.host.providers {
@@ -5785,6 +5885,47 @@ runners:
         };
         assert_eq!(effort("builder"), Some("high"));
         assert_eq!(effort("other"), Some("HIGH"));
+    }
+
+    /// In a list, a name is of a runner that any layer defines. The name of a provider alone
+    /// stands for what that provider runs by default, as any model of a list. What nothing is
+    /// called stays as it was written, for the refusal that names it.
+    #[test]
+    fn a_list_tells_a_runner_from_a_provider_once_every_layer_is_in() {
+        let person = "version: 1\nproviders:\n  team: { cli: claude }\nrunners:\n  \
+                      codex: { provider: claude }\n";
+        let project = "version: 1\nrunners:\n  builder:\n    provider: claude\n    \
+                       fallback: [codex, antigravity, agy, team, opsu]\n";
+        let layers = [
+            parse_config(person, ConfigScope::Person).unwrap(),
+            parse_config(project, ConfigScope::Project).unwrap(),
+        ];
+        let list = |layers: &[ConfigLayer]| -> Vec<String> {
+            let builder = RunnerName::parse("builder").unwrap();
+            let runners = resolve_layers(layers).run.runners;
+            runners[&builder]
+                .fallback
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            list(&layers),
+            [
+                "codex",
+                "antigravity/auto:default",
+                "agy/auto:default",
+                "team/auto:default",
+                "opsu"
+            ]
+        );
+        assert_eq!(list(&layers[1..])[..1], ["codex/auto:default"]);
+        let unknown = validate_effective_config_gateways(&resolve_layers(&layers), None);
+        assert_eq!(
+            unknown.unwrap_err().message,
+            "runner `builder`: unknown provider `opsu`; configure it under `providers:` or use a \
+             built-in CLI"
+        );
     }
 
     #[test]
@@ -6812,8 +6953,8 @@ providers:
         // Explicit profile `us-dev` validates cleanly despite unrelated `stale-alias`.
         let launches = |runner: &str| {
             let runner = RunnerName::parse(runner).unwrap();
-            let run = &resolved.run;
-            RunModels::default().candidates_without_picks(run, run.default_loads, &runner)
+            let loads = resolved.run.default_loads;
+            RunModels::default().line_of_a_runner(&resolved, loads, &runner)
         };
         let us_only = launches("us-dev");
         assert!(validate_effective_config_gateways(&resolved, Some(&us_only)).is_ok());

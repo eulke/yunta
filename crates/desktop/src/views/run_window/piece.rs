@@ -9,11 +9,12 @@
 use std::rc::Rc;
 
 use gpui::SharedString;
-use yunta_domain::config::KnownCli;
 use yunta_domain::document::{Part, Passage, PlanChoice};
 use yunta_domain::id::{DecisionId, Digest, RunId, SessionId, Timestamp};
+use yunta_domain::relay::Figure;
 use yunta_protocol::thread::{ChangedFile, FactTone, StepState, ThreadTask};
 use yunta_protocol::views::FindingView;
+use yunta_render::relay::Relay;
 use yunta_render::run_window::{
     Action, ChatAct, KeptNote, LineTone, NoteStanding, QuestionRow, Quoted, Quoting, ToolRow,
     WaitingDecision,
@@ -21,7 +22,7 @@ use yunta_render::run_window::{
 
 use super::evidence::code::CodeLine;
 use super::record::Narrowed;
-use super::roll::{Frame, Row};
+use super::roll::{Frame, Goes, Line, Row};
 use super::text::{Spot, Words};
 use crate::run_window::{Evidence, Pointed, RecordSection, RunScreen};
 
@@ -65,6 +66,11 @@ pub(super) enum Does {
     OpenWorkflow,
     CompareInHealth,
     Narrow(Narrowed),
+    /// Goes to the list of who takes over from `runner`, in Settings, by the link `from`.
+    ChooseWhoTakesOver {
+        runner: String,
+        from: SharedString,
+    },
 }
 
 /// A stretch of the quiet line under a person's words.
@@ -137,6 +143,9 @@ pub(super) struct StepLine {
     /// How it went, or who does it.
     pub(super) says: SharedString,
     pub(super) says_who: bool,
+    /// Who worked in it, as somebody hears it, where another model came in and `says` leaves
+    /// that out.
+    pub(super) changed: Option<SharedString>,
     pub(super) state: StepState,
     pub(super) began: Timestamp,
     pub(super) ended: Option<Timestamp>,
@@ -151,6 +160,18 @@ pub(super) struct Title {
     pub(super) opens: Option<Does>,
     /// The link at the far end.
     pub(super) link: Option<(SharedString, Does)>,
+}
+
+/// The models of a figure, each with its mark, in a line that says more.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Who {
+    pub(super) before: SharedString,
+    /// What stands before is the title of what follows.
+    pub(super) titles: bool,
+    pub(super) figure: Figure,
+    pub(super) after: SharedString,
+    /// The whole of it, as somebody hears it.
+    pub(super) heard: SharedString,
 }
 
 /// A name with its value, and what a press on the value does.
@@ -201,6 +222,8 @@ pub(super) enum Piece {
         spot: Spot,
         words: Words,
         voice: Voice,
+        /// The model that wrote them, after their end, when it is not the one a person picked.
+        by: Option<SharedString>,
     },
     /// A stretch of what a command printed.
     Printed {
@@ -219,11 +242,8 @@ pub(super) enum Piece {
         label: SharedString,
         does: Does,
     },
-    /// A model at work, after the mark of the agent that runs it.
-    Model {
-        cli: Option<KnownCli>,
-        words: SharedString,
-    },
+    /// Who answers, between what stands before and after it.
+    Who(Box<Who>),
     Values(Vec<NamedValue>),
     Buttons(Vec<(SharedString, Does)>),
     /// Something that opens in place, by its own words.
@@ -263,6 +283,11 @@ pub(super) enum Piece {
     Live(SessionId),
     Call {
         call: Box<ToolRow>,
+        open: bool,
+    },
+    /// Another model comes in here.
+    Relay {
+        relay: Rc<Relay>,
         open: bool,
     },
 
@@ -325,6 +350,8 @@ pub(super) enum Piece {
     // The side chat.
     /// A line between two exchanges: where the run was from there on.
     Moment(SharedString),
+    /// The model that answered where the one of the chat does not.
+    By(SharedString),
     /// What the answer reads meanwhile.
     Reading(SharedString),
     /// What an answer is about, each one a way to it.
@@ -522,7 +549,14 @@ impl<'a> Telling<'a> {
     ) {
         let spot = Spot::whole(self.key(name));
         let words = Words::coded(&words.into());
-        self.put(name, above, Piece::Say { spot, words, voice });
+        let by = None;
+        let piece = Piece::Say {
+            spot,
+            words,
+            voice,
+            by,
+        };
+        self.put(name, above, piece);
     }
 
     pub(super) fn heading(&mut self, name: &str, above: f32, words: impl Into<SharedString>) {
@@ -580,6 +614,26 @@ impl<'a> Telling<'a> {
         rows(self);
         for row in self.rows.get_mut(from..).unwrap_or_default() {
             row.frame = Frame::Chosen;
+        }
+    }
+
+    /// Puts beside what `rows` writes the line along what another model did, which `goes` that far
+    /// beside the last row.
+    pub(super) fn along(&mut self, goes: Goes, rows: impl FnOnce(&mut Self)) {
+        let from = self.rows.len();
+        rows(self);
+        if goes == Goes::Nowhere {
+            return;
+        }
+        let beside = self.rows.get_mut(from..).unwrap_or_default();
+        for row in beside.iter_mut() {
+            row.line = Line {
+                comes: true,
+                goes: Goes::Down,
+            };
+        }
+        if let Some(last) = beside.last_mut() {
+            last.line.goes = goes;
         }
     }
 

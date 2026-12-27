@@ -1,8 +1,12 @@
 //! Real `Step::RunAgent` execution loop and core confined session driver:
 //! per-session proxy & 17-tool Unix server, live provider streaming, token cap
-//! enforcement, handover down the runner chain when an account refuses the session (its quota
-//! exhausted or its credential refused), and closing judgment. When every runner of the chain
-//! was refused, the visit fails with the last refusal and its failure decision asks the person.
+//! enforcement, handover down the runner chain when a session is lost to a cause that hands over
+//! (its account, its model or its request refused), and closing judgment. When every runner of
+//! the chain was refused, the visit fails with the last refusal and its failure decision asks the
+//! person.
+//!
+//! A CLI can move a session to another model by itself. When `SessionPolicy` turns that model
+//! down, the session takes nothing of it and ends, and the next one of the chain goes on.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -24,6 +28,7 @@ use yunta_domain::id::{
     Digest, GateId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
+use yunta_domain::session_model::SessionModel;
 use yunta_domain::workflow::{Independence, NodeCriterion, NodeKind, OutputType, PermissionsMode};
 use yunta_exec::prompt::HandoverDigest;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -34,8 +39,9 @@ use yunta_providers::launch::{
     RunToken, StateAccess,
 };
 use yunta_providers::port::{
-    DefaultPolicyBroker, PolicyBroker, Session, SessionEnd, SessionEvent, SessionFailureCause,
-    SessionSpec, StopReason as ProviderStopReason, Turn, Usage,
+    DefaultPolicyBroker, ModelReport, PermissionDecision, PolicyBroker, Session, SessionEnd,
+    SessionEvent, SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, Usage,
+    WhenFlagged,
 };
 use yunta_providers::skills::SkillSpec;
 use yunta_sandbox::hardlink::verify_no_hardlink_aliases;
@@ -53,23 +59,25 @@ use crate::exec_loop::confinement::{
     expand_protected_paths_with_judges, hard_unconditional_protected_patterns,
     resolve_declared_secrets, ProviderNetwork, SessionBoxInput,
 };
+use crate::exec_loop::cut::{CutSession, Next};
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
-    build_compiled_visit_prompt, build_handover_digest, build_parked_resume_turn_prompt,
+    build_compiled_visit_prompt, build_handover_digest, build_resumed_turn_prompt,
     build_system_rules, collect_carried_notes, collect_recommended_gate_menus,
-    collect_resolved_parked_context, find_parked_resume_candidate, load_and_render_prompt,
-    load_node_skills, resolve_context_reads, resolve_runner_chain, resolve_scope_patterns,
-    ParkedResumeCandidate, ResolvedRunner,
+    collect_resolved_parked_context, line_of_the_step, load_and_render_prompt, load_node_skills,
+    resolve_context_reads, resolve_line, resolve_scope_patterns, ResolvedRunner,
 };
+use crate::exec_loop::session_policy::{SessionPolicy, TurnedDown};
 use crate::exec_loop::witness::{CertificateCheck, LoginChange, LoginWatch};
 use crate::exec_loop::{
     collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
     next_temp_nonce, short_run_id, LiveSessionHandle, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::model_picks::Reviewers;
-use crate::model_views::reviewers_that_ran;
+use crate::model_views::{asked_model, reviews_done, reviews_of, Reviews, UNSAID};
 use crate::reach::Place;
 use crate::refusal::LaunchFailure;
+use crate::session_links::{SessionLinks, Work};
 use crate::tools::session_handler::{
     CarriedNoteInfo, CommandEvalTarget, SessionRunToolHandler, SessionToolRuntime, SessionToolState,
 };
@@ -133,6 +141,54 @@ fn matches_review_checkout(engine: &Engine, tree: &std::path::Path, candidate: &
         && matches!(git.is_dirty(tree), Ok(false))
 }
 
+/// The turns of `events`, by session and start, that never left for their CLI, so that what they
+/// carried was not told to anybody.
+fn turns_not_sent(events: &[Event]) -> BTreeSet<(&SessionId, u64)> {
+    let not_sent = events.iter().filter_map(|event| match &event.body {
+        EventBody::TurnFinished {
+            session,
+            stop_reason,
+            metrics: Some(metrics),
+            ..
+        } if stop_reason == "not_sent" => Some((session, metrics.start?)),
+        _ => None,
+    });
+    not_sent.collect()
+}
+
+/// What the person said to `last` and to the sessions it goes on from while they worked, in the
+/// order they were told it. An instruction no turn carried is not here: the next one gets it as
+/// its own.
+fn told_until(events: &[Event], last: &SessionId) -> Vec<Digest> {
+    let sessions = SessionLinks::of(events).up_to(last);
+    let not_sent = turns_not_sent(events);
+    let told = events.iter().filter_map(|event| match &event.body {
+        EventBody::TurnStarted {
+            session,
+            carried_messages,
+            ..
+        } if sessions.contains(&session) && !not_sent.contains(&(session, event.seq.get())) => {
+            Some(carried_messages)
+        }
+        _ => None,
+    });
+    told.flatten().cloned().collect()
+}
+
+/// The text of the instruction `digest` that a person gave a session.
+fn instruction(engine: &Engine, digest: &Digest) -> Result<String, ProtocolError> {
+    let bytes = engine.blobs().get(digest).ok();
+    bytes
+        .filter(|bytes| Digest::of_bytes(bytes) == *digest)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| {
+            ProtocolError::invalid(
+                "missing_instruction",
+                "Cannot recover an instruction a person gave a session",
+            )
+        })
+}
+
 /// Reconstruct messages accepted before an interrupted turn ended but never
 /// carried by a subsequent start. A different assignment must not receive them.
 fn undelivered_messages(
@@ -158,7 +214,7 @@ fn undelivered_messages(
     // Bind ownership before processing messages. Logs without the opening role
     // still identify it in the first allocation, possibly after a message.
     let mut roles = BTreeMap::new();
-    let mut not_sent = BTreeSet::new();
+    let not_sent = turns_not_sent(events);
     for event in events {
         match &event.body {
             EventBody::SessionOpened {
@@ -176,16 +232,6 @@ fn undelivered_messages(
                 ..
             } if &a.node == owner && a.task.as_ref() == task => {
                 roles.insert(session, a.role.as_ref());
-            }
-            EventBody::TurnFinished {
-                session,
-                stop_reason,
-                metrics: Some(metrics),
-                ..
-            } if stop_reason == "not_sent" => {
-                if let Some(start) = metrics.start {
-                    not_sent.insert((session, start));
-                }
             }
             _ => {}
         }
@@ -423,7 +469,6 @@ pub async fn execute_run_agent(
     };
     let (granted_scope, decision_resolutions) =
         collect_resolved_parked_context(engine, events, &node, None);
-    let parked_resume = find_parked_resume_candidate(events, &node, None);
     let recommended_gate_menus =
         collect_recommended_gate_menus(&checked.workflow, node.leaf().as_str());
     let (accepted_plan_digest, accepted_plan_session, accepted_plan) = match resolved_docs.plan {
@@ -545,34 +590,35 @@ pub async fn execute_run_agent(
         if !ensure_candidate()? {
             return Ok(false);
         }
-        let seats = wf_node.seats(&checked.workflow.defaults);
-        if seats.len() != agent_node.runners.len() {
+        let (workflow, taken) = (&checked.workflow, &state.taken_seats);
+        let place = crate::reach::place(node.clone(), wf_node, workflow, &state.config, taken);
+        let is_whole = |place: &Place| place.seats.len() == agent_node.runners.len();
+        let Some(mut place) = place.filter(is_whole) else {
             return Err(ProtocolError::invalid(
                 "review_role",
                 "Cannot assign all review roles",
             ));
-        }
-        let distinct = crate::reach::distinct(&wf_node.kind);
+        };
         let mut pending = Vec::new();
-        for seat in &seats {
-            // A single resume override cannot represent several independent roles.
-            let models = &state.models;
-            let mut chain =
-                resolve_runner_chain(&launch_config, models, &[], &node, loads, Some(seat))?;
-            if distinct.is_some() {
-                // A fallback may share another role's identity.
-                chain.truncate(1);
-            }
-            pending.push((&seat.role, chain));
+        for seat in &place.seats {
+            let line = place.line(&launch_config, &state.models, seat);
+            let chain = resolve_line(&line, &launch_config)?;
+            let work = Work {
+                step: &node,
+                task: None,
+                role: Some(&seat.role),
+            };
+            let cut = CutSession::find(events, work, &chain);
+            pending.push((seat.role.clone(), chain, cut));
         }
-        let mut reviewed = reviewers_that_ran(events, state, &node);
-        let to_launch = (pending.iter()).filter(|(role, _)| !reviewed.contains_key(*role));
+        place.reviewed = reviews_done(events, state, &node, place.distinct).models();
+        let to_launch = (pending.iter()).filter(|(role, ..)| !place.reviewed.contains_key(role));
         let knowledge = match SessionKnowledge::prepare(
             engine,
             run_id,
             state,
             &node_attributes,
-            to_launch.filter_map(|(_, chain)| chain.first()),
+            to_launch.filter_map(|(_, chain, cut)| chain.get(cut.as_ref().map_or(0, |cut| cut.at))),
         ) {
             Ok(knowledge) => knowledge,
             Err(failure) => {
@@ -612,48 +658,34 @@ pub async fn execute_run_agent(
                 ProtocolError::new(ErrorCode::Internal, Some("review_inputs"), e.to_string())
             })?,
         );
-        let mut reports = BTreeMap::new();
         // A completed visit consumes its reports. A failed or interrupted attempt keeps
         // independently judged reports on the exact same inputs.
-        for event in events.iter().rev() {
-            match &event.body {
-                EventBody::NodeFinished { node: owner, .. } if *owner == node => break,
-                EventBody::ReviewCompleted {
-                    node: owner,
-                    candidate,
-                    contract: digest,
-                    role,
-                    outputs,
-                    ..
-                } if *owner == node
-                    && candidate == &base_commit
-                    && digest == &contract
-                    && review_evidence_exists(engine, &declared_outputs, outputs) =>
-                {
-                    reports
-                        .entry(role.clone())
-                        .or_insert_with(|| outputs.clone());
-                }
-                _ => {}
-            }
-        }
-        pending.retain(|(role, _)| !reports.contains_key(*role));
+        let reviews_that_count = |events| {
+            let mut reviews = reviews_of(events, &node, Some(visit));
+            reviews.retain(|review| {
+                review.candidate == base_commit
+                    && *review.contract == contract
+                    && review_evidence_exists(engine, &declared_outputs, review.outputs)
+            });
+            Reviews::that_count(reviews, place.distinct)
+        };
+        let counted = reviews_that_count(events).counted.into_iter();
+        let mut reports: BTreeMap<_, _> = counted
+            .map(|review| (review.role.clone(), review.outputs.clone()))
+            .collect();
+        pending.retain(|(role, ..)| !reports.contains_key(role));
         // A review made on other inputs is made again, with the model its reviewer has now.
-        reviewed.retain(|role, _| reports.contains_key(role));
-        let place = crate::reach::place(node.clone(), wf_node, &checked.workflow, &state.config);
-        let alike = place.and_then(|place| {
-            let place = Place { reviewed, ..place };
-            Reviewers::of(&place, &launch_config, &state.models)?.alike(&launch_config.host)
-        });
-        if let Some(problem) = alike {
+        place.reviewed.retain(|role, _| reports.contains_key(role));
+        let reviewers = Reviewers::of(&place, &launch_config, &state.models);
+        if let Some(problem) = reviewers.and_then(|them| them.alike(&launch_config.host)) {
             engine.append_next_event(
                 run_id,
                 Actor::engine(),
                 EventBody::NodeFailed {
                     node,
                     visit,
-                    failure: Failure::Guards {
-                        red: vec![problem.message],
+                    failure: Failure::Independence {
+                        reason: problem.message,
                     },
                     retry_at: None,
                 },
@@ -694,7 +726,7 @@ pub async fn execute_run_agent(
             }
             let (batch, rest) = pending.split_at(slots);
             pending = rest;
-            let futs = batch.iter().map(|(runner_name, chain)| {
+            let futs = batch.iter().map(|(role, chain, cut)| {
                 let inv = SessionInvocation {
                     run_id: run_id.clone(),
                     state: state.clone(),
@@ -741,7 +773,7 @@ pub async fn execute_run_agent(
                     keep_open_for_integration: false,
                     recovered_feedback: None,
                     repairing_integration: false,
-                    parked_resume: None,
+                    cut: cut.clone(),
                     knowledge_rag: agent_node.knowledge_rag.clone(),
                     run_starter_actor_kind: starter_actor_kind,
                     node_timeout,
@@ -749,7 +781,7 @@ pub async fn execute_run_agent(
                     node_attributes: node_attributes.clone(),
                     allows_protected_proposal: allows_protected_proposal.clone(),
                 };
-                let role = (*runner_name).clone();
+                let role = role.clone();
                 let review = ReviewAssignment {
                     role: role.clone(),
                     contract: contract.clone(),
@@ -759,79 +791,58 @@ pub async fn execute_run_agent(
                 async move { (role, run_assigned_session(engine, inv, Some(review)).await) }
             });
             let outcomes = futures_util::future::join_all(futs).await;
+            let (mut waits, mut failed) = (false, None);
             for (role, res) in outcomes {
                 match res? {
                     VisitOutcome::Finished { outputs, .. } => {
                         reports.insert(role, outputs);
                     }
-                    VisitOutcome::Parked => return Ok(true),
+                    VisitOutcome::Parked => waits = true,
                     VisitOutcome::Stopped(reason) => {
                         emit_run_stopped(engine, run_id, reason)?;
                         return Ok(true);
                     }
-                    VisitOutcome::Failed(failure) => {
-                        engine.append_next_event(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::NodeFailed {
-                                node,
-                                visit,
-                                failure,
-                                retry_at: None,
-                            },
-                        )?;
-                        return Ok(false);
-                    }
+                    VisitOutcome::Failed(failure) => failed = failed.or(Some(failure)),
                 }
             }
-        }
-        if !ensure_candidate()? {
-            return Ok(false);
-        }
-        if agent_node.independence == Independence::Model {
-            let mut actual = BTreeMap::new();
-            let mut roles = BTreeMap::new();
-            for event in engine.events_for_run(run_id)? {
-                match event.body {
-                    EventBody::NodeFinished { node: owner, .. } if owner == node => roles.clear(),
-                    EventBody::SessionModelResolved { session, model } => {
-                        actual.insert(session, model);
-                    }
-                    EventBody::ReviewCompleted {
-                        node: owner,
-                        candidate,
-                        contract: digest,
-                        role,
-                        session,
-                        ..
-                    } if owner == node && candidate == base_commit && digest == contract => {
-                        roles.insert(role, session);
-                    }
-                    _ => {}
-                }
+            // Every reviewer reads the answer, so the step goes on with all of them once it is
+            // there, whatever became of one meanwhile.
+            if waits {
+                return Ok(true);
             }
-            let distinct = seats
-                .iter()
-                .filter_map(|seat| actual.get(roles.get(&seat.role)?))
-                .collect::<BTreeSet<_>>();
-            if distinct.len() != agent_node.runners.len() {
+            if let Some(failure) = failed {
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
                     EventBody::NodeFailed {
                         node,
                         visit,
-                        failure: Failure::Guards {
-                            red: vec!["Reviewers must confirm distinct models".into()],
-                        },
+                        failure,
                         retry_at: None,
                     },
                 )?;
                 return Ok(false);
             }
         }
+        if !ensure_candidate()? {
+            return Ok(false);
+        }
+        // The model a review started on is not always the one that finished it.
+        if let Some(alike) = reviews_that_count(&engine.events_for_run(run_id)?).alike {
+            engine.append_next_event(
+                run_id,
+                Actor::engine(),
+                EventBody::NodeFailed {
+                    node,
+                    visit,
+                    failure: Failure::Independence { reason: alike },
+                    retry_at: None,
+                },
+            )?;
+            return Ok(false);
+        }
         let mut merged_outputs = BTreeMap::new();
-        for seat in &seats {
+        for seat in &place.seats {
             if let Some(outputs) = reports.remove(&seat.role) {
                 merged_outputs.extend(outputs);
             }
@@ -854,14 +865,13 @@ pub async fn execute_run_agent(
         return Ok(!completed);
     }
 
-    let runners = resolve_runner_chain(
-        &launch_config,
-        &state.models,
-        events,
-        &node,
-        loads,
-        wf_node.seats(&checked.workflow.defaults).first(),
-    )?;
+    let runners = line_of_the_step(&launch_config, state, &node, wf_node, &checked.workflow)?;
+    let work = Work {
+        step: &node,
+        task: None,
+        role: None,
+    };
+    let cut = CutSession::find(events, work, &runners);
 
     let outcome = Box::pin(run_confined_session(
         engine,
@@ -911,7 +921,7 @@ pub async fn execute_run_agent(
             keep_open_for_integration: false,
             recovered_feedback: None,
             repairing_integration: false,
-            parked_resume,
+            cut,
             knowledge_rag: agent_node.knowledge_rag.clone(),
             run_starter_actor_kind: starter_actor_kind,
             node_timeout,
@@ -1029,7 +1039,8 @@ pub(crate) struct SessionInvocation {
     pub(crate) run_approved_judge_paths: BTreeSet<String>,
     pub(crate) keep_open_for_integration: bool,
     pub(crate) repairing_integration: bool,
-    pub(crate) parked_resume: Option<ParkedResumeCandidate>,
+    /// The session whose work this visit goes on with. Absent when it begins the work.
+    pub(crate) cut: Option<CutSession>,
     pub(crate) knowledge_rag: Vec<yunta_domain::id::SourceId>,
     pub(crate) run_starter_actor_kind: yunta_domain::event::ActorKind,
     pub(crate) node_timeout: Option<Duration>,
@@ -1056,8 +1067,8 @@ pub(crate) struct OpenTaskSession {
     provider_id: yunta_domain::id::ProviderId,
     /// Whether the model it says is the one its provider runs by default in this run.
     runs_the_default: bool,
-    recorded_model: String,
-    model_resolved_logged: bool,
+    model: SessionModel,
+    policy: Arc<SessionPolicy>,
     writes_tree: bool,
     redactor: yunta_sandbox::env::SecretRedactor,
     session: Session,
@@ -1066,7 +1077,7 @@ pub(crate) struct OpenTaskSession {
     proxy: Option<EgressProxy>,
     #[cfg(unix)]
     loopback_bridges: Vec<yunta_sandbox::loopback_bridge::LoopbackBridge>,
-    _tool_server: RunToolServer,
+    tool_server: RunToolServer,
     tool_state: Arc<Mutex<SessionToolState>>,
     steer_inbox: Arc<Mutex<VecDeque<(String, Digest, bool)>>>,
     turn_ordinal: u32,
@@ -1087,12 +1098,13 @@ pub(crate) struct OpenTaskSession {
     degraded_caps_logged: BTreeSet<String>,
 }
 
-/// A driver returns either a workflow outcome or a request for another runner.
-/// Only an exhausted quota or a refused credential allows a handover.
+/// How the turns of a session ended: with an outcome of the visit, or with its work for the next
+/// one of the line.
 enum SessionExit {
     Visit(VisitOutcome),
-    /// The provider account refused the session; `cause` is the failure the visit records when
-    /// no runner of the chain is left.
+    /// The session cannot go on, for a `cause` that hands its work over
+    /// ([`DomainSessionFailureCause::hands_over`]). The visit fails with it when nobody of the
+    /// line is left.
     Handover {
         cause: DomainSessionFailureCause,
         detail: String,
@@ -1101,6 +1113,19 @@ enum SessionExit {
     /// went silent, or reported an error Yunta does not classify. What Yunta reads itself may
     /// still name a cause before the failure is recorded.
     Unexplained(DomainSessionFailureCause),
+}
+
+impl SessionExit {
+    /// The runner would meet again a model that its CLI moved to, so only the next one of the line
+    /// can go on. Its own is what the step asks for, so the visit fails when that one is forbidden,
+    /// as it does when it cannot open its first session.
+    fn turned_down(TurnedDown { cause, detail, .. }: TurnedDown) -> Self {
+        if cause.hands_over() {
+            Self::Handover { cause, detail }
+        } else {
+            Self::Visit(VisitOutcome::Failed(Failure::Session { cause }))
+        }
+    }
 }
 
 impl OpenTaskSession {
@@ -1142,6 +1167,54 @@ impl OpenTaskSession {
                 limit,
             }),
         )
+    }
+
+    /// Takes in what the CLI says of its model, and gives back the one that the policy of the
+    /// session, by its `decision`, turned down. The log keeps what the CLI said of any other, and
+    /// whatever asks what this session runs reads it from there on.
+    fn hears_model(
+        &mut self,
+        engine: &Engine,
+        report: ModelReport,
+        decision: &PermissionDecision,
+    ) -> Result<Option<TurnedDown>, ProtocolError> {
+        if let PermissionDecision::Deny { .. } = decision {
+            return Ok(self.policy.turned_down());
+        }
+        let said = self.policy.said_of(self.model.own(), report);
+        if self.model.is_news(&said) {
+            engine.append_next_event(
+                &self.inv.run_id,
+                Actor::engine(),
+                EventBody::SessionModelResolved {
+                    session: self.session_id.clone(),
+                    said: said.clone(),
+                },
+            )?;
+            self.model.hears(&said);
+            self.observe_model(engine, true, &[]);
+        }
+        Ok(None)
+    }
+
+    /// Keeps among what the provider runs the model of this session, once its CLI `named` it,
+    /// and the `available` ones it may switch to. A stand-in is not what the provider runs by
+    /// default.
+    fn observe_model(&self, engine: &Engine, named: bool, available: &[String]) {
+        let runs_its_own = named && self.model.stand_in().is_none();
+        engine.record_observed_provider_models(
+            &self.inv.launch_config.host,
+            &self.provider_id,
+            runs_its_own.then_some(self.model.own().id.as_str()),
+            self.runs_the_default,
+            available,
+        );
+    }
+
+    /// Whether it left the person a decision that whoever goes on with its work starts with.
+    fn asked_the_person(&self) -> bool {
+        let tools = self.tool_state.lock();
+        tools.is_ok_and(|tools| tools.parked_decision.is_some())
     }
 
     /// A warm repair belongs to this session. Only the runner chain can hand work to another
@@ -1224,6 +1297,9 @@ impl OpenTaskSession {
                 {
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
+            }
+            if let Some(model) = self.policy.turned_down() {
+                return Ok(SessionExit::turned_down(model));
             }
             let project_id = self
                 .inv
@@ -1311,6 +1387,9 @@ impl OpenTaskSession {
                 ..Default::default()
             };
             let expected_turn = format!("turn-{}", self.turn_ordinal);
+            let mut turned_down: Option<TurnedDown> = None;
+            let mut failed_before_turned_down = false;
+            let mut last_words = String::new();
             let mut terminal_fail = None;
             let mut buffered = None;
             if let Err(err) = self
@@ -1415,6 +1494,16 @@ impl OpenTaskSession {
                         },
                     }
                 };
+                // A CLI writes on until the interrupt reaches it.
+                let is_of_the_end = matches!(
+                    ev,
+                    SessionEvent::Usage(_)
+                        | SessionEvent::TurnEnded { .. }
+                        | SessionEvent::Ended(_)
+                );
+                if turned_down.is_some() && !is_of_the_end {
+                    continue;
+                }
                 match ev {
                     SessionEvent::Voice { delta } => {
                         self.voice_seq = self.voice_seq.saturating_add(1);
@@ -1428,6 +1517,7 @@ impl OpenTaskSession {
                             turn: Some(self.turn_ordinal),
                             kind: "voice".to_string(),
                             text: self.redactor.redact(&delta),
+                            stand_in: self.model.stand_in_view().map(Box::new),
                         };
                         self.say(engine, frame);
                     }
@@ -1444,6 +1534,7 @@ impl OpenTaskSession {
                             &tool,
                             phase,
                             *details,
+                            self.model.stand_in_view(),
                             &self.redactor,
                             &mut metrics,
                             tokio::time::Instant::now(),
@@ -1497,31 +1588,18 @@ impl OpenTaskSession {
                             );
                         }
                     }
-                    SessionEvent::ModelResolved { model } => {
-                        let trimmed = model.trim();
-                        if !trimmed.is_empty() {
-                            engine.record_observed_provider_models(
-                                &self.inv.launch_config.host,
-                                &self.provider_id,
-                                Some(trimmed),
-                                self.runs_the_default,
-                                &[],
-                            );
-                            if !self.model_resolved_logged || self.recorded_model != trimmed {
-                                if let Err(err) = engine.append_next_event(
-                                    &self.inv.run_id,
-                                    Actor::engine(),
-                                    EventBody::SessionModelResolved {
-                                        session: self.session_id.clone(),
-                                        model: trimmed.to_string(),
-                                    },
-                                ) {
-                                    stream_error = Some(err);
-                                    break;
-                                }
-                                self.recorded_model = trimmed.to_string();
-                                self.model_resolved_logged = true;
+                    SessionEvent::Model { report, decision } => {
+                        match self.hears_model(engine, report, &decision) {
+                            Ok(heard) => turned_down = heard,
+                            Err(err) => {
+                                stream_error = Some(err);
+                                break;
                             }
+                        }
+                        if turned_down.is_some() {
+                            failed_before_turned_down = terminal_fail.is_some();
+                            // best-effort: end a turn that nothing more is taken of.
+                            let _ = self.session.control.interrupt().await;
                         }
                     }
                     SessionEvent::Notice { .. } | SessionEvent::Permission { .. } => {}
@@ -1572,7 +1650,13 @@ impl OpenTaskSession {
                                 terminal_fail = Some(cap_fail);
                             }
                         }
-                        self.last_response_text = response_text;
+                        last_words = response_text;
+                        // How the process ended says more than a failure nobody could name.
+                        if let ProviderStopReason::Failed(cause) = &stop_reason {
+                            if cause.is_refusal() {
+                                terminal_fail.get_or_insert_with(|| cause.clone());
+                            }
+                        }
                         turn_stop = Some(stop_reason);
                         break;
                     }
@@ -1604,19 +1688,24 @@ impl OpenTaskSession {
                 return Err(err);
             }
 
-            // A provider can report a refusal as a turn error before the session
-            // ends. Resolve its cause before persisting the reservation outcome.
-            if terminal_fail.is_none() {
-                while let Ok(buffered) = self.session.events.try_recv() {
-                    if let SessionEvent::Ended(SessionEnd::Failed(cause)) = buffered {
-                        terminal_fail = Some(cause);
+            // What waits behind the end of the turn can still name its model, or how the process
+            // ended. Both are read before the turn and its reservation are recorded.
+            let mut late_reports = Vec::new();
+            while let Ok(buffered) = self.session.events.try_recv() {
+                match buffered {
+                    SessionEvent::Ended(SessionEnd::Failed(cause)) => {
+                        terminal_fail.get_or_insert(cause);
                         break;
                     }
+                    SessionEvent::Model { report, decision } => {
+                        late_reports.push((report, decision));
+                    }
+                    _ => {}
                 }
             }
             if terminal_fail.is_none() {
-                if let Some(ProviderStopReason::Error { message }) = &turn_stop {
-                    terminal_fail = Some(yunta_providers::port::classify_provider_error(message));
+                if let Some(ProviderStopReason::Failed(cause)) = &turn_stop {
+                    terminal_fail = Some(cause.clone());
                 } else if turn_stop.is_none() {
                     terminal_fail = Some(SessionFailureCause::Died {
                         exit_code: None,
@@ -1669,20 +1758,17 @@ impl OpenTaskSession {
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
                 if latest.status == yunta_domain::event::RunStatus::Stopped {
-                    let stop_str = match &turn_stop {
-                        Some(ProviderStopReason::EndTurn) => "end_turn".to_string(),
-                        Some(ProviderStopReason::Interrupted) => "interrupted".to_string(),
-                        Some(ProviderStopReason::MaxTokens) => "max_tokens".to_string(),
-                        Some(ProviderStopReason::Error { message }) => format!("error: {message}"),
-                        None => "ended".to_string(),
-                    };
+                    for (report, decision) in late_reports {
+                        // best-effort: a closing run can refuse one more event.
+                        let _ = self.hears_model(engine, report, &decision);
+                    }
                     // best-effort: record final turn usage while run log is still non-final.
                     let _ = active.finish(
                         engine,
                         EventBody::TurnFinished {
                             session: self.session_id.clone(),
                             usage: turn_usage.to_token_totals(),
-                            stop_reason: stop_str,
+                            stop_reason: how_it_stopped(turn_stop.as_ref()),
                             metrics: Some(metrics),
                         },
                     );
@@ -1694,24 +1780,29 @@ impl OpenTaskSession {
                             .as_ref()
                             .map_or("default", yunta_domain::id::ProjectId::as_str),
                         turn_usage.weighted_tokens,
-                        (!self.recorded_model.is_empty()).then_some(self.recorded_model.as_str()),
+                        Some(&self.model.now().id),
                     );
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
             }
-            let stop_str = match &turn_stop {
-                Some(ProviderStopReason::EndTurn) => "end_turn".to_string(),
-                Some(ProviderStopReason::Interrupted) => "interrupted".to_string(),
-                Some(ProviderStopReason::MaxTokens) => "max_tokens".to_string(),
-                Some(ProviderStopReason::Error { message }) => format!("error: {message}"),
-                None => "ended".to_string(),
-            };
+            for (report, decision) in late_reports {
+                if turned_down.is_some() {
+                    break;
+                }
+                turned_down = self.hears_model(engine, report, &decision)?;
+                failed_before_turned_down = terminal_fail.is_some();
+            }
+            if turned_down.is_none() && !last_words.is_empty() {
+                self.last_response_text = last_words;
+            }
+            let ran = turned_down.as_ref().map(|it| &it.model);
+            let ran = ran.unwrap_or(&self.model.now().id);
             active.finish(
                 engine,
                 EventBody::TurnFinished {
                     session: self.session_id.clone(),
                     usage: turn_usage.to_token_totals(),
-                    stop_reason: stop_str,
+                    stop_reason: how_it_stopped(turn_stop.as_ref()),
                     metrics: Some(metrics),
                 },
             )?;
@@ -1723,9 +1814,12 @@ impl OpenTaskSession {
                     .as_ref()
                     .map_or("default", yunta_domain::id::ProjectId::as_str),
                 turn_usage.weighted_tokens,
-                (!self.recorded_model.is_empty()).then_some(self.recorded_model.as_str()),
+                Some(ran),
             );
 
+            if let Some(turned_down) = turned_down.filter(|_| !failed_before_turned_down) {
+                return Ok(SessionExit::turned_down(turned_down));
+            }
             if let Some(cause) = terminal_fail {
                 match cause {
                     SessionFailureCause::QuotaExhausted { message } => {
@@ -1744,6 +1838,12 @@ impl OpenTaskSession {
                         return Ok(SessionExit::Handover {
                             cause: DomainSessionFailureCause::RefusedModel,
                             detail: format!("refused_model: {message}"),
+                        });
+                    }
+                    SessionFailureCause::FlaggedRequest { message } => {
+                        return Ok(SessionExit::Handover {
+                            cause: DomainSessionFailureCause::FlaggedRequest,
+                            detail: format!("flagged_request: {message}"),
                         });
                     }
                     SessionFailureCause::Limit { come_back_at, .. } => {
@@ -1792,13 +1892,7 @@ impl OpenTaskSession {
                 }
             }
 
-            if self
-                .tool_state
-                .lock()
-                .ok()
-                .and_then(|g| g.parked_decision.clone())
-                .is_some()
-            {
+            if self.asked_the_person() {
                 return Ok(SessionExit::Visit(VisitOutcome::Parked));
             }
 
@@ -1940,7 +2034,7 @@ impl OpenTaskSession {
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
         }
-        drop(self._tool_server);
+        drop(self.tool_server);
         self.checks.ended(self.redactor, proxy_stats)
     }
 
@@ -1978,7 +2072,7 @@ impl OpenTaskSession {
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
         }
-        drop(self._tool_server);
+        drop(self.tool_server);
         let end = self.checks.ended(self.redactor, proxy_stats);
         let closed = EventBody::SessionClosed {
             session: self.session_id.clone(),
@@ -1997,8 +2091,8 @@ impl OpenTaskSession {
     }
 
     /// Terminates a lost provider session cleanly and records `EventBody::SessionLost`.
-    async fn close_lost(
-        mut self,
+    pub(super) async fn close_lost(
+        mut self: Box<Self>,
         engine: &Engine,
         cause_label: String,
         refusal: Option<DomainSessionFailureCause>,
@@ -2014,7 +2108,7 @@ impl OpenTaskSession {
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
         }
-        drop(self._tool_server);
+        drop(self.tool_server);
         let end = self.checks.ended(self.redactor, proxy_stats);
         if let Err(err) = engine.append_next_event(
             &self.inv.run_id,
@@ -2030,6 +2124,17 @@ impl OpenTaskSession {
             return Err(err);
         }
         Ok(end)
+    }
+}
+
+/// How a turn stopped, as the log keeps it. `stop` is `None` when the process ended first.
+fn how_it_stopped(stop: Option<&ProviderStopReason>) -> String {
+    match stop {
+        Some(ProviderStopReason::EndTurn) => "end_turn".to_string(),
+        Some(ProviderStopReason::Interrupted) => "interrupted".to_string(),
+        Some(ProviderStopReason::MaxTokens) => "max_tokens".to_string(),
+        Some(ProviderStopReason::Failed(cause)) => format!("error: {}", cause.message()),
+        None => "ended".to_string(),
     }
 }
 
@@ -2426,6 +2531,8 @@ fn commit_judged_tree(
 
 /// Only an interrupted task with the same plan, base and dirty checkout can
 /// bypass generation. It still runs the entire closing and integration path.
+/// What a session left there that ended because its CLI moved to a model the organization does
+/// not allow, or on a flagged request, is for another model to close.
 pub(super) async fn check_recovered_task(
     engine: &Engine,
     inv: &mut SessionInvocation,
@@ -2434,7 +2541,7 @@ pub(super) async fn check_recovered_task(
     let Some(task) = &inv.current_task else {
         return Ok(None);
     };
-    if inv.parked_resume.is_some()
+    if inv.cut.as_ref().is_some_and(|cut| cut.answered)
         || !inv.carried_notes.is_empty()
         || !inv.decision_resolutions.is_empty()
         || !undelivered_messages(events, &inv.node, Some(&task.id), None).is_empty()
@@ -2473,6 +2580,15 @@ pub(super) async fn check_recovered_task(
                 node,
                 ..
             } if id == &task.id && node == &inv.node => owner = Some(session),
+            EventBody::SessionLost {
+                session,
+                refusal:
+                    Some(
+                        DomainSessionFailureCause::DisallowedModel { .. }
+                        | DomainSessionFailureCause::FlaggedRequest,
+                    ),
+                ..
+            } if owner == Some(session) => owner = None,
             EventBody::NodeFailed { node, failure, .. } if node == &inv.node => {
                 interrupted = matches!(
                     failure,
@@ -2790,8 +2906,21 @@ async fn run_assigned_session(
     )? {
         return Ok(VisitOutcome::Failed(failure));
     }
+    let cut = inv.cut.as_ref();
     let mut handover: Option<HandoverDigest> = None;
     let mut last_refusal: Option<DomainSessionFailureCause> = None;
+    if let Some(CutSession {
+        runner,
+        next: Next::After { cause, detail },
+        ..
+    }) = cut
+    {
+        last_refusal = Some(cause.clone());
+        let digest = build_handover_digest(engine, &inv, runner, detail, &[], &[], "");
+        handover = Some(digest);
+    }
+    let mut goes_on_from = cut.map(|cut| cut.session.clone());
+    let start = cut.map_or(0, |cut| cut.at);
 
     let knowledge = if let Some(assignment) = &review {
         Arc::clone(&assignment.knowledge)
@@ -2801,13 +2930,12 @@ async fn run_assigned_session(
             &inv.run_id,
             &inv.state,
             &inv.node_attributes,
-            inv.runners.first().into_iter(),
+            inv.runners.get(start).into_iter(),
         ) {
             Ok(knowledge) => knowledge,
             Err(failure) => return Ok(VisitOutcome::Failed(failure)),
         }
     };
-    let active_policy = engine.active_policy();
     let rag_attributes: BTreeMap<String, Value> = inv
         .node_attributes
         .iter()
@@ -2819,12 +2947,14 @@ async fn run_assigned_session(
         .is_ok_and(|sources| !sources.is_empty())
         || (!inv.knowledge_rag.is_empty() && engine.rag().sources().is_ok_and(|s| !s.is_empty()));
 
-    let redaction_patterns = active_policy
-        .as_ref()
-        .map_or(&[][..], |p| p.redaction_patterns.as_slice());
-    for (runner_idx, runner) in inv.runners.iter().enumerate() {
+    for (runner_idx, runner) in inv.runners.iter().enumerate().skip(start) {
         // Authoritative fail-closed organization policy enforcement right before opening
         // every provider session (primary, fallback hops, and `run.resume --runner` overrides).
+        // Read for each one: an organization can change it while the one before works.
+        let active_policy = engine.active_policy();
+        let redaction_patterns = active_policy
+            .as_ref()
+            .map_or(&[][..], |p| p.redaction_patterns.as_slice());
         if let Some(pol) = active_policy.as_ref() {
             if let Err((rule, msg)) = pol.check_provider_and_model(
                 runner.provider_id.as_str(),
@@ -2909,52 +3039,35 @@ async fn run_assigned_session(
                     list.push((capability.to_string(), why));
                 }
             };
-        if runner_idx == 0 && handover.is_none() {
-            if let Some(cand) = &inv.parked_resume {
-                let model_matches = if cand.runner_name.is_some() {
-                    cand.requested_model == runner.model
-                } else {
-                    runner.model.is_none()
-                        || cand.model == runner.model.as_deref().unwrap_or("default")
-                };
-                if cand.provider == runner.provider_id && model_matches {
-                    if let Some(handle) = cand
-                        .resume_handle
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|h| !h.is_empty())
-                    {
-                        pending_native_handle = Some(handle.to_string());
-                    } else {
-                        push_pending_degraded(
-                            &mut pending_degraded,
-                            "resume",
-                            format!(
-                                "parked session `{}` recorded no resume handle; opened fresh session over intact worktree",
-                                cand.session_id
-                            ),
-                        );
-                        handover = Some(build_handover_digest(
-                            engine,
-                            &inv,
-                            &runner.name,
-                            "parked session resumed without handle",
-                            &[],
-                            &[],
-                            "",
-                        ));
-                    }
-                } else {
-                    handover = Some(build_handover_digest(
-                        engine,
-                        &inv,
-                        cand.provider.as_str(),
-                        "parked session resumed on different runner",
-                        &[],
-                        &[],
-                        "",
-                    ));
+        if let Some(cut) = cut.filter(|_| runner_idx == start && handover.is_none()) {
+            // A reviewer starts another conversation: what the one before read can be of other
+            // inputs than the ones its review is counted on.
+            let is_a_review = review.is_some();
+            let mut why = "another runner goes on";
+            if let Next::Same { handle } = &cut.next {
+                pending_native_handle = handle.clone().filter(|_| !is_a_review);
+                if handle.is_none() && !is_a_review {
+                    push_pending_degraded(
+                        &mut pending_degraded,
+                        "resume",
+                        format!(
+                            "session `{}` recorded no resume handle; opened fresh session over intact worktree",
+                            cut.session
+                        ),
+                    );
                 }
+                why = "its conversation does not go on";
+            }
+            if pending_native_handle.is_none() {
+                handover = Some(build_handover_digest(
+                    engine,
+                    &inv,
+                    &cut.runner,
+                    why,
+                    &[],
+                    &[],
+                    "",
+                ));
             }
         }
 
@@ -3081,24 +3194,19 @@ async fn run_assigned_session(
                 inv.current_task.as_ref().map(|t| &t.id),
                 review.as_ref().map(|a| &a.role),
             ) {
-                let message = engine
-                    .blobs()
-                    .get(&digest)
-                    .ok()
-                    .filter(|bytes| Digest::of_bytes(bytes) == digest)
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
-                    .ok_or_else(|| {
-                        ProtocolError::invalid(
-                            "missing_instruction",
-                            "Cannot recover an undelivered instruction",
-                        )
-                    })?;
+                let message = instruction(engine, &digest)?;
                 if !message.trim().is_empty() {
                     saved_instructions.push_back((message, digest, interrupt));
                 }
             }
-            let mut initial_tool_state = if inv.parked_resume.is_some() {
-                super::prompt::hydrate_parked_tool_state(
+            if let (Some(digest), Some(session)) = (&mut handover, &goes_on_from) {
+                let told = told_until(&run_events, session);
+                let told = told.iter().map(|digest| instruction(engine, digest));
+                digest.person_said = told.collect::<Result<_, _>>()?;
+            }
+            let is_same_work = cut.is_some_and(|cut| !matches!(cut.next, Next::After { .. }));
+            let mut initial_tool_state = if is_same_work && review.is_none() {
+                super::prompt::hydrate_tool_state(
                     engine.blobs().as_ref(),
                     &run_events,
                     &inv.node,
@@ -3792,9 +3900,7 @@ async fn run_assigned_session(
                     &inv.run_id,
                     &run_events,
                     &runner.provider_id,
-                    resume_handle
-                        .as_deref()
-                        .zip(inv.parked_resume.as_ref().map(|c| &c.session_id)),
+                    resume_handle.as_deref().zip(cut.map(|cut| &cut.session)),
                     &session_id,
                 );
                 derive_launch(
@@ -3845,7 +3951,31 @@ async fn run_assigned_session(
                 inv.current_task.as_ref(),
                 inv.repairing_integration || inv.recovered_feedback.is_some() || handover.is_some(),
             );
+            let when_flagged = if runner_idx + 1 < inv.runners.len() {
+                WhenFlagged::HandsOver
+            } else {
+                WhenFlagged::CliChooses
+            };
+            let model = runner.model.clone().unwrap_or_else(|| UNSAID.to_owned());
+            let model_name = engine.name_of_asked_model(&inv.launch_config, runner);
+            let asked = asked_model(
+                &runner.provider_id,
+                runner.declaration.builtin,
+                &model,
+                model_name.as_deref(),
+                requested_effort.clone(),
+            );
+            let offered = engine.offered_models(&inv.launch_config);
+            let policy = Arc::new(SessionPolicy::new(
+                Arc::clone(&policy),
+                tool_server.gate(),
+                asked.clone(),
+                offered.of(&inv.launch_config.host, &runner.provider_id),
+                engine.runtime_handle().active_policy,
+                when_flagged,
+            ));
             let session_spec = SessionSpec {
+                when_flagged,
                 process_mark,
                 step_id: Some(format!("{}@{}", inv.node, inv.visit)),
                 provider: resolved.clone(),
@@ -3961,57 +4091,38 @@ async fn run_assigned_session(
                 .or(resume_handle)
                 .map(|h| h.trim().to_string())
                 .filter(|h| !h.is_empty());
-            let initial_resolved_model = session
-                .control
-                .resolved_model()
-                .map(|m| m.trim().to_string())
-                .filter(|m| !m.is_empty());
-            let observed_available_models = session.control.observed_available_models();
-            let runs_the_default =
-                runner.model.is_none() && inv.loads == inv.state.config.default_loads;
-            engine.record_observed_provider_models(
-                &inv.launch_config.host,
-                &runner.provider_id,
-                initial_resolved_model.as_deref(),
-                runs_the_default,
-                &observed_available_models,
-            );
-            let opened_model = initial_resolved_model
-                .clone()
-                .or_else(|| runner.model.clone())
-                .unwrap_or_else(|| "auto".to_string());
-            let mut opening = vec![(
-                Actor::engine(),
-                EventBody::SessionOpened {
-                    task: inv.current_task.as_ref().map(|t| t.id.clone()),
-                    review_role: review.as_ref().map(|r| r.role.clone()),
+            let mut opening = vec![EventBody::SessionOpened {
+                goes_on_from: goes_on_from.clone(),
+                task: inv.current_task.as_ref().map(|t| t.id.clone()),
+                review_role: review.as_ref().map(|r| r.role.clone()),
+                session: session_id.clone(),
+                node: inv.node.clone(),
+                visit: inv.visit,
+                provider: runner.provider_id.clone(),
+                model,
+                model_name,
+                cli: runner.declaration.builtin,
+                effort: requested_effort.clone(),
+                runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
+                resume_handle: opened_handle,
+                launch: session_launch,
+            }];
+            let mut model = SessionModel::asked(asked);
+            let opened_with = session.control.opened_with();
+            let goes_on =
+                |report: &ModelReport| policy.authorize_model(report) == PermissionDecision::Allow;
+            if let Some(report) = opened_with.filter(goes_on) {
+                let said = policy.said_of(model.own(), report);
+                model.hears(&said);
+                opening.push(EventBody::SessionModelResolved {
                     session: session_id.clone(),
-                    node: inv.node.clone(),
-                    visit: inv.visit,
-                    provider: runner.provider_id.clone(),
-                    model: opened_model.clone(),
-                    requested_model: runner.model.clone(),
-                    model_name: engine.name_of_opened_model(
-                        &inv.launch_config,
-                        runner,
-                        &opened_model,
-                    ),
-                    cli: runner.declaration.builtin,
-                    effort: requested_effort.clone(),
-                    runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
-                    resume_handle: opened_handle,
-                    launch: session_launch,
-                },
-            )];
-            if let Some(model) = initial_resolved_model.as_ref() {
-                opening.push((
-                    Actor::engine(),
-                    EventBody::SessionModelResolved {
-                        session: session_id.clone(),
-                        model: model.clone(),
-                    },
-                ));
+                    said,
+                });
             }
+            let observed_available_models = session.control.observed_available_models();
+            let handshake_named_it = opening.len() > 1;
+            let opening = opening.into_iter().map(|body| (Actor::engine(), body));
+            let opening = opening.collect();
             // Install the inbox before subscribers can see the opening event.
             let steer_inbox = Arc::new(Mutex::new(saved_instructions));
             let voice = crate::voice::Voice::new(session_redactor.clone());
@@ -4079,8 +4190,10 @@ async fn run_assigned_session(
                 }
             }
 
+            goes_on_from = Some(session_id.clone());
             let (initial_prompt, prompt_parts) = if attempted_native_resume {
-                (build_parked_resume_turn_prompt(&inv), BTreeMap::new())
+                let answered = cut.is_some_and(|cut| cut.answered);
+                (build_resumed_turn_prompt(&inv, answered), BTreeMap::new())
             } else {
                 // Build immutable-first KV-cache-ordered prompt (system rules are sent once via
                 // `SessionSpec.system_prompt` above).
@@ -4106,9 +4219,10 @@ async fn run_assigned_session(
                 session_id,
                 runner_name: runner.name.clone(),
                 provider_id: runner.provider_id.clone(),
-                runs_the_default,
-                recorded_model: opened_model,
-                model_resolved_logged: initial_resolved_model.is_some(),
+                runs_the_default: runner.model.is_none()
+                    && inv.loads == inv.state.config.default_loads,
+                model,
+                policy,
                 writes_tree,
                 voice,
                 voice_due: None,
@@ -4118,7 +4232,7 @@ async fn run_assigned_session(
                 proxy,
                 #[cfg(unix)]
                 loopback_bridges,
-                _tool_server: tool_server,
+                tool_server,
                 tool_state,
                 steer_inbox,
                 turn_ordinal: 0,
@@ -4135,6 +4249,8 @@ async fn run_assigned_session(
                 last_red_criteria: Vec::new(),
                 degraded_caps_logged,
             });
+
+            open.observe_model(engine, handshake_named_it, &observed_available_models);
 
             let exit =
                 match Box::pin(open.drive_turns(engine, initial_prompt, inv.max_attempts)).await {
@@ -4196,12 +4312,17 @@ async fn run_assigned_session(
                         &open.last_red_criteria,
                         &open.last_response_text,
                     ));
+                    let asked_the_person = open.asked_the_person();
                     if let Some(change) = open
                         .close_lost(engine, detail, Some(cause))
                         .await?
                         .into_login_change()
                     {
                         return Ok(VisitOutcome::Failed(change.into_failure()));
+                    }
+                    if asked_the_person {
+                        // The visit after the answer goes on with the next one of the line.
+                        return Ok(VisitOutcome::Parked);
                     }
                     break;
                 }
@@ -4210,13 +4331,7 @@ async fn run_assigned_session(
             // If native resume failed immediately on turn 1 before any progress (for example,
             // a CLI rejected `--resume <handle>`), degrade cleanly and retry as a fresh session
             // over the intact worktree with all resolved decision answers intact.
-            if attempted_native_resume
-                && open.turn_ordinal == 1
-                && open.attempt == 0
-                && matches!(
-                    session_result,
-                    VisitOutcome::Failed(Failure::Session { .. })
-                )
+            if attempted_native_resume && unexplained && open.turn_ordinal == 1 && open.attempt == 0
             {
                 let err_detail = match &session_result {
                     VisitOutcome::Failed(Failure::Session { cause }) => cause.message(),
@@ -4286,20 +4401,16 @@ async fn run_assigned_session(
                     });
                     return Ok(end.settle(failed, false).await);
                 }
-                let confirmed = runner.model.as_deref().is_some_and(|expected| {
-                    runner
-                        .declaration
-                        .builtin
-                        .map_or(expected == open.recorded_model, |cli| {
-                            cli.profile().confirms_model(expected, &open.recorded_model)
-                        })
-                });
-                if review.verify_model && (!open.model_resolved_logged || !confirmed) {
+                if review.verify_model && !open.model.is_named() {
                     let end = open
                         .close_with_reason(engine, "identity_unconfirmed")
                         .await?;
-                    let failed = VisitOutcome::Failed(Failure::Guards {
-                        red: vec!["The provider did not confirm the required review model".into()],
+                    let failed = VisitOutcome::Failed(Failure::Independence {
+                        reason: format!(
+                            "Yunta cannot tell which model {} ran on, and this step asks for \
+                             different models.",
+                            review.role
+                        ),
                     });
                     return Ok(end.settle(failed, false).await);
                 }
@@ -4370,6 +4481,7 @@ mod tests {
             event(
                 seq,
                 EventBody::SessionOpened {
+                    goes_on_from: None,
                     session: session.clone(),
                     task: None,
                     node: NodePath::example(),
@@ -4377,7 +4489,6 @@ mod tests {
                     provider: provider.clone(),
                     model: "auto".into(),
                     resume_handle: handle.map(str::to_string),
-                    requested_model: None,
                     model_name: None,
                     cli: None,
                     effort: None,
@@ -4555,6 +4666,7 @@ mod tests {
             1,
             Actor::engine(),
             EventBody::SessionOpened {
+                goes_on_from: None,
                 session: session.clone(),
                 node: node.clone(),
                 task: None,
@@ -4562,7 +4674,6 @@ mod tests {
                 provider: yunta_domain::id::ProviderId::example(),
                 model: "test".into(),
                 resume_handle: None,
-                requested_model: None,
                 model_name: None,
                 cli: None,
                 effort: None,

@@ -1516,7 +1516,7 @@ impl PostgresStore {
         parallel_runs: Option<u32>,
         relay_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        if items.is_empty() {
+        if items.is_empty() && relay_key.is_none() {
             return Ok(Some(Vec::new()));
         }
         let pool = self.pool.clone();

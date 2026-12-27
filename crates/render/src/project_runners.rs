@@ -7,10 +7,10 @@
 
 use yunta_domain::config::{provider_name, Config, KnownCli, RunnerConfig};
 use yunta_domain::id::RunnerName;
-use yunta_domain::model::{ExactModel, ModelRule};
+use yunta_domain::model::{at_effort, ExactModel, ModelRule};
 
 use crate::model_picker::ModelLists;
-use crate::words::{at_effort, listed};
+use crate::words::listed;
 
 /// The runners a project resolves to.
 #[derive(Debug, Clone, Default)]

@@ -3055,39 +3055,6 @@
           "accounting": {
             "uncertain": true,
             "reconciled_turns": 0,
-            "task": "docs",
-            "tokens": {
-              "uncached_input": 0,
-              "cache_write": 0,
-              "cache_read": 0,
-              "output": 0,
-              "weighted_tokens": 0
-            },
-            "turns": 0,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 600000,
-            "prompt_bytes": 0,
-            "tool_calls": 0,
-            "tool_errors": 0,
-            "repair_turns": 0
-          },
-          "id": "01KZDTMM80PN6DMP7VQVM87DD8",
-          "node": "implement",
-          "visit": 1,
-          "runner": "builder",
-          "provider": "claude",
-          "cli": "claude",
-          "model": "claude-opus-5-6",
-          "model_name": "Opus 5.6",
-          "effort": "high",
-          "active": true,
-          "parked": false,
-          "backend": "external"
-        },
-        {
-          "accounting": {
-            "uncertain": true,
-            "reconciled_turns": 0,
             "task": "overflow",
             "tokens": {
               "uncached_input": 0,
@@ -3105,6 +3072,39 @@
             "repair_turns": 0
           },
           "id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "node": "implement",
+          "visit": 1,
+          "runner": "builder",
+          "provider": "claude",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "active": true,
+          "parked": false,
+          "backend": "external"
+        },
+        {
+          "accounting": {
+            "uncertain": true,
+            "reconciled_turns": 0,
+            "task": "docs",
+            "tokens": {
+              "uncached_input": 0,
+              "cache_write": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted_tokens": 0
+            },
+            "turns": 0,
+            "in_flight_weighted": 0,
+            "reserved_weighted": 600000,
+            "prompt_bytes": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "repair_turns": 0
+          },
+          "id": "01KZDTMM80PN6DMP7VQVM87DD8",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
@@ -3469,17 +3469,17 @@
         {
           "to": {
             "kind": "session",
-            "session": "01KZDTMM80PN6DMP7VQVM87DD8"
+            "session": "01KZDTMM802WAP17VWEHP6VGGC"
           },
-          "label": "To docs · builder",
+          "label": "To overflow · builder",
           "prompt": "Message builder…"
         },
         {
           "to": {
             "kind": "session",
-            "session": "01KZDTMM802WAP17VWEHP6VGGC"
+            "session": "01KZDTMM80PN6DMP7VQVM87DD8"
           },
-          "label": "To overflow · builder",
+          "label": "To docs · builder",
           "prompt": "Message builder…"
         }
       ]
@@ -4346,43 +4346,6 @@
         {
           "accounting": {
             "reconciled_turns": 0,
-            "task": "docs",
-            "tokens": {
-              "uncached_input": 3200,
-              "cache_write": 0,
-              "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
-            },
-            "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
-            "prompt_parts": {
-              "assignment": 421,
-              "plan": 1739
-            },
-            "prompt_bytes": 2486,
-            "tool_calls": 1,
-            "tool_errors": 0,
-            "repair_turns": 0,
-            "requested_effort": "high"
-          },
-          "id": "01KZDTMM80PN6DMP7VQVM87DD8",
-          "node": "implement",
-          "visit": 1,
-          "runner": "builder",
-          "provider": "claude",
-          "cli": "claude",
-          "model": "claude-opus-5-6",
-          "model_name": "Opus 5.6",
-          "effort": "high",
-          "active": false,
-          "parked": false,
-          "backend": "external"
-        },
-        {
-          "accounting": {
-            "reconciled_turns": 0,
             "task": "overflow",
             "tokens": {
               "uncached_input": 3200,
@@ -4405,6 +4368,43 @@
             "requested_effort": "high"
           },
           "id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "node": "implement",
+          "visit": 1,
+          "runner": "builder",
+          "provider": "claude",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "active": false,
+          "parked": false,
+          "backend": "external"
+        },
+        {
+          "accounting": {
+            "reconciled_turns": 0,
+            "task": "docs",
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700,
+              "weighted_tokens": 8800
+            },
+            "turns": 1,
+            "in_flight_weighted": 0,
+            "reserved_weighted": 0,
+            "prompt_parts": {
+              "assignment": 421,
+              "plan": 1739
+            },
+            "prompt_bytes": 2486,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "repair_turns": 0,
+            "requested_effort": "high"
+          },
+          "id": "01KZDTMM80PN6DMP7VQVM87DD8",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
@@ -5927,43 +5927,6 @@
         {
           "accounting": {
             "reconciled_turns": 0,
-            "task": "docs",
-            "tokens": {
-              "uncached_input": 3200,
-              "cache_write": 0,
-              "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
-            },
-            "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
-            "prompt_parts": {
-              "assignment": 421,
-              "plan": 1739
-            },
-            "prompt_bytes": 2486,
-            "tool_calls": 1,
-            "tool_errors": 0,
-            "repair_turns": 0,
-            "requested_effort": "high"
-          },
-          "id": "01KZDTMM80PN6DMP7VQVM87DD8",
-          "node": "implement",
-          "visit": 1,
-          "runner": "builder",
-          "provider": "claude",
-          "cli": "claude",
-          "model": "claude-opus-5-6",
-          "model_name": "Opus 5.6",
-          "effort": "high",
-          "active": false,
-          "parked": false,
-          "backend": "external"
-        },
-        {
-          "accounting": {
-            "reconciled_turns": 0,
             "task": "overflow",
             "tokens": {
               "uncached_input": 3200,
@@ -5986,6 +5949,43 @@
             "requested_effort": "high"
           },
           "id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "node": "implement",
+          "visit": 1,
+          "runner": "builder",
+          "provider": "claude",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "active": false,
+          "parked": false,
+          "backend": "external"
+        },
+        {
+          "accounting": {
+            "reconciled_turns": 0,
+            "task": "docs",
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700,
+              "weighted_tokens": 8800
+            },
+            "turns": 1,
+            "in_flight_weighted": 0,
+            "reserved_weighted": 0,
+            "prompt_parts": {
+              "assignment": 421,
+              "plan": 1739
+            },
+            "prompt_bytes": 2486,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "repair_turns": 0,
+            "requested_effort": "high"
+          },
+          "id": "01KZDTMM80PN6DMP7VQVM87DD8",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
@@ -8094,43 +8094,6 @@
         {
           "accounting": {
             "reconciled_turns": 0,
-            "task": "docs",
-            "tokens": {
-              "uncached_input": 3200,
-              "cache_write": 0,
-              "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
-            },
-            "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
-            "prompt_parts": {
-              "assignment": 421,
-              "plan": 1739
-            },
-            "prompt_bytes": 2486,
-            "tool_calls": 1,
-            "tool_errors": 0,
-            "repair_turns": 0,
-            "requested_effort": "high"
-          },
-          "id": "01KZDTMM80PN6DMP7VQVM87DD8",
-          "node": "implement",
-          "visit": 1,
-          "runner": "builder",
-          "provider": "claude",
-          "cli": "claude",
-          "model": "claude-opus-5-6",
-          "model_name": "Opus 5.6",
-          "effort": "high",
-          "active": false,
-          "parked": false,
-          "backend": "external"
-        },
-        {
-          "accounting": {
-            "reconciled_turns": 0,
             "task": "overflow",
             "tokens": {
               "uncached_input": 3200,
@@ -8153,6 +8116,43 @@
             "requested_effort": "high"
           },
           "id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "node": "implement",
+          "visit": 1,
+          "runner": "builder",
+          "provider": "claude",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "active": false,
+          "parked": false,
+          "backend": "external"
+        },
+        {
+          "accounting": {
+            "reconciled_turns": 0,
+            "task": "docs",
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700,
+              "weighted_tokens": 8800
+            },
+            "turns": 1,
+            "in_flight_weighted": 0,
+            "reserved_weighted": 0,
+            "prompt_parts": {
+              "assignment": 421,
+              "plan": 1739
+            },
+            "prompt_bytes": 2486,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "repair_turns": 0,
+            "requested_effort": "high"
+          },
+          "id": "01KZDTMM80PN6DMP7VQVM87DD8",
           "node": "implement",
           "visit": 1,
           "runner": "builder",

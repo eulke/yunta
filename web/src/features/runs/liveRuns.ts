@@ -12,6 +12,8 @@ const WRITTEN = "yunta.run.written.";
 export class LiveRuns {
   sideChatIsOpen = false;
   private readonly runs = new Map<string, LiveRun>();
+  /** What the start of a run warned of, until its window opens to say it. */
+  private readonly warnings = new Map<string, readonly string[]>();
 
   constructor(
     readonly actor: string,
@@ -24,13 +26,23 @@ export class LiveRuns {
    */
   of(run: string, role: Role): LiveRun {
     const key = JSON.stringify([run, role]);
-    const held = this.runs.get(key);
-    if (held) return held;
+    const live = this.runs.get(key) ?? this.opens(run, role);
+    this.runs.set(key, live);
+    const warnings = this.warnings.get(run);
+    if (warnings) live.model.beganWith(warnings);
+    this.warnings.delete(run);
+    return live;
+  }
+
+  private opens(run: string, role: Role): LiveRun {
     const storedAt = `${WRITTEN}${this.actor}:${run}`;
     const model = reopened(() => new RunWindow(run, role, crypto.randomUUID()), stored(storedAt));
-    const live = new LiveRun(model, this.queries, (kept) => store(storedAt, kept));
-    this.runs.set(key, live);
-    return live;
+    return new LiveRun(model, this.queries, (kept) => store(storedAt, kept));
+  }
+
+  /** The person started `run` just now, and nobody told them of these `warnings` yet. */
+  began(run: string, warnings: readonly string[]): void {
+    this.warnings.set(run, warnings);
   }
 }
 

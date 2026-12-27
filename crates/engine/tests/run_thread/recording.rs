@@ -35,6 +35,9 @@ impl Project {
         }
         let mut thread = self.thread(run);
         self.end_at_once(&mut thread);
+        // Agents that start at once open in either order. The thread puts them in one.
+        let order = sessions(&thread);
+        (view.sessions).sort_by_key(|session| order.iter().position(|named| **named == session.id));
         let open = view.decisions.iter().find(|decision| decision.open);
         let decision = open.map(|open| self.engine.get_decision(run, &open.id).unwrap());
         let entries = || thread.entries.iter().rev().map(|entry| &entry.body);
@@ -126,6 +129,18 @@ impl Project {
         }
         changes
     }
+}
+
+/// The sessions of every row, in the order of the thread.
+fn sessions(thread: &RunThread) -> Vec<&SessionId> {
+    let named = thread.entries.iter().map(|entry| match &entry.body {
+        ThreadEntryBody::Step { sessions, .. } => sessions.iter().collect(),
+        ThreadEntryBody::Plan { tasks, .. } => {
+            tasks.iter().flat_map(|task| &task.sessions).collect()
+        }
+        _ => Vec::new(),
+    });
+    named.flatten().collect()
 }
 
 async fn records_the_story() -> Vec<Value> {

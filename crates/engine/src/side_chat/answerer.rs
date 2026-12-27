@@ -10,7 +10,7 @@ use yunta_domain::event::{Event, EventBody};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{NodeId, NodePath, ProviderId, RunnerName};
 use yunta_domain::launch::{LaunchIssue, SandboxBackend};
-use yunta_domain::model::{says_default, Candidate};
+use yunta_domain::model::{says_default, Candidate, Origin};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Seat;
 use yunta_protocol::side_chat::SideChatRefusal;
@@ -19,11 +19,13 @@ use yunta_providers::launch::{check_provider, ProviderRequest, StateAccess};
 use yunta_sandbox::ca_bundle::CaBundle;
 
 use crate::engine::{Engine, HostConfigError};
-use crate::exec_loop::prompt::{resolve_runner_chain, resolve_single_runner, ResolvedRunner};
+use crate::exec_loop::prompt::{resolve_single_runner, ResolvedRunner};
 use crate::model_picks::Providers;
-use crate::model_views::rule_in_words;
+use crate::model_views::{rule_in_words, UNSAID};
+use crate::reach::default_seat;
 
-const NAME_ANOTHER: &str = "Name a runner of Claude Code or Codex in `side_chat.runner`.";
+pub(super) const NAME_ANOTHER: &str =
+    "Name a runner of Claude Code or Codex in `side_chat.runner`.";
 
 /// What an answer loads: the run's own things, never the person's.
 const LOADS: LoadsPolicy = LoadsPolicy::Run;
@@ -287,7 +289,7 @@ fn as_of_today(
         model,
         name: None,
         effort: asks.effort.clone(),
-        picked: false,
+        origin: Origin::Runner,
     };
     let candidate = match exact {
         Some(exact) => Candidate {
@@ -298,7 +300,7 @@ fn as_of_today(
         },
         None => by_its_rule,
     };
-    resolve_single_runner(name.as_str(), &candidate, config).ok()
+    resolve_single_runner(&candidate, config).ok()
 }
 
 /// The provider of `runner` on the choice its CLI answers a short question with, or `runner` as
@@ -321,7 +323,7 @@ fn light(runner: ResolvedRunner, config: &Config, providers: &Providers<'_>) -> 
 }
 
 /// The runner the run works with: the one of its last session, else of the agent to come, else
-/// its first.
+/// the one of a step that names nobody.
 fn runs_own(
     config: &Config,
     state: &RunState,
@@ -331,7 +333,7 @@ fn runs_own(
     let last = events.iter().rev().find_map(|event| match &event.body {
         EventBody::SessionOpened {
             provider,
-            requested_model,
+            model,
             model_name,
             effort,
             runner_name,
@@ -341,26 +343,24 @@ fn runs_own(
                 .clone()
                 .or_else(|| RunnerName::parse(provider.as_str()).ok())?,
             provider: provider.clone(),
-            model: requested_model.clone(),
-            name: requested_model.as_ref().and(model_name.clone()),
+            model: Some(model.clone()).filter(|model| model != UNSAID),
+            name: model_name.clone(),
             effort: effort.clone(),
-            picked: false,
+            origin: Origin::Runner,
         }),
         _ => None,
     });
-    let of_last =
-        last.and_then(|ran| resolve_single_runner(ran.runner.as_str(), &ran, config).ok());
+    let of_last = last.and_then(|ran| resolve_single_runner(&ran, config).ok());
     of_last.or_else(|| {
         let to_come = run.route.next_agent();
         let seat = to_come.and_then(|stop| stop.runners.first());
         let seat = seat.cloned().map(Seat::alone);
+        let seat = seat.or_else(|| default_seat(&config.run))?;
         // A model a person picked for a step is for its agent, and no step has this name.
         let nowhere = || Some(NodePath::from_node(&NodeId::parse("question").ok()?));
         let step = to_come.and_then(|stop| stop.node.clone());
         let step = step.or_else(nowhere)?;
-        resolve_runner_chain(config, &state.models, &[], &step, LOADS, seat.as_ref())
-            .ok()?
-            .into_iter()
-            .next()
+        let start = state.models.start(&config.run, LOADS, &step, &seat)?;
+        resolve_single_runner(&start, config).ok()
     })
 }

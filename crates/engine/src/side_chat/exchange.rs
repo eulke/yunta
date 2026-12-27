@@ -209,6 +209,8 @@ impl KeptExchange {
             answer: exchange.said.text.clone(),
             cites: exchange.said.cites.clone(),
             draft: exchange.said.draft.clone(),
+            model_name: exchange.said.model_name.clone(),
+            stand_in: exchange.said.by.clone(),
         }
     }
 }

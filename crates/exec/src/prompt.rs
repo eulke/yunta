@@ -37,8 +37,9 @@ pub fn compile_visit_prompt(layers: &PromptLayers) -> String {
     parts.join("\n\n")
 }
 
-/// Deterministic handover summary injected when resuming after `context_exhausted`,
-/// daemon restart without native resume, or cross-provider `quota_exhausted` fallback.
+/// Deterministic handover summary for a session that goes on with the work of another one in a
+/// conversation of its own: after a restart without native resume, or in place of one whose model
+/// could not go on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverDigest {
     pub previous_runner: String,
@@ -48,6 +49,8 @@ pub struct HandoverDigest {
     pub green_criteria: Vec<String>,
     pub red_criteria: Vec<String>,
     pub open_notes: Vec<String>,
+    /// What the person told the sessions before this one while they worked, oldest first.
+    pub person_said: Vec<String>,
     pub last_turn_summary: String,
 }
 
@@ -89,6 +92,13 @@ impl HandoverDigest {
             out.push_str("### Open person notes still owed an answer\n");
             for n in &self.open_notes {
                 out.push_str(&format!("- {n}\n"));
+            }
+            out.push('\n');
+        }
+        if !self.person_said.is_empty() {
+            out.push_str("### What the person said meanwhile, oldest first\n");
+            for message in &self.person_said {
+                out.push_str(&format!("- {}\n", message.trim().replace('\n', "\n  ")));
             }
             out.push('\n');
         }

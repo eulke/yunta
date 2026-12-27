@@ -400,7 +400,8 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
         json!({
             "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "grant_tokens": null,
-            "runner_override": "reviewer"
+            "runner_override": "reviewer",
+            "return_after_commit": true
         })
     );
     assert_eq!(calls[3].0, Method::ProjectAdd);
@@ -1052,6 +1053,70 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
     }
 }
 
+/// A visit is read with who worked in it. It says neither the model that answered in the one
+/// before nor the one that comes in after it, and a change of model is said once.
+///
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/reading.rs`,
+/// `crates/render/src/relay.rs`, `crates/domain/src/relay.rs`
+#[tokio::test]
+async fn a_visit_is_read_with_the_models_that_worked_in_it() {
+    let mut snapshot = sample_run_view(RunStatus::Running);
+    snapshot.route.nodes[0].visits = 3;
+    let mut run = json!(snapshot);
+    let ids = [1, 2, 3].map(|id| yunta_domain::id::SessionId::from_parts(1_700_000_000_000, id));
+    let stand_in = json!({ "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" });
+    run["sessions"] = json!([
+        {
+            "id": ids[0], "node": "plan", "visit": 1, "runner": "planner", "provider": "claude",
+            "model": "claude-opus-5-6", "model_name": "Opus 5.6", "stand_in": stand_in,
+            "active": false, "parked": false, "backend": "external"
+        },
+        {
+            "id": ids[1], "node": "plan", "visit": 2, "runner": "planner", "provider": "claude",
+            "model": "claude-opus-5-6", "model_name": "Opus 5.6", "goes_on_from": ids[0],
+            "active": false, "parked": false, "backend": "external"
+        },
+        {
+            "id": ids[2], "node": "plan", "visit": 3, "runner": "planner", "provider": "codex",
+            "model": "gpt-6.3-astra", "model_name": "GPT 6.3 Astra", "goes_on_from": ids[1],
+            "active": true, "parked": false, "backend": "external"
+        }
+    ]);
+    let id = run["id"].as_str().unwrap();
+    for (visit, session, stand_in, title) in [
+        (
+            "1",
+            &ids[0],
+            stand_in,
+            "planner · Opus 5.6 → Opus 4.8 (flagged request)",
+        ),
+        ("2", &ids[1], Value::Null, "planner · Opus 5.6"),
+        (
+            "3",
+            &ids[2],
+            Value::Null,
+            "planner · Opus 5.6 → GPT 6.3 Astra (changed by a person)",
+        ),
+    ] {
+        let page = json!({ "items": [{
+            "run_id": id, "session_id": session, "seq": 1, "first_seq": 1, "at": 1,
+            "kind": "voice", "text": "I wrote a plan.", "stand_in": stand_in
+        }]});
+        let tx = RecordingTransport::with_responses(vec![Ok(run.clone()), Ok(page)]);
+        let args = argv(&["read", id, "--step", "plan", "--visit", visit]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        assert_eq!(tx.recorded().remove(1).1["session_id"], json!(session));
+        let said = out.stdout.lines().skip(2).filter(|line| !line.is_empty());
+        assert_eq!(
+            said.collect::<Vec<_>>(),
+            [title, "I wrote a plan."],
+            "visit {visit}"
+        );
+    }
+}
+
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/thread.rs`
 #[cfg(unix)]
 #[tokio::test]
@@ -1299,6 +1364,65 @@ async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view()
     );
 }
 
+/// The line of a step says each of its conversations by the model a person picked and the one that
+/// answers now, wherever the conversation began, and nothing goes below it.
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/relay.rs`
+#[tokio::test]
+async fn terminal_status_says_who_answers_in_a_step() {
+    let mut run = json!(sample_run_view(RunStatus::Running));
+    run["route"]["nodes"][0]["visits"] = json!(2);
+    run["route"]["nodes"][0]["seats"] = json!([
+        {"role": "builder", "runner": "builder", "model": "Opus 5.6 · High", "picked": false},
+    ]);
+    let session = |id: u8, more: Value| {
+        let mut session = json!({
+            "id": format!("01JABCDEFGHJKMNPQRSTVWXY0{id}"),
+            "node": "plan",
+            "visit": id,
+            "runner": "builder",
+            "provider": "codex",
+            "cli": "codex",
+            "model": "the-id-1",
+            "active": false,
+            "parked": false,
+            "backend": "seatbelt",
+        });
+        let more = more.as_object().unwrap().clone();
+        session.as_object_mut().unwrap().extend(more);
+        session
+    };
+    run["sessions"] = json!([
+        session(1, json!({"model_name": "Opus 5.6", "effort": "high"})),
+        session(
+            2,
+            json!({
+                "model_name": "GPT 6.3 Astra",
+                "effort": "high",
+                "goes_on_from": "01JABCDEFGHJKMNPQRSTVWXY01",
+                "took_over": {"from": "Opus 5.6", "because": "flagged"},
+            }),
+        ),
+    ]);
+    let id = RunId::example();
+    let args = argv(&["status", id.as_str(), "--no-tui", "--color", "never"]);
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    let out = run_cli_with_context(&args, &RecordingTransport::new(run), tty).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let mut lines = out
+        .stdout
+        .lines()
+        .skip_while(|line| !line.contains(" plan "));
+    let plan = lines.next().unwrap_or_default();
+    assert!(
+        plan.ends_with("visit 2 · Opus 5.6 → GPT 6.3 Astra (flagged request)"),
+        "{}",
+        out.stdout
+    );
+    let below = lines.next().unwrap_or_default();
+    assert!(below.contains(" verify "), "{}", out.stdout);
+}
+
 /// The step the checks stand before never started, so the run has no failure of it to tell.
 /// Reached by: `crates/render/src/views.rs`, `crates/testkit/data/run_thread.json`
 #[cfg(unix)]
@@ -1373,11 +1497,12 @@ async fn run_detach_returns_immediately_while_non_detach_follows_until_settled()
     assert_eq!(follow_calls[2].0, Method::RunGet);
 }
 
-/// A followed run that settles stopped by an engine fault fails `yunta run` and
-/// `yunta status --follow` alike: each prints the run as any settled run prints and exits `1` in
-/// every output mode, with nothing on the error stream, so `--json` keeps that stream for a
-/// refusal's JSON. The text view and `--json` name the stop; `--tsv` has no column for it. A run
-/// a person stopped exits `0`, and so does a status that follows nothing.
+/// A followed run that settles stopped by an engine fault fails `yunta run`,
+/// `yunta status --follow` and a `yunta decide` that follows alike: each prints the run as any
+/// settled run prints and exits `1` in every output mode, with nothing on the error stream, so
+/// `--json` keeps that stream for a refusal's JSON. The text view and `--json` name the stop;
+/// `--tsv` has no column for it. A run a person stopped exits `0`, and so does a status that
+/// follows nothing.
 ///
 /// Reached by: `crates/cli/src/commands/runs.rs`
 #[tokio::test]
@@ -1430,6 +1555,28 @@ async fn a_followed_run_the_engine_failed_to_drive_exits_1() {
         }
 
         let id = RunId::example();
+        for (settled, exit) in [(&faulted, 1), (&by_person, 0)] {
+            let decision = yunta_domain::id::DecisionId::from_parts(100, 10);
+            let args: Vec<&str> = mode
+                .into_iter()
+                .chain([
+                    "decide",
+                    id.as_str(),
+                    "--decision",
+                    decision.as_str(),
+                    "retry",
+                ])
+                .collect();
+            let answered = RecordingTransport::with_responses(vec![
+                Ok(failure_decision(&decision)),
+                Ok(json!({ "run": running })),
+                Ok(serde_json::to_value(settled).unwrap()),
+            ]);
+            let out = run_cli_with_context(&argv(&args), &answered, StreamContext::non_tty()).await;
+            assert_eq!(out.exit_code, exit, "{args:?}: {}", out.stderr);
+            assert!(out.stderr.is_empty(), "{args:?}: {}", out.stderr);
+            assert!(!out.stdout.is_empty(), "{args:?}: the run prints");
+        }
         for (follow, settled, exit) in [
             (true, &faulted, 1),
             (true, &by_person, 0),
@@ -4437,7 +4584,11 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
         "ok":true,"mode":"launch","workflow":"ticket","base_sha":"abcd","warnings":[],"issues":[],"inputs":[],"project_initialized":true,
         "execution":{"steps":[{"path":"fix/work","loads":"run","seats":[{"role":"cheap","runner":"cheap"}]},
             {"path":"review","loads":"person","seats":[{"role":"dual","runner":"dual"}]}],
-        "runners":[{"name":"cheap","provider":"codex","rule":"Latest GPT Sol","fallback":["spare"],
+        "runners":[{"name":"cheap","provider":"codex","rule":"Latest GPT Sol",
+             "fallback":[{"kind":"runner","name":"spare"},
+                 {"kind":"model","provider":"codex","rule":"Latest GPT Astra","effort":"high",
+                  "model":{"provider":"codex","id":"gpt-6.3-astra","name":"GPT 6.3 Astra","effort":"high"}},
+                 {"kind":"model","provider":"claude","rule":"Latest Opus","effort":"low"}],
              "model":{"provider":"codex","id":"gpt-6.2-sol","name":"GPT 6.2 Sol","effort":"medium"},
              "blocked":{"person":{"code":"person_loads_from_remote","message":"not there","fix":"Load the run's settings."}}},
             {"name":"dual","provider":"claude","rule":"Latest Opus","fallback":[],
@@ -4465,7 +4616,7 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
     for text in [
         "fix/work",
         "Latest GPT Sol on Codex (GPT 6.2 Sol · Medium)",
-        "if it can't run: spare",
+        "if it can't run: spare, then GPT 6.3 Astra · High, then Latest Opus · Low",
         "Codex ran out of quota lately",
         "blocked: policy",
         "credits are unknown",
@@ -4535,8 +4686,8 @@ async fn config_options_use_the_draft_catalog_and_preserve_pipe_output() {
                 "Project requires isolation."
             );
         }
-        // The levels are the ones of the model the runner stands for, which its list says.
-        let asks_for_models = key == "runners.build.effort";
+        // The lists say the levels of its model, and the models that can take over from it.
+        let asks_for_models = ["runners.build.effort", "runners.build.fallback"].contains(&key);
         assert_eq!(tx.recorded().len(), 2 + usize::from(asks_for_models));
         assert_eq!(tx.recorded()[1].1["edits"], json!([]));
     }
@@ -4762,7 +4913,11 @@ async fn each_command_sends_the_model_a_person_picks() {
         ),
         (vec!["resume", run], Method::RunResume, "model", Value::Null),
     ] {
-        let tx = RecordingTransport::new(json!(sample_run_view(RunStatus::Running)));
+        let answer = match method {
+            Method::RunResume => json!({ "run": sample_run_view(RunStatus::Finished) }),
+            _ => json!(sample_run_view(RunStatus::Running)),
+        };
+        let tx = RecordingTransport::new(answer);
         let args = argv(&[&["--json"][..], &args].concat());
         let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
         assert_eq!(out.exit_code, 0, "{args:?}: {}", out.stderr);
@@ -4777,20 +4932,25 @@ async fn each_command_sends_the_model_a_person_picks() {
     }
 }
 
+/// The open `decision` on a step that failed, which offers a retry.
+fn failure_decision(decision: &yunta_domain::id::DecisionId) -> Value {
+    json!({
+        "id": decision, "run": RunId::example(), "revision": 1, "kind": "failure", "node": "fix",
+        "open": true, "question": "fix failed: quota exhausted", "stopped_on": stopped_on(),
+        "menu": [{
+            "option": "retry", "label": "Retry step", "offered": true, "next_nodes": [],
+            "settles_findings": {}, "note_routing": [], "recommended": false,
+        }],
+    })
+}
+
 /// The answer to a failure decision carries the model the step goes on with.
 #[tokio::test]
 async fn a_retry_sends_the_model_it_goes_on_with() {
     let id = RunId::example();
     let run = id.as_str();
     let decision = yunta_domain::id::DecisionId::from_parts(100, 10);
-    let asked = json!({
-        "id": decision, "run": run, "revision": 1, "kind": "failure", "node": "fix", "open": true,
-        "question": "fix failed: quota exhausted", "stopped_on": stopped_on(),
-        "menu": [{
-            "option": "retry", "label": "Retry step", "offered": true, "next_nodes": [],
-            "settles_findings": {}, "note_routing": [], "recommended": false,
-        }],
-    });
+    let asked = failure_decision(&decision);
     let answer = [
         "--json",
         "decide",
@@ -5012,7 +5172,11 @@ async fn a_runner_chooses_among_what_its_provider_has() {
         ("runners.scout.effort", vec!["  low", "  high"]),
         (
             "runners.build.fallback",
-            vec!["  scout · Latest Gemini Neon"],
+            vec![
+                "  scout · Latest Gemini Neon",
+                "  claude-corp/opus · Latest Opus (Opus 5.6)",
+                "  claude-corp/claude-haiku-5-5 · Haiku 5.5 (not allowed)",
+            ],
         ),
     ] {
         let read = json!({"scope":"project","source":"version: 1\n","revision":"rev"});
@@ -5024,6 +5188,45 @@ async fn a_runner_chooses_among_what_its_provider_has() {
         for line in said {
             assert!(lines.contains(&line), "{key}: {line} in {out:?}");
         }
+    }
+}
+
+/// A provider in a list runs its default, so its bare name says when the organization refuses that
+/// model, and when it refuses every model the provider has while nobody says the default. A
+/// default nobody says may be one of those it allows.
+/// Reached by: `crates/tui/src/settings.rs`, `crates/cli/src/commands/config.rs`
+#[tokio::test]
+async fn a_provider_in_a_list_says_when_what_it_runs_is_refused() {
+    let preview = json!({
+        "source":"version: 1\n", "values":{}, "fields":[],
+        "catalog":{
+            "providers":[{"id":"claude","cli":"claude","efforts":["low"]}],
+            "runners":[{"name":"build","provider":"claude","model":"opus","effort":null,"fallback":[]}],
+            "environments":[],"commands":[],"secrets":[]
+        }
+    });
+    let (opus, haiku) = ("claude-opus-5-6", "claude-haiku-5-5");
+    for (default, refused, marked) in [
+        (Some(opus), json!([opus]), true),
+        (Some(opus), json!([haiku]), false),
+        (None, json!([opus]), false),
+        (None, json!([opus, haiku]), true),
+        (None, json!([]), false),
+    ] {
+        let mut lists = listed_models();
+        lists[0]["provider"] = json!("claude-corp");
+        lists[0]["aliases"] = json!(["claude"]);
+        lists[0]["default_model"] = json!(default);
+        lists[0]["refused"] = refused.clone();
+        let read = json!({"scope":"project","source":"version: 1\n","revision":"rev"});
+        let answers = vec![Ok(read), Ok(preview.clone()), Ok(lists)];
+        let tx = RecordingTransport::with_responses(answers);
+        let args = argv(&["config", "options", "runners.build.fallback"]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        let mark = if marked { " (not allowed)" } else { "" };
+        let said = format!("  claude · Provider · claude{mark}");
+        let case = format!("{default:?} of {refused}: {out:?}");
+        assert!(out.stdout.lines().any(|line| line == said), "{case}");
     }
 }
 

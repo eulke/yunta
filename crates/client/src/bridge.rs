@@ -22,11 +22,11 @@ use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, RunnerName, Sessio
 use yunta_domain::model::{ModelPick, NotAPick};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult,
+    AckResult, Applied, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult,
     DecisionSubmission, DelegatedActor, EventsAckParams, EventsSincePage, EventsSinceParams,
     PublicEventRecord, ResumeSubmission, Role, RunActionParams, RunGrantParams, RunGrantResult,
-    RunIdParams, RunResumeParams, SessionMessageParams, TokenCreateParams, TokenCreatedView,
-    TokenPurpose,
+    RunIdParams, RunResumeParams, RunResumeResult, SessionMessageParams, TokenCreateParams,
+    TokenCreatedView, TokenPurpose,
 };
 use yunta_protocol::views::{DecisionView, RunView};
 
@@ -193,6 +193,7 @@ pub enum BridgeCommand {
 
 #[derive(Debug, Parser)]
 #[command(
+    bin_name = "/yunta",
     no_binary_name = true,
     disable_help_flag = true,
     disable_help_subcommand = true,
@@ -255,35 +256,32 @@ enum RawBridgeSubcommand {
     },
 }
 
-/// Scans `body` for the first non-fenced `/yunta` command line and parses it
-/// via `shlex` + `clap` (`no_binary_name = true`).
+/// The command `body` gives, as the person wrote it: the first line outside a code fence that is
+/// `/yunta` or starts with it. `None` when there is none. Not whether anybody can read it, which
+/// [`parse_bridge_command`] says.
+#[must_use]
+pub fn written_command(body: &str) -> Option<&str> {
+    let mut in_fence = false;
+    body.lines().map(str::trim).find(|line| {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_fence = !in_fence;
+            return false;
+        }
+        let rest = line.strip_prefix("/yunta");
+        !in_fence && rest.is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+    })
+}
+
+/// Parses the [`written_command`] of `body` via `shlex` + `clap` (`no_binary_name = true`).
 ///
 /// Returns `Ok(None)` when no `/yunta` command line is present.
 pub fn parse_bridge_command(body: &str) -> Result<Option<BridgeCommand>, ProtocolError> {
-    let mut in_fence = false;
-    for raw_line in body.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("/yunta ")
-            .or_else(|| trimmed.strip_prefix("/yunta\t"))
-        {
-            return parse_bridge_command_args(rest).map(Some);
-        }
-        if trimmed == "/yunta" {
-            return Err(ProtocolError::invalid(
-                "invalid_bridge_command",
-                "missing subcommand after `/yunta` (expected run, say, decide, note, stop, resume, close, or grant)",
-            ));
-        }
-    }
-    Ok(None)
+    written_command(body).map(parse_written_command).transpose()
+}
+
+/// Parses a line that [`written_command`] found.
+pub fn parse_written_command(written: &str) -> Result<BridgeCommand, ProtocolError> {
+    parse_bridge_command_args(written.strip_prefix("/yunta").unwrap_or(written))
 }
 
 /// Parses the argument string following `/yunta` for surfaces already bound to a
@@ -499,22 +497,14 @@ pub fn parse_bridge_command_args_with_run(
     Ok((explicit_run, cmd))
 }
 
-/// Outcome returned after executing a live-run [`BridgeCommand`] against a Yunta server. It
-/// carries what a bridge says back to the person and nothing else: Slack's slash command is
-/// the one reply a person reads, and a resolution never goes through it (Slack resolves in its
-/// confirmation modal, Jira and GitHub answer only the webhook).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BridgeCommandOutcome {
-    DecisionResolved,
-    NoteAdded,
-    SessionSteered,
-    RunStopped,
-    RunResumed,
-    RunClosed,
-    /// What the grant raised, in the words the engine wrote for it.
-    CapGranted {
-        granted: String,
-    },
+/// `lines` as a Markdown list of code, for a comment. Code keeps a name in them from calling a
+/// person or opening a link.
+#[must_use]
+pub fn code_items(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("- `{}`\n", line.replace('`', "'")))
+        .collect()
 }
 
 /// Resolves the target open decision on `run_id`, refusing with a clear listing
@@ -644,7 +634,7 @@ pub async fn execute_bridge_command(
     cmd: BridgeCommand,
     delegated_actor: Option<DelegatedActor>,
     explicit_decision_id: Option<DecisionId>,
-) -> Result<BridgeCommandOutcome, ProtocolError> {
+) -> Result<Applied, ProtocolError> {
     match cmd {
         BridgeCommand::Run { .. } => Err(ProtocolError::invalid(
             "run_command_requires_ingestion",
@@ -658,26 +648,39 @@ pub async fn execute_bridge_command(
         } => {
             let decision_id =
                 resolve_open_decision(client, run_id, decision.or(explicit_decision_id)).await?;
-            let _: DecisionResolveResult = client
+            let answer = DecisionResolveParams {
+                run_id: run_id.clone(),
+                decision_id,
+                option,
+                text,
+                answers: BTreeMap::new(),
+                notes: Vec::new(),
+                model,
+                delegated_actor,
+                expected_revision: None,
+            };
+            let DecisionResolveResult {
+                rebound,
+                granted,
+                picked: model,
+                warnings,
+                ..
+            } = client
                 .call(
                     "decision.resolve",
                     &DecisionSubmission {
+                        // A webhook gives a bridge seconds to answer, and a run takes minutes.
                         return_after_commit: true,
-                        ..DecisionSubmission::scoped(DecisionResolveParams {
-                            run_id: run_id.clone(),
-                            decision_id,
-                            option,
-                            text,
-                            answers: BTreeMap::new(),
-                            notes: Vec::new(),
-                            model,
-                            delegated_actor,
-                            expected_revision: None,
-                        })
+                        ..DecisionSubmission::scoped(answer)
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::DecisionResolved)
+            Ok(Applied {
+                rebound,
+                granted,
+                model,
+                warnings,
+            })
         }
         BridgeCommand::Note {
             part,
@@ -700,7 +703,7 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::NoteAdded)
+            Ok(Applied::default())
         }
         BridgeCommand::Say {
             message,
@@ -725,7 +728,7 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::SessionSteered)
+            Ok(Applied::default())
         }
         BridgeCommand::Stop => {
             let _: RunView = client
@@ -737,10 +740,12 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::RunStopped)
+            Ok(Applied::default())
         }
         BridgeCommand::Resume { runner, model } => {
-            let _: RunView = client
+            let RunResumeResult {
+                model, warnings, ..
+            } = client
                 .call(
                     "run.resume",
                     &ResumeSubmission {
@@ -751,11 +756,16 @@ pub async fn execute_bridge_command(
                             model,
                             delegated_actor,
                         },
+                        // A webhook gives a bridge seconds to answer, and a run takes minutes.
                         return_after_commit: true,
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::RunResumed)
+            Ok(Applied {
+                model,
+                warnings,
+                ..Applied::default()
+            })
         }
         BridgeCommand::Close => {
             let _: RunView = client
@@ -767,10 +777,10 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::RunClosed)
+            Ok(Applied::default())
         }
         BridgeCommand::Grant { amount, cap, node } => {
-            let result: RunGrantResult = client
+            let RunGrantResult { granted, .. } = client
                 .call(
                     "run.grant",
                     &RunGrantParams {
@@ -782,10 +792,60 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::CapGranted {
-                granted: result.granted,
+            Ok(Applied {
+                granted: Some(granted),
+                ..Applied::default()
             })
         }
+    }
+}
+
+/// Whether the person who gave a command is told that it is refused, and with what the bridge
+/// answers the service: `Ok` with the refusal to tell, which makes the delivery a handled one, or
+/// the error to answer with when nobody is told.
+///
+/// A bridge reads a command, and looks for its run, its decision and its session, before the
+/// server judges who wrote it. So the server is asked here, with `delegation.claim`: it refuses a
+/// person it does not know, who is told nothing, and a delivery it has seen, which was answered.
+/// A claimed delivery runs no command from then on. A person who may not give the command is told
+/// nothing either, and what fails in Yunta itself stays an error, for a service to send it again.
+///
+/// Trap: a command that spends its delivery and is refused afterwards reads here as one sent
+/// again. So the server spends a delivery with what the command records, or after its last check.
+pub async fn refusal_to_tell(
+    client: &HttpClient,
+    person: &DelegatedActor,
+    refused: ProtocolError,
+) -> Result<ProtocolError, ProtocolError> {
+    if !is_about_the_command(&refused) {
+        return Err(refused);
+    }
+    match client
+        .call::<_, AckResult>("delegation.claim", person)
+        .await
+    {
+        Ok(_) => Ok(refused),
+        Err(unknown) if unknown.code == ErrorCode::Forbidden => Err(refused),
+        Err(unclaimed) => Err(unclaimed),
+    }
+}
+
+/// Whether `refused` says what is wrong with the command or its run. Not a refusal of the person,
+/// nor a failure of Yunta itself.
+///
+/// `forbidden` is the code of a person who may not, and also of the two rules an organization has
+/// for the packs a run comes from, which refuse the run whoever continues it.
+fn is_about_the_command(refused: &ProtocolError) -> bool {
+    match refused.code {
+        ErrorCode::Invalid | ErrorCode::NotFound | ErrorCode::Conflict | ErrorCode::Refused => true,
+        ErrorCode::Forbidden => matches!(
+            refused.rule.as_deref(),
+            Some("packs_publisher_denied" | "packs_require_signature")
+        ),
+        ErrorCode::Unauthenticated
+        | ErrorCode::Unavailable
+        | ErrorCode::Incompatible
+        | ErrorCode::Internal => false,
     }
 }
 
@@ -1179,6 +1239,32 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_command_or_of_its_run_is_told() {
+        let told = |code, rule| is_about_the_command(&ProtocolError::new(code, Some(rule), ""));
+        for (code, rule) in [
+            (ErrorCode::Invalid, "unknown_provider"),
+            (ErrorCode::NotFound, "run_not_found"),
+            (ErrorCode::Conflict, "decision_already_resolved"),
+            (ErrorCode::Refused, "parallel_runs"),
+            (ErrorCode::Forbidden, "packs_publisher_denied"),
+            (ErrorCode::Forbidden, "packs_require_signature"),
+        ] {
+            assert!(told(code, rule), "{rule} says what is wrong with the run");
+        }
+        for (code, rule) in [
+            (ErrorCode::Forbidden, "role_denied"),
+            (ErrorCode::Forbidden, "gate_approver_denied"),
+            (ErrorCode::Forbidden, "unmapped_bridge_actor"),
+            (ErrorCode::Unauthenticated, "token_expired"),
+            (ErrorCode::Unavailable, "store_busy"),
+            (ErrorCode::Incompatible, "store_version"),
+            (ErrorCode::Internal, "store"),
+        ] {
+            assert!(!told(code, rule), "{rule} is not about the command");
+        }
     }
 
     #[test]

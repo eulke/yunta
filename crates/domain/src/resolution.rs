@@ -33,6 +33,18 @@ pub struct Applied {
     pub picked: Vec<PickedModel>,
     /// What the person asked for when they picked it, as the answer wrote it.
     pub asked: Option<ModelPick>,
+    /// What the person was told of what the answer applied, each once.
+    pub warnings: Vec<String>,
+}
+
+impl Applied {
+    fn told(&mut self, warnings: &[String]) {
+        for warning in warnings {
+            if !self.warnings.contains(warning) {
+                self.warnings.push(warning.clone());
+            }
+        }
+    }
 }
 
 /// A recorded grant: the cap it raises, at the node it names, and by how much in the cap's base
@@ -103,7 +115,13 @@ pub fn applied(events: &[Event], decision: &DecisionId) -> Applied {
                     amount: *amount,
                 });
             }
-            EventBody::RunnerRebound { runner, config, .. } if records_runners => {
+            EventBody::RunnerRebound {
+                runner,
+                config,
+                warnings,
+                ..
+            } if records_runners => {
+                applied.told(warnings);
                 let had = had.get_or_insert_with(|| before.iter().fold(RunState::default(), fold));
                 applied.rebound.push(Rebound {
                     runner: runner.clone(),
@@ -111,7 +129,12 @@ pub fn applied(events: &[Event], decision: &DecisionId) -> Applied {
                     to: config.clone(),
                 });
             }
-            EventBody::ModelPicked { pick, asked } if records_models => {
+            EventBody::ModelPicked {
+                pick,
+                asked,
+                warnings,
+            } if records_models => {
+                applied.told(warnings);
                 applied.picked.push(pick.clone());
                 applied.asked = Some(asked.clone());
             }
@@ -224,7 +247,11 @@ mod tests {
             self.push(EventBody::RunnerRebound {
                 runner: name(runner_name),
                 config,
-                model: None,
+                versions: BTreeMap::new(),
+                warnings: vec![
+                    "nobody lists it".to_owned(),
+                    format!("{runner_name} is new"),
+                ],
             })
         }
 
@@ -251,7 +278,8 @@ mod tests {
 
     /// A `rebind` that applied two runners reads both, each beside the definition the run had
     /// before the answer, which an earlier `rebind` set; a runner new to the run had none. What
-    /// follows the batch, another runner's later `rebind` included, is not read.
+    /// the person was told of both reads once. What follows the batch, another runner's later
+    /// `rebind` included, is not read.
     #[test]
     fn a_rebind_reads_each_runner_it_applied_beside_the_one_the_run_had() {
         let (first, second, third) = (
@@ -287,6 +315,11 @@ mod tests {
                         from: None,
                         to: runner("claude", "sonnet"),
                     },
+                ],
+                warnings: vec![
+                    "nobody lists it".to_owned(),
+                    "builder is new".to_owned(),
+                    "spare is new".to_owned(),
                 ],
                 ..Applied::default()
             }

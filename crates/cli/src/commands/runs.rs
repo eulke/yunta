@@ -1,7 +1,7 @@
 //! Run lifecycle, live status following, decision notes/resolution, session
 //! steering, event stream, and browser open handlers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -14,14 +14,15 @@ use yunta_domain::event::{CapKind, DecisionKind, Event, EventBody, RunStatus, St
 use yunta_domain::model::ModelPick;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    DecisionResolveResult, Method, PartNote, ProviderModelsParams, RunGrantResult,
+    DecisionResolveResult, Method, PartNote, ProviderModelsParams, RunGrantResult, RunResumeResult,
 };
 use yunta_protocol::side_chat::{ExchangeState, SideChat};
 use yunta_protocol::views::{
-    DecisionSummaryView, DecisionView, NodeRouteView, Page, PreflightReport, RunView, SessionView,
-    VoiceMessage,
+    DecisionSummaryView, DecisionView, Page, PreflightReport, RunView, SessionView, VoiceMessage,
 };
-use yunta_render::views::session_model;
+use yunta_render::plan::{applied_lines, goes_on_lines};
+use yunta_render::relay::step_agents;
+use yunta_render::views::render_warnings;
 
 use super::{models, parse_note_address, preflight_exit_code, CliOutput, CommandCtx};
 use crate::cli::{AskArg, DecideArgs, EventsAction, EventsArgs, RunArgs};
@@ -32,12 +33,14 @@ const FOLLOW_POLL_INTERVAL_MS: u64 = 150;
 /// Safety resync timeout while awaiting daemon push notifications on a followed run.
 const FOLLOW_PUSH_RESYNC_MS: u64 = 2_000;
 
-/// Exit code returned when an attached `run` or `status --follow` settles on an open waiting gate.
+/// Exit code returned when an attached `run`, `resume` or `status --follow` settles on an open
+/// waiting gate.
 const EXIT_WAITING_GATE: u8 = 3;
 
-/// Exit code returned when the run an attached `run` or `status --follow` followed stopped because
-/// the engine failed to drive it: the code of any error the command meets, so a script that
-/// checks the code sees the failure. The run's view, printed as any settled run's, names the stop.
+/// Exit code returned when the run an attached `run`, `resume`, `decide` or `status --follow`
+/// followed stopped because the engine failed to drive it: the code of any error the command
+/// meets, so a script that checks the code sees the failure. The run's view, printed as any
+/// settled run's, names the stop.
 const EXIT_ENGINE_FAULT: u8 = 1;
 
 /// Exit code returned when `SIGINT` interrupts a live CLI observation.
@@ -58,6 +61,9 @@ pub(super) fn run_from_result(method: Method, val: &Value) -> Option<RunView> {
             .ok()
             .map(|result| result.run),
         Method::DecisionResolve => serde_json::from_value::<DecisionResolveResult>(val.clone())
+            .ok()
+            .map(|result| result.run),
+        Method::RunResume => serde_json::from_value::<RunResumeResult>(val.clone())
             .ok()
             .map(|result| result.run),
         _ => serde_json::from_value(val.clone()).ok(),
@@ -133,11 +139,16 @@ pub(super) fn terminal_summary(
             run.revision
         ),
     );
-    if method == Method::DecisionResolve {
-        let resolution = serde_json::from_value(value.clone()).ok()?;
-        for applied in yunta_render::plan::applied_lines(&resolution) {
-            line(Tone::Success, applied);
+    let applied = match method {
+        Method::DecisionResolve => applied_lines(&serde_json::from_value(value.clone()).ok()?),
+        Method::RunResume => {
+            let resumed: RunResumeResult = serde_json::from_value(value.clone()).ok()?;
+            goes_on_lines(resumed.model.as_ref(), &resumed.warnings)
         }
+        _ => Vec::new(),
+    };
+    for applied in applied {
+        line(Tone::Success, applied);
     }
     if let Some(target) = &run.target {
         line(Tone::Muted, format!("Target  {}", run_target_label(target)));
@@ -189,8 +200,19 @@ pub(super) fn terminal_summary(
         } else {
             theme.node_glyph(state)
         };
-        let models = models_of(&run, node);
-        let models = models.map_or_else(String::new, |models| format!(" {sep} {models}"));
+        let mut models: Vec<String> = Vec::new();
+        for agent in step_agents(&run.sessions, node) {
+            let model = theme.words(&agent.figure.to_string());
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
+        let models = models.join(", ");
+        let models = if models.is_empty() {
+            models
+        } else {
+            format!(" {sep} {models}")
+        };
         line(
             node_status_tone(state),
             format!(
@@ -280,23 +302,6 @@ pub(super) fn terminal_summary(
         line(Tone::Accent, format!("  yunta status {id} --follow"));
     }
     Some(out)
-}
-
-/// The models of `node` in words: what its sessions ran on this visit, or what the run fixed for
-/// them before the first one opens. A step with one session at a time says the last.
-fn models_of(run: &RunView, node: &NodeRouteView) -> Option<String> {
-    let of_visit =
-        |session: &&SessionView| session.node == node.path && session.visit == node.visits;
-    let ran = run.sessions.iter().filter(of_visit).map(session_model);
-    let mut models: Vec<String> = ran.collect();
-    if models.is_empty() {
-        models.extend(node.seats.iter().map(|seat| seat.model.clone()));
-    } else if node.seats.len() < 2 {
-        models.drain(..models.len() - 1);
-    }
-    let mut seen = BTreeSet::new();
-    models.retain(|model| seen.insert(model.clone()));
-    (!models.is_empty()).then(|| models.join(", "))
 }
 
 pub(super) fn append_next_command(
@@ -459,20 +464,30 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
     }
     let asked = models::Asked::by_a_start(checked.as_ref(), &args.models);
     let started = models::saying_who_is_asked(ctx, asked, ctx.invoke(Method::RunStart, req));
-    let start_val = match started.await {
+    let mut start_val = match started.await {
         Ok(v) => v,
         Err(err) => return start_refused(ctx, &err),
     };
+
+    // A check that found an issue printed nothing, and the start can pass where it did not.
+    let printed = checked.as_ref().filter(|report| report.ok());
+    let already = printed.map_or(&[][..], |report| &report.warnings);
+    say_warnings(ctx, &mut start_val, already);
 
     if args.detach {
         return ctx.show(Method::RunStart, &start_val, None).await;
     }
 
-    let settled = match follow_until_settled(ctx, start_val).await {
-        Ok(FollowResult::Settled(v)) => v,
-        Ok(FollowResult::Interrupted) => return CliOutput::err(String::new(), EXIT_SIGINT),
-        Err(err) => return ctx.render_error(&err),
+    // The run that settles is read from the daemon, which tells a start's warnings to its answer
+    // alone.
+    let warnings = start_val.get("warnings").cloned();
+    let mut settled = match followed(ctx, start_val).await {
+        Ok(settled) => settled,
+        Err(out) => return out,
     };
+    if let (Some(run), Some(warnings)) = (settled.as_object_mut(), warnings) {
+        run.insert("warnings".into(), warnings);
+    }
     settled_exit(ctx.show(Method::RunStart, &settled, None).await, &settled)
 }
 
@@ -529,10 +544,9 @@ pub(super) async fn handle_status(
     };
 
     let current = if follow {
-        match follow_until_settled(ctx, initial).await {
-            Ok(FollowResult::Settled(v)) => v,
-            Ok(FollowResult::Interrupted) => return CliOutput::err(String::new(), EXIT_SIGINT),
-            Err(err) => return ctx.render_error(&err),
+        match followed(ctx, initial).await {
+            Ok(settled) => settled,
+            Err(out) => return out,
         }
     } else {
         initial
@@ -609,14 +623,16 @@ fn settled_exit(mut out: CliOutput, settled: &Value) -> CliOutput {
     }
     match serde_json::from_value::<RunView>(settled.clone()) {
         Ok(view) if view.status == RunStatus::Waiting => out.exit_code = EXIT_WAITING_GATE,
-        Ok(RunView {
-            status: RunStatus::Stopped,
-            stop_reason: Some(StopReason::EngineFault { .. }),
-            ..
-        }) => out.exit_code = EXIT_ENGINE_FAULT,
+        Ok(view) if engine_failed(&view) => out.exit_code = EXIT_ENGINE_FAULT,
         _ => {}
     }
     out
+}
+
+/// Whether the engine failed to drive the run of `view` and stopped it.
+fn engine_failed(view: &RunView) -> bool {
+    let fault = matches!(view.stop_reason, Some(StopReason::EngineFault { .. }));
+    view.status == RunStatus::Stopped && fault
 }
 
 fn live_progress_doc(view: &RunView) -> Document {
@@ -639,6 +655,23 @@ fn live_progress_doc(view: &RunView) -> Document {
         wrap: surco_core::WrapMode::default(),
         content: RichText::toned(Tone::Info, summary),
     })
+}
+
+/// The run `current` as it settles, or what the command ends with when it stops following first.
+async fn followed(ctx: &CommandCtx<'_>, current: Value) -> Result<Value, CliOutput> {
+    match follow_until_settled(ctx, current).await {
+        Ok(FollowResult::Settled(settled)) => Ok(settled),
+        Ok(FollowResult::Interrupted) => Err(CliOutput::err(String::new(), EXIT_SIGINT)),
+        Err(err) => Err(ctx.render_error(&err)),
+    }
+}
+
+/// `answer`, which [`go_on`] got, with the run it holds as that run settles.
+async fn followed_answer(ctx: &CommandCtx<'_>, mut answer: Value) -> Result<Value, CliOutput> {
+    if let Some(run) = answer.get_mut("run") {
+        *run = followed(ctx, run.take()).await?;
+    }
+    Ok(answer)
 }
 
 async fn follow_until_settled(
@@ -873,8 +906,10 @@ async fn read_step(
     }
     let of_step = || view.sessions.iter().filter(|s| s.node.as_str() == step);
     let visit = visit.or_else(|| of_step().map(|session| session.visit).max());
+    let opened =
+        |session: &SessionView| session.node.as_str() == step && Some(session.visit) == visit;
     let mut said: Vec<VoiceMessage> = Vec::new();
-    for session in of_step().filter(|session| Some(session.visit) == visit) {
+    for session in view.sessions.iter().filter(|session| opened(session)) {
         let mut before: Option<String> = None;
         let mut heard: Vec<VoiceMessage> = Vec::new();
         loop {
@@ -892,7 +927,7 @@ async fn read_step(
         let page = json!({ "items": said });
         return Ok(ctx.format_output(Method::RunVoice, &page, None));
     }
-    let doc = yunta_render::method_views::render_run_voice(&said, &view.sessions);
+    let doc = yunta_render::method_views::render_run_voice(&said, &view.sessions, opened);
     Ok(CliOutput::ok(ctx.draw(&doc, false)))
 }
 
@@ -1120,8 +1155,8 @@ pub(super) async fn handle_resume(
     // `RunGrant` already recorded the cap grant above, so `grant_tokens` stays `null`
     // to prevent double-granting tokens inside `Engine::resume_run`.
     let params = json!({ "run_id": run, "grant_tokens": Value::Null, "runner_override": runner });
-    match go_on(ctx, Method::RunResume, params, model).await {
-        Ok(output) => output,
+    let answer = match go_on(ctx, Method::RunResume, params, model).await {
+        Ok(answer) => answer,
         Err(mut err) => {
             if let Some(RunGrantResult { granted, .. }) = granted {
                 err.fix = format!(
@@ -1129,24 +1164,55 @@ pub(super) async fn handle_resume(
                     err.fix.trim_end_matches('.')
                 );
             }
-            ctx.render_error(&err)
+            return ctx.render_error(&err);
         }
-    }
+    };
+    let settled = match followed_answer(ctx, answer).await {
+        Ok(settled) => settled,
+        Err(out) => return out,
+    };
+    let out = ctx.show(Method::RunResume, &settled, None).await;
+    settled_exit(out, settled.get("run").unwrap_or(&Value::Null))
 }
 
 /// Sends `method`, which takes a run on, with `model` in its `params` when a person picks one.
+/// It answers as soon as the run goes on, for the reasons a start does, once
+/// [its warnings are said](say_warnings).
 async fn go_on(
     ctx: &CommandCtx<'_>,
     method: Method,
     mut params: Value,
     model: Option<ModelPick>,
-) -> Result<CliOutput, ProtocolError> {
-    if let (Some(params), Some(model)) = (params.as_object_mut(), &model) {
-        params.insert("model".into(), json!(model));
+) -> Result<Value, ProtocolError> {
+    if let Some(params) = params.as_object_mut() {
+        params.insert("return_after_commit".into(), Value::Bool(true));
+        if let Some(model) = &model {
+            params.insert("model".into(), json!(model));
+        }
     }
     let asked = models::Asked::by_a_start(None, model.as_slice());
-    let answer = models::saying_who_is_asked(ctx, asked, ctx.invoke(method, params)).await?;
-    Ok(ctx.show(method, &answer, None).await)
+    let mut answer = models::saying_who_is_asked(ctx, asked, ctx.invoke(method, params)).await?;
+    say_warnings(ctx, &mut answer, &[]);
+    Ok(answer)
+}
+
+/// Prints the warnings of `answer` that `already` does not hold, and takes them all out of it.
+/// They are about what the run does next, so a person reads them before the wait and the text of
+/// the answer does not repeat them. With `--json` or `--tsv` nothing prints, and the answer keeps
+/// them.
+fn say_warnings(ctx: &CommandCtx<'_>, answer: &mut Value, already: &[String]) {
+    if ctx.flags.json || ctx.flags.tsv {
+        return;
+    }
+    let warnings = answer.as_object_mut().and_then(|it| it.remove("warnings"));
+    let warnings = warnings.and_then(|it| serde_json::from_value::<Vec<String>>(it).ok());
+    let mut warnings = warnings.unwrap_or_default();
+    warnings.retain(|warning| !already.contains(warning));
+    if !warnings.is_empty() {
+        let said = ctx.draw(&render_warnings(&warnings), true);
+        // best-effort: a closed diagnostics stream does not keep the run from going on.
+        let _ = io::stderr().write_all(said.as_bytes());
+    }
 }
 
 pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> CliOutput {
@@ -1372,20 +1438,35 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             "text": args.text,
             "answers": answers,
             "notes": notes,
-            "return_after_commit": interactive,
             "supports_criterion_scopes": true,
         });
-        let mut output = match go_on(ctx, Method::DecisionResolve, params, args.model).await {
-            Ok(output) => output,
+        let mut answer = match go_on(ctx, Method::DecisionResolve, params, args.model).await {
+            Ok(answer) => answer,
             Err(err) => return ctx.render_error(&err),
         };
-        if human && output.exit_code == 0 {
+        // A person at a terminal gets the prompt back; a script gets the run as it settles.
+        if !interactive {
+            answer = match followed_answer(ctx, answer).await {
+                Ok(settled) => settled,
+                Err(out) => return out,
+            };
+        }
+        let mut output = ctx.show(Method::DecisionResolve, &answer, None).await;
+        if output.exit_code != 0 {
+            return output;
+        }
+        if human {
             output.stdout.insert_str(0, &goes_to);
         }
-        if interactive && output.exit_code == 0 {
+        if interactive {
             output
                 .stdout
                 .insert_str(0, &format!("Decision {target_decision} recorded.\n"));
+        }
+        // A run that waits again took the answer, so only a failure of the engine is one here.
+        let run = answer.get_mut("run").map(Value::take);
+        if run.is_some_and(|run| serde_json::from_value(run).is_ok_and(|run| engine_failed(&run))) {
+            output.exit_code = EXIT_ENGINE_FAULT;
         }
         output
     } else if !notes.is_empty() {

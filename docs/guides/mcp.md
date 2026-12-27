@@ -30,7 +30,7 @@ The server supplies a short guide on connection. Each tool description includes 
 
 For a new project, ask the assistant to preview `project_init` with `dry_run` set to `true`. Check the root, proposed configuration and provider before allowing a write. To add a workflow, check its source with `workflow_check`, inspect the diagnostics and approve `workflow_save` with `expected` set to `{"kind":"absent"}`. For edits, use `{"kind":"revision","sha256":"<revision>"}` with the revision from `workflow_get`. Read a conflict again before saving.
 
-For a workspace, use `workspace_workflows` and `work_diagnose` to inspect routing. Check the intended project, workspace, inputs and write scope with `run_preflight` in launch mode. Ask the assistant to show any blockers and warnings before it calls `run_start`.
+For a workspace, use `workspace_workflows` and `work_diagnose` to inspect routing. Check the intended project, workspace, inputs and write scope with `run_preflight` in launch mode. Ask the assistant to show any blockers and warnings before it calls `run_start`. The answer of `run_start` can hold a warning the check did not know, as when the start is the first to ask a provider for its models.
 
 ## Choose the models before launch
 
@@ -55,7 +55,7 @@ A quota warning describes a recent refusal in this project. Resolve sign-in prob
 
 1. Read `config_get` with `scope` set to `project` or local `person`. Keep the source and revision. Use the same project on every call.
 2. Call `config_edit` with the scoped source and `edits: []`. In `structuredContent`, check field options, ranges and any `rules.blocked` reasons. Use `catalog` for the draft's providers, runners, commands, environments and permitted secret names. An absent catalog means references remain unverified.
-3. A runner's `model` is a rule: leave it out for the CLI's default, use a family such as `opus` for its newest version, or an exact ID to stay on it. `provider_models` lists them with the effort levels of each model. Order fallbacks by runner name or provider ID. Exclude the runner itself and duplicates. Review unresolved references before launch.
+3. A runner's `model` is a rule: leave it out for the CLI's default, use a family such as `opus` for its newest version, or an exact ID to stay on it. `provider_models` lists them with the effort levels of each model. A `fallback` is an ordered list of runner names, provider IDs or models as `<provider>/<model>[:<effort>]`, such as `codex/gpt-6.3-astra:high`. Exclude the runner itself and duplicates. Review unresolved references before launch.
 4. Pass the scoped source to `config_edit` with typed edits such as `[{"op":"set","path":["limits","parallel_runs"],"value":2}]`. Use `op=unset` without a value to inherit. Inspect the preview privately. Share only the relevant settings and mask secrets.
 5. An Admin calls `config_save` with the preview source and the original `expected` revision. Use `{"kind":"absent"}` for a missing file or `{"kind":"revision","sha256":"…"}` for an existing file.
 
@@ -83,6 +83,8 @@ Your assistant can answer from what it reads, or put the question to the [side c
 
 The answer grows. The assistant reads the rest with `side_chat_get`, and `side_chat_stop` ends it. A draft in the answer has not been sent. Read it before you let the assistant use it.
 
+`run_get` and `run_receipt` say which model answered. `Opus 5.6 → Opus 4.8 (flagged request)` names the one you picked, the one that took its place and why. With `+` between them, the one you picked is back. [What the command line prints](cli.md#see-which-model-answered) is the same.
+
 ## Review a failure with your assistant
 
 The assistant needs both `decision_get` and `run_get`. Ask it to match the step and show the base commit, recorded attempts and any missing diagnostics before offering a choice.
@@ -91,7 +93,7 @@ For local practice, run `yunta practice --failure` from a terminal and approve t
 
 > Read this run using `run_get`. Show me the failed step, how many times it ran and its last exit status. Use `decision_get` to inspect the open decision. Preview retry and wait for my answer.
 
-When a session failed because its account ran out of quota or refused the model, ask to go on with another one. The assistant offers the versions of `provider_models` and passes your choice in `model`, to `decision_resolve` with `retry`, or to `run_resume` when the run stopped. The preview names the model before you approve it.
+When a session failed because its account ran out of quota or refused the model, ask to go on with another one. The assistant offers the versions of `provider_models` and passes your choice in `model`, to `decision_resolve` with `retry`, or to `run_resume` when the run stopped. The preview names the model before you approve it, and the answer names it again with anything a start would warn about.
 
 The practice check exits with status 7 twice. A successful tool call means the assistant can read the result. The run still needs a decision. Retry uses the same commit. If the check needs a new commit, stop this attempt and [start a corrected run](../tutorial.md).
 

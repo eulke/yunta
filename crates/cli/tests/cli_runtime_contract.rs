@@ -416,16 +416,18 @@ nodes:
                     EventBody::RunnerRebound {
                         runner,
                         config,
-                        model,
-                    } => Some((runner, config, model, &e.actor)),
+                        versions,
+                        ..
+                    } => Some((runner, config, versions, &e.actor)),
                     _ => None,
                 })
                 .expect("the log records the rebound runner");
-            let (runner, config, model, actor) = rebound_by;
+            let (runner, config, versions, actor) = rebound_by;
             assert_eq!(runner.as_str(), "builder");
             assert_eq!(config.provider.as_str(), "codex");
             assert_eq!(config.model.as_deref(), Some("gpt-5.3-codex"));
-            let model = model.as_ref().expect("the version it stands for");
+            let own = versions[runner].own.as_ref();
+            let model = own.expect("the version it stands for");
             assert_eq!(
                 (&*model.id, &*model.name),
                 ("gpt-5.3-codex", "GPT 5.3 Codex")
@@ -572,16 +574,20 @@ nodes:
             .unwrap()
     }
 
-    use yunta_testkit::agent_double::OpenHold;
+    use yunta_testkit::agent_double::{OpenHold, ProtocolTestMode};
 
     /// A daemon over a project with `config` whose workflow `rebind` runs the agent node `draft`,
-    /// and whose sessions open as the returned [`OpenHold`] lets them.
-    async fn held_daemon(root: &Path, config: &str) -> (LocalDaemon, PathBuf, OpenHold) {
+    /// and whose sessions open as the returned [`OpenHold`] lets them, then do what `mode` says.
+    async fn held_daemon(
+        root: &Path,
+        config: &str,
+        mode: ProtocolTestMode,
+    ) -> (LocalDaemon, PathBuf, OpenHold) {
         use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
 
         let (daemon, engine, proj) = setup_daemon_with_config(root, config).await;
         let hold = OpenHold::default();
-        engine.set_provider_factory(hold.factory());
+        engine.set_provider_factory(hold.factory_in(mode));
         engine
             .workflows()
             .save(
@@ -620,6 +626,67 @@ nodes:
         .await
     }
 
+    /// What a command that drives a run printed on its two outputs, in the order it printed it:
+    /// by the time the run's next session opens, and once it ended.
+    struct HeldCommand {
+        while_held: String,
+        after: String,
+        status: std::process::ExitStatus,
+    }
+
+    /// Runs `yunta` with `args`, and lets the session it leads to open once the test has what the
+    /// command printed until then. Printed while the session is held is printed before the run
+    /// could settle.
+    async fn held_command(
+        daemon: &LocalDaemon,
+        proj: &Path,
+        hold: &OpenHold,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> HeldCommand {
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_yunta"));
+        command
+            .current_dir(proj)
+            .env("HOME", daemon.socket_path().with_file_name("home"))
+            .arg("--socket")
+            .arg(daemon.socket_path())
+            .args(args)
+            .stdin(Stdio::null())
+            // One file position for both, so neither writes over the other.
+            .stdout(output.as_file().try_clone().unwrap())
+            .stderr(output.as_file().try_clone().unwrap());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let printed = || std::fs::read_to_string(output.path()).unwrap();
+        let mut child = command.spawn().unwrap();
+        let exited = tokio::task::spawn_blocking(move || child.wait().unwrap());
+        tokio::pin!(exited);
+        let ended = within("the run's next session opening", async {
+            tokio::select! {
+                biased;
+                () = hold.opening.notified() => None,
+                status = &mut exited => Some(status),
+            }
+        })
+        .await;
+        let while_held = printed();
+        assert!(
+            ended.is_none(),
+            "{args:?} ended before a session opened ({ended:?}): {while_held}"
+        );
+        hold.release.notify_one();
+        let status = within("the command ending once its run settled", exited)
+            .await
+            .unwrap();
+        HeldCommand {
+            while_held,
+            after: printed(),
+            status,
+        }
+    }
+
     /// `yunta run --detach` returns while the run's first node is held, printing the run as
     /// `running`, and the daemon drives the run to its end after the release. Nothing releases
     /// the node before the command returns, so a command that waited for the run would not
@@ -632,7 +699,8 @@ nodes:
         let home = tmp.path().join("home");
         let home_str = home.to_str().unwrap().to_string();
         let envs = [("HOME", home_str.as_str()), ("NO_COLOR", "1")];
-        let (daemon, proj, hold) = held_daemon(tmp.path(), CLAUDE_BUILDER).await;
+        let (daemon, proj, hold) =
+            held_daemon(tmp.path(), CLAUDE_BUILDER, ProtocolTestMode::AutoFulfill).await;
         let sock = daemon.socket_path().to_path_buf();
         let mut told = daemon
             .ready_dispatcher()
@@ -684,43 +752,15 @@ nodes:
         let home_str = home.to_str().unwrap().to_string();
         let envs = [("HOME", home_str.as_str()), ("NO_COLOR", "1")];
         let pinned = CLAUDE_BUILDER.replace("model: opus", "model: claude-sonnet-4-6");
-        let (daemon, proj, hold) = held_daemon(tmp.path(), &pinned).await;
+        let (daemon, proj, hold) =
+            held_daemon(tmp.path(), &pinned, ProtocolTestMode::AutoFulfill).await;
         let sock = daemon.socket_path().to_path_buf();
 
-        let output = tmp.path().join("run-output");
-        let file = std::fs::File::create(&output).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_yunta"));
-        command
-            .current_dir(&proj)
-            .env("HOME", &home)
-            .arg("--socket")
-            .arg(&sock)
-            .args(["run", "rebind", "Draft it"])
-            .stdin(Stdio::null())
-            .stdout(file.try_clone().unwrap())
-            .stderr(file);
-        for (key, value) in envs {
-            command.env(key, value);
-        }
-        let mut child = command.spawn().unwrap();
-        let exited = tokio::task::spawn_blocking(move || child.wait().unwrap());
-        tokio::pin!(exited);
-        let while_held = within("the run's first node opening its session", async {
-            tokio::select! {
-                biased;
-                () = hold.opening.notified() => std::fs::read_to_string(&output).unwrap(),
-                status = &mut exited => panic!(
-                    "the run ended before its node opened ({status:?}): {}",
-                    std::fs::read_to_string(&output).unwrap()
-                ),
-            }
-        })
-        .await;
-        hold.release.notify_one();
-        let status = within("`yunta run` ending once its run settled", exited)
-            .await
-            .unwrap();
-        let after = std::fs::read_to_string(&output).unwrap();
+        let HeldCommand {
+            while_held,
+            after,
+            status,
+        } = held_command(&daemon, &proj, &hold, &["run", "rebind", "Draft it"], &envs).await;
         assert!(status.success(), "{status:?}: {after}");
         assert!(
             while_held.contains("Fixed pins") && while_held.contains("claude-sonnet-4-6"),
@@ -748,6 +788,193 @@ nodes:
             !String::from_utf8_lossy(&json.stderr).contains("Fixed pins"),
             "{json:?}"
         );
+
+        daemon.stop().await;
+    }
+
+    /// A start can know what the check before it did not, because it asks a provider nobody asked
+    /// yet for its models. `yunta run` prints that warning while the run's first step is held, so
+    /// before it waits for the run, and prints one the check said already only once. With `--json`
+    /// the answer holds the warnings, detached or followed, and nothing prints; with `--tsv`
+    /// nothing says them.
+    ///
+    /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/server/src/dispatch.rs`, `crates/protocol/src/methods.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_prints_the_warnings_its_check_did_not_know() {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        use yunta_domain::config::KnownCli;
+        use yunta_domain::event::RunStatus;
+        use yunta_testkit::models::{plant_cli, DoubleModel};
+
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, proj) = setup_daemon_with_config(tmp.path(), CLAUDE_BUILDER).await;
+        let sock = daemon.socket_path().to_path_buf();
+        let opus = DoubleModel::new("claude-opus-5-6", "Opus 5.6", &["low", "high"]);
+        plant_cli(&tmp.path().join("fake-bin"), KnownCli::Claude, &[opus]);
+        let go = tmp.path().join("go");
+        let workflow = format!(
+            "version: 1\ndefaults:\n  runner: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  wait:\n    kind: command\n    script: \"while [ ! -f '{}' ]; do sleep 0.1; done\"\n  entry:\n    kind: gate\n    after: [wait]\n    options:\n      - id: go\n        label: Go\n  draft:\n    kind: agent\n    after: [entry]\n    prompt: Draft it\n    outputs:\n      summary: text\n",
+            go.display()
+        );
+        std::fs::write(proj.join(".yunta/workflows/held.yaml"), workflow).unwrap();
+        let warning =
+            "Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it.";
+        let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let times = |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes);
+            one_line(&text).matches(warning).count()
+        };
+        let run = ["run", "held", "--model", "claude/claude-haiku-9-9"];
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_yunta"))
+            .current_dir(&proj)
+            .env("HOME", tmp.path().join("home"))
+            .arg("--socket")
+            .arg(&sock)
+            .args(run)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let warned = tokio::task::spawn_blocking(move || {
+            let mut said = String::new();
+            while !one_line(&said).contains(&format!("warning: {warning}")) {
+                let read = stderr.read_line(&mut said).unwrap();
+                assert_ne!(read, 0, "the command ended without its warning: {said:?}");
+            }
+            stderr
+        });
+        let warned = tokio::time::timeout(Duration::from_secs(20), warned).await;
+        let status = engine.list_runs().unwrap().remove(0).status;
+        std::fs::write(&go, "").unwrap();
+        let mut stderr = warned.expect("the warning prints").unwrap();
+        assert_eq!(
+            status,
+            RunStatus::Running,
+            "it prints before the run settles"
+        );
+        let (rest, ended) = within(
+            "the command ending once its run settled",
+            tokio::task::spawn_blocking(move || {
+                let mut rest = Vec::new();
+                stderr.read_to_end(&mut rest).unwrap();
+                (rest, child.wait_with_output().unwrap())
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ended.status.code(), Some(3), "{ended:?}");
+        assert_eq!((times(&rest), times(&ended.stdout)), (0, 0));
+
+        // The list is there now, so the check before the start says the warning too.
+        for (before, after, says) in [
+            (&[][..], &[][..], (1, 0)),
+            (&["--tsv"], &[], (0, 0)),
+            (&["--json"], &[], (0, 1)),
+            (&["--json"], &["--detach"], (0, 1)),
+        ] {
+            let args = [before, &run, after].concat();
+            let out = run_bin_async(&sock, &proj, &args, &[("NO_COLOR", "1")]);
+            let out = within("`yunta run` ending", out).await;
+            assert_eq!(
+                (times(&out.stderr), times(&out.stdout)),
+                says,
+                "{args:?}: {out:?}"
+            );
+            if before == ["--json"] {
+                let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(answer["warnings"], serde_json::json!([warning]));
+                assert_eq!(answer["workflow"], "held");
+            }
+        }
+
+        daemon.stop().await;
+    }
+
+    /// A model nobody lists is warned about where a person gives it to a run that is going, as
+    /// `yunta run` warns about one: `yunta decide <run> retry` and `yunta resume` print the
+    /// warning while the session that takes the model is held, so before the wait it is about,
+    /// and say the model the run goes on with once it settles. A resumed run ends the command
+    /// with the code `yunta run` gives it. With `--json` the answer holds the warnings and the
+    /// settled run, and no warning prints.
+    ///
+    /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/server/src/dispatch.rs`, `crates/engine/src/live_models.rs`, `crates/render/src/plan.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_that_goes_on_warns_before_it_waits() {
+        use yunta_domain::config::{HostConfig, KnownCli};
+        use yunta_domain::id::ProviderId;
+        use yunta_domain::model::{models, ListedModel, ProviderModels};
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let home_str = home.to_str().unwrap().to_string();
+        let envs = [("HOME", home_str.as_str()), ("NO_COLOR", "1")];
+        let quota = ProtocolTestMode::QuotaExhaustedFirst { fail_count: 3 };
+        let (daemon, proj, hold) = held_daemon(tmp.path(), CLAUDE_BUILDER, quota).await;
+        let sock = daemon.socket_path().to_path_buf();
+        let opus = ListedModel {
+            id: "claude-opus-5-6".into(),
+            ..ListedModel::default()
+        };
+        let claude = ProviderModels {
+            cli: Some(KnownCli::Claude),
+            default_model: None,
+            models: models(Some(KnownCli::Claude), vec![opus]),
+        };
+        let dispatcher = daemon.ready_dispatcher().expect("ready dispatcher");
+        dispatcher.engine().record_models(
+            &HostConfig::default(),
+            &ProviderId::parse("claude").unwrap(),
+            claude,
+        );
+        let warning =
+            "Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it.";
+        let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let warns = |held: &HeldCommand| {
+            let said = one_line(&held.while_held);
+            assert!(said.contains(&format!("warning: {warning}")), "{said:?}");
+            assert_eq!(one_line(&held.after).matches(warning).count(), 1);
+            assert!(!held.while_held.contains("Goes on with"), "{said:?}");
+            assert!(held.after.contains("Goes on with Haiku 9.9"));
+        };
+
+        let started = ["run", "rebind", "Draft it"];
+        let started = held_command(&daemon, &proj, &hold, &started, &envs).await;
+        assert_eq!(started.status.code(), Some(3), "{}", started.after);
+        let run = dispatcher.engine().list_runs().unwrap().remove(0).id;
+        let run = run.as_str();
+        let haiku = "claude/claude-haiku-9-9";
+        let stop = || async {
+            let stopped = run_bin_async(&sock, &proj, &["decide", run, "stop"], &envs).await;
+            assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
+        };
+
+        let retry = ["decide", run, "retry", "--model", haiku];
+        let retried = held_command(&daemon, &proj, &hold, &retry, &envs).await;
+        assert_eq!(retried.status.code(), Some(0), "{}", retried.after);
+        warns(&retried);
+        stop().await;
+
+        hold.release.notify_one();
+        let resume = ["--json", "resume", run, "--model", haiku];
+        let resumed = run_bin_async(&sock, &proj, &resume, &envs);
+        let resumed = within("`yunta --json resume` ending", resumed).await;
+        hold.opening.notified().await;
+        assert_eq!(resumed.status.code(), Some(3), "{resumed:?}");
+        let answer: Value = serde_json::from_slice(&resumed.stdout).unwrap();
+        assert_eq!(answer["run"]["status"], "waiting", "{answer:#}");
+        assert_eq!(answer["model"]["name"], "Haiku 9.9", "{answer:#}");
+        assert_eq!(answer["warnings"], serde_json::json!([warning]));
+        assert!(resumed.stderr.is_empty(), "{resumed:?}");
+        stop().await;
+
+        let resume = ["resume", run, "--model", haiku];
+        let resumed = held_command(&daemon, &proj, &hold, &resume, &envs).await;
+        assert_eq!(resumed.status.code(), Some(0), "{}", resumed.after);
+        warns(&resumed);
 
         daemon.stop().await;
     }

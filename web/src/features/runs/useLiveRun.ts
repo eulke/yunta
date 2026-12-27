@@ -1,5 +1,5 @@
 import { focusManager, onlineManager } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { useMaintenanceState, useRealtime } from "../../protocol/queries";
 import type { LiveRun } from "./liveRun";
 import type { RunWindow } from "./runWindow";
@@ -24,10 +24,28 @@ export function useClock(live: LiveRun): number {
   return Date.now();
 }
 
-/** Reads and hears `session` while the caller is on screen, and paints it as the session goes on. */
-export function useSaid(live: LiveRun, session: string): void {
-  const voice = live.voice(session);
-  useSyncExternalStore(voice.subscribe, voice.version);
+/**
+ * Paints the caller as any of `sessions` goes on, or as another model comes in for one: what a row
+ * shows of a session depends on the ones around it.
+ */
+export function useTalk(live: LiveRun, sessions: readonly string[]): void {
+  const subscribe = useCallback(
+    (paint: () => void) => {
+      const leaves = sessions.map((session) => live.voice(session).subscribe(paint));
+      return () => {
+        for (const leave of leaves) leave();
+      };
+    },
+    [live, sessions],
+  );
+  const heard = () => sessions.reduce((sum, session) => sum + live.voice(session).version(), 0);
+  useSyncExternalStore(subscribe, heard);
+  // A run that says the same of its sessions keeps the same list.
+  useSyncExternalStore(live.window.subscribe, () => live.model.run?.sessions);
+}
+
+/** Reads and hears `session` while the caller is on screen. */
+export function useListening(live: LiveRun, session: string): void {
   useEffect(() => live.listen(session), [live, session]);
 }
 
