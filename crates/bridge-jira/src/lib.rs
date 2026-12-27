@@ -1024,7 +1024,8 @@ fn issue_of<'a>(run: &'a RunView, site_id: &str) -> Option<&'a str> {
 ///
 /// Done says that the whole issue is done, and the issue can have a run in each of several projects.
 /// So every event that can be the last one asks for the other runs: Done waits while one is not over,
-/// and the event of the last one to end applies it.
+/// and the event of the last one to end applies it. Several events can be read long after they
+/// happened, so what a run that is over did before its end no longer moves the issue.
 async fn build_jira_outbound_action(
     client: &HttpClient,
     config: &JiraBridgeConfig,
@@ -1060,12 +1061,17 @@ async fn build_jira_outbound_action(
         .iter()
         .any(|other| other.status == RunStatus::Finished);
     others.retain(|other| !other.status.is_final());
+    let moves = if can_be_done {
+        others.is_empty()
+    } else {
+        !run.status.is_final()
+    };
     let mut action = JiraOutboundAction {
         run_id: ev.run_id.clone(),
         event_position: ev.position,
         issue_key: issue_key.to_string(),
         comment: None,
-        transition_id: transition_id.filter(|_| others.is_empty()),
+        transition_id: transition_id.filter(|_| moves),
         pr_url: None,
     };
     if ev.kind == "run_closed" {

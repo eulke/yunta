@@ -36,8 +36,9 @@ use yunta_testkit::parity::until;
 
 const SECRET: &str = "jira-ticket-secret";
 
-/// The config of each project.
+/// The config of each project. Until a person trusts a project more, its runs edit nothing but tests.
 const CONFIG: &str = "version: 1
+workspace: {test_paths: [READY.md]}
 runners:
   builder: {provider: claude, model: sonnet}
 ";
@@ -52,6 +53,28 @@ nodes:
     kind: agent
     prompt: Fix it.
     outputs: { summary: text }
+"#;
+
+/// Opens a pull request and asks a person about it.
+const SHIP_WF: &str = r#"version: 1
+description: Ship a change
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  change:
+    kind: command
+    permissions: edit
+    scope: test_paths
+    script: "printf 'ready\n' > READY.md"
+  open:
+    kind: pull_request
+    after: [change]
+    title: Ready to ship
+  look:
+    kind: gate
+    after: [open]
+    ask: always
+    options: [{id: approve, label: Approve}]
 "#;
 
 /// What the config of the daemon adds so that a label sends a ticket to its app.
@@ -90,13 +113,24 @@ async fn way_to(daemon: SocketAddr, closed: Arc<AtomicBool>) -> SocketAddr {
     address
 }
 
+/// The transition to Done, as the connector is set up by default.
+const DONE: &str = "41";
+
 /// What Jira holds of an issue. A transition to Done from Done is refused, as Jira does with one
 /// that does not leave the status an issue is in.
 #[derive(Default)]
 struct Issue {
     comments: Vec<Value>,
-    done: bool,
+    links: Vec<Value>,
+    /// Every transition it took, in order.
+    moves: Vec<String>,
     refused: usize,
+}
+
+impl Issue {
+    fn is_done(&self) -> bool {
+        self.moves.last().is_some_and(|last| last == DONE)
+    }
 }
 
 type Issues = Arc<Mutex<BTreeMap<String, Issue>>>;
@@ -124,13 +158,23 @@ async fn transition(
 ) -> StatusCode {
     let mut issues = issues.lock().unwrap();
     let issue = issues.entry(key).or_default();
-    let to_done = body["transition"]["id"] == "41";
-    if to_done && issue.done {
+    let to = body["transition"]["id"].as_str().unwrap();
+    if to == DONE && issue.is_done() {
         issue.refused += 1;
         return StatusCode::BAD_REQUEST;
     }
-    issue.done = to_done;
+    issue.moves.push(to.into());
     StatusCode::NO_CONTENT
+}
+
+async fn add_link(
+    State(issues): State<Issues>,
+    Path(key): Path<String>,
+    Json(link): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut issues = issues.lock().unwrap();
+    issues.entry(key).or_default().links.push(link);
+    (StatusCode::CREATED, Json(json!({"id": 10001})))
 }
 
 /// The text of a comment, one line per block, as a person reads it.
@@ -179,7 +223,10 @@ impl Server {
             let rules = if project == "shop" { rules } else { "" };
             let config = format!("{CONFIG}{rules}");
             std::fs::write(root.join(".yunta/config.yaml"), config).unwrap();
-            std::fs::write(root.join(".yunta/workflows/fix.yaml"), FIX_WF).unwrap();
+            for (name, workflow) in [("fix", FIX_WF), ("ship", SHIP_WF)] {
+                let path = root.join(format!(".yunta/workflows/{name}.yaml"));
+                std::fs::write(path, workflow).unwrap();
+            }
             for args in [
                 &["init", "-b", "main"][..],
                 &["config", "user.email", "test@example.com"][..],
@@ -252,6 +299,7 @@ impl Server {
                 get(read_comments).post(add_comment),
             )
             .route("/rest/api/3/issue/{key}/transitions", post(transition))
+            .route("/rest/api/3/issue/{key}/remotelink", post(add_link))
             .with_state(Arc::clone(&issues));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -323,13 +371,17 @@ impl Server {
 
     /// Starts a run of `project` for `issue`, which waits for a person to let it in.
     async fn run_for(&self, issue: &str, project: &str) -> RunView {
+        self.run_of("fix", issue, project).await
+    }
+
+    async fn run_of(&self, workflow: &str, issue: &str, project: &str) -> RunView {
         let fingerprint = format!("jira:acme:{issue}");
         let envelope = json!({
             "source": "jira",
             "external_id": issue,
             "fingerprint": fingerprint,
             "idempotency_key": format!("{fingerprint}/{project}"),
-            "target": {"project_id": project, "workflow": "fix"},
+            "target": {"project_id": project, "workflow": workflow},
             "payload": {"title": "Fix the cart"},
         });
         self.admin("ingestion.submit", json!({"envelope": envelope}))
@@ -344,13 +396,23 @@ impl Server {
         run
     }
 
-    /// Lets the run in and sees its agent through to the end of the run.
-    async fn finish(&self, run: &RunView) {
+    /// Gives `run` the answer `option` once it waits for one.
+    async fn decide(&self, run: &RunView, option: &str) {
+        let open = || {
+            let run = self.daemon.engine().get_run(&run.id).unwrap();
+            run.decisions.into_iter().find(|decision| decision.open)
+        };
+        until("the run waiting for an answer", || open().is_some()).await;
         let answer = json!({
-            "run_id": run.id, "decision_id": run.decisions[0].id, "option": "approve-run",
+            "run_id": run.id, "decision_id": open().unwrap().id, "option": option,
             "return_after_commit": true,
         });
         self.admin("decision.resolve", answer).await;
+    }
+
+    /// Lets the run in and sees its agent through to the end of the run.
+    async fn finish(&self, run: &RunView) {
+        self.decide(run, "approve-run").await;
         self.hold.opening.notified().await;
         self.hold.release.notify_one();
         until("the end of the run", || {
@@ -463,7 +525,7 @@ impl Server {
 
     fn is_done(&self, issue: &str) -> bool {
         let issues = self.issues.lock().unwrap();
-        issues.get(issue).is_some_and(|issue| issue.done)
+        issues.get(issue).is_some_and(Issue::is_done)
     }
 
     async fn stop(self, bridge: JiraBridgeServer) {
@@ -475,7 +537,7 @@ impl Server {
 /// How a comment names `run`.
 fn name(run: &RunView) -> String {
     let project = run.project.as_deref().unwrap();
-    format!("{} ({project}, fix)", run.id.short_id())
+    format!("{} ({project}, {})", run.id.short_id(), run.workflow)
 }
 
 /// The command a question offers for `run`.
@@ -825,4 +887,35 @@ async fn two_runs_that_finish_together_leave_the_issue_done() {
     }
     assert_eq!(server.issues.lock().unwrap()["PAY-1"].refused, 1);
     server.stop(bridge).await;
+}
+
+/// A connector can read what a run did long after the run is over. The issue is told, with the link
+/// to the pull request, and stays done.
+/// Reached by: `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn what_a_run_did_before_its_end_does_not_take_its_issue_back_from_done() {
+    let server = Server::start().await;
+    let ships = server.run_of("ship", "PAY-1", "mobile").await;
+    let shop = server.run_for("PAY-1", "shop").await;
+    server.finish(&shop).await;
+    server.decide(&ships, "approve-run").await;
+    server.decide(&ships, "approve").await;
+    until("both runs over", || {
+        [&ships, &shop].map(|run| server.status(run)) == [RunStatus::Finished; 2]
+    })
+    .await;
+
+    let bridge = server.connect().await;
+    let end = format!("Run {} finished.", name(&ships));
+    until("the end of the run on the issue", || {
+        server.comments_that_say("PAY-1", &end).len() == 1
+    })
+    .await;
+    let opened = format!("Yunta opened a pull request for run {}.", name(&ships));
+    assert_eq!(server.comments_that_say("PAY-1", &opened).len(), 1);
+    let issues = Arc::clone(&server.issues);
+    server.stop(bridge).await;
+    let issue = &issues.lock().unwrap()["PAY-1"];
+    assert_eq!(issue.links.len(), 1);
+    assert_eq!(issue.moves, [DONE]);
 }
