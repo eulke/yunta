@@ -672,9 +672,9 @@ impl HermeticGit {
     /// Removes a previously created git worktree forcefully and prunes metadata.
     pub fn remove_worktree(&self, repo: &Path, target: &Path) -> Result<(), WorkspaceError> {
         let target_s = target.to_string_lossy().into_owned();
-        let removed = self.run(repo, &["worktree", "remove", "--force", &target_s]);
-        // Once git removed the folder its name is free, and a run that starts can have it already.
-        if removed.is_err() && target.exists() {
+        // best-effort: unregister git worktree before removing any leftover files.
+        let _ = self.run(repo, &["worktree", "remove", "--force", &target_s]);
+        if target.exists() {
             // best-effort: clean up residual directory after worktree removal.
             let _ = yunta_blocking::run(|| std::fs::remove_dir_all(target));
         }

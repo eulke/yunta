@@ -80,7 +80,7 @@ impl LeaseTable {
         holder: impl Into<String>,
         kind: LeaseKind,
     ) -> Result<TreeLease, WorkspaceError> {
-        let key = canonicalize_lease_key(&tree);
+        let key = canonical_tree(&tree);
         let holder = holder.into();
         let mut guard = self
             .inner
@@ -126,7 +126,7 @@ impl LeaseTable {
 
     /// Releases a specific lease id on `tree`.
     pub fn release(&self, tree: &Path, id: &LeaseId) {
-        let key = canonicalize_lease_key(tree);
+        let key = canonical_tree(tree);
         self.release_exact(&key, id);
     }
 
@@ -143,7 +143,7 @@ impl LeaseTable {
 
     /// Returns the number of active leases currently held on `tree`.
     pub fn active_count(&self, tree: &Path) -> usize {
-        let key = canonicalize_lease_key(tree);
+        let key = canonical_tree(tree);
         self.inner
             .lock()
             .ok()
@@ -153,8 +153,8 @@ impl LeaseTable {
 }
 
 /// Canonicalizes a workspace tree path so symlink aliases (for example `/tmp` vs `/private/tmp`)
-/// always map to the same [`LeaseTable`] key even before a leaf directory exists.
-fn canonicalize_lease_key(path: &Path) -> PathBuf {
+/// always map to the same key even before a leaf directory exists.
+pub(crate) fn canonical_tree(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }

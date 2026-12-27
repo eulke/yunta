@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use yunta_domain::id::LeaseId;
 
+use crate::busy_folders::BusyFolders;
 use crate::git::{HermeticGit, WorkspaceError};
 use crate::lease::{LeaseKind, LeaseTable, TreeLease};
 use crate::run_tree::{is_checkout, run_of};
@@ -91,6 +92,7 @@ pub struct WorktreeManager {
     git: HermeticGit,
     head_cache: Arc<Mutex<Option<CachedGitHead>>>,
     leases: LeaseTable,
+    busy_folders: BusyFolders,
 }
 
 /// Compatibility name for callers that manage Git worktrees.
@@ -111,9 +113,21 @@ impl WorktreeManager {
             repo_root,
             worktrees_root,
             git,
-            head_cache: Arc::new(Mutex::new(None)),
+            head_cache: Arc::default(),
             leases: LeaseTable::new(),
+            busy_folders: BusyFolders::default(),
         })
+    }
+
+    /// The manager of another repository of the same daemon, whose folders stand under the same
+    /// root. Each of the two sees the leases of the other and the folders it makes or removes.
+    #[must_use]
+    pub fn for_repo(&self, repo_root: PathBuf) -> Self {
+        Self {
+            repo_root,
+            head_cache: Arc::default(),
+            ..self.clone()
+        }
     }
 
     /// Returns the underlying hermetic git wrapper.
@@ -124,6 +138,10 @@ impl WorktreeManager {
     /// Returns the shared readers-writer [`LeaseTable`].
     pub fn leases(&self) -> &LeaseTable {
         &self.leases
+    }
+
+    pub(crate) fn busy_folders(&self) -> &BusyFolders {
+        &self.busy_folders
     }
 
     /// Returns the repository root directory.
@@ -759,32 +777,50 @@ impl WorktreeManager {
         Some(canon_tree)
     }
 
-    /// Removes a worktree path strictly confined under canonical `worktrees_root`
-    /// (rejecting `..` traversal and symlinks), pruning empty ancestor directories up
-    /// to `worktrees_root`. Returns `Ok(true)` when a directory existed and was removed.
-    pub fn remove_run_tree(&self, tree_path: &Path) -> Result<bool, WorkspaceError> {
-        let Some(canon_tree) = self.confine_existing_run_tree(tree_path) else {
-            return Ok(false);
-        };
-        let canon_root = std::fs::canonicalize(&self.worktrees_root)?;
-        self.unmount_tree_overlays(&canon_tree);
-        self.git.remove_worktree(&self.repo_root, &canon_tree)?;
-        prune_empty_ancestors(canon_tree.parent(), &canon_root);
-        Ok(true)
+    /// Removes the checkout `tree_path`, strictly confined under canonical `worktrees_root`
+    /// (rejecting `..` traversal and symlinks), pruning empty ancestor directories up to
+    /// `worktrees_root`. `run` is whose it was when somebody looked, if it said so: a checkout that
+    /// another run made there since stays. Returns whether it removed one.
+    pub fn remove_run_tree(
+        &self,
+        tree_path: &Path,
+        run: Option<&str>,
+    ) -> Result<bool, WorkspaceError> {
+        self.remove_tree_of(run, tree_path, |tree| {
+            self.git.remove_worktree(&self.repo_root, tree)
+        })
     }
 
-    /// Removes a confined run worktree directory under `worktrees_root` without invoking git
-    /// against `self.repo_root`, used when reclaiming directories for runs whose owning
-    /// repository has been removed or unregistered.
-    pub fn remove_orphaned_run_tree(&self, tree_path: &Path) -> Result<bool, WorkspaceError> {
+    /// [`Self::remove_run_tree`] without invoking git against `self.repo_root`, used when reclaiming
+    /// directories for runs whose owning repository has been removed or unregistered.
+    pub fn remove_orphaned_run_tree(
+        &self,
+        tree_path: &Path,
+        run: Option<&str>,
+    ) -> Result<bool, WorkspaceError> {
+        self.remove_tree_of(run, tree_path, |tree| {
+            Ok(yunta_blocking::run(|| std::fs::remove_dir_all(tree))?)
+        })
+    }
+
+    fn remove_tree_of(
+        &self,
+        run: Option<&str>,
+        tree_path: &Path,
+        remove: impl FnOnce(&Path) -> Result<(), WorkspaceError>,
+    ) -> Result<bool, WorkspaceError> {
+        let Some(_removing) = self.busy_folders.take(tree_path) else {
+            return Ok(false);
+        };
         let Some(canon_tree) = self.confine_existing_run_tree(tree_path) else {
             return Ok(false);
         };
+        if run_of(&canon_tree).is_some_and(|owner| Some(owner.as_str()) != run) {
+            return Ok(false);
+        }
         let canon_root = std::fs::canonicalize(&self.worktrees_root)?;
         self.unmount_tree_overlays(&canon_tree);
-        if canon_tree.exists() {
-            yunta_blocking::run(|| std::fs::remove_dir_all(&canon_tree))?;
-        }
+        remove(&canon_tree)?;
         prune_empty_ancestors(canon_tree.parent(), &canon_root);
         Ok(true)
     }
@@ -958,7 +994,8 @@ impl WorktreeManager {
                 continue;
             }
             // The name of a folder does not have to say whose it is.
-            if run_of(&path).is_some_and(|run| keep_runs.contains(&run)) {
+            let owner = run_of(&path);
+            if owner.as_ref().is_some_and(|run| keep_runs.contains(run)) {
                 continue;
             }
             let judge_tokens: Vec<String> = if let Some(rest) = leaf_name.strip_prefix("judge-") {
@@ -1016,12 +1053,9 @@ impl WorktreeManager {
             if self.git.is_dirty(&path).unwrap_or(true) {
                 continue;
             }
-            if !dry_run {
-                self.unmount_tree_overlays(&path);
-                self.git.remove_worktree(&self.repo_root, &path)?;
-                prune_empty_ancestors(path.parent(), &self.worktrees_root);
+            if dry_run || self.remove_run_tree(&path, owner.as_deref())? {
+                report.removed_trees.push(path);
             }
-            report.removed_trees.push(path);
         }
         Ok(report)
     }
@@ -2051,7 +2085,7 @@ pub(crate) mod tests {
         // Parent-dir traversal (`..`) out of `worktrees_root` must be refused.
         let traversal = wt_root.join("..").join("outside-target");
         assert!(wm.confine_existing_run_tree(&traversal).is_none());
-        assert!(!wm.remove_run_tree(&traversal).unwrap());
+        assert!(!wm.remove_run_tree(&traversal, None).unwrap());
         assert!(
             sentinel.is_file(),
             "traversal must never delete outside directory"
@@ -2065,7 +2099,7 @@ pub(crate) mod tests {
             let symlink_path = link_parent.join("evil-link");
             std::os::unix::fs::symlink(&outside, &symlink_path).unwrap();
             assert!(wm.confine_existing_run_tree(&symlink_path).is_none());
-            assert!(!wm.remove_run_tree(&symlink_path).unwrap());
+            assert!(!wm.remove_run_tree(&symlink_path, None).unwrap());
             assert!(
                 sentinel.is_file(),
                 "symlink must never delete outside target"
@@ -2078,7 +2112,7 @@ pub(crate) mod tests {
         let head = wm.resolve_base(None).unwrap();
         wm.git().add_worktree(&repo, &valid_tree, &head).unwrap();
         assert!(wm.confine_existing_run_tree(&valid_tree).is_some());
-        assert!(wm.remove_run_tree(&valid_tree).unwrap());
+        assert!(wm.remove_run_tree(&valid_tree, None).unwrap());
         assert!(!valid_tree.exists());
         assert!(
             !wt_root.join("r").exists(),

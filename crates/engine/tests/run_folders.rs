@@ -40,8 +40,21 @@ impl Daemon {
         let tmp = TempDir::new().unwrap();
         let git =
             HermeticGit::new(tmp.path().join("git"), &yunta_testkit::host::path_var()).unwrap();
+        let shop = repository(tmp.path(), &git, "shop", folder, branch);
+        Self::over(tmp, git, shop)
+    }
+
+    /// The same daemon once it stopped and started again, so that no run holds a lease.
+    fn restarted(self) -> Self {
+        let Self { tmp, git, shop } = self;
+        let root = shop.project_root().to_path_buf();
+        drop(shop);
+        Self::over(tmp, git, root)
+    }
+
+    fn over(tmp: TempDir, git: HermeticGit, shop: PathBuf) -> Self {
         let shop = Engine::open(
-            repository(tmp.path(), &git, "shop", folder, branch),
+            shop,
             tmp.path().join("person"),
             tmp.path().join("data"),
             Arc::new(InMemoryForge::new()),
@@ -277,15 +290,17 @@ async fn a_run_that_goes_away_frees_a_branch_that_another_project_has_too() {
     of_mobile.assert_finishes(&mobile).await;
 }
 
-/// Somebody deletes the folder of a run by hand, and a run of another project makes it again.
+/// Somebody deletes the folder of a run by hand, and once the daemon started again a run of another
+/// project makes it.
 /// Reached by: `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn a_run_that_lost_its_folder_goes_on_in_another_one() {
     let daemon = Daemon::open(FOLDER, BRANCH);
+    let first = draft(&daemon.shop).await.unwrap();
+    std::fs::remove_dir_all(&first.folder).unwrap();
+    let daemon = daemon.restarted();
     let shop = &daemon.shop;
     let mobile = daemon.project("mobile", FOLDER, BRANCH);
-    let first = draft(shop).await.unwrap();
-    std::fs::remove_dir_all(&first.folder).unwrap();
     let second = draft(&mobile).await.unwrap();
     assert_eq!(first.folder, second.folder, "the name is free again");
 

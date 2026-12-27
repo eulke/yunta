@@ -8,7 +8,8 @@
 //!
 //! A name is free again once its folder is gone, so the log of a run can name a folder that a later
 //! run works in, or one above the folders of several. The id of the run that made a folder stands
-//! inside git's own directory for that checkout, and goes away with it. Whoever opens or removes a
+//! inside git's own directory for that checkout, and goes away with it. Until it is there, the folder
+//! is one of the [`BusyFolders`](crate::busy_folders::BusyFolders) of the daemon. Whoever opens a
 //! folder because a log names it asks [`WorktreeManager::is_tree_of`] first.
 
 use std::collections::BTreeSet;
@@ -20,6 +21,7 @@ use yunta_domain::naming::{
     resolve_workspace_names, NamingContext, NamingError, WorkspaceNamingConfig,
 };
 
+use crate::busy_folders::BusyFolder;
 use crate::git::WorkspaceError;
 use crate::manager::WorktreeManager;
 
@@ -76,13 +78,13 @@ impl WorktreeManager {
             };
             let (folder, branch) = (names.worktree_rel_path, names.branch_name);
             let path = self.worktrees_root().join(&folder);
-            if !self.make_folder(&path)? {
+            let Some(_making) = self.make_folder(&path)? else {
                 if let Some(own) = self.left_behind(&path, run) {
                     return Ok(own);
                 }
                 folders.insert(folder);
                 continue;
-            }
+            };
             if let Err(err) = self.git().create_branch(self.repo_root(), &branch, commit) {
                 // best-effort: free the name of a folder that has nothing in it.
                 let _ = std::fs::remove_dir(&path);
@@ -94,15 +96,10 @@ impl WorktreeManager {
                 .git()
                 .add_unfilled_worktree(self.repo_root(), &path, &branch);
             if let Err(err) = added {
+                // best-effort: free the name of a folder that has nothing in it.
+                let _ = std::fs::remove_dir(&path);
                 self.forget_branch(&branch);
-                match std::fs::remove_dir(&path) {
-                    // Another run made its folder inside this one, which is part of its path now.
-                    Err(left) if left.kind() == ErrorKind::DirectoryNotEmpty => {
-                        folders.insert(folder);
-                        continue;
-                    }
-                    _ => return Err(err.into()),
-                }
+                return Err(err.into());
             }
             if let Err(err) = self.sign_and_fill(&path, run) {
                 self.git().remove_worktree(self.repo_root(), &path)?;
@@ -135,28 +132,45 @@ impl WorktreeManager {
     #[must_use]
     pub fn is_free_for_a_run(&self, rel_path: &str) -> bool {
         let path = self.worktrees_root().join(rel_path);
-        path.symlink_metadata().is_err() && !self.is_held(&path)
+        path.symlink_metadata().is_err()
+            && !self.is_held(&path)
+            && !self.busy_folders().overlap(&path)
     }
 
     /// Whether the folder `tree`, which the log of `run` names, is `run`'s: a checkout that no other
-    /// run made. One that says nothing of its run is `run`'s too.
+    /// run made or is making. One that says nothing of its run is `run`'s too.
     #[must_use]
     pub fn is_tree_of(&self, tree: &Path, run: &str) -> bool {
-        is_checkout(tree) && run_of(tree).is_none_or(|owner| owner == run)
+        if !is_checkout(tree) {
+            return false;
+        }
+        // Read before the id, which is there by the time the folder is busy no more.
+        let busy = self.busy_folders().overlap(tree);
+        run_of(tree).map_or(!busy, |owner| owner == run)
     }
 
-    /// Makes the empty folder `path`, or returns `false` when that name is taken.
-    fn make_folder(&self, path: &Path) -> Result<bool, WorkspaceError> {
+    /// The run that made the checkout `tree`, when it says.
+    #[must_use]
+    pub fn run_of_tree(&self, tree: &Path) -> Option<String> {
+        run_of(tree)
+    }
+
+    /// Makes the empty folder `path`, busy until the answer is dropped, or returns `None` when that
+    /// name is taken.
+    fn make_folder(&self, path: &Path) -> Result<Option<BusyFolder>, WorkspaceError> {
+        let Some(busy) = self.busy_folders().take(path) else {
+            return Ok(None);
+        };
         if self.is_held(path) {
-            return Ok(false);
+            return Ok(None);
         }
         let parent = path.parent().unwrap_or_else(|| self.worktrees_root());
         loop {
             let made = std::fs::create_dir_all(parent).and_then(|()| std::fs::create_dir(path));
             match made {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok(Some(busy)),
                 Err(err) => match err.kind() {
-                    ErrorKind::AlreadyExists | ErrorKind::NotADirectory => return Ok(false),
+                    ErrorKind::AlreadyExists | ErrorKind::NotADirectory => return Ok(None),
                     // A run that ends removes the empty folders above its own, this parent too.
                     ErrorKind::NotFound if self.worktrees_root().is_dir() => {}
                     _ => return Err(err.into()),
@@ -228,9 +242,11 @@ pub(crate) mod tests {
     use std::sync::Barrier;
 
     use tempfile::TempDir;
+    use yunta_domain::id::LeaseId;
     use yunta_domain::naming::{BranchNamingConfig, WorktreeNamingConfig};
 
     use super::*;
+    use crate::lease::LeaseKind;
     use crate::manager::tests::init_temp_repo;
 
     /// The manager of a project whose folders stand under the `trees` of `daemon`.
@@ -280,7 +296,8 @@ pub(crate) mod tests {
     fn runs_that_ask_for_one_name_together_all_get_their_own() {
         let (daemon, shop) = init_temp_repo();
         let (_elsewhere, mobile) = init_temp_repo();
-        let projects = [manager(&daemon, shop), manager(&daemon, mobile)];
+        let shop = manager(&daemon, shop);
+        let projects = [shop.for_repo(mobile), shop];
         let runs = 0..8;
         let start = Barrier::new(projects.len() * runs.len());
         let claims: Vec<(usize, RunTree)> = std::thread::scope(|scope| {
@@ -330,7 +347,7 @@ pub(crate) mod tests {
                 for round in 0..200 {
                     let path = wm.worktrees_root().join(format!("tickets-{round}/PAY-42"));
                     start.wait();
-                    if wm.make_folder(&path).unwrap() {
+                    if wm.make_folder(&path).unwrap().is_some() {
                         made.push(round);
                     }
                 }
@@ -379,7 +396,7 @@ pub(crate) mod tests {
             wm.git().commit_all(&tree.path, "Fix the cart").unwrap();
             let pushed = wm.git().push_branch(&tree.path, "origin", &tree.branch);
             pushed.unwrap();
-            assert!(wm.remove_run_tree(&tree.path).unwrap());
+            assert!(wm.remove_run_tree(&tree.path, Some(run)).unwrap());
             assert!(wm.delete_local_branch(&tree.branch).unwrap());
             tree.branch
         };
@@ -404,23 +421,198 @@ pub(crate) mod tests {
         assert_eq!(folder_of(&fourth), "run00004-wt");
     }
 
+    /// The projects of a daemon see each other's leases, also when somebody deletes the folder by
+    /// hand.
+    #[test]
+    fn a_folder_somebody_works_in_is_left_alone_by_every_project() {
+        let (daemon, shop) = init_temp_repo();
+        let (_elsewhere, mobile) = init_temp_repo();
+        let shop = manager(&daemon, shop);
+        let mobile = shop.for_repo(mobile);
+        let tree = claim(&shop, "run00001", "PAY-42", "PAY-42");
+        let id = LeaseId::from_parts(0, 1);
+        let at_work = LeaseKind::Exclusive;
+        let leases = shop.leases();
+        let lease = leases.acquire(tree.path.clone(), id, "run00001", at_work);
+        let lease = lease.unwrap();
+        // The first run is newer than the list of those to keep.
+        let report = mobile.gc(&BTreeSet::new(), false).unwrap();
+        assert!(report.removed_trees.is_empty(), "{report:?}");
+
+        std::fs::remove_dir_all(&tree.path).unwrap();
+        let other = claim(&mobile, "run00002", "PAY-42", "PAY-42");
+        assert_eq!(folder_of(&other), "run00002-wt");
+        drop(lease);
+        let later = claim(&mobile, "run00003", "PAY-42", "later");
+        assert_eq!(folder_of(&later), "PAY-42");
+    }
+
     /// Somebody deletes the folder of a run by hand, and a run of another project works below that
     /// name.
     #[test]
     fn a_folder_above_those_of_other_runs_is_nobodys_to_remove() {
         let (daemon, shop) = init_temp_repo();
         let (_elsewhere, mobile) = init_temp_repo();
-        let (shop, mobile) = (manager(&daemon, shop), manager(&daemon, mobile));
+        let shop = manager(&daemon, shop);
+        let mobile = shop.for_repo(mobile);
         let gone = claim(&shop, "run00001", "tickets/PAY-42", "PAY-42");
         std::fs::remove_dir_all(&gone.path).unwrap();
         let inside = claim(&mobile, "run00002", "tickets/PAY-42/mobile", "PAY-42");
         std::fs::write(inside.path.join("draft.txt"), "wip").unwrap();
 
-        assert!(!shop.is_tree_of(&gone.path, "run00001"));
-        assert!(!shop.remove_run_tree(&gone.path).unwrap());
-        assert!(!shop.remove_orphaned_run_tree(&gone.path).unwrap());
+        let run = "run00001";
+        assert!(!shop.is_tree_of(&gone.path, run));
+        assert!(!shop.remove_run_tree(&gone.path, Some(run)).unwrap());
+        assert!(!shop
+            .remove_orphaned_run_tree(&gone.path, Some(run))
+            .unwrap());
         let draft = std::fs::read_to_string(inside.path.join("draft.txt"));
         assert_eq!(draft.unwrap(), "wip");
+    }
+
+    /// A git that stops before and after it does one thing to the folder of one name. Once this is
+    /// dropped it stops no more, also when the test failed.
+    #[cfg(unix)]
+    struct PausedGit {
+        path_var: String,
+        before: PathBuf,
+        after: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl PausedGit {
+        fn at(command: &str, folder: &str, daemon: &TempDir) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let bin = daemon.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let [before, after] = ["before", "after"].map(|name| {
+                let pipe = bin.join(name);
+                let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+                assert!(made.unwrap().success());
+                pipe
+            });
+            let git = format!(
+                "#!/bin/sh
+PATH=\"${{PATH#*:}}\"
+case \"$* \" in
+*' {command} '*'/{folder} '*) ;;
+*) exec git \"$@\" ;;
+esac
+read _ < '{}'
+git \"$@\"
+code=$?
+read _ < '{}'
+exit $code
+",
+                before.display(),
+                after.display(),
+            );
+            std::fs::write(bin.join("git"), git).unwrap();
+            let executable = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(bin.join("git"), executable).unwrap();
+            let path_var = format!("{}:{}", bin.display(), yunta_testkit::host::path_var());
+            Self {
+                path_var,
+                before,
+                after,
+            }
+        }
+
+        /// The manager of `repo`, as [`manager`] with this git.
+        fn manager(&self, daemon: &TempDir, repo: PathBuf) -> WorktreeManager {
+            WorktreeManager::new(repo, daemon.path().join("trees"), &self.path_var).unwrap()
+        }
+
+        /// Waits for git to stop at `pipe`. It goes on once the answer is dropped.
+        fn stops_at(pipe: &Path) -> std::fs::File {
+            let reached = std::fs::OpenOptions::new().write(true).open(pipe);
+            reached.unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PausedGit {
+        fn drop(&mut self) {
+            for pipe in [&self.before, &self.after] {
+                // Opened both ways it waits for nobody, and whoever waits at it finds it open.
+                let both_ways = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(pipe);
+                std::fs::remove_file(pipe).unwrap();
+                drop(both_ways);
+            }
+        }
+    }
+
+    /// Git made the checkout and nothing says yet whose it is, while the log of a run that is over
+    /// names that folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_in_the_making_is_not_that_of_an_older_run() {
+        let (daemon, repo) = init_temp_repo();
+        let git = PausedGit::at("worktree add", "PAY-42", &daemon);
+        let wm = git.manager(&daemon, repo);
+        let older = wm.worktrees_root().join("PAY-42");
+        std::thread::scope(|scope| {
+            let git = git;
+            let made = scope.spawn(|| claim(&wm, "run00002", "PAY-42", "PAY-42"));
+            drop(PausedGit::stops_at(&git.before));
+            let unsigned = PausedGit::stops_at(&git.after);
+            assert!(is_checkout(&older));
+            assert!(!wm.is_tree_of(&older, "run00001"));
+            assert!(!wm.remove_run_tree(&older, Some("run00001")).unwrap());
+            drop(unsigned);
+            assert_eq!(made.join().unwrap().path, older);
+        });
+        assert!(older.join("hello.txt").is_file());
+        assert!(!wm.is_tree_of(&older, "run00001"));
+        assert!(wm.is_tree_of(&older, "run00002"));
+    }
+
+    /// Git has not begun, so nothing in the folder says that a run of another project would work
+    /// inside a checkout.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_in_the_making_keeps_the_names_inside_it() {
+        let (daemon, shop) = init_temp_repo();
+        let (_elsewhere, mobile) = init_temp_repo();
+        let git = PausedGit::at("worktree add", "PAY-42", &daemon);
+        let shop = git.manager(&daemon, shop);
+        let mobile = shop.for_repo(mobile);
+        std::thread::scope(|scope| {
+            let git = git;
+            let made = scope.spawn(|| claim(&shop, "run00001", "PAY-42", "PAY-42"));
+            let not_begun = PausedGit::stops_at(&git.before);
+            assert!(!mobile.is_free_for_a_run("PAY-42/mobile"));
+            let other = claim(&mobile, "run00002", "PAY-42/mobile", "PAY-42");
+            assert_eq!(folder_of(&other), "run00002-wt");
+            drop(not_begun);
+            drop(PausedGit::stops_at(&git.after));
+            assert_eq!(folder_of(&made.join().unwrap()), "PAY-42");
+        });
+    }
+
+    /// Git took the folder away, and whoever asked for that has not looked yet for what it left.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_goes_away_takes_no_later_one_with_it() {
+        let (daemon, repo) = init_temp_repo();
+        let git = PausedGit::at("worktree remove", "PAY-42", &daemon);
+        let wm = git.manager(&daemon, repo);
+        let over = claim(&wm, "run00001", "PAY-42", "one");
+        std::thread::scope(|scope| {
+            let git = git;
+            let removed = scope.spawn(|| wm.remove_run_tree(&over.path, Some("run00001")));
+            drop(PausedGit::stops_at(&git.before));
+            let gone = PausedGit::stops_at(&git.after);
+            assert!(!over.path.exists());
+            let next = claim(&wm, "run00002", "PAY-42", "two");
+            drop(gone);
+            assert!(removed.join().unwrap().unwrap());
+            assert!(next.path.join("hello.txt").is_file());
+        });
     }
 
     /// The daemon dies after the claim and before the log of the run names its folder.
@@ -470,7 +662,8 @@ pub(crate) mod tests {
     fn gc_keeps_the_folder_of_a_live_run_whatever_its_name() {
         let (daemon, shop) = init_temp_repo();
         let (_elsewhere, mobile) = init_temp_repo();
-        let (shop, mobile) = (manager(&daemon, shop), manager(&daemon, mobile));
+        let shop = manager(&daemon, shop);
+        let mobile = shop.for_repo(mobile);
         let live = claim(&mobile, "run00001", "tickets/PAY-42", "PAY-42");
         let over = claim(&shop, "run00002", "tickets/PAY-43", "PAY-43");
 
@@ -485,5 +678,10 @@ pub(crate) mod tests {
         assert_eq!(later.path, live.path);
         assert!(!mobile.is_tree_of(&later.path, "run00001"));
         assert!(mobile.is_tree_of(&later.path, "run00003"));
+        for older in [Some("run00001"), None] {
+            assert!(!mobile.remove_run_tree(&later.path, older).unwrap());
+            assert!(!mobile.remove_orphaned_run_tree(&later.path, older).unwrap());
+        }
+        assert!(later.path.join("hello.txt").is_file());
     }
 }

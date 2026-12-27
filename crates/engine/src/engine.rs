@@ -2053,12 +2053,7 @@ impl Engine {
                 ),
             ));
         }
-        let workspace = WorktreeManager::new(
-            project_root.clone(),
-            self.data_dir.join("worktrees"),
-            &self.host_paths.path_var,
-        )
-        .map_err(ws_err)?;
+        let workspace = self.workspace.for_repo(project_root.clone());
         let workflows = WorkflowStore::new(project_root.clone(), self.person_root.clone());
         let packs = PackManager::new(project_root.clone(), self.person_root.clone());
         let knowledge = Arc::new(KnowledgeRegistry::new(
@@ -11713,9 +11708,10 @@ impl Engine {
         for tree in &worktrees {
             // best-effort: remove closed run worktree under worktrees_root.
             let _ = if repo_available {
-                self.workspace.remove_run_tree(tree)
+                self.workspace.remove_run_tree(tree, Some(run_id.as_str()))
             } else {
-                self.workspace.remove_orphaned_run_tree(tree)
+                self.workspace
+                    .remove_orphaned_run_tree(tree, Some(run_id.as_str()))
             };
         }
         self.remove_run_runtime_dirs(run_id);
@@ -11789,13 +11785,12 @@ impl Engine {
         let mut removed_trees = Vec::new();
         for tree in &candidate_trees {
             let removed = if repo_available {
-                self.workspace.remove_run_tree(tree).map_err(ws_err)?
+                self.workspace.remove_run_tree(tree, Some(run_id.as_str()))
             } else {
                 self.workspace
-                    .remove_orphaned_run_tree(tree)
-                    .map_err(ws_err)?
+                    .remove_orphaned_run_tree(tree, Some(run_id.as_str()))
             };
-            if removed {
+            if removed.map_err(ws_err)? {
                 removed_trees.push(tree.display().to_string());
             }
         }
@@ -12012,13 +12007,14 @@ impl Engine {
             }
         }
 
-        let mut claimed_trees: BTreeSet<PathBuf> = BTreeSet::new();
+        // Each folder to remove, with the run it is of when it says so.
+        let mut owners: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
         for plan in repo_plans.values_mut() {
             plan.candidate_runs.sort();
             let eng: &Engine = plan.owner.as_deref().unwrap_or(self);
             for rid in &plan.candidate_runs {
                 for tree in eng.collect_run_worktrees(rid) {
-                    if claimed_trees.insert(tree.clone()) {
+                    if owners.insert(tree.clone(), Some(rid.to_string())).is_none() {
                         plan.target_trees.insert(tree);
                     }
                 }
@@ -12027,7 +12023,7 @@ impl Engine {
         orphaned_candidate_runs.sort();
         for rid in &orphaned_candidate_runs {
             for tree in self.collect_run_worktrees(rid) {
-                if claimed_trees.insert(tree.clone()) {
+                if owners.insert(tree.clone(), Some(rid.to_string())).is_none() {
                     orphaned_target_trees.insert(tree);
                 }
             }
@@ -12040,7 +12036,8 @@ impl Engine {
             if let Some(self_plan) = repo_plans.get_mut(&self_root_key) {
                 for tree in orphan_scan.removed_trees {
                     if let Some(canon) = self.workspace.confine_existing_run_tree(&tree) {
-                        if claimed_trees.insert(canon.clone()) {
+                        let owner = self.workspace.run_of_tree(&canon);
+                        if owners.insert(canon.clone(), owner).is_none() {
                             self_plan.target_trees.insert(canon);
                         }
                     }
@@ -12213,10 +12210,12 @@ impl Engine {
 
         let mut removed_trees = Vec::new();
         let mut removed_branches = Vec::new();
+        let owner_of = |tree| owners.get(tree)?.as_deref();
         for plan in repo_plans.values() {
             let eng: &Engine = plan.owner.as_deref().unwrap_or(self);
             for tree in &plan.target_trees {
-                if eng.workspace.remove_run_tree(tree).map_err(ws_err)? {
+                let removed = eng.workspace.remove_run_tree(tree, owner_of(tree));
+                if removed.map_err(ws_err)? {
                     removed_trees.push(tree.display().to_string());
                 }
             }
@@ -12230,11 +12229,10 @@ impl Engine {
             }
         }
         for tree in &orphaned_target_trees {
-            if self
+            let removed = self
                 .workspace
-                .remove_orphaned_run_tree(tree)
-                .map_err(ws_err)?
-            {
+                .remove_orphaned_run_tree(tree, owner_of(tree));
+            if removed.map_err(ws_err)? {
                 removed_trees.push(tree.display().to_string());
             }
         }
