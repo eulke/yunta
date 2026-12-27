@@ -29,6 +29,6 @@
 
      ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
      │ Message builder…                                                                                 │
-     │ To docs · builder ▾                                                    [Interrupt turn…]  [Send] │
+     │ To overflow · builder ▾                                                [Interrupt turn…]  [Send] │
      └──────────────────────────────────────────────────────────────────────────────────────────────────┘
   m Message  Tab Next  a Side chat  r Record  Esc Back  ? Keys

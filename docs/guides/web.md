@@ -117,7 +117,7 @@ The row then says both, `builder · Opus 5.6 → Opus 4.8`. Inside it, a line sa
 
 ### Write to an agent
 
-The box at the bottom names the agent it writes to, such as **To cap · builder**. Press the name to choose another agent at work. Write the message and choose **Send**. **Accepted by Yunta** means that Yunta has the message. The agent's reply appears in its row.
+The box at the bottom names the agent it writes to, such as **To cap · builder**. When several work at once, it names the one whose row comes first. Press the name to choose another agent at work. Write the message and choose **Send**. **Accepted by Yunta** means that Yunta has the message. The agent's reply appears in its row.
 
 - When the next agent has not started, your words wait in the box until it does.
 - **Interrupt turn…** ends the agent's turn and keeps the run open. What you wrote goes with it.

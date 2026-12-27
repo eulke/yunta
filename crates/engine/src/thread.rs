@@ -168,7 +168,8 @@ pub(crate) struct Told {
     /// How many decisions each person answered.
     answered: BTreeMap<String, u32>,
     open: BTreeMap<DecisionId, AnswerBox>,
-    at_work: BTreeMap<SessionId, AtWork>,
+    /// In the order of their rows.
+    at_work: Vec<AtWork>,
 }
 
 /// An open decision, for whoever answers it and whoever only reads it.
@@ -182,6 +183,7 @@ struct AnswerBox {
 }
 
 struct AtWork {
+    session: SessionId,
     /// Whom a person writes to: `overflow · builder`.
     addressee: String,
     role: String,
@@ -327,10 +329,10 @@ impl Told {
                 let sessions = self
                     .at_work
                     .iter()
-                    .filter(|(session, _)| reader.messages.contains(*session))
-                    .map(|(session, agent)| Addressee {
+                    .filter(|agent| reader.messages.contains(&agent.session))
+                    .map(|agent| Addressee {
                         to: AddresseeKind::Session {
-                            session: session.clone(),
+                            session: agent.session.clone(),
                         },
                         label: format!("To {}", agent.addressee),
                         prompt: format!("Message {}…", agent.role),
@@ -2100,19 +2102,27 @@ impl<'a> Teller<'a> {
                 (asked.decision.clone(), answers)
             })
             .collect();
-        let at_work = self
+        let mut at_work: Vec<(&SessionId, &Work)> = self
             .state
             .active_sessions
             .keys()
             .filter(|session| !self.state.parked_sessions.contains_key(*session))
             .filter_map(|session| {
-                let work = self.works.get(*self.of_session.get(session)?)?;
+                let row = *self.of_session.get(session)?;
+                Some((session, self.works.get(row)?))
+            })
+            .collect();
+        // Which of two agents that start at once opens first is up to the machine.
+        at_work.sort_by_key(|(_, work)| work.place);
+        let at_work = at_work
+            .into_iter()
+            .map(|(session, work)| {
                 let role = work.by.as_ref().map_or("the agent", |by| &by.role);
-                let agent = AtWork {
+                AtWork {
+                    session: session.clone(),
                     addressee: work.addressee(),
                     role: role.to_owned(),
-                };
-                Some((session.clone(), agent))
+                }
             })
             .collect();
         let plans = self

@@ -1814,8 +1814,8 @@
             "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
           },
           {
-            "session": "01KZDTMM80PN6DMP7VQVM87DD8",
-            "about": "docs",
+            "session": "01KZDTMM802WAP17VWEHP6VGGC",
+            "about": "overflow",
             "marks": [
               "uncertain"
             ],
@@ -1877,8 +1877,8 @@
             "prompt": "Prompt 0 bytes"
           },
           {
-            "session": "01KZDTMM802WAP17VWEHP6VGGC",
-            "about": "overflow",
+            "session": "01KZDTMM80PN6DMP7VQVM87DD8",
+            "about": "docs",
             "marks": [
               "uncertain"
             ],
@@ -2609,67 +2609,6 @@
             "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
           },
           {
-            "session": "01KZDTMM80PN6DMP7VQVM87DD8",
-            "about": "docs",
-            "marks": [],
-            "figure": "Opus 5.6 · High",
-            "counts": [
-              {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
-              },
-              {
-                "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
-              },
-              {
-                "name": "Cache write",
-                "value": 0
-              },
-              {
-                "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
-              }
-            ],
-            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
-          },
-          {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
             "about": "overflow",
             "marks": [],
@@ -2729,6 +2668,67 @@
               }
             ],
             "prompt": "Prompt 2,487 bytes: assignment 415, plan 1,739"
+          },
+          {
+            "session": "01KZDTMM80PN6DMP7VQVM87DD8",
+            "about": "docs",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "counts": [
+              {
+                "name": "Visit",
+                "value": 1
+              },
+              {
+                "name": "Turns",
+                "value": 1
+              },
+              {
+                "name": "Repairs",
+                "value": 0
+              },
+              {
+                "name": "Weighted",
+                "value": 8800
+              },
+              {
+                "name": "In progress",
+                "value": 0
+              },
+              {
+                "name": "Reserved",
+                "value": 0
+              },
+              {
+                "name": "New input",
+                "value": 3200
+              },
+              {
+                "name": "Cache read",
+                "value": 21000
+              },
+              {
+                "name": "Cache write",
+                "value": 0
+              },
+              {
+                "name": "Output",
+                "value": 700
+              },
+              {
+                "name": "Reasoning",
+                "value": null
+              },
+              {
+                "name": "Tools",
+                "value": 1
+              },
+              {
+                "name": "Tool errors",
+                "value": 0
+              }
+            ],
+            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
           },
           {
             "session": "01KZDTMM80AE2584KV15J9KAA4",
@@ -3526,67 +3526,6 @@
             "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
           },
           {
-            "session": "01KZDTMM80PN6DMP7VQVM87DD8",
-            "about": "docs",
-            "marks": [],
-            "figure": "Opus 5.6 · High",
-            "counts": [
-              {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
-              },
-              {
-                "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
-              },
-              {
-                "name": "Cache write",
-                "value": 0
-              },
-              {
-                "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
-              }
-            ],
-            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
-          },
-          {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
             "about": "overflow",
             "marks": [],
@@ -3646,6 +3585,67 @@
               }
             ],
             "prompt": "Prompt 2,487 bytes: assignment 415, plan 1,739"
+          },
+          {
+            "session": "01KZDTMM80PN6DMP7VQVM87DD8",
+            "about": "docs",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "counts": [
+              {
+                "name": "Visit",
+                "value": 1
+              },
+              {
+                "name": "Turns",
+                "value": 1
+              },
+              {
+                "name": "Repairs",
+                "value": 0
+              },
+              {
+                "name": "Weighted",
+                "value": 8800
+              },
+              {
+                "name": "In progress",
+                "value": 0
+              },
+              {
+                "name": "Reserved",
+                "value": 0
+              },
+              {
+                "name": "New input",
+                "value": 3200
+              },
+              {
+                "name": "Cache read",
+                "value": 21000
+              },
+              {
+                "name": "Cache write",
+                "value": 0
+              },
+              {
+                "name": "Output",
+                "value": 700
+              },
+              {
+                "name": "Reasoning",
+                "value": null
+              },
+              {
+                "name": "Tools",
+                "value": 1
+              },
+              {
+                "name": "Tool errors",
+                "value": 0
+              }
+            ],
+            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
           },
           {
             "session": "01KZDTMM80AE2584KV15J9KAA4",
@@ -4445,67 +4445,6 @@
             "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
           },
           {
-            "session": "01KZDTMM80PN6DMP7VQVM87DD8",
-            "about": "docs",
-            "marks": [],
-            "figure": "Opus 5.6 · High",
-            "counts": [
-              {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
-              },
-              {
-                "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
-              },
-              {
-                "name": "Cache write",
-                "value": 0
-              },
-              {
-                "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
-              }
-            ],
-            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
-          },
-          {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
             "about": "overflow",
             "marks": [],
@@ -4565,6 +4504,67 @@
               }
             ],
             "prompt": "Prompt 2,487 bytes: assignment 415, plan 1,739"
+          },
+          {
+            "session": "01KZDTMM80PN6DMP7VQVM87DD8",
+            "about": "docs",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "counts": [
+              {
+                "name": "Visit",
+                "value": 1
+              },
+              {
+                "name": "Turns",
+                "value": 1
+              },
+              {
+                "name": "Repairs",
+                "value": 0
+              },
+              {
+                "name": "Weighted",
+                "value": 8800
+              },
+              {
+                "name": "In progress",
+                "value": 0
+              },
+              {
+                "name": "Reserved",
+                "value": 0
+              },
+              {
+                "name": "New input",
+                "value": 3200
+              },
+              {
+                "name": "Cache read",
+                "value": 21000
+              },
+              {
+                "name": "Cache write",
+                "value": 0
+              },
+              {
+                "name": "Output",
+                "value": 700
+              },
+              {
+                "name": "Reasoning",
+                "value": null
+              },
+              {
+                "name": "Tools",
+                "value": 1
+              },
+              {
+                "name": "Tool errors",
+                "value": 0
+              }
+            ],
+            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
           },
           {
             "session": "01KZDTMM80AE2584KV15J9KAA4",
@@ -8721,11 +8721,11 @@
               "figure": "Opus 5.6 · High"
             },
             {
-              "role": "docs",
+              "role": "overflow",
               "figure": "Opus 5.6 · High"
             },
             {
-              "role": "overflow",
+              "role": "docs",
               "figure": "Haiku 5.5 · High"
             }
           ],
@@ -9225,43 +9225,6 @@
           {
             "accounting": {
               "reconciled_turns": 0,
-              "task": "docs",
-              "tokens": {
-                "uncached_input": 3200,
-                "cache_write": 0,
-                "cache_read": 21000,
-                "output": 700,
-                "weighted_tokens": 8800
-              },
-              "turns": 1,
-              "in_flight_weighted": 0,
-              "reserved_weighted": 0,
-              "prompt_parts": {
-                "assignment": 421,
-                "plan": 1739
-              },
-              "prompt_bytes": 2486,
-              "tool_calls": 1,
-              "tool_errors": 0,
-              "repair_turns": 0,
-              "requested_effort": "high"
-            },
-            "id": "01KZDTMM80PN6DMP7VQVM87DD8",
-            "node": "implement",
-            "visit": 1,
-            "runner": "builder",
-            "provider": "claude",
-            "cli": "claude",
-            "model": "claude-opus-5-6",
-            "model_name": "Opus 5.6",
-            "effort": "high",
-            "active": false,
-            "parked": false,
-            "backend": "external"
-          },
-          {
-            "accounting": {
-              "reconciled_turns": 0,
               "task": "overflow",
               "tokens": {
                 "uncached_input": 3200,
@@ -9284,6 +9247,43 @@
               "requested_effort": "high"
             },
             "id": "01KZDTMM802WAP17VWEHP6VGGC",
+            "node": "implement",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": false,
+            "parked": false,
+            "backend": "external"
+          },
+          {
+            "accounting": {
+              "reconciled_turns": 0,
+              "task": "docs",
+              "tokens": {
+                "uncached_input": 3200,
+                "cache_write": 0,
+                "cache_read": 21000,
+                "output": 700,
+                "weighted_tokens": 8800
+              },
+              "turns": 1,
+              "in_flight_weighted": 0,
+              "reserved_weighted": 0,
+              "prompt_parts": {
+                "assignment": 421,
+                "plan": 1739
+              },
+              "prompt_bytes": 2486,
+              "tool_calls": 1,
+              "tool_errors": 0,
+              "repair_turns": 0,
+              "requested_effort": "high"
+            },
+            "id": "01KZDTMM80PN6DMP7VQVM87DD8",
             "node": "implement",
             "visit": 1,
             "runner": "stand-in",
