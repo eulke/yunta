@@ -13,6 +13,8 @@ mod stopped;
 
 use std::collections::BTreeMap;
 
+use serde_json::json;
+use yunta_domain::bridges::{AccountLink, KnownBridge};
 use yunta_domain::config::KnownCli;
 use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, PlanChoice, QuestionItem, QuestionType,
@@ -30,13 +32,11 @@ use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView, QualityReworkMetrics,
 };
 use yunta_domain::outline::{BaseStatus, RouteStop, RouteStopKind, RouteStopMark};
-use yunta_domain::routing::{
-    AutomationConditions, AutomationRule, AutomationSource, WorkspaceWorkflowEntry,
-};
+use yunta_domain::routing::{AutomationRule, WorkspaceWorkflowEntry};
 use yunta_domain::session_model::RelayCause;
 use yunta_domain::workspaces::{
-    Access, Channel, Member, Operation, OperationContract, Organization, Team, WorkHistoryEntry,
-    WorkItem, WorkRunSummary, WorkStatus, Workspace,
+    Access, Member, Operation, OperationContract, Organization, Team, WorkHistoryEntry, WorkItem,
+    WorkRunSummary, WorkStatus, Workspace,
 };
 use yunta_protocol::methods::MergeQueueStatusView;
 use yunta_protocol::views::{
@@ -56,6 +56,8 @@ pub struct PreviewDataset {
     pub teams: Vec<Team>,
     pub workspaces: Vec<Workspace>,
     pub workspace_workflows: BTreeMap<String, Vec<WorkspaceWorkflowEntry>>,
+    pub bridges: Vec<KnownBridge>,
+    pub account_links: Vec<AccountLink>,
     pub work_items: Vec<WorkItem>,
     pub runs: Vec<RunView>,
     pub workflows: Vec<WorkflowSummaryView>,
@@ -72,6 +74,73 @@ pub struct PreviewDataset {
     pub packs: Vec<PackSummary>,
     pub providers: Vec<ProviderStatusView>,
     pub migration_plan: MigrationPlanView,
+}
+
+/// Two bridges nobody ships. What each one says of itself is all the screens have to go by.
+fn bridges() -> Vec<KnownBridge> {
+    serde_json::from_value(json!([
+        {
+            "name": "chat",
+            "title": "Acme Chat",
+            "version": "2.1.0",
+            "facts": {
+                "room": {
+                    "title": "Room",
+                    "example": "payments",
+                    "hint": "The name after the # of the room",
+                },
+            },
+            "account": {
+                "title": "Member ID",
+                "example": "M-204",
+                "hint": "It is in the profile of the person, under their name",
+            },
+        },
+        {
+            "name": "tracker",
+            "title": "Acme Tracker",
+            "version": "1.4.0",
+            "facts": {
+                "board": {
+                    "title": "Board",
+                    "example": "PAY",
+                    "hint": "The letters before the dash of a key",
+                },
+                "kind": {"title": "Kind", "example": "Bug"},
+            },
+            "account": {"title": "Badge", "example": "A-420"},
+        },
+    ]))
+    .unwrap_or_default()
+}
+
+fn account_links() -> Vec<AccountLink> {
+    serde_json::from_value(json!([
+        {"bridge": "chat", "account": "M-204", "subject": "alice"},
+        {"bridge": "tracker", "account": "A-420", "subject": "bob"},
+    ]))
+    .unwrap_or_default()
+}
+
+fn engineering_rules() -> Vec<AutomationRule> {
+    serde_json::from_value(json!([
+        {
+            "id": "retry-bugs",
+            "source": "tracker",
+            "pattern": "*",
+            "project": "payments-api",
+            "workflow": "fragua",
+            "conditions": {"labels": ["retry"], "facts": {"board": "PAY", "kind": "Bug"}},
+        },
+        {
+            "id": "payments-room",
+            "source": "chat",
+            "pattern": "*",
+            "project": "payments-api",
+            "conditions": {"facts": {"room": "payments"}},
+        },
+    ]))
+    .unwrap_or_default()
 }
 
 /// Builds the deterministic offline preview dataset.
@@ -978,28 +1047,20 @@ nodes:
             members: vec![
                 Member {
                     subject: "alice".to_string(),
-                    slack_user_id: Some("U01ALICE".to_string()),
                     project: "payments-api".to_string(),
                     access: Access::Approve,
                 },
                 Member {
                     subject: "group:platform".to_string(),
-                    slack_user_id: None,
                     project: "auth-svc".to_string(),
                     access: Access::Run,
                 },
                 Member {
                     subject: "team:payments-core".to_string(),
-                    slack_user_id: None,
                     project: "payments-api".to_string(),
                     access: Access::Run,
                 },
             ],
-            channels: vec![Channel {
-                team_id: "T01ACME".to_string(),
-                channel_id: "C01ENG".to_string(),
-                project: Some("payments-api".to_string()),
-            }],
             knowledge: vec![
                 "org-security-handbook".to_string(),
                 "payments-runbooks".to_string(),
@@ -1012,15 +1073,7 @@ nodes:
                 inputs: vec!["service".to_string()],
                 outputs: vec!["audit-report".to_string()],
             }],
-            automations: vec![AutomationRule {
-                id: "gh-retry-bugs".to_string(),
-                source: AutomationSource::Github,
-                pattern: "label:retry-bug".to_string(),
-                project: "payments-api".to_string(),
-                workflow: "fragua".to_string(),
-                enabled: true,
-                conditions: AutomationConditions::default(),
-            }],
+            automations: engineering_rules(),
             available_operations: Vec::new(),
             available_contracts: Vec::new(),
         },
@@ -1036,11 +1089,9 @@ nodes:
             projects: vec!["payments-api".to_string()],
             members: vec![Member {
                 subject: "team:payments-core".to_string(),
-                slack_user_id: None,
                 project: "payments-api".to_string(),
                 access: Access::Run,
             }],
-            channels: Vec::new(),
             knowledge: vec!["payments-runbooks".to_string()],
             operations: Vec::new(),
             automations: Vec::new(),
@@ -1091,7 +1142,8 @@ nodes:
             suggested_project: Some("payments-api".to_string()),
             preview: None,
             initiative_id: Some("q4-payment-resilience".to_string()),
-            source: Some(yunta_domain::ingestion::WorkItemSource::Slack),
+            source: "chat".parse().ok(),
+            external_ref: Some("payments/1842".to_string()),
             workspace: "engineering".to_string(),
             request: "Harden payments-api retry backoff ceiling and verify webhook deduplication"
                 .to_string(),
@@ -1129,6 +1181,7 @@ nodes:
             preview: None,
             initiative_id: None,
             source: None,
+            external_ref: None,
             workspace: "checkout".to_string(),
             request: "Review Stripe webhook idempotency index before rollout".to_string(),
             workflow: "fragua".to_string(),
@@ -1182,6 +1235,7 @@ nodes:
             preview: None,
             initiative_id: None,
             source: None,
+            external_ref: None,
             workspace: "engineering".to_string(),
             request: "Run security-audit on auth-svc token refresh headers for Checkout"
                 .to_string(),
@@ -1218,7 +1272,8 @@ nodes:
             suggested_project: None,
             preview: None,
             initiative_id: Some("q4-payment-resilience".to_string()),
-            source: Some(yunta_domain::ingestion::WorkItemSource::Github),
+            source: "tracker".parse().ok(),
+            external_ref: Some("PAY-142".to_string()),
             workspace: "engineering".to_string(),
             request: "PAY-142: Idempotent payment retry and webhook deduplication".to_string(),
             workflow: "fragua".to_string(),
@@ -1293,6 +1348,8 @@ nodes:
                 path: "/tmp/yunta-preview/auth-svc".to_string(),
             },
         ],
+        bridges: bridges(),
+        account_links: account_links(),
         organizations,
         teams,
         workspaces,

@@ -10,6 +10,7 @@
 //! - Every pushed notification is tagged with its transport `generation` (`u64`) so
 //!   runtime daemon switches discard stale in-flight RPCs and buffered push frames.
 
+mod bridges;
 mod link;
 mod models;
 mod new_run;
@@ -4277,11 +4278,13 @@ impl DaemonConnection {
             | FactorySection::Workflows
             | FactorySection::Runs => {}
             FactorySection::Delivery => {
+                self.load_bridges(cx);
                 self.load_work_items(None, cx);
                 self.load_merge_queue(cx);
                 self.load_initiatives(cx);
             }
             FactorySection::Workspaces => {
+                self.load_bridges(cx);
                 self.load_workspace_admin_data(cx);
             }
             FactorySection::Health => self.load_health_metrics(cx),
