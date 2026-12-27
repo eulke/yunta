@@ -62,7 +62,7 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::{DecisionView, RunView};
 use yunta_render::views::{checks_failed, failure_summary, stop_reason_label};
 
-use done::RestOfIssue;
+use done::{Done, Requests, RestOfIssue};
 
 pub use adf::markdown_to_adf;
 pub use api::{
@@ -224,6 +224,9 @@ pub struct JiraOutboundAction {
     pub comment: Option<Value>,
     #[serde(default)]
     pub transition_id: Option<String>,
+    /// Whether the issue is done once the requests of it that wait for an answer bring no other run.
+    #[serde(default)]
+    pub done_waits: bool,
     #[serde(default)]
     pub pr_url: Option<String>,
 }
@@ -799,11 +802,10 @@ pub fn classify_jira_trust(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> 
 }
 
 async fn dispatch_jira_event(
-    client: &HttpClient,
-    config: &JiraBridgeConfig,
-    api: Option<&JiraApiClient>,
+    state: &JiraServerState,
     ev: JiraWebhookEvent,
 ) -> Result<JiraWebhookOutcome, ProtocolError> {
+    let (client, config, api) = (&*state.client, &state.config, state.api.as_ref());
     // Anti-loop immunity: ignore bot actor, Yunta comment properties, or raw bridge marker.
     if ev.actor_account_id == config.bot_account_id || ev.has_bridge_property {
         return Ok(JiraWebhookOutcome::IgnoredLoop);
@@ -824,7 +826,7 @@ async fn dispatch_jira_event(
 
     if let Some(mut command) = command {
         if let BridgeCommand::Run(asked) = command.command {
-            let res = submit_issue(client, config, api, &ev, Some(asked), None).await?;
+            let res = submit_issue(state, &ev, Some(asked), None).await?;
             return Ok(JiraWebhookOutcome::Ingested(res));
         }
         // A relay that signs its own payload can name the decision and the run beside the comment,
@@ -893,7 +895,7 @@ async fn dispatch_jira_event(
     }
 
     let before = issue_before(config, &ev);
-    let res = submit_issue(client, config, api, &ev, None, before).await?;
+    let res = submit_issue(state, &ev, None, before).await?;
     Ok(JiraWebhookOutcome::Ingested(res))
 }
 
@@ -960,13 +962,12 @@ async fn answer_comment(
 /// Submits the issue of `ev`, with what a person `asked` for in a comment when one did, or with what
 /// the issue was `before` when `ev` only changed it. A comment is answered with what did not start.
 async fn submit_issue(
-    client: &HttpClient,
-    config: &JiraBridgeConfig,
-    api: Option<&JiraApiClient>,
+    state: &JiraServerState,
     ev: &JiraWebhookEvent,
     asked: Option<AskedWork>,
     before: Option<WorkItemPayload>,
 ) -> Result<IngestionSubmitResult, ProtocolError> {
+    let config = &state.config;
     let trusted = trust_of_actor(config, ev) == ContentTrust::Internal;
     let commander = asked.is_some().then(|| Commander {
         actor: person_of(ev),
@@ -1000,8 +1001,10 @@ async fn submit_issue(
             thread_ref: ev.issue_key.clone(),
         }),
     };
+    let api = state.api.as_ref();
     let answer = |text: String| async move { answer_comment(api, ev, &text).await };
-    submit_from_ticket(client, envelope, commander, answer).await
+    let _waits = state.requests.begin(&ev.issue_key);
+    submit_from_ticket(&state.client, envelope, commander, answer).await
 }
 
 fn bridge_command_verb(cmd: &BridgeCommand) -> &'static str {
@@ -1032,6 +1035,7 @@ fn issue_of<'a>(run: &'a RunView, site_id: &str) -> Option<&'a str> {
 async fn build_jira_outbound_action(
     client: &HttpClient,
     config: &JiraBridgeConfig,
+    requests: &Requests,
     ev: &PublicEventRecord,
 ) -> Result<Option<JiraOutboundAction>, ProtocolError> {
     let can_be_done = matches!(
@@ -1058,8 +1062,8 @@ async fn build_jira_outbound_action(
     let mut rest = RestOfIssue::default();
     let moves = if can_be_done {
         let issue = (config.site_id.as_str(), issue_key);
-        rest = RestOfIssue::after(&run, was_closed, client, issue).await?;
-        rest.is_done
+        rest = RestOfIssue::after(&run.id, was_closed, client, requests, issue).await?;
+        rest.done == Done::Yes
     } else {
         !run.status.is_final()
     };
@@ -1069,11 +1073,12 @@ async fn build_jira_outbound_action(
         issue_key: issue_key.to_string(),
         comment: None,
         transition_id: transition_id.filter(|_| moves),
+        done_waits: rest.done == Done::Waits,
         pr_url: None,
     };
     if was_closed {
         // Who closed the run knows it, so the issue moves without a comment.
-        return Ok(action.transition_id.is_some().then_some(action));
+        return Ok((action.transition_id.is_some() || action.done_waits).then_some(action));
     }
     let link = |receipt| {
         config
@@ -1206,11 +1211,12 @@ fn jira_status(run: &RunView, event: &str) -> Option<String> {
     }
 }
 
+/// Does what `action` says and tells whether it did: an event that the issue has already does nothing.
 async fn deliver_jira_action(
     api: &JiraApiClient,
     action: &JiraOutboundAction,
     posted_comments: &Mutex<BTreeSet<(RunId, u64)>>,
-) -> Result<(), ProtocolError> {
+) -> Result<bool, ProtocolError> {
     if let Some(ref comment) = action.comment {
         let comment_key = (action.run_id.clone(), action.event_position);
         let about = CommentSubject::Event {
@@ -1220,7 +1226,7 @@ async fn deliver_jira_action(
         if posted_comments.lock().await.contains(&comment_key)
             || api.has_comment(&action.issue_key, about).await?
         {
-            return Ok(());
+            return Ok(false);
         }
         api.post_comment(&action.issue_key, comment, about).await?;
         let mut posted = posted_comments.lock().await;
@@ -1250,20 +1256,64 @@ async fn deliver_jira_action(
             );
         }
     }
-    if let Some(ref tid) = action.transition_id {
-        if !tid.trim().is_empty() {
-            if let Err(err) = api.transition_issue(&action.issue_key, tid).await {
+    if let Some(ref transition) = action.transition_id {
+        move_issue(api, action, transition).await;
+    }
+    Ok(true)
+}
+
+async fn move_issue(api: &JiraApiClient, action: &JiraOutboundAction, transition: &str) {
+    if transition.trim().is_empty() {
+        return;
+    }
+    if let Err(err) = api.transition_issue(&action.issue_key, transition).await {
+        tracing::warn!(
+            issue_key = %action.issue_key,
+            run_id = %action.run_id,
+            transition_id = %transition,
+            error = %err,
+            "Jira keeps the update. Check the issue transition and permissions, then move the issue manually."
+        );
+    }
+}
+
+/// Moves the issue of `action` to Done once no request of it waits, when it is done then too.
+/// `was_closed` when a person closed the run of `action`.
+async fn move_to_done_later(
+    client: &HttpClient,
+    config: &JiraBridgeConfig,
+    api: &JiraApiClient,
+    requests: &Requests,
+    action: &JiraOutboundAction,
+    was_closed: bool,
+) {
+    let issue = (config.site_id.as_str(), action.issue_key.as_str());
+    loop {
+        requests.answered(&action.issue_key).await;
+        let rest = RestOfIssue::after(&action.run_id, was_closed, client, requests, issue);
+        match rest.await.map(|rest| rest.done) {
+            Ok(Done::Waits) => {}
+            Ok(Done::No) => return,
+            Ok(Done::Yes) => {
+                if let Some(ref done) = config.transitions.done {
+                    move_issue(api, action, done).await;
+                }
+                return;
+            }
+            Err(error) if error.code == ErrorCode::Unavailable => {
+                tokio::time::sleep(config.poll_interval).await;
+            }
+            Err(error) => {
                 tracing::warn!(
                     issue_key = %action.issue_key,
                     run_id = %action.run_id,
-                    transition_id = %tid,
-                    error = %err,
-                    "Jira keeps the update. Check the issue transition and permissions, then move the issue manually."
+                    error = %error,
+                    "The connector cannot tell whether the issue is done, so it stays where it is."
                 );
+                return;
             }
         }
     }
-    Ok(())
 }
 
 struct JiraReplayCache {
@@ -1433,6 +1483,7 @@ struct JiraServerState {
     /// Answers a command on its issue. `None` when the connector has no access to Jira's API.
     api: Option<JiraApiClient>,
     now_ms: JiraClock,
+    requests: Requests,
     seen_deliveries: Mutex<JiraReplayCache>,
     replay_flush_lock: Mutex<()>,
 }
@@ -1529,11 +1580,13 @@ impl JiraBridgeServer {
 
         let client_arc = Arc::new(client);
         let replay_cache = JiraReplayCache::load_async(config.replay_store_path.clone()).await;
+        let requests = Requests::default();
         let state = Arc::new(JiraServerState {
             config: config.clone(),
             client: Arc::clone(&client_arc),
             api: api.clone(),
             now_ms,
+            requests: requests.clone(),
             seen_deliveries: Mutex::new(replay_cache),
             replay_flush_lock: Mutex::new(()),
         });
@@ -1547,6 +1600,7 @@ impl JiraBridgeServer {
 
         let (shutdown_tx, mut http_shutdown_rx) = watch::channel(false);
         let poll_shutdown_rx = shutdown_tx.subscribe();
+        let shutdown_rx = shutdown_tx.subscribe();
 
         let http_task = tokio::spawn(async move {
             let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
@@ -1575,10 +1629,23 @@ impl JiraBridgeServer {
                     let cfg = poll_cfg.clone();
                     let posted = Arc::clone(&posted_comments);
                     let api_c = api.clone();
+                    let requests = requests.clone();
+                    let mut shutdown_rx = shutdown_rx.clone();
                     async move {
-                        let action = build_jira_outbound_action(&c, &cfg, &ev).await?;
-                        if let (Some(api_client), Some(act)) = (api_c.as_ref(), action.as_ref()) {
-                            deliver_jira_action(api_client, act, &posted).await?;
+                        let action = build_jira_outbound_action(&c, &cfg, &requests, &ev).await?;
+                        let (Some(api), Some(action)) = (api_c, action) else {
+                            return Ok(());
+                        };
+                        let did = deliver_jira_action(&api, &action, &posted).await?;
+                        if did && action.done_waits {
+                            // The next events do not wait for it.
+                            let was_closed = ev.kind == "run_closed";
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    () = move_to_done_later(&c, &cfg, &api, &requests, &action, was_closed) => {}
+                                    _ = shutdown_rx.wait_for(|stopped| *stopped) => {}
+                                }
+                            });
                         }
                         Ok(())
                     }
@@ -1749,8 +1816,7 @@ async fn handle_jira_http_webhook(
             .into_response();
     }
 
-    let mut outcome =
-        dispatch_jira_event(&state.client, &state.config, state.api.as_ref(), ev).await;
+    let mut outcome = dispatch_jira_event(&state, ev).await;
     if outcome.is_ok() {
         let committed = state.commit_delivery(&replay_key).await;
         outcome = committed.and(outcome);
@@ -2047,6 +2113,7 @@ mod tests {
             issue_key: "PAY-10".into(),
             comment: None,
             transition_id: Some("41".into()),
+            done_waits: false,
             pr_url: None,
         };
         deliver_jira_action(&api, &last_run_closed, &Mutex::new(BTreeSet::new()))
@@ -2078,6 +2145,7 @@ mod tests {
             issue_key: "PAY-10".into(),
             comment: Some(markdown_to_adf("Review")),
             transition_id: Some("21".into()),
+            done_waits: false,
             pr_url: Some("https://review.example/pull/1".into()),
         };
         deliver_jira_action(&api, &update, &Mutex::new(BTreeSet::new()))

@@ -16,6 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use tokio::sync::watch;
 use yunta_bridge_jira::{
     sign_jira_webhook, JiraApiClient, JiraApiConfig, JiraBridgeConfig, JiraBridgeServer,
 };
@@ -92,14 +93,32 @@ const NOW_MS: i64 = 1_760_000_000_000;
 /// and than the age at which the connector turns a body away.
 const HOUR_MS: i64 = 3_600_000;
 
-/// A way to the daemon at `daemon` that takes no new work while it is `closed`.
-async fn way_to(daemon: SocketAddr, closed: Arc<AtomicBool>) -> SocketAddr {
+/// The way of new work to the daemon.
+#[derive(Default)]
+struct Way {
+    /// Whether it is refused.
+    closed: AtomicBool,
+    /// Whether it is kept from the daemon until this says no.
+    held: watch::Sender<bool>,
+    /// How many requests were kept.
+    kept: AtomicU64,
+}
+
+/// Serves `way` to the daemon at `daemon`, open for everything that is not new work.
+async fn serve(way: Arc<Way>, daemon: SocketAddr) -> SocketAddr {
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let pass = move |headers: HeaderMap, call: String| {
-        let (http, closed) = (http.clone(), Arc::clone(&closed));
+        let (http, way) = (http.clone(), Arc::clone(&way));
         async move {
-            if closed.load(Ordering::Relaxed) && call.contains("ingestion.submit") {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            if call.contains("ingestion.submit") {
+                let mut held = way.held.subscribe();
+                if *held.borrow() {
+                    way.kept.fetch_add(1, Ordering::Relaxed);
+                }
+                held.wait_for(|held| !held).await.unwrap();
+                if way.closed.load(Ordering::Relaxed) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
             }
             let sent = http.post(format!("http://{daemon}/rpc")).headers(headers);
             let answer = sent.body(call).send().await.unwrap();
@@ -108,8 +127,8 @@ async fn way_to(daemon: SocketAddr, closed: Arc<AtomicBool>) -> SocketAddr {
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let way = Router::new().route("/rpc", post(pass));
-    tokio::spawn(async move { axum::serve(listener, way).await });
+    let app = Router::new().route("/rpc", post(pass));
+    tokio::spawn(async move { axum::serve(listener, app).await });
     address
 }
 
@@ -201,8 +220,7 @@ struct Server {
     http: reqwest::Client,
     /// How many times an issue was updated, so that each update is an event of its own.
     updates: AtomicU64,
-    /// Whether the daemon refuses new work.
-    closed: Arc<AtomicBool>,
+    way: Arc<Way>,
     /// What the clocks of the daemon and of the connector say.
     now_ms: Arc<AtomicI64>,
 }
@@ -315,7 +333,7 @@ impl Server {
             hold,
             issues,
             updates: AtomicU64::new(0),
-            closed: Arc::default(),
+            way: Arc::default(),
             now_ms,
         };
         for project in ["shop", "mobile"] {
@@ -332,7 +350,7 @@ impl Server {
     }
 
     async fn connect_with(&self, config: JiraBridgeConfig) -> JiraBridgeServer {
-        let way = way_to(self.remote.local_addr(), Arc::clone(&self.closed));
+        let way = serve(Arc::clone(&self.way), self.remote.local_addr());
         let address = way.await.to_string();
         let client = HttpClient::connect(
             &address,
@@ -627,7 +645,7 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_jira_sends_it_again()
         let run = "/yunta run fix --project shop";
         server.comment(&bridge, "PAY-1", id, run).await
     };
-    server.closed.store(true, Ordering::Relaxed);
+    server.way.closed.store(true, Ordering::Relaxed);
     for _ in 0..2 {
         let (status, answer) = send(1).await;
         assert_eq!(status, 503, "{answer}");
@@ -636,7 +654,7 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_jira_sends_it_again()
                 If nothing starts in a few minutes, send your command again. Rule: http_status.";
     assert_eq!(server.comments_that_say("PAY-1", "did not start"), [told]);
 
-    server.closed.store(false, Ordering::Relaxed);
+    server.way.closed.store(false, Ordering::Relaxed);
     server.now_ms.fetch_add(HOUR_MS, Ordering::Relaxed);
     assert_eq!(send(2).await.0, 401);
     let (status, answer) = send(1).await;
@@ -956,5 +974,56 @@ async fn an_issue_opened_again_stays_open_when_its_new_run_is_closed() {
     server.finish(&shop).await;
     close(&mobile).await;
     until("the issue being done", || server.is_done("PAY-3")).await;
+    server.stop(bridge).await;
+}
+
+/// While a request of the issue waits for the daemon, the end of its only run does not say that the
+/// issue is done: the request can bring another. Its end does, or a daemon that refuses it. Nothing
+/// else waits.
+/// Reached by: `crates/client/src/not_started.rs`, `crates/client/src/bridge.rs`
+#[tokio::test]
+async fn an_issue_is_not_done_while_a_request_of_it_waits_for_an_answer() {
+    let server = Server::start().await;
+    let bridge = server.connect().await;
+    let mut brought = Vec::new();
+    for (issue, refused) in [("PAY-1", true), ("PAY-2", false)] {
+        let shop = server.run_for(issue, "shop").await;
+        server.way.held.send_replace(true);
+        let kept = server.way.kept.load(Ordering::Relaxed);
+        let run = "/yunta run fix --project mobile";
+        let request = server.comment(&bridge, issue, 1, run);
+        let meanwhile = async {
+            until("the request on its way", || {
+                server.way.kept.load(Ordering::Relaxed) > kept
+            })
+            .await;
+            server.finish(&shop).await;
+            let end = format!("Run {} finished.", name(&shop));
+            until("the end of the run on the issue", || {
+                server.comments_that_say(issue, &end).len() == 1
+            })
+            .await;
+            let another = format!("{issue}0");
+            server.run_for(&another, "shop").await;
+            until("the next event on its issue", || {
+                server.comments_that_say(&another, "gate waiting").len() == 1
+            })
+            .await;
+            assert!(!server.is_done(issue));
+            server.way.closed.store(refused, Ordering::Relaxed);
+            server.way.held.send_replace(false);
+        };
+        let ((status, answer), ()) = tokio::join!(request, meanwhile);
+        assert_eq!(status, if refused { 503 } else { 200 }, "{answer}");
+        brought.push(server.runs(issue).len());
+    }
+    assert_eq!(brought, [1, 2]);
+    until("the issue with no other run being done", || {
+        server.is_done("PAY-1")
+    })
+    .await;
+    assert!(!server.is_done("PAY-2"));
+    server.finish(&server.runs("PAY-2")[1]).await;
+    until("the issue being done", || server.is_done("PAY-2")).await;
     server.stop(bridge).await;
 }
