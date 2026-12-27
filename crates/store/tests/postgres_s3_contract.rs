@@ -632,8 +632,17 @@ fn work(fingerprint: &str) -> IncidentKey {
         fingerprint: fingerprint.to_owned(),
         project_id: "default".to_owned(),
         workspace: None,
-        workflow: WorkflowName::example().as_str().to_owned(),
+        workflow: Some(WorkflowName::example().as_str().to_owned()),
         words: None,
+    }
+}
+
+/// What an event is told that joins `run` as the `nth` one of its work.
+fn joined(run: &RunId, nth: u64) -> IncidentCheck {
+    IncidentCheck::Deduplicated {
+        active_run_id: run.clone(),
+        workflow: WorkflowName::example().as_str().to_owned(),
+        occurrence_count: nth,
     }
 }
 
@@ -677,7 +686,8 @@ fn request(
     answers.pop().unwrap().unwrap().0
 }
 
-/// One ticket asks for the work of each project, team and workflow, and of each person's words.
+/// One ticket asks for the work of each project, team and workflow, of what somebody unknown chose,
+/// and of each person's words.
 /// Each work gets its run, a repeat of it joins that run and no other, and a run that is deleted
 /// leaves its work free.
 fn check_each_work_of_a_ticket(store: &ControlStore) {
@@ -687,7 +697,11 @@ fn check_each_work_of_a_ticket(store: &ControlStore) {
     let works = [
         ticket.clone(),
         IncidentKey {
-            workflow: "yunta/review".to_owned(),
+            workflow: Some("yunta/review".to_owned()),
+            ..ticket.clone()
+        },
+        IncidentKey {
+            workflow: None,
             ..ticket.clone()
         },
         IncidentKey {
@@ -716,11 +730,8 @@ fn check_each_work_of_a_ticket(store: &ControlStore) {
         assert_eq!(answer, IncidentCheck::Accepted, "{key:?}");
     }
     for (nth, key) in works.iter().enumerate() {
-        let joined = IncidentCheck::Deduplicated {
-            active_run_id: run(nth),
-            occurrence_count: 2,
-        };
-        assert_eq!(ask(store, key, &run(100 + nth)), joined, "{key:?}");
+        let answer = ask(store, key, &run(100 + nth));
+        assert_eq!(answer, joined(&run(nth), 2), "{key:?}");
     }
 
     let at = Timestamp::from_millis(1_700_000_330_001);
@@ -917,17 +928,14 @@ fn check_the_same_request(store: &ControlStore) {
     };
     let repeated = |nth, occurrence_count| IncidentCheck::Repeated {
         active_run_id: run(nth),
+        workflow: WorkflowName::example().as_str().to_owned(),
         occurrence_count,
     };
     let known = Cooldown::Skipped;
 
     assert_eq!(sends(Some("a"), 0, known, 1), IncidentCheck::Accepted);
     assert_eq!(sends(Some("a"), 1, known, 2), repeated(1, 1));
-    let joined = IncidentCheck::Deduplicated {
-        active_run_id: run(1),
-        occurrence_count: 2,
-    };
-    assert_eq!(sends(Some("b"), 1, known, 2), joined);
+    assert_eq!(sends(Some("b"), 1, known, 2), joined(&run(1), 2));
     close(1);
     for cooldown in [Cooldown::AsGiven, known, Cooldown::Named(0)] {
         assert_eq!(sends(Some("a"), 60, cooldown, 2), repeated(1, 2));
@@ -1099,28 +1107,16 @@ fn check_tickets_kept_by_project(
         workspace: Some("checkout".to_owned()),
         ..work("github:acme/shop#1")
     };
-    assert_eq!(
-        ask(&store, &of_the_team, &run(10)),
-        IncidentCheck::Deduplicated {
-            active_run_id: of_a_team.clone(),
-            occurrence_count: 5,
-        }
-    );
+    assert_eq!(ask(&store, &of_the_team, &run(10)), joined(&of_a_team, 5));
     let cooldown = Cooldown::AsGiven;
     assert_eq!(
         request(&store, Some("7"), 0, cooldown, &of_the_team, &run(10)),
-        IncidentCheck::Deduplicated {
-            active_run_id: of_a_team,
-            occurrence_count: 6,
-        },
+        joined(&of_a_team, 6),
         "nothing says which request started it"
     );
     assert_eq!(
         ask(&store, &work("jira:acme:SHOP-7"), &run(11)),
-        IncidentCheck::Deduplicated {
-            active_run_id: alone,
-            occurrence_count: 2,
-        }
+        joined(&alone, 2)
     );
     for (said, active) in no_project {
         assert_eq!(

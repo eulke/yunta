@@ -53,6 +53,8 @@ On a server without workspaces, only people the bridge or the server knows can n
 - In Slack they are the allowed users.
 - On any of them, it is enough that the server has the account [mapped to an identity](#connect-a-bridge-to-a-team-server).
 
+Anybody else can name a workflow where no rule decides it. A ticket gets one run for all the workflows they name, besides the run of the configured one.
+
 On a server with workspaces, your access to the project decides.
 
 ## Choose a project from Slack

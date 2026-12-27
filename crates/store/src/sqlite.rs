@@ -83,7 +83,8 @@ pub(crate) fn add_worker_slots(
     *slots = slots.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
 }
 
-/// What became of an event that asked for the work of an [`IncidentKey`].
+/// What became of an event that asked for the work of an [`IncidentKey`]. `workflow` is what the run
+/// does, which the key does not always say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncidentCheck {
     /// Nothing was doing that work, or what did is over and its cooldown passed: the event's own run
@@ -93,11 +94,13 @@ pub enum IncidentCheck {
     /// so it gets that run, over or not, and does not count.
     Repeated {
         active_run_id: RunId,
+        workflow: String,
         occurrence_count: u64,
     },
     /// `active_run_id` does that work, or did it a moment ago.
     Deduplicated {
         active_run_id: RunId,
+        workflow: String,
         occurrence_count: u64,
     },
 }
@@ -106,6 +109,7 @@ impl IncidentCheck {
     /// What an event gets whose work `run` does already, as the row of that work says it.
     pub(crate) fn of_known_work(
         run: &str,
+        workflow: String,
         occurrence_count: i64,
         same_request: bool,
     ) -> Result<Self, StoreError> {
@@ -114,10 +118,12 @@ impl IncidentCheck {
         Ok(match same_request {
             true => Self::Repeated {
                 active_run_id,
+                workflow,
                 occurrence_count,
             },
             false => Self::Deduplicated {
                 active_run_id,
+                workflow,
                 occurrence_count,
             },
         })
@@ -134,7 +140,7 @@ pub(crate) fn incident_columns(key: &IncidentKey) -> [&str; 5] {
         &key.fingerprint,
         &key.project_id,
         key.workspace.as_deref().unwrap_or_default(),
-        &key.workflow,
+        key.workflow.as_deref().unwrap_or_default(),
         key.words.as_ref().map(Digest::as_str).unwrap_or_default(),
     ]
 }
@@ -4336,7 +4342,7 @@ fn check_or_record_incident_in_tx(
 ) -> Result<IncidentCheck, StoreError> {
     let [fingerprint, project, workspace, workflow, words] = incident_columns(&item.key);
     // No key is `NULL`, which equals nothing.
-    let found: Option<(String, i64, bool)> = tx
+    let found: Option<(String, String, i64, bool)> = tx
         .prepare_cached(
             "UPDATE incidents
              SET occurrence_count = occurrence_count + CASE WHEN request_key = ?8 THEN 0 ELSE 1 END
@@ -4348,7 +4354,9 @@ fn check_or_record_incident_in_tx(
                           OR incidents.request_key = ?8
                           OR CASE WHEN ?7 IS NULL THEN incidents.cooldown_until_ms > ?6
                                   ELSE r.created_at_ms > ?7 END))
-             RETURNING active_run_id, occurrence_count, COALESCE(request_key = ?8, FALSE)",
+             RETURNING active_run_id,
+                       (SELECT r.workflow FROM runs r WHERE r.run_id = incidents.active_run_id),
+                       occurrence_count, COALESCE(request_key = ?8, FALSE)",
         )?
         .query_row(
             params![
@@ -4361,11 +4369,11 @@ fn check_or_record_incident_in_tx(
                 item.cooldown.held_if_started_after_ms(item.now_ms),
                 item.request_key
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    if let Some((run, count, same_request)) = found {
-        return IncidentCheck::of_known_work(&run, count, same_request);
+    if let Some((run, workflow, count, same_request)) = found {
+        return IncidentCheck::of_known_work(&run, workflow, count, same_request);
     }
     tx.prepare_cached(
         "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,
@@ -5325,7 +5333,7 @@ mod tests {
             fingerprint: fingerprint.to_string(),
             project_id: "proj-a".to_string(),
             workspace: None,
-            workflow: WorkflowName::example().as_str().to_string(),
+            workflow: Some(WorkflowName::example().as_str().to_string()),
             words: None,
         };
         // Item 1 (accepted) + Item 2 (same fingerprint -> deduplicated in same tx)
@@ -5370,6 +5378,7 @@ mod tests {
             *c2,
             IncidentCheck::Deduplicated {
                 active_run_id: r1.clone(),
+                workflow: WorkflowName::example().as_str().to_string(),
                 occurrence_count: 2,
             }
         );

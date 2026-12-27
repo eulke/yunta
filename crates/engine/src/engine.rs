@@ -816,8 +816,9 @@ pub struct WorkToAdmit {
     /// inputs they bind are lost.
     pub destination: Destination,
     /// Whether whoever received the envelope knows the person who sent it. Only then do their
-    /// words ask for work of their own, and only then does their command start work that was just
-    /// done: somebody from outside opens one run for a ticket, whatever they write.
+    /// words and the workflow they choose ask for work of their own, and only then does their
+    /// command start work that was just done. For a ticket and a project, somebody from outside
+    /// opens the configured runs and one more, whatever they write.
     pub known_person: bool,
     /// See [`Cooldown::Named`].
     pub cooldown_ms: Option<i64>,
@@ -4559,10 +4560,12 @@ impl Engine {
         };
         if let IncidentCheck::Repeated {
             active_run_id,
+            workflow,
             occurrence_count,
         }
         | IncidentCheck::Deduplicated {
             active_run_id,
+            workflow,
             occurrence_count,
         } = dedup
         {
@@ -4579,6 +4582,7 @@ impl Engine {
                 run: IngestedRun {
                     occurrence_count,
                     run_id: active_run_id,
+                    workflow,
                     ..run
                 },
                 to_drive: None,
@@ -5109,6 +5113,7 @@ impl Engine {
             workspace,
             project_id,
             workflow,
+            workflow_chosen,
             inputs: input_bindings,
         } = &work.destination;
         let wf_name_raw = workflow.trim();
@@ -5507,11 +5512,12 @@ impl Engine {
             }
         };
 
+        let chosen_by_a_stranger = *workflow_chosen && !work.known_person;
         let key = IncidentKey {
             fingerprint: env.fingerprint.clone(),
             project_id: project_id.clone(),
             workspace: workspace.clone(),
-            workflow: wf_name_raw.to_owned(),
+            workflow: (!chosen_by_a_stranger).then(|| wf_name_raw.to_owned()),
             words,
         };
         let request_key = env.request_key().map(str::to_owned);

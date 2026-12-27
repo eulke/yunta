@@ -2749,6 +2749,8 @@ pub struct IngestedRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     pub project: String,
+    /// What the run does. A run that was already there can do another workflow than the one that
+    /// was asked for.
     pub workflow: String,
     /// Whether this request started the run, also when it is sent again. `false` when a run was
     /// already doing this work and the request joined it.

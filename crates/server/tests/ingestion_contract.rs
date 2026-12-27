@@ -177,6 +177,7 @@ nodes:
             workspace: None,
             project_id: "default".into(),
             workflow: "review".into(),
+            workflow_chosen: false,
             inputs: IngestionInputBindings::Expressions(
                 [("review".into(), "payload.title".into())].into(),
             ),

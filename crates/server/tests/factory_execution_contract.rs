@@ -1345,7 +1345,7 @@ nodes:
         callback: None,
     };
     let routes = &engine.load_config().run.ingestion_routes;
-    let destination = plain_destinations(routes, &envelope).remove(0);
+    let destination = plain_destinations(routes, &envelope, false).remove(0);
     let ing = engine
         .ingest_work_item(
             &WorkToAdmit::new(envelope, destination),

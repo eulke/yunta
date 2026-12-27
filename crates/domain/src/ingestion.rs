@@ -4,9 +4,10 @@
 //! levels (`0..=3`, `wasm32`-ready).
 //!
 //! One ticket can need work in several places. [`plain_destinations`] says which ones an envelope
-//! asks for on a server without workspaces: what a person asked for wins over a rule, and a rule
-//! wins over the connector's own target. Each [`Destination`] gets a run of its own, and
-//! [`IncidentKey`] says when a later event joins that run instead of starting another.
+//! asks for on a server without workspaces: what somebody known asked for wins over a rule, and a
+//! rule wins over the connector's own target and over what anybody else named. Each [`Destination`]
+//! gets a run of its own, and [`IncidentKey`] says when a later event joins that run instead of
+//! starting another.
 
 use std::collections::BTreeMap;
 
@@ -278,6 +279,10 @@ pub struct Destination {
     pub workspace: Option<String>,
     pub project_id: String,
     pub workflow: String,
+    /// Whether whoever sent the envelope named this workflow, and the rule or the target that leads
+    /// here gives another one. It tells apart what somebody unknown chose, so a server with
+    /// workspaces, where everybody who gets this far is known, leaves it `false`.
+    pub workflow_chosen: bool,
     pub inputs: IngestionInputBindings,
 }
 
@@ -289,6 +294,7 @@ impl Destination {
             workspace: target.workspace.clone(),
             project_id: named(&target.project_id).unwrap_or(DEFAULT_PROJECT).into(),
             workflow: target.workflow.trim().into(),
+            workflow_chosen: false,
             inputs: IngestionInputBindings::Expressions(BTreeMap::new()),
         }
     }
@@ -303,7 +309,9 @@ pub struct IncidentKey {
     pub fingerprint: String,
     pub project_id: String,
     pub workspace: Option<String>,
-    pub workflow: String,
+    /// `None` when somebody unknown chose it in place of the configured one. All that they choose
+    /// on a ticket is one work, or each workflow there is would give them another run.
+    pub workflow: Option<String>,
     /// Digest of the words of a person the connector or the server knows.
     pub words: Option<Digest>,
 }
@@ -557,8 +565,9 @@ pub struct IngestionRouteRule {
 /// Every place `envelope` asks for work in, on a server without workspaces.
 ///
 /// `rules` are walked in order until one matches that does not say `continue`. A person who names a
-/// project leaves only the rules of that project, and a workflow they name takes the place of the
-/// rule's. When no rule matches, the work goes where the person said, or to the connector's target.
+/// project leaves only the rules of that project. A workflow they name takes the place of the
+/// rule's when they are a `known_person`, and of the target's whoever they are. When no rule
+/// matches, the work goes where the person said, or to the connector's target.
 ///
 /// An envelope that says how the ticket was `before` asks only for what its event brought: a rule
 /// that already held gives no destination, though it still ends the walk, and neither does the
@@ -567,6 +576,7 @@ pub struct IngestionRouteRule {
 pub fn plain_destinations(
     rules: &[IngestionRouteRule],
     envelope: &WorkItemEnvelope,
+    known_person: bool,
 ) -> Vec<Destination> {
     let asked = envelope.asked.as_ref();
     let asked_project = asked.and_then(|asked| named(asked.project.as_deref()?));
@@ -589,13 +599,17 @@ pub fn plain_destinations(
             .as_ref()
             .is_some_and(|before| rule.r#match.holds(envelope, project, before));
         if !held {
-            let rule_workflow = named(&rule.workflow).unwrap_or(&target.workflow);
-            let workflow = asked_workflow.unwrap_or(rule_workflow);
+            let of_the_rule = named(&rule.workflow);
+            let configured = of_the_rule.unwrap_or(&target.workflow);
+            let workflow = asked_workflow
+                .filter(|_| known_person || of_the_rule.is_none())
+                .unwrap_or(configured);
+            let workflow_chosen = workflow != configured;
             // What a rule feeds its own workflow means nothing to another one.
-            let input_map = if workflow == rule_workflow {
-                rule.input_map.clone()
-            } else {
+            let input_map = if workflow_chosen {
                 BTreeMap::new()
+            } else {
+                rule.input_map.clone()
             };
             if !found
                 .iter()
@@ -605,6 +619,7 @@ pub fn plain_destinations(
                     workspace: None,
                     project_id: rule_project.into(),
                     workflow: workflow.into(),
+                    workflow_chosen,
                     inputs: IngestionInputBindings::Expressions(input_map),
                 });
             }
@@ -617,9 +632,11 @@ pub fn plain_destinations(
     if matched || (nothing_asked && envelope.before.is_some()) {
         return found;
     }
+    let workflow = asked_workflow.unwrap_or(&target.workflow);
     vec![Destination {
         project_id: project.into(),
-        workflow: asked_workflow.unwrap_or(&target.workflow).into(),
+        workflow: workflow.into(),
+        workflow_chosen: workflow != target.workflow,
         ..target.clone()
     }]
 }
@@ -832,7 +849,7 @@ mod tests {
 
     /// Each destination as `project workflow`, with what its rule feeds it when it feeds anything.
     fn places(rules: &[IngestionRouteRule], envelope: &WorkItemEnvelope) -> Vec<String> {
-        plain_destinations(rules, envelope)
+        plain_destinations(rules, envelope, envelope.trigger_actor.trusted)
             .iter()
             .map(|at| match &at.inputs {
                 IngestionInputBindings::Expressions(map) => match map.get("of") {
@@ -879,20 +896,65 @@ mod tests {
         );
     }
 
+    /// [`ticket`] with a command on it that names a project and a workflow, by somebody the
+    /// connector knows or not.
+    fn commanded(
+        labels: &[&str],
+        project: Option<&str>,
+        workflow: Option<&str>,
+        trusted: bool,
+    ) -> WorkItemEnvelope {
+        WorkItemEnvelope {
+            asked: Some(AskedWork {
+                project: project.map(Into::into),
+                workflow: workflow.map(Into::into),
+                ..AskedWork::default()
+            }),
+            trigger_actor: WorkItemTriggerActor {
+                trusted,
+                ..WorkItemTriggerActor::default()
+            },
+            ..ticket(labels)
+        }
+    }
+
+    #[test]
+    fn a_rule_wins_over_the_workflow_that_somebody_unknown_names() {
+        let any = IngestionRouteRule {
+            workflow: String::new(),
+            ..rule("any", "docs", "")
+        };
+        let rules = [rule("web", "shop", "fix"), any];
+        let at = |label: &str, workflow: &str, known| {
+            let envelope = commanded(&[label], None, Some(workflow), known);
+            let to = plain_destinations(&rules, &envelope, known).remove(0);
+            (to.workflow, to.workflow_chosen)
+        };
+        let is = |workflow: &str, chosen| (workflow.to_owned(), chosen);
+
+        assert_eq!(at("web", "review", false), is("fix", false));
+        assert_eq!(at("web", "review", true), is("review", true));
+        for label in ["any", "unruled"] {
+            for known in [false, true] {
+                assert_eq!(at(label, "review", known), is("review", true), "{label}");
+                assert_eq!(
+                    at(label, "yunta/fix", known),
+                    is("yunta/fix", false),
+                    "{label}: it is the connector's own"
+                );
+            }
+        }
+        let fed = commanded(&["web"], None, Some("review"), false);
+        assert_eq!(places(&rules, &fed), ["shop fix of web"]);
+    }
+
     #[test]
     fn what_a_person_asked_for_wins_over_the_rules() {
         let rules = [
             and_the_next(rule("web", "shop", "fix")),
             rule("web", "mobile", "review"),
         ];
-        let asks = |project: Option<&str>, workflow: Option<&str>| WorkItemEnvelope {
-            asked: Some(AskedWork {
-                project: project.map(Into::into),
-                workflow: workflow.map(Into::into),
-                ..AskedWork::default()
-            }),
-            ..ticket(&["web"])
-        };
+        let asks = |project, workflow| commanded(&["web"], project, workflow, true);
         assert_eq!(
             places(&rules, &asks(None, Some("review"))),
             ["shop review", "mobile review of web"],

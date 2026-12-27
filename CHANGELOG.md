@@ -59,7 +59,8 @@ All notable product releases of Yunta are documented here.
 - Every workspace automation that matches a GitHub or Jira ticket starts its own run. Before, a ticket that matched two rules was refused, and two workspaces that sent one ticket shared the run of the first. On a server without workspaces, `continue: true` in a rule of `server.ingestion.routing` lets the rules after it match too.
 - A ticket event that is sent again gets the runs it already started, also when they are over, and starts only what was missing. Before, it could start finished work again.
 - A change to a ticket starts only the work it brings, so the label of a second app starts that app alone. Before, any later change could start work that was already finished.
-- The project and the workflow a person writes in a command win over the rules. Before, a rule replaced the workflow.
+- The project and the workflow that a person the bridge knows writes in a command win over the rules. Before, a rule replaced the workflow, and it still does for anybody else.
+- People from outside open one run on a ticket besides the configured one, whatever workflows they name.
 - Another workflow, another workspace, or other words of a person the bridge knows ask for work of their own. Before, such a request joined the run at work without a word. A command that joins a run now gets an answer that says which run does the work and how to start over.
 - A command on a ticket or in a Slack channel with several runs goes to the run it fits. When more than one could take it, none gets it, and the answer has the command ready to copy for each. `--run <id>` names one. Before, the newest run got it.
 - A comment about a run says its project and its workflow. Jira moves a ticket to Done once the last of its runs is over. Before, the first run that finished moved it.

@@ -226,7 +226,8 @@ impl Dispatcher {
             managed_destinations(&catalog, &person, &envelope)?
         } else if only_project {
             let config = self.config_for_start(&engine, auth.remote).await?;
-            let places = plain_destinations(&config.config.run.ingestion_routes, &envelope);
+            let places =
+                plain_destinations(&config.config.run.ingestion_routes, &envelope, known_person);
             checked = Some(config);
             places
         } else {
@@ -237,7 +238,11 @@ impl Dispatcher {
                     .map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
                     })?;
-            plain_destinations(&loaded.effective.run.ingestion_routes, &envelope)
+            plain_destinations(
+                &loaded.effective.run.ingestion_routes,
+                &envelope,
+                known_person,
+            )
         };
         let sent = Submission {
             auth,
@@ -548,6 +553,7 @@ fn managed_destinations(
                 workspace: Some(team.id.clone()),
                 project_id: rule.project.clone(),
                 workflow: workflow.as_ref().unwrap_or(&rule.workflow).clone(),
+                workflow_chosen: false,
                 inputs: IngestionInputBindings::Literals(BTreeMap::new()),
             };
             match found.iter_mut().find(|(known, _)| *known == to) {
@@ -575,6 +581,7 @@ fn managed_destinations(
                 workspace: team,
                 project_id,
                 workflow,
+                workflow_chosen: false,
                 inputs: IngestionInputBindings::Literals(BTreeMap::new()),
             };
             found.push((to, Vec::new()));

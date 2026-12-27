@@ -3245,7 +3245,9 @@ async fn check_or_record_incident_pg(
                           OR incidents.request_key = $8
                           OR CASE WHEN $7::bigint IS NULL THEN incidents.cooldown_until_ms > $6
                                   ELSE r.created_at_ms > $7 END))
-             RETURNING active_run_id, occurrence_count, COALESCE(request_key = $8, FALSE)",
+             RETURNING active_run_id,
+                       (SELECT r.workflow FROM runs r WHERE r.run_id = incidents.active_run_id),
+                       occurrence_count, COALESCE(request_key = $8, FALSE)",
             &[
                 &fingerprint,
                 &project,
@@ -3260,7 +3262,7 @@ async fn check_or_record_incident_pg(
         .await
         .map_err(pg_err)?;
     if let Some(row) = found {
-        return IncidentCheck::of_known_work(row.get(0), row.get(1), row.get(2));
+        return IncidentCheck::of_known_work(row.get(0), row.get(1), row.get(2), row.get(3));
     }
     tx.execute(
         "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,

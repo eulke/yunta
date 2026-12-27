@@ -459,6 +459,61 @@ async fn other_words_ask_for_other_work_when_the_person_is_known() {
     }
 }
 
+/// Reached by: `crates/domain/src/ingestion.rs`, `crates/engine/src/engine.rs`,
+/// `crates/store/src/sqlite.rs`
+#[tokio::test]
+async fn somebody_from_outside_opens_one_run_besides_the_configured_one() {
+    let server = Server::plain("version: 1\n").await;
+    let workflows = server.tmp.path().join("base/.yunta/workflows");
+    let others = ["docs", "tidy", "bump", "lint"];
+    for workflow in others {
+        std::fs::write(workflows.join(format!("{workflow}.yaml")), WAITS).unwrap();
+    }
+    let names =
+        |workflow: &str, trusted| commanded(ticket(&[]), json!({ "workflow": workflow }), trusted);
+    let chosen = server.sends(&names("review", false)).await.unwrap();
+    assert_eq!(places(&chosen), ["default review started"]);
+    for workflow in others {
+        let joined = server.sends(&names(workflow, false)).await.unwrap();
+        assert_eq!(
+            places(&joined),
+            ["default review joined"],
+            "the answer names what the run does, not `{workflow}`"
+        );
+        assert_eq!(joined["runs"][0]["run_id"], chosen["runs"][0]["run_id"]);
+    }
+
+    let configured = server.goes(&ticket(&[])).await;
+    assert_eq!(configured, ["default fix started"]);
+    let same = server.goes(&names("fix", false)).await;
+    assert_eq!(same, ["default fix joined"]);
+    let known = server.goes(&names("docs", true)).await;
+    assert_eq!(known, ["default docs started"]);
+    assert_eq!(server.runs().await, 3);
+}
+
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/domain/src/ingestion.rs`
+#[tokio::test]
+async fn a_rule_says_what_runs_when_somebody_from_outside_asks() {
+    let server = Server::plain(BOTH_APPS).await;
+    let review = |labels: &[&str], trusted| {
+        commanded(ticket(labels), json!({ "workflow": "review" }), trusted)
+    };
+    assert_eq!(
+        server.goes(&review(&["shop"], false)).await,
+        ["shop fix started"]
+    );
+    assert_eq!(
+        server.goes(&review(&["shop"], true)).await,
+        ["shop review started"]
+    );
+    assert_eq!(
+        server.goes(&review(&["docs"], false)).await,
+        ["default review started"],
+        "no rule knows this ticket"
+    );
+}
+
 /// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/sqlite.rs`,
 /// `crates/domain/src/ingestion.rs`
 #[tokio::test]

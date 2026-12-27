@@ -35,7 +35,9 @@ server:
 
 A ticket with both labels starts a run in `shop` and another one in `mobile`. A ticket with one of them starts one run. On a server with workspaces, every matching [automation](bridges.md#route-work-with-workspace-automations) starts its own run without such a key.
 
-What a person writes in a command comes first, so a project or a workflow they name wins over the rules. On a server without workspaces, a rule wins over the project and workflow the connector is set up with. On a server with workspaces those win over the rules, so [leave them empty](bridges.md#route-work-with-workspace-automations) to let the automations decide.
+What a person writes in a command comes first, so a project or a workflow they name wins over the rules. On a server without workspaces, that holds for the people the connector or the server knows. When anybody else names a workflow, a rule that matches still decides. Where none matches, the workflow they name counts, and all the workflows they name on one ticket share one run.
+
+On a server without workspaces, a rule wins over the project and workflow the connector is set up with. On a server with workspaces those win over the rules, so [leave them empty](bridges.md#route-work-with-workspace-automations) to let the automations decide.
 
 ## Normalized ingestion and deduplication
 
@@ -45,10 +47,10 @@ External bridges submit normalized `WorkItemEnvelope` payloads carrying:
 - `external_id` and canonical deduplication `fingerprint` (`github:<owner>/<repo>#<number>`, `jira:<site_id>:<issue_key>`)
 - `idempotency_key`, target `(project_id, workflow, priority)` (optionally resolved by `server.ingestion.routing` rules with `input_map`), `trigger_actor`, `content_trust`, and normalized `payload`
 - `asked`, when a person's command sent the envelope, with the `workspace`, `project`, `workflow` and `words` they wrote. The rules and the target decide what they left out.
-- `trigger_actor.trusted`, which says whether the connector knows that person. The server also knows a person whose account is mapped to an identity. On a server without workspaces, only a known person can name a project, and only their words make a request of its own.
+- `trigger_actor.trusted`, which says whether the connector knows that person. The server also knows a person whose account is mapped to an identity. On a server without workspaces, only a known person can name a project, and only their words and their choice of a workflow make a request of its own.
 - `before`, the `payload` as it was before the event, when the event changed a ticket that Yunta could already see. A rule that matched it starts nothing, because an earlier event started that work.
 
-The answer lists `runs`, one for each place the ticket needs work in. `started` is `false` for a run that was already doing the work. `refused` lists the places that could not start, each with its error. The call fails only when no place has a run, and both lists are empty when the event brought no new work.
+The answer lists `runs`, one for each place the ticket needs work in. `started` is `false` for a run that was already doing the work, and `workflow` says what the run does. `refused` lists the places that could not start, each with its error. The call fails only when no place has a run, and both lists are empty when the event brought no new work.
 
 Every submission checks the `incidents` table atomically inside a transaction, under the ticket, the project, the workspace, the workflow and the words. A repeat increments `occurrence_count` and joins the run while that run is not over, and for 30 minutes after its start. The command of a known person does not wait for those 30 minutes, so it starts the work again as soon as the run is over. `cooldown_ms` in the request sets another time.
 

@@ -48058,6 +48058,7 @@
                 "type": "boolean"
               },
               "workflow": {
+                "description": "What the run does. A run that was already there can do another workflow than the one that\nwas asked for.",
                 "type": "string"
               },
               "workspace": {
