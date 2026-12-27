@@ -7141,6 +7141,28 @@
         "internal"
       ],
       "params_schema": {
+        "$defs": {
+          "DelegatedActor": {
+            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook_event_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "external_account_id",
+              "webhook_event_id"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `run.list`.",
         "properties": {
@@ -7154,6 +7176,17 @@
               "string",
               "null"
             ]
+          },
+          "delegated_actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DelegatedActor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who a connector looks the runs up for. The call is refused when that person cannot act on a\nrun, so what the connector then says on a public ticket reaches no stranger."
           },
           "limit": {
             "default": null,

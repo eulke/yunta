@@ -527,13 +527,18 @@ pub enum BridgeCommandOutcome {
 /// The runs of the ticket named by `fingerprint`, over or not. A connector asks each time instead
 /// of keeping them: the daemon's log says it, also after a restart and for a run another surface
 /// started.
+///
+/// `person` is who wrote the command the runs are looked up for. The daemon refuses the lookup when
+/// it would refuse their command.
 pub async fn runs_of_ticket(
     client: &HttpClient,
     fingerprint: String,
+    person: Option<DelegatedActor>,
 ) -> Result<Vec<RunView>, ProtocolError> {
     let of_ticket = RunListParams {
         all: true,
         ticket: Some(fingerprint),
+        delegated_actor: person,
         ..RunListParams::default()
     };
     let runs: Page<RunView> = client.call("run.list", &of_ticket).await?;

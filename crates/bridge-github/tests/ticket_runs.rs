@@ -197,16 +197,29 @@ impl Server {
         self.daemon.engine().get_run(&run.id).unwrap().status
     }
 
-    /// Sends the comment `id` with `body` on issue #7 as `delivery`.
+    /// Sends the comment `id` with `body` on issue #7 as `delivery`, by alice.
     async fn deliver(&self, delivery: &str, id: u64, body: &str) -> (u16, Value) {
-        let person = json!({"id": 10, "login": "alice", "type": "User"});
+        self.deliver_by((10, "alice", "MEMBER"), delivery, id, body)
+            .await
+    }
+
+    /// Sends a comment by somebody, given by their account, their login and what GitHub says they
+    /// are to the repository.
+    async fn deliver_by(
+        &self,
+        (account, login, association): (u64, &str, &str),
+        delivery: &str,
+        id: u64,
+        body: &str,
+    ) -> (u16, Value) {
+        let person = json!({"id": account, "login": login, "type": "User"});
         let payload = json!({
             "action": "created",
             "repository": {"full_name": "acme/app"},
             "sender": person,
             "issue": {"number": 7, "title": "Fix the cart", "author_association": "MEMBER"},
             "comment": {
-                "id": id, "body": body, "author_association": "MEMBER", "user": person
+                "id": id, "body": body, "author_association": association, "user": person
             },
         });
         let payload = serde_json::to_vec(&payload).unwrap();
@@ -336,6 +349,38 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     assert_eq!(server.status(&mobile), RunStatus::Running);
     assert_eq!(server.comment(8, "/yunta stop").await, sent_to(&mobile));
     assert_eq!(server.status(&mobile), RunStatus::Stopped);
+    server.stop().await;
+}
+
+/// The daemon says whose command counts, also when the command needs an answer first. GitHub hides
+/// that a member is one when they keep it private, so the connector cannot tell.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/client/src/bridge.rs`
+#[tokio::test]
+async fn only_somebody_who_can_act_on_a_run_is_told_which_runs_an_issue_has() {
+    let server = Server::start().await;
+    let shop = server.run_for(7, "shop").await;
+    let mobile = server.run_for(7, "mobile").await;
+    let stranger = (99, "mallory", "NONE");
+    for (id, body) in [
+        (1, "/yunta stop"),
+        (2, "/yunta --run ZZZZ stop"),
+        (3, "/yunta note plan one line\nand another"),
+    ] {
+        let delivery = format!("delivery-{id}");
+        let (status, answer) = server.deliver_by(stranger, &delivery, id, body).await;
+        assert_eq!(status, 403, "{body}: {answer}");
+    }
+    assert_eq!(server.questions(), [""; 0]);
+    let notes = server.forge.comments_for(7);
+    assert!(!notes.iter().any(|note| note.contains("Note not added")));
+
+    let private_member = (10, "alice", "NONE");
+    let asked = server.deliver_by(private_member, "delivery-4", 4, "/yunta stop");
+    assert_eq!(asked.await, (200, not_sent("several_runs")));
+    assert_eq!(server.questions().len(), 1);
+    for run in [&shop, &mobile] {
+        assert_eq!(server.status(run), RunStatus::Waiting);
+    }
     server.stop().await;
 }
 

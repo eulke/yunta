@@ -2769,6 +2769,10 @@ impl Dispatcher {
                 if let Some(ref exp) = explicit_proj {
                     require_project_access(auth, exp, "list runs in project")?;
                 }
+                if p.delegated_actor.is_some() {
+                    let person = p.delegated_actor.as_ref();
+                    self.prepare_delegated_bridge_actor(auth, actor, person)?;
+                }
                 let mut runs = match &p.ticket {
                     Some(ticket) => self.engine.runs_of_ticket(ticket)?,
                     None => self.engine.list_runs()?,

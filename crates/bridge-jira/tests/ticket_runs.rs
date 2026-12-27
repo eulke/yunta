@@ -293,9 +293,20 @@ impl Server {
         self.daemon.engine().get_run(&run.id).unwrap().status
     }
 
-    /// Sends the comment `id` with `body` on `issue` and gives back the webhook's answer.
+    /// Sends the comment `id` with `body` on `issue`, by alice, and gives back the webhook's answer.
     async fn comment(
         &self,
+        bridge: &JiraBridgeServer,
+        issue: &str,
+        id: u64,
+        body: &str,
+    ) -> (u16, Value) {
+        self.comment_by("acct-alice", bridge, issue, id, body).await
+    }
+
+    async fn comment_by(
+        &self,
+        account: &str,
         bridge: &JiraBridgeServer,
         issue: &str,
         id: u64,
@@ -306,7 +317,7 @@ impl Server {
             "issue": {"key": issue, "fields": {"summary": "Fix the cart"}},
             "comment": {
                 "id": id.to_string(), "body": body,
-                "author": {"accountId": "acct-alice", "accountType": "atlassian"},
+                "author": {"accountId": account, "accountType": "atlassian"},
             },
         });
         let payload = serde_json::to_vec(&payload).unwrap();
@@ -425,6 +436,12 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
 
     let words = "/yunta say Keep the old API";
     assert_eq!(say(6, words).await, not_sent("several_runs"));
+
+    // Somebody the daemon would not let act is told nothing of the runs.
+    let told = questions().len();
+    let stranger = server.comment_by("acct-mallory", &bridge, "PAY-7", 8, "/yunta stop");
+    assert_eq!(stranger.await.0, 403);
+    assert_eq!(questions().len(), told);
 
     // The command of the first answer goes to its run alone.
     assert_eq!(say(7, &stop_shop).await, sent("stop"));

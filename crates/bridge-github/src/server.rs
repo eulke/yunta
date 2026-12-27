@@ -927,14 +927,6 @@ async fn dispatch_github_event_inner(
                 return Ok(json!({ "ok": true, "ingested": res }));
             }
 
-            let fingerprint = WorkItemEnvelope::github_fingerprint(owner, repo, issue.number);
-            let runs = runs_of_ticket(&state.client, fingerprint).await?;
-            let Some(choice) = command.choose_run(&runs) else {
-                return Err(ProtocolError::not_found(
-                    "run",
-                    &format!("{owner}/{repo}#{}", issue.number),
-                ));
-            };
             let event_id = delivery_id
                 .map(|d| format!("github:{d}"))
                 .or_else(|| comment.id.map(|id| format!("github:comment-{id}")))
@@ -947,6 +939,19 @@ async fn dispatch_github_event_inner(
             let source = comment
                 .id
                 .map_or_else(|| event_id.clone(), |id| id.to_string());
+            let delegated = DelegatedActor {
+                provider: "github".to_string(),
+                external_account_id: actor,
+                webhook_event_id: event_id,
+            };
+            let fingerprint = WorkItemEnvelope::github_fingerprint(owner, repo, issue.number);
+            let runs = runs_of_ticket(&state.client, fingerprint, Some(delegated.clone())).await?;
+            let Some(choice) = command.choose_run(&runs) else {
+                return Err(ProtocolError::not_found(
+                    "run",
+                    &format!("{owner}/{repo}#{}", issue.number),
+                ));
+            };
             let multiline = comment.body.trim().contains(['\r', '\n']);
             if multiline && matches!(command.command, BridgeCommand::Note { .. }) {
                 let hint = crate::decorate_github_comment(
@@ -979,11 +984,6 @@ async fn dispatch_github_event_inner(
                         .await?;
                     return Ok(json!({ "ok": true, "relayed": false, "reason": question.reason }));
                 }
-            };
-            let delegated = DelegatedActor {
-                provider: "github".to_string(),
-                external_account_id: actor,
-                webhook_event_id: event_id,
             };
             execute_bridge_command(
                 &state.client,
@@ -1028,7 +1028,7 @@ async fn dispatch_github_event_inner(
                 return Ok(json!({ "ok": true, "ignored": "fork_pull_request" }));
             }
             let fingerprint = WorkItemEnvelope::github_fingerprint(owner, repo, pr.number);
-            let runs = runs_of_ticket(&state.client, fingerprint).await?;
+            let runs = runs_of_ticket(&state.client, fingerprint, None).await?;
             let opened = GitHubTicket::new(&expected_repo, pr.number)
                 .and_then(|ticket| run_that_opened(&ticket, runs));
             let Some(run_id) = opened.map(|run| run.id) else {

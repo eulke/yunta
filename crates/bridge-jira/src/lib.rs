@@ -806,12 +806,17 @@ async fn dispatch_jira_event(
                 decision.clone_from(&ev.decision_id);
             }
         }
+        let delegated = DelegatedActor {
+            provider: "jira".to_string(),
+            external_account_id: ev.actor_account_id.clone(),
+            webhook_event_id: ev.webhook_event_id.clone(),
+        };
         let choice = match ev.run_id.clone().filter(|_| command.run.is_none()) {
             Some(named) => RunChoice::Run(named),
             None => {
                 let fingerprint =
                     WorkItemEnvelope::jira_fingerprint(&config.site_id, &ev.issue_key);
-                let runs = runs_of_ticket(client, fingerprint).await?;
+                let runs = runs_of_ticket(client, fingerprint, Some(delegated.clone())).await?;
                 command.choose_run(&runs).ok_or_else(|| {
                     ProtocolError::invalid(
                         "missing_run_id",
@@ -836,11 +841,6 @@ async fn dispatch_jira_event(
             }
         };
         let verb = bridge_command_verb(&command.command).to_string();
-        let delegated = DelegatedActor {
-            provider: "jira".to_string(),
-            external_account_id: ev.actor_account_id.clone(),
-            webhook_event_id: ev.webhook_event_id.clone(),
-        };
         execute_bridge_command(client, &run_id, command.command, Some(delegated), None).await?;
         return Ok(JiraWebhookOutcome::CommandRelayed { verb });
     }
@@ -989,7 +989,7 @@ async fn build_jira_outbound_action(
     let mut others = Vec::new();
     if can_be_done {
         let fingerprint = WorkItemEnvelope::jira_fingerprint(&config.site_id, issue_key);
-        others = runs_of_ticket(client, fingerprint).await?;
+        others = runs_of_ticket(client, fingerprint, None).await?;
         others.retain(|other| other.id != run.id);
     }
     let one_finished = others

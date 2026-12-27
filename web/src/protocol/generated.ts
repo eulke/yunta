@@ -3147,6 +3147,7 @@ export type RunIdParams = {
 export type RunListParams = {
   all?: boolean | undefined;
   cursor?: string | null | undefined;
+  delegated_actor?: DelegatedActor | null | undefined;
   limit?: number | null | undefined;
   project?: string | null | undefined;
   ticket?: string | null | undefined;

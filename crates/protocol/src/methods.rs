@@ -979,6 +979,10 @@ pub struct RunListParams {
     /// for a GitHub number, those whose pull request it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
+    /// Who a connector looks the runs up for. The call is refused when that person cannot act on a
+    /// run, so what the connector then says on a public ticket reaches no stranger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_actor: Option<DelegatedActor>,
 }
 
 /// What a stopped run goes on with.
