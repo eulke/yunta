@@ -7,9 +7,9 @@
 //! use: two runs that start together read it before either of them is on it.
 //!
 //! A name is free again once its folder is gone, so the log of a run can name a folder that a later
-//! run works in. The id of the run that made a folder stands inside git's own directory for that
-//! checkout, and goes away with it. Whoever opens or removes a folder because a log names it asks
-//! [`WorktreeManager::is_of_another_run`] first.
+//! run works in, or one above the folders of several. The id of the run that made a folder stands
+//! inside git's own directory for that checkout, and goes away with it. Whoever opens or removes a
+//! folder because a log names it asks [`WorktreeManager::is_tree_of`] first.
 
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -138,11 +138,11 @@ impl WorktreeManager {
         path.symlink_metadata().is_err() && !self.is_held(&path)
     }
 
-    /// Whether the folder `tree` belongs to a run other than `run`. A folder that says nothing of
-    /// its run is `run`'s, whose log names it.
+    /// Whether the folder `tree`, which the log of `run` names, is `run`'s: a checkout that no other
+    /// run made. One that says nothing of its run is `run`'s too.
     #[must_use]
-    pub fn is_of_another_run(&self, tree: &Path, run: &str) -> bool {
-        run_of(tree).is_some_and(|owner| owner != run)
+    pub fn is_tree_of(&self, tree: &Path, run: &str) -> bool {
+        is_checkout(tree) && run_of(tree).is_none_or(|owner| owner == run)
     }
 
     /// Makes the empty folder `path`, or returns `false` when that name is taken.
@@ -172,7 +172,7 @@ impl WorktreeManager {
             .ancestors()
             .skip(1)
             .take_while(|above| *above != self.worktrees_root())
-            .any(|above| above.join(".git").symlink_metadata().is_ok());
+            .any(is_checkout);
         inside_a_checkout || self.leases().active_count(path) > 0
     }
 
@@ -203,6 +203,11 @@ impl WorktreeManager {
         // best-effort: a branch without a commit of its own holds no work.
         let _ = self.delete_local_branch(branch);
     }
+}
+
+/// Whether git checked files out in `tree` itself. Not a folder above the checkouts of runs.
+pub(crate) fn is_checkout(tree: &Path) -> bool {
+    tree.join(".git").symlink_metadata().is_ok()
 }
 
 /// The run that made the checkout `tree`, when it says.
@@ -399,6 +404,25 @@ pub(crate) mod tests {
         assert_eq!(folder_of(&fourth), "run00004-wt");
     }
 
+    /// Somebody deletes the folder of a run by hand, and a run of another project works below that
+    /// name.
+    #[test]
+    fn a_folder_above_those_of_other_runs_is_nobodys_to_remove() {
+        let (daemon, shop) = init_temp_repo();
+        let (_elsewhere, mobile) = init_temp_repo();
+        let (shop, mobile) = (manager(&daemon, shop), manager(&daemon, mobile));
+        let gone = claim(&shop, "run00001", "tickets/PAY-42", "PAY-42");
+        std::fs::remove_dir_all(&gone.path).unwrap();
+        let inside = claim(&mobile, "run00002", "tickets/PAY-42/mobile", "PAY-42");
+        std::fs::write(inside.path.join("draft.txt"), "wip").unwrap();
+
+        assert!(!shop.is_tree_of(&gone.path, "run00001"));
+        assert!(!shop.remove_run_tree(&gone.path).unwrap());
+        assert!(!shop.remove_orphaned_run_tree(&gone.path).unwrap());
+        let draft = std::fs::read_to_string(inside.path.join("draft.txt"));
+        assert_eq!(draft.unwrap(), "wip");
+    }
+
     /// The daemon dies after the claim and before the log of the run names its folder.
     #[test]
     fn a_run_finds_the_folder_it_claimed_before_the_daemon_died() {
@@ -459,7 +483,7 @@ pub(crate) mod tests {
         shop.gc(&BTreeSet::new(), false).unwrap();
         let later = claim(&mobile, "run00003", "tickets/PAY-42", "PAY-42-again");
         assert_eq!(later.path, live.path);
-        assert!(mobile.is_of_another_run(&later.path, "run00001"));
-        assert!(!mobile.is_of_another_run(&later.path, "run00003"));
+        assert!(!mobile.is_tree_of(&later.path, "run00001"));
+        assert!(mobile.is_tree_of(&later.path, "run00003"));
     }
 }

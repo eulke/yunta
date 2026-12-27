@@ -13,7 +13,7 @@ use yunta_domain::id::LeaseId;
 
 use crate::git::{HermeticGit, WorkspaceError};
 use crate::lease::{LeaseKind, LeaseTable, TreeLease};
-use crate::run_tree::run_of;
+use crate::run_tree::{is_checkout, run_of};
 
 /// Monotonic lease sequence for judgment worktrees managed by [`WorktreeManager`].
 static JUDGMENT_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -736,9 +736,9 @@ impl WorktreeManager {
         self.git.remove_worktree(&self.repo_root, tree_path)
     }
 
-    /// Validates that `tree_path` is an existing non-symlink directory strictly confined
-    /// inside canonical `worktrees_root` (rejecting `..` components and symlinks) and
-    /// returns its canonical path.
+    /// Validates that `tree_path` is an existing checkout strictly confined inside canonical
+    /// `worktrees_root` (rejecting `..` components and symlinks) and returns its canonical path.
+    /// Any other folder there can have the checkouts of several runs inside it.
     #[must_use]
     pub fn confine_existing_run_tree(&self, tree_path: &Path) -> Option<PathBuf> {
         if tree_path
@@ -748,7 +748,7 @@ impl WorktreeManager {
             return None;
         }
         let meta = std::fs::symlink_metadata(tree_path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if meta.file_type().is_symlink() || !is_checkout(tree_path) {
             return None;
         }
         let canon_root = std::fs::canonicalize(&self.worktrees_root).ok()?;
@@ -1089,7 +1089,7 @@ fn collect_worktree_leaves(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Wor
             it.skip_current_dir();
             continue;
         }
-        if entry.path().join(".git").exists() {
+        if is_checkout(entry.path()) {
             out.push(entry.path().to_path_buf());
             it.skip_current_dir();
         }

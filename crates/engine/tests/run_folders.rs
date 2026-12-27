@@ -109,6 +109,7 @@ async fn draft(project: &Engine) -> Result<Drafted, ProtocolError> {
 }
 
 /// A run that waits, and what it did not commit.
+#[derive(Debug)]
 struct Drafted {
     run: RunView,
     folder: PathBuf,
@@ -294,6 +295,23 @@ async fn a_run_that_lost_its_folder_goes_on_in_another_one() {
     assert_ne!(place(shop, &first.run.id).0, second.folder);
     second.assert_finishes(&mobile).await;
     assert_eq!(first.try_again(shop).await.status, RunStatus::Finished);
+}
+
+/// Somebody deletes the folder of a run by hand, and a run of another project works below that name.
+/// Reached by: `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_run_that_goes_away_leaves_what_stands_below_the_folder_it_had() {
+    let daemon = Daemon::open(FOLDER, BRANCH);
+    let shop = &daemon.shop;
+    let mobile = daemon.project("mobile", &format!("{FOLDER}/mobile"), BRANCH);
+    let first = draft(shop).await.unwrap();
+    std::fs::remove_dir_all(&first.folder).unwrap();
+    let second = draft(&mobile).await.unwrap();
+    assert!(second.folder.starts_with(&first.folder), "{second:#?}");
+
+    shop.close_run(&first.run.id, alice()).await.unwrap();
+    second.assert_keeps_its_draft();
+    second.assert_finishes(&mobile).await;
 }
 
 #[tokio::test]

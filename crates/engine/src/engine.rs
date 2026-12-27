@@ -2426,8 +2426,7 @@ impl Engine {
     /// event log across daemon restarts so uncommitted worktrees are preserved. A folder that is
     /// gone and that another run made again since is not this run's.
     pub(crate) fn run_worktree_path(&self, run_id: &RunId) -> Option<PathBuf> {
-        let is_its_own =
-            |p: &PathBuf| p.is_dir() && !self.workspace.is_of_another_run(p, run_id.as_str());
+        let is_its_own = |p: &PathBuf| self.workspace.is_tree_of(p, run_id.as_str());
         if let Some(p) = self
             .run_worktrees
             .lock()
@@ -2439,13 +2438,16 @@ impl Engine {
             }
         }
         let leased_trees = self.store.leased_trees_for_run(run_id).unwrap_or_default();
-        let tree_from_log = leased_trees.into_iter().map(PathBuf::from).find(is_its_own);
         let short_candidate = self
             .workspace
             .worktrees_root()
             .join("r")
             .join(crate::exec_loop::short_run_id(run_id));
-        let path = tree_from_log.or_else(|| short_candidate.is_dir().then_some(short_candidate))?;
+        let path = leased_trees
+            .into_iter()
+            .map(PathBuf::from)
+            .chain([short_candidate])
+            .find(is_its_own)?;
         let branch = self
             .store
             .latest_branch_for_run(run_id)
@@ -2473,20 +2475,8 @@ impl Engine {
 
     /// Resolves the best available tree for `run_id` (named run worktree, fallback project root).
     pub(crate) fn resolve_tree_for_run(&self, run_id: &RunId) -> PathBuf {
-        if let Some(p) = self.run_worktree_path(run_id) {
-            if p.is_dir() {
-                return p;
-            }
-        }
-        let short_tree = self
-            .workspace
-            .worktrees_root()
-            .join("r")
-            .join(crate::exec_loop::short_run_id(run_id));
-        if short_tree.is_dir() {
-            return short_tree;
-        }
-        self.project_root.clone()
+        self.run_worktree_path(run_id)
+            .unwrap_or_else(|| self.project_root.clone())
     }
 
     /// Registers a prepared run worktree and bound branch name.
@@ -10177,7 +10167,7 @@ impl Engine {
         raw_paths
             .into_iter()
             .filter_map(|p| self.workspace.confine_existing_run_tree(&p))
-            .filter(|p| !self.workspace.is_of_another_run(p, run_id.as_str()))
+            .filter(|p| self.workspace.is_tree_of(p, run_id.as_str()))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -11692,7 +11682,6 @@ impl Engine {
             ));
         }
         self.end_side_chats_of(run_id).over().await;
-        let worktrees = self.collect_run_worktrees(run_id);
         let bound_branch = state
             .bound_branch
             .clone()
@@ -11715,6 +11704,9 @@ impl Engine {
             crate::learning::capture_run_completed_signal(self, run_id, &closed_state, None);
         }
         self.release_all_leases_for_run(run_id);
+        // Only now: ending a session takes time, and the run can be deleted meanwhile, which frees
+        // the names of its folders for others.
+        let worktrees = self.collect_run_worktrees(run_id);
         if let Ok(mut map) = self.run_worktrees.lock() {
             map.remove(run_id);
         }
