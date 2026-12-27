@@ -12,7 +12,9 @@ import {
   type SemanticTone,
   TonePill,
 } from "../../components/ui";
+import { WhichPlace } from "../../components/WhichPlace";
 import { Words } from "../../components/Words";
+import { sourceTitle } from "../../lib/bridges";
 import { formatRelativeAge, shortRunId } from "../../lib/format";
 import { useActiveProject } from "../../lib/project";
 import { getAvailableOperationContracts } from "../../lib/workspaceAccess";
@@ -30,6 +32,7 @@ import {
   useInitiative,
   useInitiativeMutations,
   useInitiatives,
+  useKnownBridges,
   useRunPreflight,
   useWorkDiagnose,
   useWorkflows,
@@ -174,7 +177,7 @@ function WorkItemsContent({
       {items.data?.items.length === 0 ? (
         <EmptyState
           title="No work items"
-          description="Requests from Slack, automations, and other teams appear here."
+          description="Requests from other tools, automations, and other teams appear here."
         />
       ) : null}
       <WorkItemList
@@ -220,7 +223,6 @@ function DiagnoseWorkDialog({
   activeProject: string | null;
   onClose: () => void;
 }) {
-  const qc = useQueryClient();
   const workflowsQuery = useWorkspaceWorkflows(workspace.id, true);
   const diagnose = useWorkDiagnose();
   const isViewer = role === "viewer";
@@ -236,15 +238,7 @@ function DiagnoseWorkDialog({
   const [diagnosedRequest, setDiagnosedRequest] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [confirmed, setConfirmed] = useState(false);
-  const prior = useRef<{ intent: string; key: string } | null>(null);
-
-  const submit = useMutation({
-    mutationFn: (params: WorkSubmitParams) => yuntaClient.call("work.submit", params),
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: queryKeys.workItems });
-      onClose();
-    },
-  });
+  const submit = useSubmitWork(onClose);
 
   const isSuggestionRunnable = (project: string, workflow: string): boolean => {
     if (!canSubmit) return false;
@@ -302,20 +296,12 @@ function DiagnoseWorkDialog({
               disabled={!canSubmitSelected || busy}
               onClick={() => {
                 if (!selectedSuggestion || !diagnosedRequest || !canSubmitSelected || busy) return;
-                const params = {
+                submit.mutate({
                   workspace: workspace.id,
                   project: selectedSuggestion.project,
                   workflow: selectedSuggestion.workflow,
                   request: diagnosedRequest,
-                };
-                const intent = JSON.stringify(params);
-                if (prior.current?.intent !== intent) {
-                  prior.current = {
-                    intent,
-                    key: crypto.getRandomValues(new Uint32Array(4)).join("-"),
-                  };
-                }
-                submit.mutate({ ...params, idempotency_key: prior.current.key });
+                });
               }}
             >
               {submit.isPending ? "Submitting…" : "Confirm and submit work item"}
@@ -423,7 +409,7 @@ function DiagnoseWorkDialog({
         </form>
 
         {diagnose.isError ? <ErrorBanner error={diagnose.error} /> : null}
-        {submit.isError ? <ErrorBanner error={submit.error} /> : null}
+        {submit.isError ? <SubmitRefusal submit={submit} /> : null}
 
         {diagnosedRequest !== null && diagnose.isSuccess ? (
           <div className="space-y-3 border-t border-border-subtle pt-4">
@@ -559,6 +545,7 @@ function WorkItemDetailDrawer({
     detail.initiative_id ?? null,
     Boolean(detail.initiative_id),
   );
+  const bridges = useKnownBridges();
   const canContinueAsInitiative = canRun && !detail.initiative_id && !detail.operation;
   const [connectOpen, setConnectOpen] = useState(false);
   const [selectedInitiativeId, setSelectedInitiativeId] = useState("");
@@ -597,7 +584,7 @@ function WorkItemDetailDrawer({
             {detail.operation ? (
               <TonePill tone="info">Operation {detail.operation}</TonePill>
             ) : null}
-            {detail.source ? <span>via {detail.source}</span> : null}
+            {detail.source ? <span>via {sourceTitle(detail.source, bridges)}</span> : null}
             <span>by {detail.actor}</span>
           </div>
           <p className="whitespace-pre-wrap break-words text-body text-ink-primary">
@@ -952,6 +939,37 @@ function WorkItemDetailDrawer({
   );
 }
 
+/** Submits a request. The same one sent again keeps its key, so the server takes it once. */
+function useSubmitWork(onSubmitted: () => void) {
+  const qc = useQueryClient();
+  const prior = useRef<{ intent: string; key: string } | null>(null);
+  return useMutation({
+    mutationFn: (params: Omit<WorkSubmitParams, "idempotency_key">) => {
+      const intent = JSON.stringify(params);
+      if (prior.current?.intent !== intent) {
+        prior.current = { intent, key: crypto.getRandomValues(new Uint32Array(4)).join("-") };
+      }
+      return yuntaClient.call("work.submit", { ...params, idempotency_key: prior.current.key });
+    },
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: queryKeys.workItems });
+      onSubmitted();
+    },
+  });
+}
+
+/** Why the server did not take a request, with the places to send it to when it asks for one. */
+function SubmitRefusal({ submit }: { submit: ReturnType<typeof useSubmitWork> }) {
+  return (
+    <WhichPlace
+      error={submit.error}
+      onChoose={(place) => {
+        if (submit.variables) submit.mutate({ ...submit.variables, ...place });
+      }}
+    />
+  );
+}
+
 function NewWorkItem({
   workspace,
   activeProject,
@@ -961,7 +979,6 @@ function NewWorkItem({
   activeProject: string;
   onClose: () => void;
 }) {
-  const qc = useQueryClient();
   const availableContracts = useMemo(() => getAvailableOperationContracts(workspace), [workspace]);
   const [project, setProject] = useState(activeProject);
   const [operation, setOperation] = useState("");
@@ -971,14 +988,7 @@ function NewWorkItem({
   const [request, setRequest] = useState("");
   const local = !operation || continueLocally;
   const workflows = useWorkflows(local && Boolean(project), project);
-  const prior = useRef<{ intent: string; key: string } | null>(null);
-  const submit = useMutation({
-    mutationFn: (params: WorkSubmitParams) => yuntaClient.call("work.submit", params),
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: queryKeys.workItems });
-      onClose();
-    },
-  });
+  const submit = useSubmitWork(onClose);
 
   const selectedContract = availableContracts.find((contract) => contract.name === operation);
   const declaredInputKeys = (selectedContract?.inputs ?? []).filter((key) => key !== "request");
@@ -1024,19 +1034,14 @@ function NewWorkItem({
             }
           }
           const hasInputs = Object.keys(inputsPayload).length > 0;
-          const params = {
+          submit.mutate({
             workspace: workspace.id,
             request: request.trim(),
             workflow: local ? workflow.trim() : "",
             ...(local && project ? { project } : {}),
             ...(operation ? { operation } : {}),
             ...(hasInputs ? { inputs: inputsPayload } : {}),
-          };
-          const intent = JSON.stringify(params);
-          if (prior.current?.intent !== intent) {
-            prior.current = { intent, key: crypto.getRandomValues(new Uint32Array(4)).join("-") };
-          }
-          submit.mutate({ ...params, idempotency_key: prior.current.key });
+          });
         }}
       >
         <fieldset disabled={submit.isPending} className="space-y-4 text-label text-ink-primary">
@@ -1157,7 +1162,7 @@ function NewWorkItem({
               onChange={(e) => setRequest(e.target.value)}
             />
           </label>
-          {submit.isError ? <ErrorBanner error={submit.error} /> : null}
+          {submit.isError ? <SubmitRefusal submit={submit} /> : null}
         </fieldset>
       </form>
     </ModalDialog>
@@ -1218,6 +1223,7 @@ function WorkItemRow({
   onInspect: () => void;
 }) {
   const qc = useQueryClient();
+  const bridges = useKnownBridges();
   const [reviewing, setReviewing] = useState(false);
   const accept = item.status === "requested";
   const reviewable = canRespond && (item.status === "ready" || accept);
@@ -1261,7 +1267,7 @@ function WorkItemRow({
           {item.project ? ` / ${item.project}` : ""}
         </span>
         {item.workflow ? <span>{item.workflow}</span> : null}
-        {item.source ? <span>via {item.source}</span> : null}
+        {item.source ? <span>via {sourceTitle(item.source, bridges)}</span> : null}
         <span>by {item.actor}</span>
         {item.initiative_id ? (
           <Link

@@ -10,7 +10,7 @@ import {
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActiveProjectProvider } from "../../lib/project";
-import { yuntaClient } from "../../protocol/client";
+import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type { DaemonStatusView, InitializeResult } from "../../protocol/generated";
 import { InitiativesTab } from "./InitiativesTab";
 
@@ -329,6 +329,37 @@ describe("InitiativesTab", () => {
         work_item: "wi-42",
       }),
     );
+  });
+
+  it("offers the workspaces an initiative can start in when nobody said which one", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(RUNNER_INIT);
+    const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list") return { can_manage: false, items: [] } as never;
+      if (method === "initiative.list") {
+        const rollout = { id: "rollout", state: "defined", updated_at_ms: 0, stages: [] };
+        return { initiatives: [rollout] } as never;
+      }
+      if (method === "initiative.start") {
+        if ((params as { workspace?: string }).workspace) return { id: "rollout" } as never;
+        throw new YuntaRpcError({
+          code: "invalid",
+          rule: "workspace_required",
+          fix: "Several workspaces fit this request. Say which one it is for.",
+          data: { workspaces: ["payments", "shop"] },
+        });
+      }
+      throw new Error(`Unexpected method ${method}`);
+    });
+    renderInitiatives();
+    fireEvent.click(await screen.findByRole("button", { name: "Start" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Select shop" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Select shop" })).toBeNull());
+    expect(
+      call.mock.calls
+        .filter(([method]) => method === "initiative.start")
+        .map(([, params]) => params),
+    ).toEqual([{ id: "rollout" }, { id: "rollout", workspace: "shop" }]);
   });
 
   it("hides mutation buttons when the active workspace has empty project_access (no scope widening)", async () => {

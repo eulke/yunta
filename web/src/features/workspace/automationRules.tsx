@@ -1,274 +1,276 @@
-import { TonePill } from "../../components/ui";
+import { ArrowRight, Plus, X } from "lucide-react";
+import { type ReactNode, useId } from "react";
+import { Button, TonePill } from "../../components/ui";
+import { Words } from "../../components/Words";
+import {
+  bridgeChoice,
+  isBridgeName,
+  NAMED_BY_HAND,
+  sourceTitle,
+  WRITTEN_IN_YUNTA,
+} from "../../lib/bridges";
+import { byteLength, isKebabId, isOneLine, isSlug } from "../../lib/names";
 import type {
-  AutomationConditions,
   AutomationRule,
-  AutomationSource,
-  Channel,
+  BridgeField,
+  KnownBridge,
   WorkspaceWorkflowEntry,
 } from "../../protocol/generated";
+import { useKnownBridges } from "../../protocol/queries";
 import { FORM_FIELD_CLASS, FORM_HINT_CLASS, FORM_LABEL_CLASS } from "./workspaceForms";
 
-export const AUTOMATION_SOURCES: readonly AutomationSource[] = ["slack", "github", "jira"];
+/** The longest text a rule can look for, in a request or in a fact, as the daemon limits it. */
+const MAX_TEXT_BYTES = 256;
 
-export function isAutomationSource(value: string | undefined): value is AutomationSource {
-  return value === "slack" || value === "github" || value === "jira";
+/** The longest name of a workflow in a rule, as the daemon limits it. */
+const MAX_WORKFLOW_BYTES = 128;
+
+interface LabelRow {
+  readonly key: number;
+  readonly label: string;
 }
 
+interface FactRow {
+  readonly key: number;
+  readonly name: string;
+  readonly value: string;
+  /** Whether the person writes the name too, because no bridge describes the fact. */
+  readonly named: boolean;
+}
+
+/** A rule while somebody edits it. An empty text is a part the rule leaves out. */
 export interface AutomationRuleDraft {
   id: string;
-  source: AutomationSource;
+  source: string;
+  /** Whether the person writes the name of the source, instead of picking one the server knows. */
+  sourceNamed: boolean;
   pattern: string;
+  labels: LabelRow[];
+  facts: FactRow[];
   project: string;
   workflow: string;
   enabled: boolean;
-  channelId: string;
-  repository: string;
-  issueKeyPrefix: string;
-  siteId: string;
-  labelsText: string;
-  issueType: string;
 }
 
 export function createEmptyAutomationDraft(defaultProject = ""): AutomationRuleDraft {
   return {
     id: "",
-    source: "github",
+    source: "",
+    sourceNamed: false,
     pattern: "",
+    labels: [],
+    facts: [],
     project: defaultProject,
     workflow: "",
     enabled: true,
-    channelId: "",
-    repository: "",
-    issueKeyPrefix: "",
-    siteId: "",
-    labelsText: "",
-    issueType: "",
   };
 }
 
 export function toAutomationDraft(rule: AutomationRule): AutomationRuleDraft {
-  const cond = rule.conditions;
+  const { labels = [], facts = {} } = rule.conditions ?? {};
   return {
     id: rule.id,
-    source: isAutomationSource(rule.source) ? rule.source : "github",
+    source: rule.source ?? "",
+    sourceNamed: false,
     pattern: rule.pattern,
-    project: rule.project,
-    workflow: rule.workflow,
+    labels: labels.map((label, key) => ({ key, label })),
+    facts: Object.entries(facts).map(([name, value], key) => ({ key, name, value, named: false })),
+    project: rule.project ?? "",
+    workflow: rule.workflow ?? "",
     enabled: rule.enabled ?? true,
-    channelId: cond?.channel_id ?? "",
-    repository: cond?.repository ?? "",
-    issueKeyPrefix: cond?.issue_key_prefix ?? "",
-    siteId: cond?.site_id ?? "",
-    labelsText: (cond?.labels ?? []).join(", "),
-    issueType: cond?.issue_type ?? "",
   };
-}
-
-export function parseDistinctLabels(raw: string): string[] {
-  const seen = new Set<string>();
-  const labels: string[] = [];
-  for (const part of raw.split(",")) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    labels.push(trimmed);
-  }
-  return labels;
-}
-
-export function buildAutomationConditions(
-  draft: AutomationRuleDraft,
-): AutomationConditions | undefined {
-  const cond: AutomationConditions = {};
-  if (draft.source === "slack") {
-    const channelId = draft.channelId.trim();
-    if (channelId) cond.channel_id = channelId;
-  } else if (draft.source === "github") {
-    const repository = draft.repository.trim();
-    const labels = parseDistinctLabels(draft.labelsText);
-    const issueType = draft.issueType.trim();
-    if (repository) cond.repository = repository;
-    if (labels.length > 0) cond.labels = labels;
-    if (issueType) cond.issue_type = issueType;
-  } else if (draft.source === "jira") {
-    const prefix = draft.issueKeyPrefix.trim();
-    const siteId = draft.siteId.trim();
-    const labels = parseDistinctLabels(draft.labelsText);
-    const issueType = draft.issueType.trim();
-    if (prefix) cond.issue_key_prefix = prefix;
-    if (siteId) cond.site_id = siteId;
-    if (labels.length > 0) cond.labels = labels;
-    if (issueType) cond.issue_type = issueType;
-  }
-  return Object.keys(cond).length > 0 ? cond : undefined;
 }
 
 export function toAutomationRulePayload(draft: AutomationRuleDraft): AutomationRule {
-  const conditions = buildAutomationConditions(draft);
+  const source = draft.source.trim();
+  const project = draft.project.trim();
+  const workflow = draft.workflow.trim();
+  const labels = draft.labels.map(({ label }) => label.trim());
+  const facts = Object.fromEntries(
+    draft.facts.map(({ name, value }) => [name.trim(), value.trim()]),
+  );
+  const conditions = {
+    ...(labels.length > 0 ? { labels } : {}),
+    ...(draft.facts.length > 0 ? { facts } : {}),
+  };
   return {
     id: draft.id.trim(),
-    source: draft.source,
+    ...(source ? { source } : {}),
     pattern: draft.pattern.trim(),
-    project: draft.project,
-    workflow: draft.workflow.trim(),
+    ...(project ? { project } : {}),
+    ...(workflow ? { workflow } : {}),
     enabled: draft.enabled,
-    ...(conditions ? { conditions } : {}),
+    ...(Object.keys(conditions).length > 0 ? { conditions } : {}),
   };
 }
 
-/** Strips condition fields that are invalid for `nextSource` while keeping compatible fields. */
-export function patchAutomationSource(nextSource: AutomationSource): Partial<AutomationRuleDraft> {
-  if (nextSource === "slack") {
-    return {
-      source: nextSource,
-      repository: "",
-      issueKeyPrefix: "",
-      siteId: "",
-      labelsText: "",
-      issueType: "",
-    };
-  }
-  if (nextSource === "github") {
-    return {
-      source: nextSource,
-      channelId: "",
-      issueKeyPrefix: "",
-      siteId: "",
-    };
-  }
-  return {
-    source: nextSource,
-    channelId: "",
-    repository: "",
-  };
+/** Whether `rule` starts nothing by itself. It says where a request goes that no other rule takes. */
+export function isDefaultRule(rule: AutomationRule): boolean {
+  return !rule.workflow;
 }
 
-function isVacuousWildcard(pattern: string): boolean {
-  return pattern.length > 0 && /^[*?\s]+$/.test(pattern);
-}
-
-function isValidRepositorySlug(repo: string): boolean {
-  if (!repo || /\s/.test(repo)) return false;
-  const parts = repo.split("/");
-  return parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]);
-}
-
-function isValidIssueKeyPrefix(prefix: string): boolean {
-  return prefix.length > 0 && prefix.length <= 32 && /^[A-Za-z0-9_-]+$/.test(prefix);
-}
-
+/**
+ * Why the daemon would not save this rule in a workspace of `projects`, or `null`. It refuses what
+ * `validate_automations` in `crates/domain/src/routing.rs` does and nothing else. Whether another
+ * rule has the same ID is for the workspace to say.
+ */
 export function validateAutomationDraft(
   draft: AutomationRuleDraft,
   projects: readonly string[],
-  channels: readonly Channel[],
 ): string | null {
-  const id = draft.id.trim();
-  const pattern = draft.pattern.trim();
-  const workflow = draft.workflow.trim();
-
-  if (!id || !/^[a-z0-9_-]{1,64}$/.test(id)) {
-    return "Assign a lowercase slug ID (a-z, 0-9, -, _).";
+  const { id, source, pattern, project, workflow, conditions } = toAutomationRulePayload(draft);
+  if (!isSlug(id)) {
+    return "Give the rule an ID of lowercase letters, digits, `-` or `_`.";
   }
-  if (!draft.project || !projects.includes(draft.project)) {
-    return "Select a project registered in this workspace.";
+  if (source ? source !== WRITTEN_IN_YUNTA && !isBridgeName(source) : draft.sourceNamed) {
+    return "Name the source with lowercase letters, digits or `-`, starting with a letter.";
   }
-  if (!workflow) {
-    return "Choose a workflow name.";
+  if (!isShortText(pattern)) {
+    return "Write the text to look for. `*` alone holds for any.";
   }
-  if (!pattern) {
-    return "Provide a match pattern.";
+  if (project && !projects.includes(project)) {
+    return "Choose a project of this workspace.";
   }
-
-  const conditions = buildAutomationConditions(draft);
-  if (isVacuousWildcard(pattern) && !conditions) {
-    return "Wildcard-only patterns require at least one explicit source condition.";
-  }
-  if (draft.source === "slack" && conditions?.channel_id) {
-    const bound = channels.some((ch) => ch.channel_id === conditions.channel_id);
-    if (!bound) {
-      return "Slack channel condition must reference a channel bound to this workspace.";
+  if (workflow) {
+    if (!isOneLine(workflow) || byteLength(workflow) > MAX_WORKFLOW_BYTES) {
+      return "Choose a workflow by its name.";
+    }
+    if (!project) {
+      return "A rule that starts work needs the project it starts in.";
+    }
+    if (/^[*?\s]+$/.test(pattern) && !conditions) {
+      return "A rule that starts work asks for a word, a label or a fact.";
     }
   }
-  if (draft.source === "github" && conditions?.repository) {
-    if (!isValidRepositorySlug(conditions.repository)) {
-      return "GitHub repository condition must use owner/repo format.";
+  const labels = conditions?.labels ?? [];
+  if (!labels.every(isOneLine)) {
+    return "Write each label, or remove it.";
+  }
+  if (new Set(labels.map(inLowercase)).size < labels.length) {
+    return "Ask for each label once.";
+  }
+  const facts = draft.facts.map(({ name, value }) => ({ name: name.trim(), value: value.trim() }));
+  for (const { name, value } of facts) {
+    if (!isKebabId(name)) {
+      return "Name each fact with lowercase letters, digits or `-`, starting with a letter.";
+    }
+    if (!isShortText(value)) {
+      return `Write what \`${name}\` has to be, or remove it.`;
     }
   }
-  if (draft.source === "jira" && conditions?.issue_key_prefix) {
-    if (!isValidIssueKeyPrefix(conditions.issue_key_prefix)) {
-      return "Jira issue key prefix must use letters, digits, hyphens, or underscores.";
-    }
+  if (new Set(facts.map(({ name }) => name)).size < facts.length) {
+    return "Ask for each fact once.";
   }
   return null;
 }
 
-/** Renders concise condition badges for a saved automation rule. */
-export function AutomationConditionBadges({
-  conditions,
+function isShortText(text: string): boolean {
+  return isOneLine(text) && byteLength(text) <= MAX_TEXT_BYTES;
+}
+
+/** Labels are the same in any case of the letters of ASCII, and only of those. */
+function inLowercase(label: string): string {
+  return label.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
+/** What a rule does that leaves out where the work starts, or `null` when it leaves out nothing. */
+function whatIsLeftOut({ project, workflow }: AutomationRuleDraft): string | null {
+  if (workflow.trim()) return null;
+  return project
+    ? `Without a workflow it starts nothing by itself: requests like these go to ${project}, with the workflow they ask for.`
+    : "Without a workflow it starts nothing by itself, and without a project whoever asks says it or is asked.";
+}
+
+/** What a saved rule asks for and where it leads, in one line. */
+export function AutomationRuleLine({
+  rule,
+  bridges,
 }: {
-  conditions: AutomationConditions | undefined;
+  rule: AutomationRule;
+  bridges: readonly KnownBridge[];
 }) {
-  if (!conditions) return null;
-  const items: Array<{ key: string; label: string }> = [];
-  if (conditions.channel_id) {
-    items.push({ key: "channel", label: `channel ${conditions.channel_id}` });
-  }
-  if (conditions.repository) {
-    items.push({ key: "repo", label: `repo ${conditions.repository}` });
-  }
-  if (conditions.issue_key_prefix) {
-    items.push({ key: "prefix", label: `key ${conditions.issue_key_prefix}` });
-  }
-  if (conditions.site_id) {
-    items.push({ key: "site", label: `site ${conditions.site_id}` });
-  }
-  if (conditions.issue_type) {
-    items.push({ key: "type", label: `type ${conditions.issue_type}` });
-  }
-  if (conditions.labels && conditions.labels.length > 0) {
-    items.push({ key: "labels", label: `labels: ${conditions.labels.join(", ")}` });
-  }
-  if (items.length === 0) return null;
+  const { labels = [], facts = {} } = rule.conditions ?? {};
+  const described = bridges.find(({ name }) => name === rule.source)?.facts ?? {};
   return (
-    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-      {items.map((item) => (
-        <TonePill key={item.key} tone="neutral">
-          <span className="font-mono">{item.label}</span>
-        </TonePill>
+    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption text-ink-muted">
+      <span className="font-mono text-label font-medium text-ink-primary break-all">{rule.id}</span>
+      {(rule.enabled ?? true) ? null : <TonePill tone="neutral">Disabled</TonePill>}
+      <TonePill tone="info">
+        {rule.source ? sourceTitle(rule.source, bridges) : "Anywhere"}
+      </TonePill>
+      <span className="font-mono text-ink-body break-all">{rule.pattern}</span>
+      {labels.map((label) => (
+        <Asked key={`label ${label}`} name="label" value={label} />
       ))}
+      {Object.entries(facts).map(([name, value]) => (
+        <Asked key={name} name={name} value={value} title={described[name]?.title} />
+      ))}
+      <ArrowRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+      <span className="sr-only">goes to</span>
+      <span className="font-mono text-ink-primary break-all">
+        {[rule.project, rule.workflow].filter(Boolean).join(" / ") || "this workspace"}
+      </span>
+      {isDefaultRule(rule) ? (
+        <TonePill tone="neutral">
+          <span title="Starts nothing by itself. It takes requests that no other rule does.">
+            Default
+          </span>
+        </TonePill>
+      ) : null}
     </div>
   );
 }
 
-/** Shared form controls for an `AutomationRule` including source-scoped `.conditions`. */
+function Asked({
+  name,
+  value,
+  title,
+}: {
+  name: string;
+  value: string;
+  title?: string | undefined;
+}) {
+  return (
+    <TonePill tone="neutral">
+      <span className="font-mono whitespace-normal break-all" title={title}>
+        {name}: {value}
+      </span>
+    </TonePill>
+  );
+}
+
+/** The fields of a rule. The form around them says when two rules have the same ID. */
 export function AutomationRuleFields({
   draft,
   projects,
-  channels,
   workflows,
   datalistId,
+  defaultsOnly = false,
   disabled = false,
   onChange,
 }: {
   draft: AutomationRuleDraft;
   projects: readonly string[];
-  channels: readonly Channel[];
   workflows: readonly WorkspaceWorkflowEntry[];
   datalistId: string;
+  /** Whether the person may only say where requests go, and not what starts by itself. */
+  defaultsOnly?: boolean;
   disabled?: boolean;
   onChange: (patch: Partial<AutomationRuleDraft>) => void;
 }) {
-  const boundChannels = Array.from(
-    new Set(channels.map((ch) => ch.channel_id).filter((chId) => chId.length > 0)),
-  );
+  const bridges = useKnownBridges();
+  const sourceKnown =
+    !draft.source ||
+    draft.source === WRITTEN_IN_YUNTA ||
+    bridges.some(({ name }) => name === draft.source);
+  const sourceNamed = draft.sourceNamed || !sourceKnown;
   const projectWorkflows = workflows.filter(
     (entry) => !draft.project || entry.project === draft.project,
   );
+  const leftOut = whatIsLeftOut(draft);
   const validationError =
     draft.id.trim() || draft.pattern.trim() || draft.workflow.trim()
-      ? validateAutomationDraft(draft, projects, channels)
+      ? validateAutomationDraft(draft, projects)
       : null;
 
   return (
@@ -287,46 +289,76 @@ export function AutomationRuleFields({
         />
       </label>
       <label className={FORM_LABEL_CLASS}>
-        <span>Source</span>
+        <span>Where it comes from</span>
         <select
           className={FORM_FIELD_CLASS}
-          required
           disabled={disabled}
-          value={draft.source}
-          onChange={(e) => {
-            if (isAutomationSource(e.target.value)) {
-              onChange(patchAutomationSource(e.target.value));
-            }
-          }}
+          value={sourceNamed ? NAMED_BY_HAND : draft.source}
+          onChange={(e) =>
+            onChange(
+              e.target.value === NAMED_BY_HAND
+                ? { source: "", sourceNamed: true }
+                : { source: e.target.value, sourceNamed: false },
+            )
+          }
         >
-          {AUTOMATION_SOURCES.map((src) => (
-            <option key={src} value={src}>
-              {src}
+          <option value="">Anywhere</option>
+          <option value={WRITTEN_IN_YUNTA}>Yunta (somebody writes it here)</option>
+          {bridges.map((bridge) => (
+            <option key={bridge.name} value={bridge.name}>
+              {bridgeChoice(bridge, bridges)}
             </option>
           ))}
+          <option value={NAMED_BY_HAND}>Another name…</option>
         </select>
       </label>
+      {sourceNamed ? (
+        <label className={`${FORM_LABEL_CLASS} sm:col-start-2`}>
+          <span>Name of the source</span>
+          <input
+            className={FORM_FIELD_CLASS}
+            required
+            disabled={disabled}
+            maxLength={48}
+            placeholder="tracker"
+            value={draft.source}
+            onChange={(e) => onChange({ source: e.target.value, sourceNamed: true })}
+          />
+        </label>
+      ) : null}
+      <div className="space-y-1 sm:col-span-2">
+        <label className={FORM_LABEL_CLASS}>
+          <span>Text</span>
+          <input
+            className={FORM_FIELD_CLASS}
+            required
+            disabled={disabled}
+            placeholder="checkout timeout"
+            value={draft.pattern}
+            onChange={(e) => onChange({ pattern: e.target.value })}
+          />
+        </label>
+        <p className={FORM_HINT_CLASS}>
+          Words of the request or of its labels. <code>*</code> stands for any text, and alone holds
+          for any request.
+        </p>
+      </div>
+      <Marks
+        draft={draft}
+        offered={bridges.find(({ name }) => name === draft.source)?.facts ?? {}}
+        takesFacts={sourceNamed || bridges.length > 0}
+        disabled={disabled}
+        onChange={onChange}
+      />
       <label className={FORM_LABEL_CLASS}>
-        <span>Pattern</span>
-        <input
-          className={FORM_FIELD_CLASS}
-          required
-          disabled={disabled}
-          placeholder={draft.source === "slack" ? "checkout timeout" : "bug*"}
-          value={draft.pattern}
-          onChange={(e) => onChange({ pattern: e.target.value })}
-        />
-      </label>
-      <label className={FORM_LABEL_CLASS}>
-        <span>Project</span>
+        <span>Project (optional)</span>
         <select
           className={FORM_FIELD_CLASS}
-          required
           disabled={disabled}
           value={draft.project}
           onChange={(e) => onChange({ project: e.target.value })}
         >
-          <option value="">Choose a project</option>
+          <option value="">Whoever asks says it</option>
           {draft.project && !projects.includes(draft.project) ? (
             <option value={draft.project}>{draft.project} (removed)</option>
           ) : null}
@@ -337,26 +369,28 @@ export function AutomationRuleFields({
           ))}
         </select>
       </label>
-      <label className={FORM_LABEL_CLASS}>
-        <span>Workflow</span>
-        <input
-          className={FORM_FIELD_CLASS}
-          required
-          disabled={disabled}
-          list={projectWorkflows.length > 0 ? datalistId : undefined}
-          placeholder="triage"
-          value={draft.workflow}
-          onChange={(e) => onChange({ workflow: e.target.value })}
-        />
-        {projectWorkflows.length > 0 ? (
-          <datalist id={datalistId}>
-            {projectWorkflows.map((item) => (
-              <option key={`${item.project}:${item.workflow}`} value={item.workflow} />
-            ))}
-          </datalist>
-        ) : null}
-      </label>
-      <label className="flex items-center gap-2 pt-5 text-label text-ink-primary cursor-pointer">
+      {defaultsOnly ? null : (
+        <label className={FORM_LABEL_CLASS}>
+          <span>Workflow (optional)</span>
+          <input
+            className={FORM_FIELD_CLASS}
+            disabled={disabled}
+            list={projectWorkflows.length > 0 ? datalistId : undefined}
+            placeholder="triage"
+            value={draft.workflow}
+            onChange={(e) => onChange({ workflow: e.target.value })}
+          />
+          {projectWorkflows.length > 0 ? (
+            <datalist id={datalistId}>
+              {projectWorkflows.map((item) => (
+                <option key={`${item.project}:${item.workflow}`} value={item.workflow} />
+              ))}
+            </datalist>
+          ) : null}
+        </label>
+      )}
+      {leftOut ? <p className={`${FORM_HINT_CLASS} sm:col-span-2`}>{leftOut}</p> : null}
+      <label className="flex items-center gap-2 text-label text-ink-primary cursor-pointer sm:col-span-2">
         <input
           type="checkbox"
           disabled={disabled}
@@ -366,125 +400,163 @@ export function AutomationRuleFields({
         <span>Enabled</span>
       </label>
 
-      {draft.source === "slack" ? (
-        <div className="space-y-1 sm:col-span-2">
-          <label className={FORM_LABEL_CLASS}>
-            <span>Slack channel condition (optional)</span>
-            <select
-              className={FORM_FIELD_CLASS}
-              disabled={disabled}
-              value={draft.channelId}
-              onChange={(e) => onChange({ channelId: e.target.value })}
-            >
-              <option value="">Any bound workspace channel</option>
-              {draft.channelId && !boundChannels.includes(draft.channelId) ? (
-                <option value={draft.channelId}>{draft.channelId} (unbound)</option>
-              ) : null}
-              {boundChannels.map((chId) => (
-                <option key={chId} value={chId}>
-                  {chId}
-                </option>
-              ))}
-            </select>
-          </label>
-          {boundChannels.length === 0 ? (
-            <p className={FORM_HINT_CLASS}>
-              Bind a Slack channel on this workspace to scope rules to a specific channel.
-            </p>
-          ) : null}
-        </div>
-      ) : null}
-
-      {draft.source === "github" ? (
-        <>
-          <label className={FORM_LABEL_CLASS}>
-            <span>GitHub repository (optional)</span>
-            <input
-              className={FORM_FIELD_CLASS}
-              disabled={disabled}
-              placeholder="owner/repo"
-              value={draft.repository}
-              onChange={(e) => onChange({ repository: e.target.value })}
-            />
-          </label>
-          <label className={FORM_LABEL_CLASS}>
-            <span>Issue type (optional)</span>
-            <input
-              className={FORM_FIELD_CLASS}
-              disabled={disabled}
-              placeholder="Bug or Issue"
-              value={draft.issueType}
-              onChange={(e) => onChange({ issueType: e.target.value })}
-            />
-          </label>
-          <div className="space-y-1 sm:col-span-2">
-            <label className={FORM_LABEL_CLASS}>
-              <span>Required labels (optional)</span>
-              <input
-                className={FORM_FIELD_CLASS}
-                disabled={disabled}
-                placeholder="bug, checkout"
-                value={draft.labelsText}
-                onChange={(e) => onChange({ labelsText: e.target.value })}
-              />
-            </label>
-            <p className={FORM_HINT_CLASS}>
-              Comma-separated; every listed label must match case-insensitively.
-            </p>
-          </div>
-        </>
-      ) : null}
-
-      {draft.source === "jira" ? (
-        <>
-          <label className={FORM_LABEL_CLASS}>
-            <span>Jira issue key prefix (optional)</span>
-            <input
-              className={FORM_FIELD_CLASS}
-              disabled={disabled}
-              placeholder="PAY-"
-              value={draft.issueKeyPrefix}
-              onChange={(e) => onChange({ issueKeyPrefix: e.target.value })}
-            />
-          </label>
-          <label className={FORM_LABEL_CLASS}>
-            <span>Jira site ID (optional)</span>
-            <input
-              className={FORM_FIELD_CLASS}
-              disabled={disabled}
-              placeholder="acme-cloud"
-              value={draft.siteId}
-              onChange={(e) => onChange({ siteId: e.target.value })}
-            />
-          </label>
-          <label className={FORM_LABEL_CLASS}>
-            <span>Issue type (optional)</span>
-            <input
-              className={FORM_FIELD_CLASS}
-              disabled={disabled}
-              placeholder="Bug"
-              value={draft.issueType}
-              onChange={(e) => onChange({ issueType: e.target.value })}
-            />
-          </label>
-          <label className={FORM_LABEL_CLASS}>
-            <span>Required labels (optional)</span>
-            <input
-              className={FORM_FIELD_CLASS}
-              disabled={disabled}
-              placeholder="urgent, payments"
-              value={draft.labelsText}
-              onChange={(e) => onChange({ labelsText: e.target.value })}
-            />
-          </label>
-        </>
-      ) : null}
-
       {validationError ? (
         <p role="alert" className="sm:col-span-2 text-caption text-tone-danger-fg">
-          {validationError}
+          <Words of={validationError} />
         </p>
       ) : null}
     </>
+  );
+}
+
+/** The labels and the facts a request has to have, one row for each. */
+function Marks({
+  draft: { labels, facts },
+  offered,
+  takesFacts,
+  disabled,
+  onChange,
+}: {
+  draft: AutomationRuleDraft;
+  /** The facts the bridge of the rule describes. */
+  offered: Record<string, BridgeField>;
+  /** Whether a request can have facts: only a bridge says any. */
+  takesFacts: boolean;
+  disabled: boolean;
+  onChange: (patch: Partial<AutomationRuleDraft>) => void;
+}) {
+  const hasFacts = takesFacts || facts.length > 0;
+  const updateFact = (key: number, patch: Partial<FactRow>) =>
+    onChange({ facts: facts.map((row) => (row.key === key ? { ...row, ...patch } : row)) });
+  const addFact = (name: string, named: boolean) =>
+    onChange({ facts: [...facts, { key: nextKey(facts), name, value: "", named }] });
+  return (
+    <fieldset disabled={disabled} className="min-w-0 space-y-2 sm:col-span-2">
+      <legend className="text-label text-ink-primary">
+        {hasFacts ? "Labels and facts (optional)" : "Labels (optional)"}
+      </legend>
+      {labels.map(({ key, label }) => (
+        <MarkRow
+          key={`label ${key}`}
+          name="Label"
+          value={label}
+          onValue={(next) =>
+            onChange({
+              labels: labels.map((row) => (row.key === key ? { ...row, label: next } : row)),
+            })
+          }
+          onRemove={() => onChange({ labels: labels.filter((row) => row.key !== key) })}
+        />
+      ))}
+      {facts.map(({ key, name, value, named }) => (
+        <MarkRow
+          key={`fact ${key}`}
+          name={offered[name]?.title ?? name}
+          field={offered[name]}
+          nameField={
+            named ? (
+              <input
+                aria-label="Name of the fact"
+                className={FORM_FIELD_CLASS}
+                required
+                maxLength={48}
+                placeholder="repository"
+                value={name}
+                onChange={(e) => updateFact(key, { name: e.target.value })}
+              />
+            ) : null
+          }
+          value={value}
+          onValue={(next) => updateFact(key, { value: next })}
+          onRemove={() => onChange({ facts: facts.filter((row) => row.key !== key) })}
+        />
+      ))}
+      <div className="flex flex-wrap gap-1.5">
+        <AddMark
+          what="label"
+          onAdd={() => onChange({ labels: [...labels, { key: nextKey(labels), label: "" }] })}
+        />
+        {Object.entries(offered)
+          .filter(([name]) => !facts.some((row) => row.name === name))
+          .map(([name, { title }]) => (
+            <AddMark key={name} what={title} onAdd={() => addFact(name, false)} />
+          ))}
+        {hasFacts ? <AddMark what="another fact" onAdd={() => addFact("", true)} /> : null}
+      </div>
+      {labels.length + facts.length > 0 ? (
+        <p className={FORM_HINT_CLASS}>
+          All of them have to hold, in any case.
+          {facts.length > 0 ? (
+            <>
+              {" "}
+              In a fact, <code>*</code> stands for any text.
+            </>
+          ) : null}
+        </p>
+      ) : null}
+    </fieldset>
+  );
+}
+
+function nextKey(rows: readonly { readonly key: number }[]): number {
+  return Math.max(-1, ...rows.map(({ key }) => key)) + 1;
+}
+
+function AddMark({ what, onAdd }: { what: string; onAdd: () => void }) {
+  return (
+    <Button size="sm" onClick={onAdd}>
+      <Plus className="h-3.5 w-3.5" /> Add {what}
+    </Button>
+  );
+}
+
+function MarkRow({
+  name,
+  nameField = null,
+  field,
+  value,
+  onValue,
+  onRemove,
+}: {
+  name: string;
+  /** What a person writes the name in, when nothing says it. */
+  nameField?: ReactNode;
+  /** What the bridge says of this fact. */
+  field?: BridgeField | undefined;
+  value: string;
+  onValue: (value: string) => void;
+  onRemove: () => void;
+}) {
+  const hintId = useId();
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center gap-2">
+        <div className="w-1/3 shrink-0 text-label text-ink-body break-words">
+          {nameField ?? name}
+        </div>
+        <input
+          aria-label={nameField ? "Value of the fact" : name}
+          aria-describedby={field?.hint ? hintId : undefined}
+          className={FORM_FIELD_CLASS}
+          required
+          placeholder={field?.example}
+          value={value}
+          onChange={(e) => onValue(e.target.value)}
+        />
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={`Remove ${name || "fact"}`}
+          onClick={onRemove}
+        >
+          <X className="h-4 w-4" />
+        </Button>
+      </div>
+      {field?.hint ? (
+        <p id={hintId} className={FORM_HINT_CLASS}>
+          {field.hint}
+        </p>
+      ) : null}
+    </div>
   );
 }

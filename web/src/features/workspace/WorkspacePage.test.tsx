@@ -11,7 +11,12 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActiveProjectProvider, useActiveProject } from "../../lib/project";
 import { yuntaClient } from "../../protocol/client";
-import type { DaemonStatusView, InitializeResult, Workspace } from "../../protocol/generated";
+import type {
+  DaemonStatusView,
+  InitializeResult,
+  KnownBridge,
+  Workspace,
+} from "../../protocol/generated";
 import { WorkspacePage, type WorkspaceSearchParams, type WorkspaceTab } from "./WorkspacePage";
 
 afterEach(() => {
@@ -82,8 +87,15 @@ function renderWorkspaceHub(initialPath = "/workspace") {
   );
 }
 
+const TRACKER: KnownBridge = {
+  name: "tracker",
+  title: "Acme Tracker",
+  version: "2.0.0",
+  facts: { board: { title: "Board", example: "PAY" } },
+};
+
 describe("WorkspacePage", () => {
-  it("renders server-projected access, available_contracts, and automation conditions for configurators while respecting explicit false on other workspaces", async () => {
+  it("renders server-projected access, available_contracts, and rules for configurators while respecting explicit false on other workspaces", async () => {
     window.localStorage.setItem(
       "yunta.web.workspaceProject",
       JSON.stringify({ activeWorkspace: "payments", activeProject: "api" }),
@@ -103,7 +115,6 @@ describe("WorkspacePage", () => {
         { subject: "team:core", project: "api", access: "run" },
         { subject: "group:finance", project: "ledger", access: "read" },
       ],
-      channels: [{ team_id: "T1", channel_id: "C1", project: "api" }],
       operations: [
         {
           name: "refunds",
@@ -119,12 +130,12 @@ describe("WorkspacePage", () => {
       automations: [
         {
           id: "triage-bugs",
-          source: "github",
+          source: "chat",
           pattern: "checkout",
           project: "api",
           workflow: "triage",
           enabled: true,
-          conditions: { repository: "acme/api", labels: ["bug"] },
+          conditions: { labels: ["bug"], facts: { room: "C1" } },
         },
       ],
     };
@@ -144,6 +155,7 @@ describe("WorkspacePage", () => {
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(OWNER_INIT);
     const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "bridge.list") return { items: [TRACKER] } as never;
       if (method === "workspace.list") {
         // Global catalog can_manage=true (org owner), but `shop` has explicit false!
         return { can_manage: true, items: [paymentsWorkspace, shopWorkspace] } as never;
@@ -255,28 +267,27 @@ describe("WorkspacePage", () => {
     expect(screen.getByText("channel-id")).toBeTruthy();
     expect(screen.getByText("message-ts")).toBeTruthy();
 
-    // Automations tab displays existing GitHub conditions and preserves them while adding a Jira rule with conditions
+    // Adding a rule for a bridge the server describes keeps the one of a bridge it knows nothing of.
     fireEvent.click(screen.getByRole("tab", { name: "Automations" }));
     expect(await screen.findByText("triage-bugs")).toBeTruthy();
-    expect(screen.getByText("repo acme/api")).toBeTruthy();
+    expect(screen.getByText("room: C1")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Add automation" }));
     const autoDialog = within(screen.getByRole("dialog", { name: "New automation" }));
     fireEvent.change(autoDialog.getByLabelText("Automation ID"), {
-      target: { value: "jira-pay" },
+      target: { value: "pay-board" },
     });
-    fireEvent.change(autoDialog.getByLabelText("Source"), { target: { value: "jira" } });
-    fireEvent.change(autoDialog.getByLabelText("Pattern"), { target: { value: "*" } });
-    fireEvent.change(autoDialog.getByLabelText("Project"), { target: { value: "api" } });
-    fireEvent.change(autoDialog.getByLabelText("Workflow"), { target: { value: "triage" } });
-    fireEvent.change(autoDialog.getByLabelText("Jira issue key prefix (optional)"), {
-      target: { value: "PAY-" },
+    fireEvent.change(autoDialog.getByLabelText("Where it comes from"), {
+      target: { value: "tracker" },
     });
-    fireEvent.change(autoDialog.getByLabelText("Jira site ID (optional)"), {
-      target: { value: "acme-cloud" },
+    fireEvent.change(autoDialog.getByLabelText("Text"), { target: { value: "*" } });
+    fireEvent.change(autoDialog.getByLabelText("Project (optional)"), {
+      target: { value: "api" },
     });
-    fireEvent.change(autoDialog.getByLabelText("Issue type (optional)"), {
-      target: { value: "Bug" },
+    fireEvent.change(autoDialog.getByLabelText("Workflow (optional)"), {
+      target: { value: "triage" },
     });
+    fireEvent.click(autoDialog.getByRole("button", { name: "Add Board" }));
+    fireEvent.change(autoDialog.getByLabelText("Board"), { target: { value: "PAY" } });
     fireEvent.click(autoDialog.getByRole("button", { name: "Create automation" }));
 
     await waitFor(() => {
@@ -290,25 +301,21 @@ describe("WorkspacePage", () => {
       expect(savedPayload?.automations).toEqual([
         {
           id: "triage-bugs",
-          source: "github",
+          source: "chat",
           pattern: "checkout",
           project: "api",
           workflow: "triage",
           enabled: true,
-          conditions: { repository: "acme/api", labels: ["bug"] },
+          conditions: { labels: ["bug"], facts: { room: "C1" } },
         },
         {
-          id: "jira-pay",
-          source: "jira",
+          id: "pay-board",
+          source: "tracker",
           pattern: "*",
           project: "api",
           workflow: "triage",
           enabled: true,
-          conditions: {
-            issue_key_prefix: "PAY-",
-            site_id: "acme-cloud",
-            issue_type: "Bug",
-          },
+          conditions: { facts: { board: "PAY" } },
         },
       ]);
     });
@@ -319,10 +326,10 @@ describe("WorkspacePage", () => {
     expect(screen.queryByText("triage-bugs")).toBeNull();
     expect(screen.queryByRole("button", { name: "Add automation" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Edit workspace" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Manage members & channels" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Manage members & defaults" })).toBeNull();
   });
 
-  it("hides configuration and automation mutations for delegated admins (can_manage=true, can_configure=false) and shows No grant when project_access is empty", async () => {
+  it("gives a delegated administrator the defaults and no configuration, and shows No grant when project_access is empty", async () => {
     window.localStorage.setItem(
       "yunta.web.workspaceProject",
       JSON.stringify({ activeWorkspace: "payments", activeProject: "api" }),
@@ -340,23 +347,23 @@ describe("WorkspacePage", () => {
       members: [{ subject: "bob", project: "api", access: "approve" }],
       automations: [
         {
-          id: "triage-bugs",
-          source: "github",
-          pattern: "checkout",
+          id: "from-chat",
+          source: "chat",
+          pattern: "*",
           project: "api",
-          workflow: "triage",
           enabled: true,
         },
       ],
     };
 
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(OWNER_INIT);
-    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+    const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "workspace.list") return { can_manage: false, items: [delegatedWs] } as never;
       if (method === "organization.list") return { can_manage: false, items: [] } as never;
       if (method === "team.list") return { can_manage: false, items: [] } as never;
       if (method === "workspace.workflows") return { workspace: "payments", items: [] } as never;
+      if (method === "workspace.save") return delegatedWs as never;
       throw new Error(`Unexpected method ${method}`);
     });
 
@@ -366,11 +373,28 @@ describe("WorkspacePage", () => {
     expect(screen.getByText("Delegated admin")).toBeTruthy();
     expect(screen.getByText("My access: No grant")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Edit workspace" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Manage members & channels" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Manage members & defaults" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("tab", { name: "Automations" }));
-    expect(await screen.findByText("triage-bugs")).toBeTruthy();
+    expect(await screen.findByText("from-chat")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Add automation" })).toBeNull();
-    expect(screen.queryByRole("button", { name: /Edit automation/ })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add default" }));
+    const dialog = within(screen.getByRole("dialog", { name: "New default" }));
+    expect(dialog.queryByLabelText("Workflow (optional)")).toBeNull();
+    fireEvent.change(dialog.getByLabelText("Automation ID"), { target: { value: "the-rest" } });
+    fireEvent.change(dialog.getByLabelText("Text"), { target: { value: "*" } });
+    fireEvent.change(dialog.getByLabelText("Project (optional)"), { target: { value: "" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Create default" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("workspace.save", {
+        workspace: expect.objectContaining({
+          automations: [
+            ...(delegatedWs.automations ?? []),
+            { id: "the-rest", pattern: "*", enabled: true },
+          ],
+        }),
+      }),
+    );
   });
 });

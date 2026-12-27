@@ -4,12 +4,6 @@ import {
   type StageDraft,
   validateInitiativeStageInputs,
 } from "../features/work/initiativePlan";
-import {
-  patchAutomationSource,
-  toAutomationDraft,
-  toAutomationRulePayload,
-  validateAutomationDraft,
-} from "../features/workspace/automationRules";
 import type { OrganizationListResult, Workspace } from "../protocol/generated";
 import {
   getAvailableOperationContracts,
@@ -337,45 +331,5 @@ describe("initiativePlan public-only operation placeholders", () => {
       emptyShip,
     ];
     expect(buildUpstreamPlaceholderTokens(emptyShip, emptyOpStages, contracts)).toEqual([]);
-  });
-});
-
-describe("automationRules conditions", () => {
-  it("preserves source-specific conditions on roundtrip and validates wildcard scope", () => {
-    const githubRule = {
-      id: "gh-triage",
-      source: "github" as const,
-      pattern: "*",
-      project: "api",
-      workflow: "triage",
-      enabled: true,
-      conditions: {
-        repository: "acme/payments",
-        labels: ["bug", "urgent"],
-        issue_type: "Issue",
-      },
-    };
-    const draft = toAutomationDraft(githubRule);
-    expect(validateAutomationDraft(draft, ["api"], [])).toBeNull();
-    expect(toAutomationRulePayload(draft)).toEqual(githubRule);
-
-    // Wildcard-only pattern without any condition is rejected.
-    const unscopedWildcard = toAutomationDraft({
-      id: "too-broad",
-      source: "github",
-      pattern: "*",
-      project: "api",
-      workflow: "triage",
-      enabled: true,
-    });
-    expect(validateAutomationDraft(unscopedWildcard, ["api"], [])).toMatch(
-      /explicit source condition/i,
-    );
-
-    // Switching github -> jira keeps labels & issueType while dropping repository.
-    const switchedToJira = { ...draft, ...patchAutomationSource("jira") };
-    expect(switchedToJira.repository).toBe("");
-    expect(switchedToJira.labelsText).toBe("bug, urgent");
-    expect(switchedToJira.issueType).toBe("Issue");
   });
 });

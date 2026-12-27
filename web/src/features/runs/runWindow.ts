@@ -55,7 +55,6 @@ import {
   type ReferenceTarget,
   type Role,
   RUN_ONLY_CAP_KINDS,
-  type RunActionParams,
   type RunDeleteParams,
   type RunFollows,
   type RunGrantParams,
@@ -317,8 +316,8 @@ export type Call =
   /** `session.interrupt`, answered by `interrupted`. */
   | { readonly kind: "interrupt"; readonly params: SessionMessageParams }
   /** `run.stop`, answered by `runActed`, like the one below. */
-  | { readonly kind: "stop"; readonly params: RunActionParams }
-  | { readonly kind: "close"; readonly params: RunActionParams }
+  | { readonly kind: "stop"; readonly params: RunIdParams }
+  | { readonly kind: "close"; readonly params: RunIdParams }
   /** `run.resume`, answered by `resumed`. */
   | { readonly kind: "resume"; readonly params: RunResumeParams }
   /** `run.grant`, answered by `granted`. */

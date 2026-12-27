@@ -99,7 +99,7 @@ export function WorkspacePicker({
       {catalog.isSuccess && workspaces.length === 0 ? (
         <p className="rounded-sm bg-surface-subtle p-4 text-body text-ink-muted">
           {canManageCatalog
-            ? "Create a workspace to group projects, operations, automations, and connect Slack channels."
+            ? "Create a workspace to group projects, operations, and automations."
             : "No workspaces are available to your account."}
         </p>
       ) : null}

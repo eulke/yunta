@@ -10,7 +10,7 @@ import {
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActiveProjectProvider } from "../../lib/project";
-import { yuntaClient } from "../../protocol/client";
+import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import {
   type InitializeResult,
   PROTOCOL_VERSION,
@@ -54,7 +54,7 @@ const item: WorkItem = {
   can_respond: true,
 };
 
-function renderItems(items: WorkItem[], failFirst = false) {
+function renderItems(items: WorkItem[], failFirst: boolean | YuntaRpcError = false) {
   window.localStorage.setItem(
     "yunta.web.workspaceProject",
     JSON.stringify({ activeWorkspace: "shop", activeProject: "api" }),
@@ -83,9 +83,12 @@ function renderItems(items: WorkItem[], failFirst = false) {
       } as never;
     if (method === "workflow.list") return { items: [{ name: "release" }] } as never;
     if (method === "work.list") return { items } as never;
+    if (method === "bridge.list")
+      return { items: [{ name: "tracker", title: "Acme Tracker", version: "2.0.0" }] } as never;
     if (method === "work.submit" && failFirst) {
+      const failure = failFirst === true ? new Error("Delivery uncertain") : failFirst;
       failFirst = false;
-      throw new Error("Delivery uncertain");
+      throw failure;
     }
     if (method === "work.submit" || method === "work.respond") return item as never;
     if (method === "run.preflight")
@@ -151,6 +154,47 @@ describe("Work items", () => {
     });
     expect(call).not.toHaveBeenCalledWith("run.start", expect.anything());
   });
+
+  it("says where a request came from by the title of its bridge, or by its name", async () => {
+    renderItems([
+      { ...item, source: "tracker" },
+      { ...item, id: "item-2", source: "pager" },
+      { ...item, id: "item-3", source: "workspace" },
+    ]);
+    expect(await screen.findByText("via Acme Tracker")).toBeTruthy();
+    expect(screen.getByText("via pager")).toBeTruthy();
+    expect(screen.getByText("via Yunta")).toBeTruthy();
+  });
+
+  it.each([
+    ["workspaces", "workspace"],
+    ["projects", "project"],
+  ])(
+    "offers the %s a request can be for, and sends it again for the one chosen",
+    async (kind, place) => {
+      const call = renderItems(
+        [],
+        new YuntaRpcError({
+          code: "invalid",
+          rule: `${place}_required`,
+          fix: `Several ${kind} fit this request. Say which one it is for.`,
+          data: { [kind]: ["docs", "web"] },
+        }),
+      );
+      fireEvent.click(await screen.findByRole("button", { name: "New work item" }));
+      const dialog = within(screen.getByRole("dialog"));
+      fireEvent.change(dialog.getByLabelText("Local workflow"), { target: { value: "release" } });
+      fireEvent.change(dialog.getByLabelText("Request"), { target: { value: "Ship the fix" } });
+      fireEvent.click(dialog.getByText("Submit request"));
+      fireEvent.click(await dialog.findByRole("button", { name: "Select web" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      const [first, second] = call.mock.calls
+        .filter(([method]) => method === "work.submit")
+        .map(([, params]) => params as WorkSubmitParams);
+      expect(second).toEqual({ ...first, [place]: "web", idempotency_key: expect.any(String) });
+      expect(second?.idempotency_key).not.toBe(first?.idempotency_key);
+    },
+  );
 
   it("keeps the local continuation explicit when another team acts first", async () => {
     const call = renderItems([]);

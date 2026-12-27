@@ -16,7 +16,7 @@ export interface ResolvedOperationContract {
 }
 
 export interface WorkspacePermissions {
-  /** Can update workspace membership and Slack channel bindings (`can_manage`). */
+  /** Can update the members and the defaults of the workspace (`can_manage`). */
   canManage: boolean;
   /** Can edit workspace configuration, operations, automations, or remove the workspace (`can_configure`). */
   canConfigure: boolean;
@@ -56,7 +56,7 @@ function maxAccess(a: Access | null, b: Access | null): Access | null {
 }
 
 /**
- * Resolves membership/channel management (`canManage`) vs full configuration/deletion
+ * Resolves management of members and defaults (`canManage`) vs full configuration/deletion
  * (`canConfigure`) for one workspace. Explicit `false` on the workspace always overrides
  * catalog-level capability.
  */
