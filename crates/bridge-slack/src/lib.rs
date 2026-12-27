@@ -239,6 +239,9 @@ struct SlackRunRecord {
     /// Monotonic table write sequence at last mutation, used by recovery to distinguish
     /// pre-snapshot restored `live` flags from post-snapshot concurrent submissions.
     updated_seq: u64,
+    /// Whether the message that introduces the run is posted or on its way. Not whether the run has a
+    /// record, which an event of the run makes too. Only for as long as the bridge is up.
+    introduced: bool,
 }
 
 impl SlackRunRecord {
@@ -513,9 +516,16 @@ impl SlackCorrelationTable {
             slack_origin,
             live: live.unwrap_or(false),
             updated_seq: seq.unwrap_or(0),
+            introduced: false,
         };
         self.runs.insert(run_id, rec.clone());
         rec
+    }
+
+    /// Marks `run_id` as introduced, or not, and says whether that is news. `false` without a record.
+    fn set_introduced(&mut self, run_id: &RunId, introduced: bool) -> bool {
+        let run = self.runs.get_mut(run_id);
+        run.is_some_and(|run| std::mem::replace(&mut run.introduced, introduced) != introduced)
     }
 
     /// Returns the highest-ranked retained run owning `(channel, thread_ts)`, ordering
@@ -1276,12 +1286,16 @@ impl SlackServerState {
     /// Records a newly submitted Slack run immediately after `ingestion.submit` returns
     /// (before awaiting outbound Slack `chat.postMessage`), stamping its lifecycle sequence
     /// at submission time rather than at delayed Slack delivery time.
+    ///
+    /// Says whether the run has to be introduced in its channel. A command that comes again gets
+    /// `false` for a run it introduced before.
     async fn record_submitted_run(
         &self,
         channel: String,
         thread_ts: Option<String>,
         run_id: RunId,
-    ) {
+    ) -> bool {
+        let mut to_introduce = false;
         if !channel.trim().is_empty() {
             let recorded_thread = {
                 let mut table = self.correlations.lock().await;
@@ -1297,13 +1311,14 @@ impl SlackServerState {
                     Some(true)
                 };
                 let (_, recorded) = table.record_posted_root(
-                    run_id,
+                    run_id.clone(),
                     channel,
                     thread_ts,
                     true,
                     live,
                     &st.terminal_runs,
                 );
+                to_introduce = table.set_introduced(&run_id, true);
                 recorded
             };
             if recorded_thread {
@@ -1315,6 +1330,7 @@ impl SlackServerState {
                 .await;
             }
         }
+        to_introduce
     }
 
     /// Attaches a Slack message root returned by `chat.postMessage` after slash-command
@@ -2578,7 +2594,12 @@ async fn handle_slack_commands(
     };
 
     match cmd {
-        BridgeCommand::Run(asked) => start::start_work(&state, &form, asked).await,
+        // Slack hangs up after a few seconds. A run that started is introduced also then.
+        BridgeCommand::Run(asked) => {
+            let work = tokio::spawn(async move { start::start_work(&state, &form, asked).await });
+            let failed = |error: tokio::task::JoinError| ProtocolError::internal(error.to_string());
+            (work.await).unwrap_or_else(|error| map_err_response(failed(error)))
+        }
         BridgeCommand::Decide {
             option,
             text,

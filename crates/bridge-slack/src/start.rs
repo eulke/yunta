@@ -23,7 +23,7 @@ use super::{
     MILLIS_PER_SECOND,
 };
 
-/// Submits what the person `asked` for and presents each run that starts in the channel.
+/// Submits what the person `asked` for and introduces each run that starts in the channel.
 pub(super) async fn start_work(
     state: &SlackServerState,
     form: &SlackSlashForm,
@@ -82,7 +82,7 @@ pub(super) async fn start_work(
     // The thread of the command can hold one run. Several get a message each in the channel.
     let thread = thread.filter(|_| started.len() == 1);
     for run in &started {
-        present(state, channel, thread, run, &title).await;
+        introduce(state, channel, thread, run, &title).await;
     }
     let ids = |runs: &[&IngestedRun]| -> Vec<_> {
         runs.iter().map(|run| run.run_id.to_string()).collect()
@@ -154,8 +154,10 @@ fn envelope_of(
     }
 }
 
-/// Posts the message of `run` in `thread`, or in the channel, where it begins the run's own thread.
-async fn present(
+/// Introduces `run` in `thread`, or in the channel, where its message begins the run's own thread.
+/// Slack can send one command twice, and the daemon gives both the same answer: a run is introduced
+/// once, and again only when its message did not get through.
+async fn introduce(
     state: &SlackServerState,
     channel: &str,
     thread: Option<&str>,
@@ -163,11 +165,13 @@ async fn present(
     title: &str,
 ) {
     // Before the message, so that an event of the run that comes meanwhile finds its channel.
-    state
-        .record_submitted_run(channel.into(), thread.map(Into::into), run.run_id.clone())
-        .await;
+    let record =
+        state.record_submitted_run(channel.into(), thread.map(Into::into), run.run_id.clone());
+    if !record.await {
+        return;
+    }
     let mut posted = None;
-    if let Some(api) = state.api.as_ref().filter(|_| !channel.is_empty()) {
+    if let Some(api) = &state.api {
         let IngestedRun {
             run_id,
             project,
@@ -176,8 +180,14 @@ async fn present(
         } = run;
         let intro = format!("Started Yunta run `{run_id}` (`{project}`, `{workflow}`): {title}");
         let blocks = vec![markdown_section_block(intro.clone())];
-        let message = api.post_message(channel, thread, &intro, &blocks);
-        posted = message.await.ok().filter(|ts| !ts.is_empty());
+        posted = api
+            .post_message(channel, thread, &intro, &blocks)
+            .await
+            .ok();
+        if posted.is_none() {
+            let mut correlations = state.correlations.lock().await;
+            correlations.set_introduced(run_id, false);
+        }
     }
     if thread.is_none() {
         state

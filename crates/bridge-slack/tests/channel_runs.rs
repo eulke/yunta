@@ -4,10 +4,13 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -48,8 +51,14 @@ nodes:
 
 type Messages = Arc<Mutex<Vec<Value>>>;
 
-/// Keeps a message and gives it the timestamp that names its thread.
-async fn keep(State(messages): State<Messages>, Json(message): Json<Value>) -> Json<Value> {
+/// Keeps a message and gives it the timestamp that names its thread, unless Slack is `down`.
+async fn keep(
+    State((messages, down)): State<(Messages, Arc<AtomicBool>)>,
+    Json(message): Json<Value>,
+) -> Json<Value> {
+    if down.load(Ordering::Relaxed) {
+        return Json(json!({"ok": false, "error": "fatal_error"}));
+    }
     let mut messages = messages.lock().unwrap();
     messages.push(message);
     Json(json!({"ok": true, "ts": thread_of(messages.len() - 1)}))
@@ -60,6 +69,46 @@ fn thread_of(place: usize) -> String {
     format!("1700000000.{place:06}")
 }
 
+/// What the way between the connector and the daemon does.
+#[derive(Default)]
+struct Way {
+    /// The methods called, in order.
+    calls: Mutex<Vec<String>>,
+    /// Held to keep back the answer to new work.
+    answers: tokio::sync::Mutex<()>,
+}
+
+/// A way to the daemon at `daemon`. A request for work that comes again is answered as it was the
+/// first time, when its run started.
+async fn way_to(daemon: SocketAddr, way: Arc<Way>) -> SocketAddr {
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let requests = Arc::<Mutex<BTreeSet<String>>>::default();
+    let pass = move |headers: HeaderMap, call: String| {
+        let (http, way, requests) = (http.clone(), Arc::clone(&way), Arc::clone(&requests));
+        async move {
+            let read: Value = serde_json::from_str(&call).unwrap();
+            let method = read["method"].as_str().unwrap().to_owned();
+            way.calls.lock().unwrap().push(method.clone());
+            let sent = http.post(format!("http://{daemon}/rpc")).headers(headers);
+            let answer = sent.body(call).send().await.unwrap();
+            let (status, mut text) = (answer.status(), answer.text().await.unwrap());
+            if method == "ingestion.submit" {
+                let _kept_back = way.answers.lock().await;
+                let request = read["params"]["envelope"]["idempotency_key"].to_string();
+                if !requests.lock().unwrap().insert(request) {
+                    text = text.replace("\"started\":false", "\"started\":true");
+                }
+            }
+            (status, text)
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new().route("/rpc", post(pass));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    address
+}
+
 /// A daemon with the projects `shop` and `mobile` behind a Slack connector that knows alice. Agents
 /// open their session once `hold` lets them.
 struct Server {
@@ -67,7 +116,10 @@ struct Server {
     daemon: Arc<Dispatcher>,
     remote: RemoteServer,
     bridge: SlackBridgeServer,
+    way: Arc<Way>,
     messages: Messages,
+    /// Whether Slack refuses messages.
+    slack_down: Arc<AtomicBool>,
     _hold: OpenHold,
     http: reqwest::Client,
 }
@@ -146,16 +198,18 @@ impl Server {
         let relay = token("slack-relay", Role::BridgeRelay);
         let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&daemon));
         let remote = remote.await.unwrap();
-        let messages = Messages::default();
+        let (messages, slack_down) = (Messages::default(), Arc::<AtomicBool>::default());
         let slack = Router::new()
             .route("/chat.postMessage", post(keep))
-            .with_state(Arc::clone(&messages));
+            .with_state((Arc::clone(&messages), Arc::clone(&slack_down)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, slack).await });
         let api = SlackApiClient::new(&api, "token", &ClientCaBundle::default()).unwrap();
 
-        let address = remote.local_addr().to_string();
+        let way = Arc::<Way>::default();
+        let address = way_to(remote.local_addr(), Arc::clone(&way)).await;
+        let address = address.to_string();
         let client = HttpClient::connect(&address, &relay, "slack-runs", "0.1.0", Surface::Bridge);
         let config = SlackBridgeConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -177,7 +231,9 @@ impl Server {
             _tmp: tmp,
             daemon,
             remote,
+            way,
             messages,
+            slack_down,
             _hold: hold,
         };
         for project in ["shop", "mobile"] {
@@ -264,17 +320,29 @@ impl Server {
         self.daemon.engine().get_run(run).unwrap().status
     }
 
-    /// The place of the message that presents `run` in the channel.
-    fn message_of(&self, run: &RunView) -> usize {
+    /// The places of the messages that introduce `run` in the channel.
+    fn introductions(&self, run: &RunView) -> Vec<usize> {
         let messages = self.messages.lock().unwrap();
-        let presents = |message: &Value| {
+        let introduces = |message: &Value| {
             let text = message["text"].as_str().unwrap();
             text.starts_with(&format!("Started Yunta run `{}`", run.id))
         };
-        let mut places = (0..messages.len()).filter(|place| presents(&messages[*place]));
-        let place = places.next().unwrap();
-        assert_eq!(places.next(), None, "one message presents a run");
-        place
+        let places = (0..messages.len()).filter(|place| introduces(&messages[*place]));
+        places.collect()
+    }
+
+    /// The place of the only message that introduces `run`.
+    fn message_of(&self, run: &RunView) -> usize {
+        let places = self.introductions(run);
+        assert_eq!(places.len(), 1, "one message introduces a run");
+        places[0]
+    }
+
+    /// Whether the connector handled the event of a run that started.
+    fn knows_of_a_run(&self) -> bool {
+        let calls = self.way.calls.lock().unwrap();
+        let read = calls.iter().position(|call| call == "run.get");
+        read.is_some_and(|read| calls[read..].iter().any(|call| call == "events.ack"))
     }
 
     async fn stop(self) {
@@ -325,6 +393,54 @@ async fn each_project_gets_a_run_with_a_thread_of_its_own() {
             assert_eq!(server.status(&other.id), RunStatus::Running);
         }
     }
+    server.stop().await;
+}
+
+/// A command that comes again does not introduce its run again, also when an event of the run came
+/// before the answer to the command. A message that did not get through goes out the next time.
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_run_is_introduced_once() {
+    let server = Server::start().await;
+    let of_mobile = "run fix --project mobile";
+    let answers = server.way.answers.lock().await;
+    let event_first = async {
+        until("the connector knows of the run", || server.knows_of_a_run()).await;
+        drop(answers);
+    };
+    let (first, ()) = tokio::join!(server.command("one", of_mobile), event_first);
+    let mobile = server.run_of("mobile");
+    assert_eq!(first["run_ids"], json!([mobile.id]));
+    assert_eq!(server.introductions(&mobile).len(), 1);
+    assert_eq!(server.command("one", of_mobile).await, first);
+    assert_eq!(server.introductions(&mobile).len(), 1);
+
+    let of_shop = "run fix --project shop";
+    for (down, introductions) in [(true, 0), (false, 1), (false, 1)] {
+        server.slack_down.store(down, Ordering::Relaxed);
+        server.command("two", of_shop).await;
+        let shop = server.run_of("shop");
+        assert_eq!(server.introductions(&shop).len(), introductions);
+    }
+    server.stop().await;
+}
+
+/// Slack waits a few seconds for the answer to a command. The run is introduced also when it takes
+/// longer.
+#[tokio::test]
+async fn a_run_is_introduced_after_slack_hangs_up() {
+    let server = Server::start().await;
+    let answers = server.way.answers.lock().await;
+    tokio::select! {
+        answer = server.command("one", "run fix --project mobile") => panic!("{answer}"),
+        () = until("the connector knows of the run", || server.knows_of_a_run()) => {}
+    }
+    drop(answers);
+    let mobile = server.run_of("mobile");
+    until("the run is introduced", || {
+        !server.introductions(&mobile).is_empty()
+    })
+    .await;
     server.stop().await;
 }
 
