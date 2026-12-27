@@ -35,6 +35,7 @@ A run has the same thread, box and side chat as [in the browser](web.md#follow-a
 
 A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit) and [go on with another model](web.md#go-on-with-another-model) say what each option does.
 
+- [When another model answers](web.md#when-another-model-answers), `⇄` starts the line where it came in and `┆` runs beside what it does. Press `Enter` on that line to read what happened, and `f` to choose who takes over the next time, which an administrator can. `Esc` comes back. A terminal without those signs shows `~`, `:` and `->`.
 - Evidence and the side chat open beside the thread from 120 columns, and over it in a narrower terminal. The smallest size is 60 columns by 24 rows.
 - When you come back to the terminal window, Yunta reads the open decision again. A change to your configuration shows without a restart.
 - When the daemon stops, nothing can be signed. Yunta looks for it every second, and the run catches up when it is back.
@@ -54,6 +55,7 @@ A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-deci
 | `x` | Stop the run |
 | `u`, `o` | Go on with a stopped run or a failed step, or pick its model first |
 | `g` | Raise a limit |
+| `f` | Choose who takes over from a model that was flagged, while its line is in sight |
 | `y` | Refresh the pull request |
 | `c`, `D` | Close or delete the run |
 | `e`, `l`, `I` | Open the workflow, copy the link or copy the run ID |
@@ -92,6 +94,7 @@ An option shows when there is something to choose. The line under the box says w
 - `Enter` waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, the screen says why and offers a model that can. After you fix the provider, choose **Check again**. Move to a way out with `Tab` and take it with `Enter`. One that opens Settings, Providers or Migrations comes back to the same request with `Esc`.
 - The run opens as soon as the daemon accepts the request, ready to write to its agent. `Esc` leaves New run meanwhile, and the run starts all the same.
+- The start checks the run once more and can warn of something New run had not shown, such as a model its provider does not list. The run says it over the box: `Claude Code does not list claude-opus-6-0. Yunta passes it as you wrote it.`
 - While `yunta tui` runs, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow.
 
 In Providers (`7`), press `p` to check a provider's setup, or `T` to send it one paid test turn after you confirm. Each provider shows its models by family, the one it runs by default and when its list was checked. Press `r` to look for new models.
@@ -113,7 +116,7 @@ Press `S` from Inbox or Runs. Switch layers with `Tab`, `←` or `→`. Project 
 - Press `/` to search labels, paths and runner values. Use `↑` and `↓` to select a match and `Enter` to focus it. Outside search, `j` and `k` move between fields. Check the effective value and any constraint below the list.
 - Press `Enter` to edit a field. Press `Space` to toggle a local switch. In a picker, type to filter and use the arrows to choose. A blocked choice shows the reason. `Enter` keeps a value in the draft, `Ctrl+U` clears text and `Esc` cancels.
 - Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. Press `Enter` on its model to change it. `Tab` moves between **Latest version**, where a family such as **Opus** moves to each new version your organization allows and **Default** leaves the choice to the CLI, and **Fixed version**, which stays on one until you change it. A fixed version also takes an ID you type. `←` and `→` change the effort.
-- Press `→` on a runner and `Enter` to choose what takes over, in order, when its provider refuses the account. In that list, `←` and `→` move a runner and `x` removes it. With nothing in the list, the run stops and waits for you.
+- Press `→` on a runner and `Enter` to choose who takes over, in order, when its provider refuses the account or a request is flagged. `Enter` adds the runner you are on. On **Another model** it opens the models of every provider: `/` searches them, `Enter` adds one and `Esc` closes them. A [model in the list](../reference/language.md#fallbacks-and-picks) shows its name and level, with its provider at the right. `x` removes a row and, from two on, `←` and `→` move it. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
 - Press `+` to add a runner: write its name, then choose its model. `x` removes one after you confirm, and says which runners fall back to it.
 - Guards and command secret names are lists too. Press `+` to add a name, move it with `←` or `→` and remove it with `x`. Enter only secret names.
 - Press `c` to add a command. Use `Ctrl+N` for a new line or paste a multiline command. Select its environment by name. Use `a` to add a dotted key with a JSON value.

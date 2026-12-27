@@ -9,8 +9,9 @@ use yunta_protocol::methods::{
     RunResumeParams, RunStartParams, SessionMessageParams, WorkerClaimParams,
 };
 use yunta_protocol::thread::{AddresseeKind, RunThread, ThreadEntryBody};
+use yunta_providers::port::SessionFailureCause;
 
-use crate::cast::{answers_notes, says, stays_in, submits, writes, Act, Scene};
+use crate::cast::{answers_notes, says, stays_in, submits, writes, Act, Scene, Script};
 use crate::project::{ana, asks, ids, lines, takes, within, Project};
 use crate::stories::{small, webhooks, REQUEST, SMALL, SMALL_REQUEST, WEBHOOKS};
 
@@ -177,6 +178,10 @@ const NODES: &[(&str, &str)] = &[
 ];
 
 fn project() -> Project {
+    project_where(plays)
+}
+
+fn project_where(agents: Script) -> Project {
     let nodes = NODES.iter().map(|(name, nodes)| {
         let takes = |inputs: &str| HEADER.replace("inputs: { request: { type: text } }\n", inputs);
         let header = match *name {
@@ -193,7 +198,7 @@ fn project() -> Project {
         .map(|(name, text)| (*name, text.as_str()))
         .collect();
     workflows.extend(SMALL);
-    Project::with(&workflows, plays)
+    Project::with(&workflows, agents)
 }
 
 fn two_tasks(files: [&str; 2]) -> Value {
@@ -485,6 +490,47 @@ async fn the_agents_of_a_plan_have_a_row_while_they_work_and_when_they_fail() {
     );
     assert_eq!(plan(&failed), id);
     assert_eq!(failed.moment, "work failed");
+}
+
+/// The first task starts on a model this plan does not have.
+fn code_goes_to_another_model(scene: &Scene<'_>) -> Vec<Act> {
+    if scene.is_told("### Current Task (`code`)") && scene.model == "claude-opus-5-6" {
+        return vec![
+            stays_in("refused", "cat src/attempt.rs"),
+            Act::Fails(SessionFailureCause::RefusedModel {
+                message: "model not found".into(),
+            }),
+        ];
+    }
+    plays(scene)
+}
+
+/// Whom a person writes to is in the order of the rows, not of who opened first: the first one is
+/// where their words go unless they choose, and the agent that takes over opens last.
+///
+/// Reached by: `crates/engine/src/thread.rs`
+#[tokio::test]
+async fn an_agent_that_takes_over_is_listed_where_the_one_before_it_was() {
+    let mut at = project_where(code_goes_to_another_model);
+    at.builder_falls_back();
+    for name in ["refused", "code", "text"] {
+        at.cast.hold(name);
+    }
+    let run = at.starts("build", Some(SMALL_REQUEST)).await;
+    at.is_there("refused").await;
+    at.is_there("text").await;
+    let listed = [
+        "To code · builder: Message builder…",
+        "To text · builder: Message builder…",
+    ];
+    assert_eq!(takes(&at.thread(&run)), listed);
+
+    at.cast.let_go("refused");
+    at.is_there("code").await;
+    assert_eq!(takes(&at.thread(&run)), listed);
+    at.cast.let_go("code");
+    at.cast.let_go("text");
+    at.settles().await;
 }
 
 #[tokio::test]

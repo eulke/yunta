@@ -3894,6 +3894,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                 turn: Some(1),
                 kind: "voice".to_string(),
                 text: "Running the suite".to_string(),
+                stand_in: None,
             },
         });
         spoken.revision += 1;
@@ -7347,7 +7348,7 @@ mod new_run_script {
     use yunta_protocol::methods::{
         DecisionResolveParams, DecisionSubmission, ModelRefresh, PreflightMode,
         ProviderModelsParams, Role, RunPreflightParams, RunRequest, RunResumeParams,
-        RunStartParams, SessionMessageParams,
+        RunStartParams, RunStartResult, SessionMessageParams,
     };
     use yunta_protocol::views::{
         DaemonStatusView, DecisionSummaryView, DecisionView, MigrationPlanView, ProviderModelsView,
@@ -7858,7 +7859,11 @@ mod new_run_script {
             model: "gpt-6.2-sol".to_string(),
             model_name: "GPT 6.2 Sol".to_string(),
             effort: Some("medium".to_string()),
+            distinct: None,
+            goes_on_from: None,
             took_over: None,
+            stand_in: None,
+            earlier_stand_ins: Vec::new(),
             active: true,
             parked: false,
             backend: SandboxBackend::Seatbelt,
@@ -8637,10 +8642,22 @@ mod new_run_script {
                         Err(refusal.expect("a refusal holds an issue"))
                     });
                 }
-                Step::RunStarted {} => {
+                Step::RunStarted { warnings, says } => {
+                    let daemon = Arc::clone(&self.daemon);
                     self.answer_start(|run| {
-                        Ok(json!(started(&run.workflow, run.request.as_deref())))
+                        let run = started(&run.workflow, run.request.as_deref());
+                        // The window of the run reads it, and says the warnings then.
+                        daemon.holds(&run);
+                        Ok(json!(RunStartResult {
+                            run,
+                            warnings: warnings.clone(),
+                        }))
                     });
+                    let done = self.painted().into_iter();
+                    let done = done.filter(|at| at.id.starts_with("run-done-"));
+                    let done: Vec<_> = done.map(|at| at.says().to_string()).collect();
+                    let says: Vec<_> = says.iter().map(|words| painted_words(words)).collect();
+                    same(&done, &says, "what the box of the run warns of");
                 }
                 observed => self.observe(observed),
             }

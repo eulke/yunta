@@ -37,6 +37,7 @@ import {
   type DecisionState,
   type DecisionSummaryView,
   type DecisionView,
+  type ExactModel,
   type FindingView,
   type MethodMap,
   type ModelPick,
@@ -62,7 +63,9 @@ import {
   type RunIdParams,
   type RunReference,
   type RunResumeParams,
+  type RunResumeResult,
   type RunStartParams,
+  type RunStartResult,
   type RunSyncParams,
   type RunThread,
   type RunView,
@@ -72,6 +75,7 @@ import {
   type SideChatAskParams,
   type SideChatExchange,
   type SideChatGetParams,
+  type StandInView,
   type StoppedSessionView,
   type StopReason,
   type ThreadEntry,
@@ -84,6 +88,17 @@ import { isOlder } from "../../protocol/toldRuns";
 import { modelWords } from "../models/model";
 import type { ModelsView, PickerAction } from "../models/modelPicker";
 import { type ModelPill, NextModel, sameModelButton } from "../models/nextModel";
+import {
+  type Along,
+  conversationOf,
+  type Entry,
+  figureOfStandIn,
+  inARow,
+  isSameModel,
+  plainFigure,
+  type Relay,
+  type Writer,
+} from "../models/relay";
 import { counted, grouped } from "../models/words";
 
 /** The button of the row of an open decision that is not in the box. */
@@ -142,7 +157,8 @@ type ActMethod =
   | "run.close"
   | "run.delete"
   | "run.grant"
-  | "side_chat.ask";
+  | "side_chat.ask"
+  | "config.save";
 
 /** What stands for the box while a command runs, or while whom to write to next is on its way. */
 export const NOBODY_WORKS = "No agent is working now.";
@@ -159,6 +175,7 @@ const LEAST_ROLE: { readonly [M in ActMethod]: MethodMap[M]["minRole"] } = {
   "run.delete": "admin",
   "run.grant": "approver",
   "side_chat.ask": "runner",
+  "config.save": "admin",
 };
 
 /** Names one call until its answer comes. */
@@ -299,9 +316,10 @@ export type Call =
   | { readonly kind: "resolve"; readonly ticket: Ticket; readonly params: DecisionResolveParams }
   /** `session.interrupt`, answered by `interrupted`. */
   | { readonly kind: "interrupt"; readonly params: SessionMessageParams }
-  /** `run.stop`, answered by `runActed`, like the two below. */
+  /** `run.stop`, answered by `runActed`, like the one below. */
   | { readonly kind: "stop"; readonly params: RunActionParams }
   | { readonly kind: "close"; readonly params: RunActionParams }
+  /** `run.resume`, answered by `resumed`. */
   | { readonly kind: "resume"; readonly params: RunResumeParams }
   /** `run.grant`, answered by `granted`. */
   | { readonly kind: "grant"; readonly params: RunGrantParams }
@@ -327,8 +345,8 @@ export type Focus = "text" | "confirmation" | "chat_text";
 
 /** Something only the screen can open. */
 export type Opens =
-  /** The window of another run: the one that follows this one. */
-  | { readonly kind: "run"; readonly run: string }
+  /** The window of the run that follows this one, which says the warnings of its start. */
+  | { readonly kind: "run"; readonly run: string; readonly warnings: readonly string[] }
   /** New run, holding this run's follow-up: the daemon needs more than a text. */
   | { readonly kind: "new_run"; readonly follows: string; readonly request: string }
   /** The run is gone, and its window with it. */
@@ -636,12 +654,38 @@ export interface ToolRow {
 
 /** Something a session said or did, in order. */
 export type Said =
-  /** `seq` is the first frame of it, which names it while it grows. */
-  | { readonly kind: "prose"; readonly seq: number; readonly at: number; readonly text: string }
-  /** The calls of one turn with nothing said between them. */
+  | {
+      readonly kind: "prose";
+      /** The first frame of it, which names it while it grows. */
+      readonly seq: number;
+      readonly at: number;
+      readonly text: string;
+      /**
+       * The model that wrote it, when the CLI put it in the place of the one that its session was
+       * asked to run.
+       */
+      readonly standIn: StandInView | null;
+    }
+  /** The calls that one model made in a turn with nothing said between them. */
   | { readonly kind: "tools"; readonly calls: readonly ToolRow[] }
   /** What a command of a remote worker prints. */
   | { readonly kind: "output"; readonly seq: number; readonly text: string };
+
+/** A line of what a row shows of one of its sessions. */
+export type TalkLine =
+  /** Another model comes in here, or came in before the row began. */
+  | ({ readonly kind: "relay"; readonly along: Along } & Relay)
+  | {
+      readonly kind: "said";
+      readonly said: Said;
+      /** The model that wrote it, when it is not the one a person picked. */
+      readonly by: string | null;
+      /**
+       * How far the line of its stretch goes beside it. `null` where the model a person picked is
+       * at work.
+       */
+      readonly along: Along | null;
+    };
 
 /** The line of a session at work. */
 export interface LiveLine {
@@ -659,6 +703,8 @@ export interface ExchangeView {
   readonly question: string;
   /** `Reading the diff`, while nothing is written yet. */
   readonly reading: string | null;
+  /** Who wrote it, as `writtenIn` says. */
+  readonly by: string | null;
   readonly answer: string;
   readonly cites: readonly RunReference[];
   /** `Add to my note`, or what it does with what the box takes. */
@@ -773,12 +819,21 @@ const GO_TO_THE_RUN: ReadonlySet<Call["kind"]> = new Set<Call["kind"]>([
   "grant",
 ]);
 
+function good(text: string): TonedLine {
+  return { tone: "good", text };
+}
+
 function plain(text: string): TonedLine {
   return { tone: "plain", text };
 }
 
 function caution(text: string): TonedLine {
   return { tone: "caution", text };
+}
+
+/** The model that the run took from what a person gave it: `Goes on with Haiku 5.5`. */
+function goesOnWith(model: ExactModel | null | undefined): string[] {
+  return model ? [`Goes on with ${modelWords(model)}`] : [];
 }
 
 function bad(text: string): TonedLine {
@@ -1358,12 +1413,13 @@ class Listening {
   }
 
   /**
-   * The conversation: prose joined where nothing interrupts it, and the calls of a turn that follow
-   * each other in one group. A call shows once, in its latest state, where it started.
+   * The conversation: prose joined where nothing interrupts it, and the calls that one model made
+   * in a turn, one after another, in one group. A call shows once, in its latest state, where it
+   * started.
    */
   said(): Said[] {
     const said: (
-      | { kind: "prose"; seq: number; at: number; text: string }
+      | { kind: "prose"; seq: number; at: number; text: string; standIn: StandInView | null }
       | { kind: "tools"; calls: ToolRow[] }
       | { kind: "output"; seq: number; text: string }
     )[] = [];
@@ -1379,7 +1435,7 @@ class Listening {
         );
         if (held?.kind === "tools") {
           held.calls = held.calls.map((call) => (sameCall(call, row) ? row : call));
-        } else if (block?.kind === "tools" && block.calls[0]?.frame.turn === frame.turn) {
+        } else if (block?.kind === "tools" && goesWith(block.calls.at(-1), row)) {
           block.calls.push(row);
         } else {
           said.push({ kind: "tools", calls: [row] });
@@ -1389,15 +1445,63 @@ class Listening {
       } else if (
         block?.kind === "prose" &&
         before?.turn === frame.turn &&
-        before?.seq === frame.seq - 1
+        before?.seq === frame.seq - 1 &&
+        sameWriter(block.standIn, frame.stand_in ?? null)
       ) {
         block.text += frame.text;
       } else {
-        said.push({ kind: "prose", seq: frame.first_seq, at: frame.at, text: frame.text });
+        const { first_seq: seq, at, text, stand_in: standIn = null } = frame;
+        said.push({ kind: "prose", seq, at, text, standIn });
       }
     }
     return said;
   }
+}
+
+/** Two answers are of one author only when all that their CLI said of it is the same. */
+function sameWriter(one: StandInView | null, other: StandInView | null): boolean {
+  if (one === null || other === null) return one === other;
+  return (
+    one.model_name === other.model_name &&
+    one.from === other.from &&
+    (one.effort ?? null) === (other.effort ?? null) &&
+    (one.because ?? null) === (other.because ?? null)
+  );
+}
+
+/** Something of a session, at its place `seq` among what a row shows of it. */
+interface SaidThere extends Entry {
+  readonly said: Said;
+}
+
+function saidThere(session: string, seq: number, said: Said): SaidThere {
+  return { session, seq, writer: writerOf(said), said };
+}
+
+/** Which model of its session wrote it or ran it. */
+function writerOf(said: Said): Writer {
+  switch (said.kind) {
+    case "prose":
+      return said.standIn ?? "own";
+    case "tools":
+      // The reason can come after the first call.
+      return said.calls.at(-1)?.frame.stand_in ?? "own";
+    case "output":
+      // A remote worker runs that command itself, in a session where no model says a word.
+      return "own";
+  }
+}
+
+/** Whether it says who wrote it. The line along a stretch tells its tools. */
+function isSigned({ kind }: Said): boolean {
+  return kind === "prose";
+}
+
+/** Something of a session that the run on screen does not have yet. */
+function beforeItsRun(said: Said): TalkLine {
+  const writer = writerOf(said);
+  const by = isSigned(said) && writer !== "own" ? writer.model_name : null;
+  return { kind: "said", said, by, along: null };
 }
 
 function rowOf(frame: VoiceMessage, call: ToolCallView): ToolRow {
@@ -1413,6 +1517,13 @@ function rowOf(frame: VoiceMessage, call: ToolCallView): ToolRow {
 /** Two frames are of the same call only within one turn. */
 function sameCall(a: ToolRow, b: ToolRow): boolean {
   return a.frame.turn === b.frame.turn && a.call.id === b.call.id;
+}
+
+/** Only consecutive calls of one model in the same turn share a group. */
+function goesWith(last: ToolRow | undefined, { frame }: ToolRow): boolean {
+  if (!last || last.frame.turn !== frame.turn) return false;
+  const [one, other] = [last.frame.stand_in ?? null, frame.stand_in ?? null];
+  return one && other ? isSameModel(one, other) : one === other;
 }
 
 // ---- Decisions.
@@ -1481,6 +1592,8 @@ class Desk {
   amount: string | null = null;
   readonly opened = new Set<string>();
   keeping: Keeping[] = [];
+  /** The notes sent to be kept or removed that the daemon did not answer. Each one moves the run. */
+  readonly notesSent = new Set<Ticket>();
   /** The last answer that went, while nobody knows what became of it. */
   went: Went | null = null;
 
@@ -1839,6 +1952,11 @@ function revisionOf({ shown, openedOn }: Confirming): number | null {
   return shown?.revision ?? openedOn;
 }
 
+/** An answer whose decision was not read with the words that go. */
+function isUnread({ asks, shown }: Confirming): boolean {
+  return asks.kind === "answer" && shown === null;
+}
+
 /** It was read at a later revision than the run `held` here. */
 function waitsForItsRun(open: Confirming, held: RunView | null): boolean {
   const revision = revisionOf(open);
@@ -2000,6 +2118,17 @@ function isFinal(run: RunView): boolean {
 }
 
 // ---- The side chat.
+
+/**
+ * Who wrote the answer of `exchange`, when it is not the model that answers `chat` now:
+ * `Haiku 5.5 → Opus 4.8 (flagged request)` where the CLI put another one in its place, and
+ * `Haiku 5.5` where the chat answers with another one since then.
+ */
+function writtenIn(chat: SideChat, exchange: SideChatExchange): string | null {
+  if (exchange.stand_in) return plainFigure(figureOfStandIn(exchange.stand_in, null));
+  const asked = exchange.answer === "" ? null : (exchange.model_name ?? null);
+  return asked === chat.answered_by ? null : asked;
+}
 
 /** `haiku · about $0.01, outside the run's budget`. */
 function costSays({ answered_by, spent }: SideChat): string {
@@ -3144,14 +3273,19 @@ export class RunWindow {
   }
 
   /** The run that follows this one exists: the screen goes there. */
-  started(run: string): Reaction {
+  started({ id: run, warnings = [] }: RunStartResult): Reaction {
     this.startsAFollowUp = false;
     this.followUpRefused = false;
     this.unansweredStart = null;
     this.confirming = null;
     this.done = [];
     this.drafts.delete(NEXT);
-    return { ...NOTHING, open: { kind: "run", run } };
+    return { ...NOTHING, open: { kind: "run", run, warnings } };
+  }
+
+  /** This run is one that a person started just now, with these warnings of what they gave it. */
+  beganWith(warnings: readonly string[]) {
+    this.done = warnings.map(caution);
   }
 
   // Reading decisions.
@@ -3481,6 +3615,7 @@ export class RunWindow {
   }
 
   private sendNote(ticket: Ticket, decision: string, place: At, text: string): Reaction {
+    this.desk(decision).notesSent.add(ticket);
     const params = {
       run_id: this.id,
       decision_id: decision,
@@ -3499,7 +3634,13 @@ export class RunWindow {
       desk.keeping = desk.keeping.filter((note) => note.ticket !== ticket);
       desk.shows(view);
     }
-    return NOTHING;
+    return this.noteAnswered(ticket);
+  }
+
+  /** An answer that waited for this note alone is read with it. */
+  private noteAnswered(ticket: Ticket): Reaction {
+    for (const desk of this.desks.values()) desk.notesSent.delete(ticket);
+    return this.readOnceTheNotesArrive();
   }
 
   /** The daemon did not keep it. Its words stay, with why. */
@@ -3510,7 +3651,7 @@ export class RunWindow {
     else if (this.outgoing_.some((message) => message.ticket === ticket)) {
       return this.messageRefused(ticket, error);
     } else this.done = [bad(`The note is still there. ${error.fix}`)];
-    return NOTHING;
+    return this.noteAnswered(ticket);
   }
 
   /**
@@ -3817,12 +3958,14 @@ export class RunWindow {
 
   /**
    * Asks what the words that go with the answer would do: where each one goes, and what an amount
-   * adds.
+   * adds. While a note is on its way it asks nothing: a read that got there first would stand for a
+   * run that the note is about to move, whichever decision the note is of.
    */
   private readWithTheWords(): Reaction {
     const chosen = this.chosenEntry();
     if (!chosen || !this.confirming) return NOTHING;
     const { decision, entry } = chosen;
+    if ([...this.desks.values()].some((desk) => desk.notesSent.size > 0)) return NOTHING;
     const { text, notes } = this.whatGoes(decision, entry);
     const ticket = this.ticket();
     this.confirming.waitsFor = ticket;
@@ -3834,6 +3977,13 @@ export class RunWindow {
       ...(notes.length > 0 ? { notes } : {}),
     };
     return send({ kind: "read_decision", ticket, params });
+  }
+
+  /** A note got its answer. The confirmation that waited for it is read. */
+  private readOnceTheNotesArrive(): Reaction {
+    const open = this.confirming;
+    const waited = open && isUnread(open) && open.waitsFor === null && open.outdated === null;
+    return waited ? this.readWithTheWords() : NOTHING;
   }
 
   /** The text and the notes that go with an answer. A grant's text is its amount. */
@@ -3948,10 +4098,10 @@ export class RunWindow {
     if (this.leftAt() !== null) this.leaveWhatIsDone();
     const { confirming } = this;
     if (confirming) {
-      const { signed, waitsFor } = confirming;
-      if (waitsFor !== null) {
-        confirming.waitsFor = null;
-        confirming.outdated = unreadSays("the decision", { fix: DROPPED });
+      const { signed } = confirming;
+      confirming.waitsFor = null;
+      if (isUnread(confirming)) {
+        confirming.outdated ??= unreadSays("the decision", { fix: DROPPED });
       }
       if (signed) {
         confirming.signed = null;
@@ -3972,6 +4122,7 @@ export class RunWindow {
     }
     for (const desk of this.desks.values()) {
       for (const note of desk.keeping) note.refused ??= DROPPED;
+      desk.notesSent.clear();
       if (desk.went) desk.went.ticket = null;
     }
   }
@@ -4131,8 +4282,9 @@ export class RunWindow {
     const applied: TonedLine[] = [
       ...(result.rebound ?? []).map((change) => `Applied ${formatRunnerChange(change)}`),
       ...(result.granted ? [result.granted] : []),
-      ...(result.picked ? [`Goes on with ${modelWords(result.picked)}`] : []),
-    ].map((text) => ({ tone: "good", text }));
+      ...goesOnWith(result.picked),
+    ].map(good);
+    applied.push(...(result.warnings ?? []).map(caution));
     if (this.beingSigned() !== decision) {
       this.done = [...this.done, ...applied];
       this.theAnswerIsIn(decision);
@@ -4163,8 +4315,13 @@ export class RunWindow {
   }
 
   granted(result: RunGrantResult, now: number): Reaction {
-    this.done = [{ tone: "good", text: result.granted }];
+    this.done = [good(result.granted)];
     return this.runActed(result.run, now);
+  }
+
+  resumed({ run, model, warnings = [] }: RunResumeResult, now: number): Reaction {
+    this.done = [...goesOnWith(model).map(good), ...warnings.map(caution)];
+    return this.runActed(run, now);
   }
 
   /** What was signed is done, and left the run at `run`. */
@@ -4282,7 +4439,7 @@ export class RunWindow {
   private blocked(open: Confirming, now: number, armedAt: number): string | null {
     const stops = this.linkLine()?.text ?? this.whyReadAgain(open);
     if (stops) return stops;
-    if (open.waitsFor !== null || waitsForItsRun(open, this.held)) {
+    if (isUnread(open) || waitsForItsRun(open, this.held)) {
       return "Reading what follows from it…";
     }
     if (open.asks.kind === "answer") {
@@ -4326,12 +4483,13 @@ export class RunWindow {
         lines.push(bad(`Accepts ${severity} as it is: ${summary} (${id}).`));
       }
     }
-    const kept = this.aside(decision).length + desk.keeping.length;
-    if (kept === 1) {
+    const refused = desk.keeping.filter((note) => note.refused !== null);
+    const stay = this.aside(decision).length + refused.length;
+    if (stay === 1) {
       lines.push(caution("One private note stays here. Go back to send it with your answer."));
-    } else if (kept > 1) {
+    } else if (stay > 1) {
       lines.push(
-        caution(`${kept} private notes stay here. Go back to send them with your answer.`),
+        caution(`${stay} private notes stay here. Go back to send them with your answer.`),
       );
     }
     const unopened = desk.unopened();
@@ -4370,7 +4528,9 @@ export class RunWindow {
     }
     if (text === null) {
       // A note on its way has no route until the daemon says where it goes.
-      return entry.to_node != null && routes.length === 0 && notes.length === 0
+      const onItsWay = !!this.desks.get(decision)?.notesSent.size;
+      const carries = routes.length > 0 || notes.length > 0 || onItsWay;
+      return entry.to_node != null && !carries
         ? [caution("Nothing goes with it. The agent only learns that you sent it back.")]
         : [];
     }
@@ -4589,8 +4749,32 @@ export class RunWindow {
     return all(...behind.map((session) => this.readVoice(session)));
   }
 
-  /** What `session` said and did, oldest first. */
-  said(session: string): readonly Said[] {
+  /**
+   * What a row shows of `session`, oldest first. `row` has the sessions that it shows one after the
+   * other, `session` among them. Only who can write a configuration chooses who takes over.
+   */
+  talk(row: readonly string[], session: string): readonly TalkLine[] {
+    const conversation = conversationOf(this.held?.sessions ?? [], session);
+    if (!conversation) return this.said(session).map(beforeItsRun);
+    const ofIt = row.filter((id) => conversation.some((turn) => turn.session.id === id));
+    const said = ofIt.flatMap((of) => this.said(of).map((it, at) => saidThere(of, at, it)));
+    const has = (id: string) => row.includes(id);
+    // A relay of an earlier row goes before the first thing said in this one.
+    const placeOfRelay = (of: string) => (has(of) ? of : said[0]?.session);
+    const chooses = this.may("config.save");
+    return inARow(conversation, said, has).flatMap((line): TalkLine[] => {
+      if (line.kind === "relay") {
+        const isHere = placeOfRelay(line.session) === session;
+        return isHere ? [{ ...line, listOf: chooses ? line.listOf : null }] : [];
+      }
+      const { entry, author, along } = line;
+      if (entry.session !== session) return [];
+      const by = isSigned(entry.said) && !author.isPick ? author.name : null;
+      return [{ kind: "said", said: entry.said, by, along }];
+    });
+  }
+
+  private said(session: string): readonly Said[] {
     return this.listening.get(session)?.said() ?? [];
   }
 
@@ -4838,6 +5022,7 @@ export class RunWindow {
         about: this.asked.about?.label ?? null,
         question: this.asked.question,
         reading: "Reading the run",
+        by: null,
         answer: "",
         cites: [],
         draft: null,
@@ -4864,6 +5049,7 @@ export class RunWindow {
       about: exchange.about?.label ?? null,
       question: exchange.question,
       reading: !ended && !answer ? `Reading ${state.reading ?? "the run"}` : null,
+      by: this.chat && writtenIn(this.chat, exchange),
       answer,
       cites: exchange.cites,
       draft: exchange.draft && ended && !used ? (this.draftGoes()?.label ?? null) : null,

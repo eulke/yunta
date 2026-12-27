@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::id::DecisionId;
 use yunta_protocol::thread::AddresseeKind;
+use yunta_render::relay::CHOOSE_WHO_TAKES_OVER;
 use yunta_render::run_window::{
     Action, Button, ChatAct, MenuAct, Press, Writing, WritingBox, ANSWER, READ_AGAIN,
     RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK,
@@ -374,6 +375,10 @@ impl RunScreen {
                 Does::Press(stop.clone()),
             );
         }
+        if let Some(choice) = self.choice_in_sight() {
+            let choose = Does::Press(choice.clone());
+            table.row("f", &[letter('f')], CHOOSE_WHO_TAKES_OVER, choose);
+        }
         self.option_keys(table, true);
         self.way_on_keys(table);
         if let Some(writing) = self.writing() {
@@ -424,6 +429,15 @@ impl RunScreen {
         self.act_keys(table);
         table.everywhere();
         table.terminal(closes);
+    }
+
+    /// The way to who takes over that is on the screen, the last one where there are several.
+    fn choice_in_sight(&self) -> Option<&Stop> {
+        let Pane { roll, top, height } = &self.laid.thread;
+        let stops = roll.stops().filter(|_| self.laid.covers.is_none());
+        let in_sight = stops.filter(|(row, _)| (*top..top + height).contains(row));
+        let ways = in_sight.filter(|(_, stop)| matches!(stop, Stop::TakesOver { .. }));
+        ways.last().map(|(_, stop)| stop)
     }
 
     /// What the header offers at every moment, also to somebody who is about to sign.
@@ -851,6 +865,11 @@ impl RunScreen {
                 Some(open(self.is_step_open(entry)))
             }
             Stop::FurtherBack(_) => words("Read further back"),
+            Stop::Relay(at) => {
+                let says_why = self.is_open(&Fold::Relay(at.clone()), false);
+                words(if says_why { "Close" } else { "Why it changed" })
+            }
+            Stop::TakesOver { .. } => words(CHOOSE_WHO_TAKES_OVER),
             Stop::Tools(session, call) => {
                 let fold = Fold::Tools(session.clone(), *call);
                 Some(open(self.is_open(&fold, self.rests_open(session, *call))))

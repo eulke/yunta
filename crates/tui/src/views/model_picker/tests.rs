@@ -9,10 +9,13 @@
 //!   `edits_made` compares the draft those edits leave with the one the stated edits leave.
 //! - In a wide window a runner's fallbacks have a column; in a narrow one they are under its model.
 //!   Its provider and what names it are not in its line: they are read where the terminal says
-//!   them, in the help of the line and in the question before it is removed.
+//!   them, in the help of the line and in the question before it is removed. Names without room
+//!   there end in an ellipsis, and the open list has them all.
 //! - `lead_says` reads what stands under the table while the keys are in it.
 //! - `can_save` presses `w` on a copy: a draft that can be saved is checked first.
 //! - `create_runner` is `+`, the key that adds one, on the runner being added.
+//! - `another_model` presses `Enter` on that row of an open list. The arrows of a list pick
+//!   nothing, so while its models are open `pick_model` goes to the model and presses `Enter`.
 //! - The terminal scrolls the table, the models and the fallbacks, so what a case looks at is read
 //!   from a taller grid of the same width, and every key is pressed on the terminal's own.
 
@@ -20,11 +23,12 @@ use std::collections::{BTreeMap, VecDeque};
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::config::ConfigScope;
+use yunta_domain::id::RunnerName;
 use yunta_domain::settings::{form, ConfigEdit};
 use yunta_protocol::methods::{ModelRefresh, Role};
 use yunta_protocol::views::ProjectView;
 use yunta_render::model_picker::CHOOSE_A_MODEL;
-use yunta_render::runner_settings::IF_IT_CANNOT_RUN;
+use yunta_render::runner_settings::{ANOTHER_MODEL, IF_IT_CANNOT_RUN};
 use yunta_testkit::model_picker::{
     ListChange, ModelPickerScript, Place, ScriptCase, SettingsPlace, ShownFallback, ShownFallbacks,
     ShownRule, ShownRunner, Step,
@@ -36,7 +40,7 @@ use crate::state::{seeded_app, ScreenId};
 use crate::theme::TuiTheme;
 use crate::views::buffer_to_plain_lines;
 use crate::views::tests::painted::{
-    same, Grid, Ink, Outcome, PaintedPicker, PaintedPopup, PressesPicker, Watched, MOST_KEYS,
+    lists, same, Grid, Ink, Outcome, PaintedPicker, PaintedPopup, PressesPicker, Watched, MOST_KEYS,
 };
 
 mod keys;
@@ -341,20 +345,89 @@ impl<'a> Driver<'a> {
     }
 
     fn reach_fallback(&mut self, name: &str) -> Outcome {
+        self.reach_in_list(|on| matches!(on, OnRow::Listed(_, on) if on == name))
+    }
+
+    /// What the keys are on in the open list, which the terminal's own grid shows wherever the
+    /// list scrolls to.
+    fn on_in_list(&mut self) -> Result<OnRow, String> {
+        let on_grid = self.paint().fallbacks;
+        let on_grid = on_grid.ok_or("no list of fallbacks is open")?;
+        same(&on_grid.shows_keys, &true)?;
+        let whole = self.look().fallbacks.and_then(|list| list.on);
+        whole.ok_or_else(|| "the keys are on no row of the list".into())
+    }
+
+    /// Presses the keys that go to the row of the open list `is_it` takes, up first.
+    fn reach_in_list(&mut self, is_it: impl Fn(&OnRow) -> bool) -> Outcome {
         for key in [KeyCode::Up, KeyCode::Down] {
+            let mut before = None;
             for _ in 0..MOST_KEYS {
-                let fallbacks = self.paint().fallbacks;
-                let on = fallbacks.ok_or("no list of fallbacks is open")?.on;
-                if on.as_deref() == Some(name) {
+                let on = self.on_in_list()?;
+                if is_it(&on) {
                     return Ok(());
                 }
+                if before.as_ref() == Some(&on) {
+                    break;
+                }
+                before = Some(on);
                 self.press(key);
             }
         }
-        Err("the list has no such runner".into())
+        Err("the list has no such row".into())
+    }
+
+    fn lists_fallbacks(&mut self) -> bool {
+        self.paint().fallbacks.is_some()
+    }
+
+    /// The steps of a picker, about the models of the open list. Its arrows pick nothing, so a
+    /// model is taken with `Enter`.
+    fn take_in_list(&mut self, step: &Step) -> Outcome {
+        match step {
+            Step::PickModel { provider, model } => {
+                let wanted = OnRow::Model(provider.clone(), self.theme.words(model));
+                self.reach_in_list(|on| *on == wanted)?;
+            }
+            Step::FoldOlder { provider } => {
+                let wanted = OnRow::Older(provider.clone());
+                self.reach_in_list(|on| *on == wanted)?;
+            }
+            Step::SearchModels { text } => {
+                self.search_in_list()?;
+                self.write(text);
+                return Ok(());
+            }
+            Step::EnterInSearch {} => self.search_in_list()?,
+            Step::ModelsShow(stated) => {
+                let seen = self.look().models.ok_or("the models are not open")?;
+                return lists(seen, stated, self.theme);
+            }
+            other => return Err(format!("the driver does not run {other:?} in a list")),
+        }
+        self.press(KeyCode::Enter);
+        Ok(())
+    }
+
+    fn search_in_list(&mut self) -> Outcome {
+        if !self.is_writing() {
+            self.press(KeyCode::Char('/'));
+        }
+        same(&self.is_writing(), &true)
     }
 
     fn take(&mut self, step: &Step) -> Outcome {
+        let is_of_models = matches!(
+            step,
+            Step::PickModel { .. }
+                | Step::FoldOlder { .. }
+                | Step::SearchModels { .. }
+                | Step::EnterInSearch {}
+                | Step::ModelsShow(_)
+        );
+        if is_of_models && self.lists_fallbacks() {
+            return self.take_in_list(step);
+        }
         if self.take_in_picker(step, self.theme)? {
             return Ok(());
         }
@@ -391,20 +464,24 @@ impl<'a> Driver<'a> {
                 self.press(KeyCode::Char('f'));
             }
             Step::OpenFallbacks { runner } => self.open_part(runner, KeyCode::Right)?,
+            Step::AnotherModel {} => {
+                self.reach_in_list(|on| *on == OnRow::AnotherModel)?;
+                self.press(KeyCode::Enter);
+            }
             Step::AddFallback { runner } => {
                 self.reach_fallback(runner)?;
                 self.press(KeyCode::Enter);
             }
-            Step::MoveFallbackUp { runner } => {
-                self.reach_fallback(runner)?;
+            Step::MoveFallbackUp { entry } => {
+                self.reach_fallback(entry)?;
                 self.shifted(KeyCode::Up);
             }
-            Step::MoveFallbackDown { runner } => {
-                self.reach_fallback(runner)?;
+            Step::MoveFallbackDown { entry } => {
+                self.reach_fallback(entry)?;
                 self.shifted(KeyCode::Down);
             }
-            Step::RemoveFallback { runner } => {
-                self.reach_fallback(runner)?;
+            Step::RemoveFallback { entry } => {
+                self.reach_fallback(entry)?;
                 self.press(KeyCode::Char('x'));
             }
             Step::RemoveRunner { runner } => {
@@ -457,15 +534,15 @@ impl<'a> Driver<'a> {
             }
             Step::RunnersShow { runners } => {
                 let shown = self.table()?;
-                same(
-                    &shown,
-                    &runners.iter().map(|row| self.runner_in_text(row)).collect(),
-                )
+                let stated = runners.iter().enumerate();
+                let stated = stated.map(|(at, row)| self.runner_in_text(row, shown.get(at)));
+                same(&shown, &stated.collect())
             }
             Step::RunnerShows(stated) => {
                 let mut rows = self.table()?.into_iter();
                 let row = rows.find(|row| row.name == stated.name);
-                same(&row.ok_or("no such runner")?, &self.runner_in_text(stated))
+                let row = row.ok_or("no such runner")?;
+                same(&row, &self.runner_in_text(stated, Some(&row)))
             }
             Step::RuleShows(stated) => {
                 let seen = self.models()?;
@@ -482,6 +559,17 @@ impl<'a> Driver<'a> {
                     .look()
                     .fallbacks
                     .ok_or("no list of fallbacks is open")?;
+                let moves = self.on_a_copy(|driver| {
+                    for _ in 0..MOST_KEYS {
+                        driver.press(KeyCode::Up);
+                    }
+                    let keys = driver.look().rows.pop().unwrap_or_default();
+                    keys.contains(" move")
+                });
+                let shown = ShownFallbacks {
+                    moves,
+                    ..seen.shown
+                };
                 let in_text = |rows: &[ShownFallback]| {
                     let row = |row: &ShownFallback| ShownFallback {
                         model: row.model.as_ref().map(|model| self.theme.words(model)),
@@ -494,7 +582,7 @@ impl<'a> Driver<'a> {
                     others: in_text(&stated.others),
                     ..stated.clone()
                 };
-                same(&seen.shown, &stated)
+                same(&shown, &stated)
             }
             Step::CanSave { can } => {
                 let saves = self.on_a_copy(|driver| {
@@ -570,10 +658,20 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    /// `row` as this terminal paints it.
-    fn runner_in_text(&self, row: &ShownRunner) -> ShownRunner {
+    /// `row` as this terminal paints it. A list of names without room ends as it does in `painted`,
+    /// when what is there is its start.
+    fn runner_in_text(&self, row: &ShownRunner, painted: Option<&ShownRunner>) -> ShownRunner {
+        let all = row.fallbacks.as_ref();
+        let is_cut = |shown: &&String| {
+            let start = shown.strip_suffix(self.theme.ellipsis());
+            start.is_some_and(|start| {
+                !start.is_empty() && all.is_some_and(|all| all.starts_with(start))
+            })
+        };
+        let cut = painted.and_then(|painted| painted.fallbacks.as_ref());
         ShownRunner {
             model: row.model.as_ref().map(|model| self.theme.words(model)),
+            fallbacks: cut.filter(is_cut).or(all).cloned(),
             ..row.clone()
         }
     }
@@ -620,10 +718,27 @@ struct PaintedTable {
     on: Option<String>,
 }
 
+/// The row of the open list the keys are on.
+#[derive(Debug, Clone, PartialEq)]
+enum OnRow {
+    /// An entry, or a runner to add, by its place among them: two entries can read the same.
+    Listed(usize, String),
+    AnotherModel,
+    Search,
+    /// By the provider that heads it.
+    Model(String, String),
+    /// The older versions of a provider.
+    Older(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct PaintedFallbacks {
     shown: ShownFallbacks,
-    on: Option<String>,
+    on: Option<OnRow>,
+    /// Whether the row the keys are on is one of those on screen, whatever it is.
+    shows_keys: bool,
+    /// The models that can be added, while they are open.
+    models: Option<PaintedPicker>,
 }
 
 /// The screen as a person reads it.
@@ -647,7 +762,9 @@ impl Painted {
         let fallbacks = popup
             .as_ref()
             .filter(|_| models.is_none())
-            .and_then(|popup| PaintedFallbacks::read(grid, popup));
+            .and_then(|popup| PaintedFallbacks::read(grid, popup, writes));
+        let of_list = fallbacks.as_ref().and_then(|list| list.models.clone());
+        let models = models.or(of_list);
         let table = PaintedTable::read(grid, &rows);
         Self {
             rows,
@@ -661,21 +778,38 @@ impl Painted {
 }
 
 impl PaintedFallbacks {
-    fn read(grid: &Grid<'_>, popup: &PaintedPopup) -> Option<Self> {
-        let list = popup.parts.first()?.clone();
+    fn read(grid: &Grid<'_>, popup: &PaintedPopup, writes: bool) -> Option<Self> {
+        let mut list = popup.parts.first()?.clone();
+        let foot = popup.parts.last()?.clone();
+        let foot = foot.map(|y| grid.text(y, popup.columns.clone()).trim().to_string());
         let mut shown = ShownFallbacks {
             title: popup.heading.clone(),
+            foot: foot.collect::<Vec<_>>().join(" "),
             ..ShownFallbacks::default()
         };
+        let marked = |y: usize| {
+            let row = grid.text(y, popup.columns.clone());
+            row.trim_start().starts_with(grid.theme.cursor_glyph())
+        };
+        let shows_keys = writes || list.clone().any(marked);
         let mut on = None;
-        for y in list {
+        let mut models = None;
+        while let Some(y) = list.next() {
             let row = grid.text(y, popup.columns.clone()).trim_end().to_string();
+            let is_on = row.starts_with(grid.theme.cursor_glyph());
+            if row.contains(ANOTHER_MODEL) {
+                on = on.or(is_on.then_some(OnRow::AnotherModel));
+                let columns = popup.columns.start + 2..popup.columns.end;
+                models = PaintedPicker::read_in_list(grid, list, &columns);
+                break;
+            }
             let mut words = grid
                 .words(y, popup.columns.start + 2..popup.columns.end)
                 .into_iter();
             let Some((x, first)) = words.next() else {
                 continue;
             };
+            let place = shown.entries.len() + shown.others.len();
             let entries = if shown.add.is_empty() {
                 &mut shown.entries
             } else {
@@ -690,21 +824,49 @@ impl PaintedFallbacks {
                     let said = shown.empty.take().map(|said| format!("{said} "));
                     shown.empty = Some(said.unwrap_or_default() + &row);
                 }
-            } else if let Some((_, name)) = sign.filter(|_| x == popup.columns.start + 2) {
-                if row.starts_with(grid.theme.cursor_glyph()) {
-                    on = Some(name.to_string());
+            } else if let Some((_, says)) = sign.filter(|_| x == popup.columns.start + 2) {
+                if is_on {
+                    let sep = format!(" {} ", grid.theme.sep());
+                    let name = says.split(&sep).next().unwrap_or_default();
+                    on = Some(OnRow::Listed(place, name.to_string()));
                 }
+                // A model is no name of a runner, and has its provider at the right.
+                let beside = words.next().map(|(_, beside)| beside);
+                let is_runner = RunnerName::parse(says).is_ok();
+                let says = Some(says.to_string());
+                let (name, model) = if is_runner {
+                    (says, beside)
+                } else {
+                    (None, says)
+                };
                 entries.push(ShownFallback {
-                    name: name.to_string(),
-                    model: words.next().map(|(_, model)| model),
+                    name,
+                    model,
                     problem: None,
                 });
             } else if let Some(entry) = entries.last_mut() {
-                let said = entry.problem.take().map(|said| format!("{said} "));
-                entry.problem = Some(said.unwrap_or_default() + row.trim());
+                if grid.ink(x, y) == Ink::Warning {
+                    let said = entry.problem.take().map(|said| format!("{said} "));
+                    entry.problem = Some(said.unwrap_or_default() + row.trim());
+                } else if entry.name.is_some() {
+                    // Its model did not fit at the right of it.
+                    entry.model = Some(row.trim().to_owned());
+                }
             }
         }
-        Some(Self { shown, on })
+        let of_models = models.as_ref().filter(|_| on.is_none());
+        let of_models = of_models.and_then(|models| match (&models.on_fold, &models.on_row) {
+            _ if writes => Some(OnRow::Search),
+            (Some(provider), _) => Some(OnRow::Older(provider.clone())),
+            (_, Some((provider, model))) => Some(OnRow::Model(provider.clone(), model.clone())),
+            _ => None,
+        });
+        Some(Self {
+            shown,
+            on: on.or(of_models),
+            shows_keys,
+            models,
+        })
     }
 }
 

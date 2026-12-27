@@ -41,13 +41,14 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
-    build_decision_link, build_run_link, execute_bridge_command, http_status_for_error,
-    primary_decision_anchor, run_event_poller, runs_of_ticket, BridgeCommand,
+    asks_for_a_run, build_decision_link, build_run_link, code_items, execute_bridge_command,
+    has_workspaces, http_status_for_error, primary_decision_anchor, refusal_to_tell,
+    run_event_poller, runs_of_ticket, written_command, BridgeCommand, Commander,
     MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
-use yunta_client::not_started::{submit_from_ticket, Commander};
-use yunta_client::written_command::{run_name, RunChoice, WrittenCommand};
+use yunta_client::not_started::{submit_command, submit_event};
+use yunta_client::written_command::{run_name, RunChoice, RunQuestion, WrittenCommand};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, RunId};
@@ -57,16 +58,18 @@ use yunta_domain::ingestion::{
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    DecisionGetParams, DelegatedActor, IngestionSubmitResult, PublicEventRecord, RunIdParams,
+    Applied, DecisionGetParams, DelegatedActor, IngestionSubmitResult, PublicEventRecord,
+    RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, RunView};
+use yunta_render::plan::lines_after_command;
 use yunta_render::views::{checks_failed, failure_summary, stop_reason_label};
 
 use done::{Done, Requests, RestOfIssue};
 
 pub use adf::markdown_to_adf;
 pub use api::{
-    validate_issue_key, CommentSubject, JiraApiClient, JiraApiConfig, JIRA_BRIDGE_PROPERTY_KEY,
+    validate_issue_key, CommentCause, JiraApiClient, JiraApiConfig, JIRA_BRIDGE_PROPERTY_KEY,
 };
 pub use auth::{
     compute_jira_qsh, sign_jira_jwt, sign_jira_webhook, verify_jira_jwt, verify_jira_signature,
@@ -252,6 +255,10 @@ pub enum JiraWebhookOutcome {
     NotRelayed {
         reason: &'static str,
     },
+    /// The command changed nothing, and the person is told why on the issue.
+    CommandRefused {
+        refused: ProtocolError,
+    },
 }
 
 /// Formats a [`DecisionView`] as clean stacked Jira Markdown (converted via [`markdown_to_adf`])
@@ -292,14 +299,10 @@ fn jira_review(
         "\n**Review** `{}`\n\n",
         brief.question.replace('`', "'")
     ));
-    for line in &brief.attention {
-        md.push_str(&format!("- `{}`\n", line.replace('`', "'")));
-    }
+    md.push_str(&code_items(&brief.attention));
     if !brief.choices.is_empty() {
         md.push_str("\n**What happens next**\n\n");
-        for choice in &brief.choices {
-            md.push_str(&format!("- `{}`\n", choice.replace('`', "'")));
-        }
+        md.push_str(&code_items(&brief.choices));
     }
     if brief.needs_answers || brief.choices.is_empty() {
         md.push_str("\nA mapped reviewer can check the current choices and answer in Yunta.\n");
@@ -815,11 +818,189 @@ pub fn classify_jira_trust(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> 
     ContentTrust::Internal
 }
 
+/// What stands for a command in its refusal when more people read the issue than the command.
+const RESTRICTED_COMMAND: &str = "a command that not everybody here can read";
+
+/// What became of `command`, or of a part of it, as a comment on the issue of `ev` tells it: each
+/// line as code. Empty when there is nothing to tell.
+fn outcome_text(
+    ev: &JiraWebhookEvent,
+    command: &str,
+    outcome: Result<&Applied, &ProtocolError>,
+) -> String {
+    let lines = match outcome {
+        // The reason can repeat words of the command, so it stays out too.
+        Err(refused) if ev.comment_is_restricted => {
+            let why = "give it in Yunta to read why, because the reason can repeat it";
+            let refused = ProtocolError::new(refused.code, refused.rule.as_deref(), why);
+            lines_after_command(RESTRICTED_COMMAND, Err(&refused))
+        }
+        outcome => lines_after_command(command, outcome),
+    };
+    code_items(&lines).trim_end().to_owned()
+}
+
+/// Comments what became of the `command` of `ev`, once, on the issue the person wrote it on. The
+/// webhook does not wait for it, because a rate limit can hold a comment for a minute. The command
+/// is settled by then, so a comment Jira does not take is only logged.
+fn comment_outcome(
+    api: &JiraApiClient,
+    ev: &JiraWebhookEvent,
+    command: &str,
+    outcome: Result<&Applied, &ProtocolError>,
+) {
+    let text = outcome_text(ev, command, outcome);
+    if text.is_empty() {
+        return;
+    }
+    // Somebody Yunta does not know can ask for a run, and nothing spends their delivery.
+    let can_come_again = asks_for_a_run(command);
+    let api = api.clone();
+    let issue_key = ev.issue_key.clone();
+    let delivery = ev.webhook_event_id.clone();
+    tokio::spawn(async move {
+        let answer = Answer {
+            api: &api,
+            issue_key: &issue_key,
+            delivery: &delivery,
+        };
+        let posted = if can_come_again {
+            answer.post_once(&text).await
+        } else {
+            answer.post(&text).await
+        };
+        if let Err(err) = posted {
+            tracing::warn!(%issue_key, %delivery, error = %err, "failed to comment what became of a command");
+        }
+    });
+}
+
+/// The answer to a command, on the issue it was written on. A command gets one.
+#[derive(Clone, Copy)]
+struct Answer<'a> {
+    api: &'a JiraApiClient,
+    issue_key: &'a str,
+    delivery: &'a str,
+}
+
+impl<'a> Answer<'a> {
+    /// To the command of `ev`. `None` when the connector has no access to Jira's API.
+    fn to(state: &'a JiraServerState, ev: &'a JiraWebhookEvent) -> Option<Self> {
+        state.api.as_ref().map(|api| Self {
+            api,
+            issue_key: &ev.issue_key,
+            delivery: &ev.webhook_event_id,
+        })
+    }
+
+    fn cause(self) -> CommentCause<'a> {
+        CommentCause::Command {
+            delivery: self.delivery,
+        }
+    }
+
+    async fn is_posted(self) -> Result<bool, ProtocolError> {
+        let Self { api, issue_key, .. } = self;
+        api.has_delivery_comment(issue_key, self.cause()).await
+    }
+
+    async fn post(self, markdown: &str) -> Result<(), ProtocolError> {
+        let Self { api, issue_key, .. } = self;
+        let comment = markdown_to_adf(markdown);
+        api.post_comment(issue_key, &comment, self.cause()).await
+    }
+
+    /// Posts it unless another delivery of the command did.
+    async fn post_once(self, markdown: &str) -> Result<(), ProtocolError> {
+        if self.is_posted().await? {
+            return Ok(());
+        }
+        self.post(markdown).await
+    }
+}
+
+/// What a command that is not refused came to.
+enum Relayed {
+    /// `/yunta run` asked for runs.
+    Submitted(IngestionSubmitResult),
+    /// Another delivery brought the command before, and it has its answer.
+    AlreadyAnswered,
+    /// It does not say which of several runs it is for, so it went to none.
+    Asked(RunQuestion),
+    Ran {
+        verb: String,
+        applied: Applied,
+    },
+}
+
+async fn relay_command(
+    state: &JiraServerState,
+    ev: &JiraWebhookEvent,
+    command: &str,
+    commander: &Commander,
+) -> Result<Relayed, ProtocolError> {
+    let (client, config, answer) = (&*state.client, &state.config, Answer::to(state, ev));
+    let mut written = WrittenCommand::read(command)?;
+    if let BridgeCommand::Run(asked) = written.command {
+        let envelope = work_item_of(config, ev, Some(asked), None);
+        let refused = |command: &str, why: &ProtocolError| outcome_text(ev, command, Err(why));
+        let post = |text: String| async move {
+            match answer {
+                Some(answer) => answer.post_once(&text).await,
+                None => Ok(()),
+            }
+        };
+        let _waits = state.requests.begin(&ev.issue_key);
+        let submitted = submit_command(client, envelope, commander, refused, post).await?;
+        return Ok(Relayed::Submitted(submitted));
+    }
+    // A relay that signs its own payload can name the decision and the run beside the comment,
+    // also a run that no issue started. What the person wrote goes before it.
+    if let BridgeCommand::Decide { decision, .. } | BridgeCommand::Note { decision, .. } =
+        &mut written.command
+    {
+        if decision.is_none() {
+            decision.clone_from(&ev.decision_id);
+        }
+    }
+    if ev.comment_is_restricted {
+        written = written.in_private();
+    }
+    let person = Some(commander.person.clone());
+    let run_id = match ev.run_id.clone().filter(|_| written.run.is_none()) {
+        Some(named) => named,
+        None => {
+            // An answer is the last word about its comment. Sent again when fewer runs are left, a
+            // command that got a question would fit one of them, which its writer did not choose.
+            if let Some(answer) = answer {
+                if answer.is_posted().await? {
+                    return Ok(Relayed::AlreadyAnswered);
+                }
+            }
+            let fingerprint = WorkItemEnvelope::jira_fingerprint(&config.site_id, &ev.issue_key);
+            let runs = runs_of_ticket(client, fingerprint, person.clone()).await?;
+            let choice = written.choose_run(&runs).ok_or_else(|| {
+                ProtocolError::invalid(
+                    "missing_run_id",
+                    format!("no Yunta run associated with Jira issue `{}`", ev.issue_key),
+                )
+            })?;
+            match choice {
+                RunChoice::Run(run_id) => run_id,
+                RunChoice::Ask(question) => return Ok(Relayed::Asked(question)),
+            }
+        }
+    };
+    let verb = bridge_command_verb(&written.command).to_string();
+    let applied = execute_bridge_command(client, &run_id, written.command, person, None).await?;
+    Ok(Relayed::Ran { verb, applied })
+}
+
 async fn dispatch_jira_event(
     state: &JiraServerState,
     ev: JiraWebhookEvent,
 ) -> Result<JiraWebhookOutcome, ProtocolError> {
-    let (client, config, api) = (&*state.client, &state.config, state.api.as_ref());
+    let (client, config) = (&*state.client, &state.config);
     // Anti-loop immunity: ignore bot actor, Yunta comment properties, or raw bridge marker.
     if ev.actor_account_id == config.bot_account_id || ev.has_bridge_property {
         return Ok(JiraWebhookOutcome::IgnoredLoop);
@@ -833,62 +1014,40 @@ async fn dispatch_jira_event(
         return Ok(JiraWebhookOutcome::IgnoredLoop);
     }
 
-    let command = match ev.comment_body.as_deref() {
-        Some(comment) => WrittenCommand::read(comment)?,
-        None => None,
-    };
-
-    if let Some(mut command) = command {
-        if let BridgeCommand::Run(asked) = command.command {
-            let res = submit_issue(state, &ev, Some(asked), None).await?;
-            return Ok(JiraWebhookOutcome::Ingested(res));
-        }
-        // A relay that signs its own payload can name the decision and the run beside the comment,
-        // also a run that no issue started. What the person wrote goes before it.
-        if let BridgeCommand::Decide { decision, .. } | BridgeCommand::Note { decision, .. } =
-            &mut command.command
-        {
-            if decision.is_none() {
-                decision.clone_from(&ev.decision_id);
-            }
-        }
-        if ev.comment_is_restricted {
-            command = command.in_private();
-        }
-        let delegated = person_of(&ev);
-        let choice = match ev.run_id.clone().filter(|_| command.run.is_none()) {
-            Some(named) => RunChoice::Run(named),
-            // An answer is the last word about its comment. Sent again when fewer runs are left, the
-            // same command would fit one of them, which its writer did not choose.
-            None if has_answer(api, &ev).await? => {
-                return Ok(JiraWebhookOutcome::NotRelayed {
-                    reason: "already_answered",
-                });
-            }
-            None => {
-                let fingerprint =
-                    WorkItemEnvelope::jira_fingerprint(&config.site_id, &ev.issue_key);
-                let runs = runs_of_ticket(client, fingerprint, Some(delegated.clone())).await?;
-                command.choose_run(&runs).ok_or_else(|| {
-                    ProtocolError::invalid(
-                        "missing_run_id",
-                        format!("no Yunta run associated with Jira issue `{}`", ev.issue_key),
-                    )
-                })?
+    if let Some(command) = ev.comment_body.as_deref().and_then(written_command) {
+        let is_of_the_organization = trust_of_actor(config, &ev) == ContentTrust::Internal;
+        let commander = Commander {
+            person: person_of(&ev),
+            vouched: asks_for_a_run(command) && is_of_the_organization,
+        };
+        let tell = |outcome| {
+            if let Some(api) = &state.api {
+                comment_outcome(api, &ev, command, outcome);
             }
         };
-        let run_id = match choice {
-            RunChoice::Run(run_id) => run_id,
-            RunChoice::Ask(question) => {
-                answer_comment(api, &ev, &question.text).await?;
-                return Ok(JiraWebhookOutcome::NotRelayed {
+        return match relay_command(state, &ev, command, &commander).await {
+            Ok(Relayed::Submitted(res)) => Ok(JiraWebhookOutcome::Ingested(res)),
+            Ok(Relayed::AlreadyAnswered) => Ok(JiraWebhookOutcome::NotRelayed {
+                reason: "already_answered",
+            }),
+            Ok(Relayed::Asked(question)) => {
+                if let Some(answer) = Answer::to(state, &ev) {
+                    answer.post(&question.text).await?;
+                }
+                Ok(JiraWebhookOutcome::NotRelayed {
                     reason: question.reason,
-                });
+                })
+            }
+            Ok(Relayed::Ran { verb, applied }) => {
+                tell(Ok(&applied));
+                Ok(JiraWebhookOutcome::CommandRelayed { verb })
+            }
+            Err(refused) => {
+                let refused = refusal_to_tell(client, &commander, refused).await?;
+                tell(Err(&refused));
+                Ok(JiraWebhookOutcome::CommandRefused { refused })
             }
         };
-        let verb = bridge_command_verb(&command.command).to_string();
-        execute_bridge_command(client, &run_id, command.command, Some(delegated), None).await?;
-        return Ok(JiraWebhookOutcome::CommandRelayed { verb });
     }
 
     // Plain discussion comments without a `/yunta` command must never re-trigger issue ingestion.
@@ -898,14 +1057,15 @@ async fn dispatch_jira_event(
 
     let is_in = match is_triggered(config, &ev.labels, ev.status_name.as_deref()) {
         Some(triggered) => triggered,
-        None => client.call("workspace.enabled", &json!({})).await?,
+        None => has_workspaces(client).await?,
     };
     if !is_in {
         return Ok(JiraWebhookOutcome::IgnoredNoTrigger);
     }
 
-    let before = issue_before(config, &ev);
-    let res = submit_issue(state, &ev, None, before).await?;
+    let envelope = work_item_of(config, &ev, None, issue_before(config, &ev));
+    let _waits = state.requests.begin(&ev.issue_key);
+    let res = submit_event(client, envelope).await?;
     Ok(JiraWebhookOutcome::Ingested(res))
 }
 
@@ -964,51 +1124,15 @@ fn person_of(ev: &JiraWebhookEvent) -> DelegatedActor {
     }
 }
 
-/// Whether the comment of `ev` has an answer of the connector on its issue.
-async fn has_answer(
-    api: Option<&JiraApiClient>,
-    ev: &JiraWebhookEvent,
-) -> Result<bool, ProtocolError> {
-    let about = CommentSubject::Comment(&ev.webhook_event_id);
-    match api {
-        Some(api) => api.has_comment(&ev.issue_key, about).await,
-        None => Ok(false),
-    }
-}
-
-/// Answers the comment of `ev` on its issue, unless it has an answer already.
-async fn answer_comment(
-    api: Option<&JiraApiClient>,
-    ev: &JiraWebhookEvent,
-    markdown: &str,
-) -> Result<(), ProtocolError> {
-    if has_answer(api, ev).await? {
-        return Ok(());
-    }
-    let about = CommentSubject::Comment(&ev.webhook_event_id);
-    if let Some(api) = api {
-        let body = markdown_to_adf(markdown);
-        api.post_comment(&ev.issue_key, &body, about).await?;
-    }
-    Ok(())
-}
-
-/// Submits the issue of `ev`, with what a person `asked` for in a comment when one did, or with what
-/// the issue was `before` when `ev` only changed it. A comment is answered with what did not start.
-async fn submit_issue(
-    state: &JiraServerState,
+/// The issue of `ev` as work, with what a person `asked` for in a comment when one did, or with what
+/// the issue was `before` when `ev` only changed it.
+fn work_item_of(
+    config: &JiraBridgeConfig,
     ev: &JiraWebhookEvent,
     asked: Option<AskedWork>,
     before: Option<WorkItemPayload>,
-) -> Result<IngestionSubmitResult, ProtocolError> {
-    let config = &state.config;
-    let trusted = trust_of_actor(config, ev) == ContentTrust::Internal;
-    let commander = asked.is_some().then(|| Commander {
-        actor: person_of(ev),
-        trusted,
-        in_private: ev.comment_is_restricted,
-    });
-    let envelope = WorkItemEnvelope {
+) -> WorkItemEnvelope {
+    WorkItemEnvelope {
         source: WorkItemSource::Jira,
         external_id: ev.issue_key.clone(),
         fingerprint: WorkItemEnvelope::jira_fingerprint(&config.site_id, &ev.issue_key),
@@ -1025,7 +1149,7 @@ async fn submit_issue(
         },
         trigger_actor: WorkItemTriggerActor {
             external_account_id: ev.actor_account_id.clone(),
-            trusted,
+            trusted: trust_of_actor(config, ev) == ContentTrust::Internal,
         },
         content_trust: classify_jira_trust(config, ev),
         payload: issue_now(ev),
@@ -1035,11 +1159,7 @@ async fn submit_issue(
             bridge: config.reader_name.clone(),
             thread_ref: ev.issue_key.clone(),
         }),
-    };
-    let api = state.api.as_ref();
-    let answer = |text: String| async move { answer_comment(api, ev, &text).await };
-    let _waits = state.requests.begin(&ev.issue_key);
-    submit_from_ticket(&state.client, envelope, commander, answer).await
+    }
 }
 
 fn bridge_command_verb(cmd: &BridgeCommand) -> &'static str {
@@ -1254,16 +1374,16 @@ async fn deliver_jira_action(
 ) -> Result<bool, ProtocolError> {
     if let Some(ref comment) = action.comment {
         let comment_key = (action.run_id.clone(), action.event_position);
-        let about = CommentSubject::Event {
+        let cause = CommentCause::Event {
             run_id: action.run_id.as_str(),
             position: action.event_position,
         };
         if posted_comments.lock().await.contains(&comment_key)
-            || api.has_comment(&action.issue_key, about).await?
+            || api.has_delivery_comment(&action.issue_key, cause).await?
         {
             return Ok(false);
         }
-        api.post_comment(&action.issue_key, comment, about).await?;
+        api.post_comment(&action.issue_key, comment, cause).await?;
         let mut posted = posted_comments.lock().await;
         if posted.len() >= MAX_JIRA_CACHE_ENTRIES {
             posted.pop_first();
@@ -1490,7 +1610,6 @@ fn flush_jira_replay_store_blocking(path: &Path, entries: &[String]) -> Result<(
 struct JiraServerState {
     config: JiraBridgeConfig,
     client: Arc<HttpClient>,
-    /// Answers a command on its issue. `None` when the connector has no access to Jira's API.
     api: Option<JiraApiClient>,
     now_ms: JiraClock,
     requests: Requests,
@@ -1843,6 +1962,11 @@ async fn handle_jira_http_webhook(
             JiraWebhookOutcome::CommandRelayed { verb } => {
                 (StatusCode::OK, Json(json!({ "ok": true, "relayed": verb }))).into_response()
             }
+            JiraWebhookOutcome::CommandRefused { refused } => (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "refused": refused })),
+            )
+                .into_response(),
             JiraWebhookOutcome::NotRelayed { reason } => (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "relayed": false, "reason": reason })),

@@ -1,3 +1,4 @@
+import { useRouter } from "@tanstack/react-router";
 import {
   type PointerEvent,
   type RefObject,
@@ -18,9 +19,11 @@ import { CONFIRMATION } from "./Confirming";
 import { CLOSE_EVIDENCE, EvidencePane } from "./evidence/EvidencePane";
 import type { EvidenceSearch } from "./evidence/evidence";
 import { Header, SIDE_CHAT_BUTTON } from "./Header";
+import { comeBackTo, entryOf, placeAt } from "./leftPlace";
 import type { GivenFocus, LiveRun } from "./liveRun";
 import type { LiveRuns } from "./liveRuns";
-import { type RunScreen, RunScreenContext } from "./runScreen";
+import { relayId } from "./ModelRelay";
+import { OpenRows, type RunScreen, RunScreenContext } from "./runScreen";
 import type { ChatAct, MenuAct, Quoted } from "./runWindow";
 import { QUESTION_FIELD, SideChat } from "./SideChat";
 import { entryId, Thread } from "./thread/Thread";
@@ -61,10 +64,19 @@ export function RunWindowScreen({
   useMarkOpened(live, evidence.open);
 
   const pane = useRef<HTMLDivElement>(null);
-  const scroll = useSteadyScroll(pane);
-  const [rows, setRows] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const scroll = useSteadyScroll();
+  const { history } = useRouter();
+  const [left] = useState(() => (live.left?.entry === entryOf(history) ? live.left : null));
+  const [rows, setRows] = useState<ReadonlyMap<string, boolean>>(left?.rows ?? new Map());
+  const opened = useRef(rows);
+  opened.current = rows;
+  useLayoutEffect(() => {
+    // Once: what the person does from here on is newer.
+    live.left = null;
+    if (left) comeBackTo(left, scroll);
+  }, [live, left, scroll]);
   const [marked, setMarked] = useState<{ readonly entry: string } | null>(null);
-  const { leads, pickHere } = useWaysOut(live);
+  const { leads, pickHere } = useWaysOut(live, runs);
 
   // What the evidence was opened from takes the focus back.
   const opener = useRef<Element | null>(null);
@@ -124,10 +136,17 @@ export function RunWindowScreen({
         scroll.show(at);
         focusOn(at);
       },
-      fold: (id, row, open) =>
-        scroll.fold(row, () => flushSync(() => setRows((held) => new Map(held).set(id, open)))),
+      fold: (id, row, open) => {
+        const change = () => flushSync(() => setRows((held) => new Map(held).set(id, open)));
+        // What the evidence shows is in a pane of its own, which stays where it is.
+        if (pane.current?.contains(row)) scroll.fold(row, change);
+        else change();
+      },
+      leavesBy: (id) => {
+        live.left = placeAt(relayId(id), scroll, opened.current, history);
+      },
     };
-  }, [live, model, scroll, show, choose, hide, closeChat]);
+  }, [live, model, scroll, show, choose, hide, closeChat, history]);
 
   const foot = useRef<HTMLElement>(null);
   useRunKeys({ live, screen, evidence: evidence.open, closeEvidence, closeChat });
@@ -142,25 +161,31 @@ export function RunWindowScreen({
   };
   return (
     <RunScreenContext value={screen}>
-      <main
-        className="run-window"
-        data-evidence={evidence.open !== null}
-        data-chat={chatIsOpen}
-        onPointerDownCapture={press}
-      >
-        <Header leads={leads} onPick={pick} />
-        <Thread pane={pane} scroll={scroll} rows={rows} marked={marked} decision={decision} />
-        <footer ref={foot} className="run-foot" tabIndex={-1}>
-          <div className="run-col">
-            <Box />
-          </div>
-        </footer>
-        {evidence.open ? (
-          <EvidencePane evidence={evidence.open} chosen={evidence.chosen} onClose={closeEvidence} />
-        ) : null}
-        {chatIsOpen ? <SideChat /> : null}
-        <GoesWhereItAsks live={live} scroll={scroll} foot={foot} />
-      </main>
+      <OpenRows value={rows}>
+        <main
+          className="run-window"
+          data-evidence={evidence.open !== null}
+          data-chat={chatIsOpen}
+          onPointerDownCapture={press}
+        >
+          <Header leads={leads} onPick={pick} />
+          <Thread pane={pane} scroll={scroll} rows={rows} marked={marked} decision={decision} />
+          <footer ref={foot} className="run-foot" tabIndex={-1}>
+            <div className="run-col">
+              <Box />
+            </div>
+          </footer>
+          {evidence.open ? (
+            <EvidencePane
+              evidence={evidence.open}
+              chosen={evidence.chosen}
+              onClose={closeEvidence}
+            />
+          ) : null}
+          {chatIsOpen ? <SideChat /> : null}
+          <GoesWhereItAsks live={live} scroll={scroll} foot={foot} />
+        </main>
+      </OpenRows>
     </RunScreenContext>
   );
 }

@@ -8,27 +8,29 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
-use yunta_client::not_started::{Commander, NotStarted};
+use yunta_client::bridge::Commander;
+use yunta_client::not_started::{note, submit};
 use yunta_domain::ingestion::{
     AskedWork, ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
     WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
 };
-use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{
-    DelegatedActor, IngestedRun, IngestionSubmitParams, IngestionSubmitResult,
-};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::IngestedRun;
+use yunta_render::plan::lines_after_command;
 
 use super::{
-    map_err_response, markdown_section_block, workspaces, SlackServerState, SlackSlashForm,
+    blocks::escape_slack_text, markdown_section_block, SlackServerState, SlackSlashForm,
     MILLIS_PER_SECOND,
 };
 
-/// Submits what the person `asked` for and introduces each run that starts in the channel.
+/// Submits what `commander` `asked` for and introduces each run that starts in the channel. The
+/// error is why there is none.
 pub(super) async fn start_work(
     state: &SlackServerState,
     form: &SlackSlashForm,
+    commander: &Commander,
     asked: AskedWork,
-) -> Response {
+) -> Result<Response, ProtocolError> {
     let config = &state.config;
     let channel = Some(form.channel_id.trim())
         .filter(|channel| !channel.is_empty())
@@ -41,60 +43,33 @@ pub(super) async fn start_work(
         let workflow = asked.workflow.as_ref().unwrap_or(&config.default_workflow);
         format!("Slack run ({workflow})")
     });
-    let envelope = envelope_of(state, form, channel, thread, &title, asked.clone());
+    let envelope = envelope_of(state, form, channel, thread, &title, asked);
     let work = envelope.fingerprint.clone();
-    let commander = Commander {
-        actor: DelegatedActor {
-            provider: "slack".into(),
-            external_account_id: form.user_id.clone(),
-            webhook_event_id: envelope.idempotency_key.clone(),
-        },
-        trusted: envelope.trigger_actor.trusted,
-        in_private: false,
-    };
-    let submitted: Result<IngestionSubmitResult, ProtocolError> = state
-        .client
-        .call(
-            "ingestion.submit",
-            &IngestionSubmitParams {
-                envelope,
-                cooldown_ms: None,
-            },
-        )
-        .await;
-    let told = match NotStarted::of(Some(&asked), &submitted) {
-        Some(not_started) => {
-            let told = not_started.answer_to(&commander, &state.client, &work);
-            // A daemon that cannot take work can be one that says nothing of its runs either.
-            let refusals = || commander.trusted.then(|| not_started.refusals());
-            told.await.unwrap_or_else(|_| refusals())
-        }
-        None => None,
-    };
-    let runs = match (submitted, &told) {
-        (Ok(submitted), _) => submitted.runs,
-        (Err(_), Some(told)) => return privately(told, &[]),
-        (Err(error), None) if error.code == ErrorCode::Forbidden => {
-            return workspaces::unavailable()
-        }
-        (Err(error), None) => return map_err_response(error),
-    };
-    let started: Vec<_> = runs.iter().filter(|run| run.started).collect();
+    let answer = submit(&state.client, envelope).await?;
+
+    let started: Vec<_> = answer.runs.iter().filter(|run| run.started).collect();
     // The thread of the command can hold one run. Several get a message each in the channel.
     let thread = thread.filter(|_| started.len() == 1);
     for run in &started {
         introduce(state, channel, thread, run, &title).await;
     }
+    let refused =
+        |command: &str, why: &ProtocolError| lines_after_command(command, Err(why)).join("\n");
+    let rest = note(&state.client, commander, &work, &answer, refused).await;
+    let rest = rest.unwrap_or_else(|error| {
+        tracing::warn!(error = %error, "failed to read what a command leaves without a new run");
+        Some("Some of this work has no new run, and Yunta cannot say more now.".into())
+    });
     let ids = |runs: &[&IngestedRun]| -> Vec<_> {
         runs.iter().map(|run| run.run_id.to_string()).collect()
     };
-    let all: Vec<_> = runs.iter().collect();
-    let text = match told {
-        Some(told) if started.is_empty() => told,
-        Some(told) => format!("Run submitted ({}).\n\n{told}", ids(&started).join(", ")),
+    let all: Vec<_> = answer.runs.iter().collect();
+    let text = match rest.as_deref().map(escape_slack_text) {
+        Some(rest) if started.is_empty() => rest,
+        Some(rest) => format!("Run submitted ({}).\n\n{rest}", ids(&started).join(", ")),
         None => format!("Run submitted ({}).", ids(&all).join(", ")),
     };
-    privately(&text, &ids(&all))
+    Ok(privately(&text, &ids(&all)))
 }
 
 /// The answer that only the person who sent the command sees, with the `runs` that have its work.

@@ -41,6 +41,10 @@ fn selected_destination(store: &DesktopStore) -> Option<FactorySection> {
     }
 }
 
+/// Room for the warnings of a start, with most of the page still under it. What does not fit ends
+/// in an ellipsis, and a screen reader reads it whole.
+const NOTICE_LINES: usize = 3;
+
 impl MainWindow {
     pub(super) fn navigate(
         &mut self,
@@ -371,16 +375,19 @@ impl MainWindow {
         let inbox = selected_destination(s) == Some(FactorySection::Inbox);
         let file = current.is_some_and(|tab| matches!(tab.kind, TabKind::File { .. }));
         let bar = div()
+            .debug_selector(|| "status-row".to_string())
             .flex()
             .items_center()
             .flex_shrink_0()
             .gap(t.scaled(14.))
             .px(t.scaled(15.))
-            .h(t.scaled(STATUS_BAR_HEIGHT_PX))
+            .py(t.scaled(3.))
+            .min_h(t.scaled(STATUS_BAR_HEIGHT_PX))
             .bg(t.surface_subtle())
             .border_t_1()
             .border_color(t.border_subtle())
             .text_size(t.scaled(12.))
+            .line_height(t.scaled(18.))
             .text_color(t.ink_muted())
             .overflow_hidden()
             .whitespace_nowrap()
@@ -427,8 +434,14 @@ impl MainWindow {
             .when_some(s.status_notice.as_ref(), |row, n| {
                 row.child(
                     div()
+                        .id("status-notice")
+                        .debug_selector(|| "status-notice".to_string())
+                        .role(gpui::Role::Status)
+                        .aria_label(n.message.clone())
                         .min_w_0()
-                        .truncate()
+                        .whitespace_normal()
+                        .line_clamp(NOTICE_LINES)
+                        .text_ellipsis()
                         .text_color(if n.is_error {
                             t.tone_danger_fg()
                         } else {

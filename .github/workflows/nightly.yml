@@ -42,15 +42,28 @@ jobs:
           build-warnings: ""
           rustflags: ""
           cache-save-if: "false"
+      # nextest's own prebuilt binary, checked against the digest the action
+      # records for that release.
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: nextest@0.9.152
       - name: install bubblewrap for Linux confinement suites
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap && (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true)
-      - name: run replay corpus, schema, pack, and workspace test suites
+      - name: build the binaries and check schemas and packs
         run: |
           cargo build --bin yunta --bin yunta-worker --locked
           cargo xtask schema --check
           cargo xtask packs
-          cargo test -p yunta-engine --test replay_corpus --locked
-          cargo test --workspace --locked --no-fail-fast
+      - name: run replay corpus and workspace test suites
+        id: tests
+        run: |
+          cargo nextest run --profile ci -p yunta-engine --test replay_corpus --locked
+          cargo nextest run --profile ci --workspace --locked
+      # nextest does not run doctests. They run whether or not a test failed,
+      # so one run reports both.
+      - name: run workspace doctests
+        if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+        run: cargo test --workspace --doc --locked --no-fail-fast
 
   canary:
     uses: ./.github/workflows/canary.yml # zizmor: ignore[self-repository]

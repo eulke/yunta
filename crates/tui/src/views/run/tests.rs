@@ -6,6 +6,7 @@
 //! - [`answering`]: what a person has to have seen before a key signs.
 //! - [`keys`]: that the row of keys and `?` say what each key does.
 //! - [`models`]: the model a stopped run goes on with, and the picker it is chosen in.
+//! - [`relay`]: another model in the row of a step.
 //!
 //! [`Seen`] is the grid in the parts a person tells apart. It is read by the lines and the frames
 //! that divide them, so a part that is not where it should be is not found. A [`Terminal`] is
@@ -35,6 +36,7 @@ mod keys;
 mod models;
 mod reading;
 mod recorded;
+mod relay;
 mod script;
 mod states;
 
@@ -67,13 +69,13 @@ fn same<T: PartialEq + Debug>(seen: &T, stated: &T) -> Outcome {
     }
 }
 
-/// `words` as they compare whatever rows they were broken in: with no space, no frame and no
-/// backtick, in the glyphs of `theme`.
+/// `words` as they compare whatever rows they were broken in: with no space, no frame, no line
+/// along what another model says and no backtick, in the glyphs of `theme`.
 fn squash(words: &str, theme: &TuiTheme) -> String {
     let words = theme.words(words);
     let kept = words
         .chars()
-        .filter(|letter| !letter.is_whitespace() && !"`│┌┐└┘─|+".contains(*letter));
+        .filter(|letter| !letter.is_whitespace() && !"`│┌┐└┘─|+┆:".contains(*letter));
     kept.collect()
 }
 

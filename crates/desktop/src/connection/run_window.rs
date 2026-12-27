@@ -25,7 +25,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, DecisionGetParams, DecisionMarkOpenedParams, DecisionResolveResult, Method,
     ProviderModelsParams, RunChangesParams, RunDeleteResult, RunEventsParams, RunGrantResult,
-    RunIdParams, RunPlanParams, SideChatGetParams,
+    RunIdParams, RunPlanParams, RunResumeResult, RunStartResult, SideChatGetParams,
 };
 use yunta_protocol::views::{ProviderModelsView, ProviderStatusView, RunView, VoiceMessage};
 use yunta_render::new_run;
@@ -352,9 +352,10 @@ impl DaemonConnection {
             return;
         }
         match opens {
-            Opens::Run(next) => {
+            Opens::Run { run, warnings } => {
                 self.store.update(cx, |s, cx| {
-                    s.show_run_after(&place.run, &next);
+                    s.run_began_with(s.run_place(&run), &warnings);
+                    s.show_run_after(&place.run, &run);
                     cx.notify();
                 });
                 self.sync_active_session_data(cx);
@@ -539,7 +540,19 @@ impl DaemonConnection {
             ),
             Call::Stop(params) => self.act_on_the_run(place, Method::RunStop, params, cx),
             Call::Close(params) => self.act_on_the_run(place, Method::RunClose, params, cx),
-            Call::Resume(params) => self.act_on_the_run(place, Method::RunResume, params, cx),
+            Call::Resume(params) => self.ask_for_run(
+                place,
+                Method::RunResume,
+                params,
+                cx,
+                |conn, place, answer: Result<RunResumeResult, _>, cx| match answer {
+                    Ok(result) => {
+                        conn.run_moved(place, &result.run, cx);
+                        conn.tell_run(place, cx, |window, now| window.resumed(result, now));
+                    }
+                    Err(error) => conn.tell_run(place, cx, |window, _| window.refused(error)),
+                },
+            ),
             Call::Delete(params) => self.ask_for_run(
                 place,
                 Method::RunDelete,
@@ -558,10 +571,10 @@ impl DaemonConnection {
                 Method::RunStart,
                 *params,
                 cx,
-                |conn, place, answer: Result<RunView, _>, cx| match answer {
-                    Ok(run) => {
-                        conn.run_moved(place, &run, cx);
-                        conn.tell_run(place, cx, |window, _| window.started(&run.id));
+                |conn, place, answer: Result<RunStartResult, _>, cx| match answer {
+                    Ok(started) => {
+                        conn.run_moved(place, &started.run, cx);
+                        conn.tell_run(place, cx, |window, _| window.started(started));
                     }
                     Err(error) => conn.tell_run(place, cx, |window, _| window.refused(error)),
                 },

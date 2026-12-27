@@ -14,7 +14,7 @@ use yunta_domain::id::{RunId, RunRef, RunRefMatch};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::RunView;
 
-use crate::bridge::{command_line, parse_bridge_command_args_with_run, BridgeCommand, LINE_BREAKS};
+use crate::bridge::{after_yunta, parse_bridge_command_args_with_run, BridgeCommand, LINE_BREAKS};
 use crate::command_words;
 
 /// The flag that names the run of a command.
@@ -55,9 +55,10 @@ pub struct RunQuestion {
 }
 
 impl WrittenCommand {
-    /// Reads the first command line of a comment, outside its code blocks. `None` when it has none.
-    pub fn read(comment: &str) -> Result<Option<Self>, ProtocolError> {
-        command_line(comment)?.map(Self::from_line).transpose()
+    /// Reads `written`, the line that [`bridge::written_command`](crate::bridge::written_command)
+    /// found in a comment.
+    pub fn read(written: &str) -> Result<Self, ProtocolError> {
+        Self::from_line(after_yunta(written))
     }
 
     /// Reads `line`, what follows `/yunta`.
@@ -201,6 +202,7 @@ pub(crate) fn code(text: &str) -> String {
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
     use super::*;
+    use crate::bridge::written_command;
     use serde_json::json;
     use yunta_domain::document::TokenTotals;
     use yunta_domain::id::DecisionId;
@@ -232,8 +234,8 @@ pub(crate) mod tests {
         RunId::parse(format!("01JGT5Z0Q7W8E9R4F2K9QA00{place:02}")).unwrap()
     }
 
-    fn read(line: &str) -> WrittenCommand {
-        WrittenCommand::read(line).unwrap().unwrap()
+    fn read(comment: &str) -> WrittenCommand {
+        WrittenCommand::read(written_command(comment).unwrap()).unwrap()
     }
 
     fn goes_to(run: &RunId) -> Option<RunChoice> {
@@ -387,7 +389,7 @@ pub(crate) mod tests {
              \n- `QA0001` (`mobile`, `yunta/fix`) is waiting: `/yunta --run QA0001 stop`\
              \n- `QA0000` (`shop`, `yunta/fix`) is running: `/yunta --run QA0000 stop`"
         );
-        assert_eq!(WrittenCommand::read(&question.text).unwrap(), None);
+        assert_eq!(written_command(&question.text), None);
 
         // A command too long to repeat is asked for with its flag alone.
         let long = format!("/yunta say {}", "word ".repeat(LONGEST_QUESTION / 5));
@@ -543,6 +545,5 @@ pub(crate) mod tests {
         assert_eq!(named.run.as_deref(), Some("4F2K9Q"));
         let session = Some("--run".to_owned());
         assert!(matches!(named.command, BridgeCommand::Say { session: of, .. } if of == session));
-        assert_eq!(WrittenCommand::read("Looks good to me").unwrap(), None);
     }
 }

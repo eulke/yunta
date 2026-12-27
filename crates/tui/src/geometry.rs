@@ -145,6 +145,28 @@ pub fn truncate_to_width(text: &str, max_cols: usize, ellipsis: &str) -> String 
     out
 }
 
+/// `text` in at most `max_cols` cells, with its start left out behind `ellipsis` when it does not
+/// fit. For the names a gateway gives its models, which differ in how they end:
+/// `…aude-opus-5-6-eu-west`.
+#[must_use]
+pub fn keep_end(text: &str, max_cols: usize, ellipsis: &str) -> String {
+    let clean = sanitize_terminal_text(text);
+    if display_width(&clean) <= max_cols {
+        return clean;
+    }
+    let Some(room) = max_cols.checked_sub(display_width(ellipsis)) else {
+        return truncate_to_width(ellipsis, max_cols, "");
+    };
+    let mut used = 0;
+    let end = clean.graphemes(true).rev().take_while(|grapheme| {
+        used += grapheme_cells(grapheme);
+        used <= room
+    });
+    let end: Vec<&str> = end.collect();
+    let end = end.into_iter().rev();
+    std::iter::once(ellipsis).chain(end).collect()
+}
+
 /// Truncates and right-pads `text` with ASCII spaces so the result occupies
 /// exactly `exact_cols` display cells (or `exact_cols - 1` + space if a wide
 /// glyph would overshoot, always guaranteeing `display_width(out) == exact_cols`).
@@ -331,6 +353,18 @@ mod tests {
         let dirty = "\x1b[31mred\x1b[0m\x1b]8;;https://evil\x07link\x1bPtmux;payload\x1b\\\x1b_G=kitty\x1b\\\u{009B}32mgreen\u{009D}0;title\u{009C}\u{202E}ok\tnow";
         assert_eq!(sanitize_terminal_text(dirty), "redlinkgreenok now");
         assert_eq!(display_width(dirty), "redlinkgreenok now".len());
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_end_in_the_cells_it_has() {
+        let name = "corp/anthropic-claude-opus-5-6-eu-west";
+        assert_eq!(keep_end(name, 38, "…"), name);
+        assert_eq!(keep_end(name, 22, "…"), "…aude-opus-5-6-eu-west");
+        assert_eq!(keep_end(name, 12, "..."), "...6-eu-west");
+        for (cells, kept) in [(3, "..."), (2, ".."), (0, "")] {
+            assert_eq!(keep_end(name, cells, "..."), kept);
+        }
+        assert_eq!(keep_end("日本語", 4, "…"), "…語", "half a glyph is none");
     }
 
     #[test]

@@ -629,6 +629,7 @@ export type DecisionResolveResult = {
   picked?: ExactModel | null | undefined;
   rebound?: Array<RunnerChangeView> | undefined;
   run: RunView;
+  warnings?: Array<string> | undefined;
 };
 
 export type DecisionState = {
@@ -853,6 +854,8 @@ export type EventBody = {
 } | {
   kind: "run_resumed";
   runner_override?: RunnerName | null | undefined;
+  step?: NodePath | null | undefined;
+  versions?: Record<string, RunnerVersions> | undefined;
 } | {
   kind: "run_finished";
   outcome: RunOutcome;
@@ -867,12 +870,14 @@ export type EventBody = {
 } | {
   config: RunnerConfig;
   kind: "runner_rebound";
-  model?: ExactModel | null | undefined;
   runner: RunnerName;
+  versions?: Record<string, RunnerVersions> | undefined;
+  warnings?: Array<string> | undefined;
 } | {
   asked: ModelPick;
   kind: "model_picked";
   pick: PickedModel;
+  warnings?: Array<string> | undefined;
 } | {
   base_commit: string;
   kind: "node_started";
@@ -914,13 +919,13 @@ export type EventBody = {
 } | {
   cli?: KnownCli | null | undefined;
   effort?: string | null | undefined;
+  goes_on_from?: SessionId | null | undefined;
   kind: "session_opened";
   launch: SessionLaunch;
   model: string;
   model_name?: string | null | undefined;
   node: NodePath;
   provider: ProviderId;
-  requested_model?: string | null | undefined;
   resume_handle?: string | null | undefined;
   review_role?: RunnerName | null | undefined;
   runner_name?: RunnerName | null | undefined;
@@ -928,8 +933,12 @@ export type EventBody = {
   task?: TaskId | null | undefined;
   visit: number;
 } | {
+  because?: RelayCause | null | undefined;
+  effort?: string | null | undefined;
+  instead_of?: string | null | undefined;
   kind: "session_model_resolved";
   model: string;
+  model_name: string;
   session: SessionId;
 } | {
   allocation?: TurnAllocation | null | undefined;
@@ -1272,6 +1281,17 @@ export type ExchangeState = {
   reason: string;
 };
 
+export type ExecutionFallback = {
+  kind: "runner";
+  name: RunnerName;
+} | {
+  effort?: string | null | undefined;
+  kind: "model";
+  model?: ExactModel | null | undefined;
+  provider: ProviderId;
+  rule: string;
+};
+
 export type ExecutionMode = "local" | "remote_only";
 
 export type ExecutionPlan = {
@@ -1298,7 +1318,7 @@ export type ExecutionRunner = {
     run?: LaunchIssueView | undefined;
   };
   effort?: string | null | undefined;
-  fallback: Array<RunnerName>;
+  fallback: Array<ExecutionFallback>;
   model?: ExactModel | null | undefined;
   name: RunnerName;
   provider: ProviderId;
@@ -1370,6 +1390,9 @@ export type Failure = {
   cause: SessionFailureCause;
   kind: "session";
 } | {
+  kind: "independence";
+  reason: string;
+} | {
   criterion: string;
   kind: "contested";
   reason: string;
@@ -1396,7 +1419,9 @@ export type Failure = {
   kind: "launch_refused";
 };
 
-export type FailureKind = "criteria" | "guards" | "scope" | "protected" | "silenced" | "document" | "findings" | "notes" | "command" | "merge" | "forge" | "session" | "contested" | "cap" | "checkout" | "interrupted" | "infra" | "launch_refused";
+export type FailureKind = "criteria" | "guards" | "scope" | "protected" | "silenced" | "document" | "findings" | "notes" | "command" | "merge" | "forge" | "session" | "independence" | "contested" | "cap" | "checkout" | "interrupted" | "infra" | "launch_refused";
+
+export type Fallback = string;
 
 export type FieldRules = {
   blocked?: Record<string, string> | undefined;
@@ -2942,11 +2967,20 @@ export type Receipt = {
 };
 
 export type ReceiptSession = {
+  cli?: KnownCli | null | undefined;
+  earlier_stand_ins?: Array<StandInView> | undefined;
+  goes_on_from?: SessionId | null | undefined;
+  id: SessionId;
   launch: SessionLaunch;
   model: string;
   model_name: string;
+  node: NodePath;
   provider: ProviderId;
+  role?: RunnerName | null | undefined;
   sandbox: string;
+  stand_in?: StandInView | null | undefined;
+  task?: TaskId | null | undefined;
+  took_over?: TookOverView | null | undefined;
 };
 
 export type RecommendationView = {
@@ -2994,6 +3028,8 @@ export type RejudgmentReceipt = {
   parent_receipt: Digest;
   passed: boolean;
 };
+
+export type RelayCause = "flagged" | "unavailable" | "overloaded" | "down" | "out_of_quota" | "not_allowed" | "could_not_start";
 
 export type RemediationAction = {
   kind: "init_project";
@@ -3148,7 +3184,7 @@ export type RunListParams = {
 
 export type RunModels = {
   picks?: Array<PickedModel> | undefined;
-  runners?: Record<string, ExactModel> | undefined;
+  runners?: Record<string, RunnerVersions> | undefined;
 };
 
 export type RunOutcome = "delivered" | "no_changes";
@@ -3232,6 +3268,12 @@ export type RunResumeParams = {
   runner_override?: RunnerName | null | undefined;
 };
 
+export type RunResumeResult = {
+  model?: ExactModel | null | undefined;
+  run: RunView;
+  warnings?: Array<string> | undefined;
+};
+
 export type RunStartParams = {
   ask_always?: boolean | undefined;
   base?: string | null | undefined;
@@ -3248,6 +3290,37 @@ export type RunStartParams = {
   work_item?: string | null | undefined;
   workflow: string;
   workspace?: string | null | undefined;
+};
+
+export type RunStartResult = {
+  base_sha: string;
+  branch?: string | null | undefined;
+  decisions: Array<DecisionSummaryView>;
+  delivery: Array<DeliveryView>;
+  failures?: Array<NodeFailureView> | undefined;
+  findings: Array<FindingView>;
+  follows?: RunFollows | null | undefined;
+  head_commit: string;
+  id: RunId;
+  outcome?: RunOutcome | null | undefined;
+  project?: string | null | undefined;
+  pull_request?: PullRequestView | null | undefined;
+  receipt?: Digest | null | undefined;
+  request?: string | null | undefined;
+  revision: number;
+  route: RouteView;
+  sessions: Array<SessionView>;
+  status: RunStatus;
+  stop_reason?: StopReason | null | undefined;
+  stopped_on?: StoppedSessionView | null | undefined;
+  target?: RunTarget | null | undefined;
+  tasks: Array<TaskView>;
+  trees: Array<TreeView>;
+  usage: UsageView;
+  warnings?: Array<string> | undefined;
+  work_item_fingerprint?: string | null | undefined;
+  worker_recovery?: WorkerRecoveryView | null | undefined;
+  workflow: string;
 };
 
 export type RunStatsParams = {
@@ -3333,7 +3406,7 @@ export type RunnerChangeView = {
 
 export type RunnerConfig = {
   effort?: string | null | undefined;
-  fallback?: Array<RunnerName> | undefined;
+  fallback?: Array<Fallback> | undefined;
   model?: string | null | undefined;
   provider: ProviderId;
 };
@@ -3347,6 +3420,11 @@ export type RunnerModelView = {
 };
 
 export type RunnerName = string;
+
+export type RunnerVersions = {
+  fallback?: Record<string, ExactModel> | undefined;
+  own?: ExactModel | null | undefined;
+};
 
 export type SandboxBackend = "seatbelt" | "bubblewrap" | "external";
 
@@ -3464,6 +3542,12 @@ export type SessionFailureCause = {
 } | {
   cause: "refused_model";
 } | {
+  cause: "flagged_request";
+} | {
+  cause: "disallowed_model";
+  detail: string;
+  stand_in: StandInView;
+} | {
   cause: "refused_final";
   detail: string;
 } | {
@@ -3511,7 +3595,10 @@ export type SessionView = {
   active: boolean;
   backend: SandboxBackend;
   cli?: KnownCli | null | undefined;
+  distinct?: Distinct | null | undefined;
+  earlier_stand_ins?: Array<StandInView> | undefined;
   effort?: string | null | undefined;
+  goes_on_from?: SessionId | null | undefined;
   id: SessionId;
   model: string;
   model_name: string;
@@ -3519,6 +3606,7 @@ export type SessionView = {
   parked: boolean;
   provider: string;
   runner: string;
+  stand_in?: StandInView | null | undefined;
   took_over?: TookOverView | null | undefined;
   visit: number;
 };
@@ -3552,8 +3640,10 @@ export type SideChatExchange = {
   cites: Array<RunReference>;
   draft?: string | null | undefined;
   id: number;
+  model_name?: string | null | undefined;
   moment: string;
   question: string;
+  stand_in?: StandInView | null | undefined;
   state: ExchangeState;
 };
 
@@ -3597,6 +3687,13 @@ export type SourceId = string;
 export type StageWaitFor = "merged" | "pr_opened";
 
 export type StaleApprovalPolicy = "sync_before_approval" | "require_reapproval";
+
+export type StandInView = {
+  because?: RelayCause | null | undefined;
+  effort?: string | null | undefined;
+  from: string;
+  model_name: string;
+};
 
 export type StatsView = {
   cache_hit_rate: number;
@@ -3793,6 +3890,7 @@ export type ThreadEntryBody = {
   findings: Array<FindingView>;
   kind: "step";
   label: string;
+  model_changed?: boolean | undefined;
   node: NodePath;
   output?: string | null | undefined;
   sessions: Array<SessionId>;
@@ -3800,6 +3898,7 @@ export type ThreadEntryBody = {
   summary: string;
   task?: TaskId | null | undefined;
   visit: number;
+  why?: string | null | undefined;
 } | {
   by: string;
   idempotency_key?: string | null | undefined;
@@ -3922,7 +4021,7 @@ export type TokenView = {
 };
 
 export type TookOverView = {
-  because: string;
+  because: RelayCause;
   from: string;
 };
 
@@ -4007,6 +4106,7 @@ export type VoiceMessage = {
   run_id: RunId;
   seq: number;
   session_id: SessionId;
+  stand_in?: StandInView | null | undefined;
   text: string;
   tool_call?: ToolCallView | null | undefined;
   turn?: number | null | undefined;
@@ -4649,6 +4749,7 @@ export const PROTOCOL_METHODS = [
   "initiative.resume",
   "initiative.abort",
   "deployment.status",
+  "delegation.claim",
   "worker.register",
   "worker.claim",
   "worker.heartbeat",
@@ -4797,7 +4898,7 @@ export interface MethodMap {
   };
   "run.start": {
     params: RunStartParams;
-    result: RunView;
+    result: RunStartResult;
     minRole: "runner";
     errors: ProtocolErrorCode;
   };
@@ -4824,7 +4925,7 @@ export interface MethodMap {
   };
   "run.resume": {
     params: RunResumeParams;
-    result: RunView;
+    result: RunResumeResult;
     minRole: "runner";
     errors: ProtocolErrorCode;
   };
@@ -5473,6 +5574,12 @@ export interface MethodMap {
   "deployment.status": {
     params: DeploymentStatusParams;
     result: DeploymentStatusResult;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "delegation.claim": {
+    params: DelegatedActor;
+    result: AckResult;
     minRole: "admin";
     errors: ProtocolErrorCode;
   };

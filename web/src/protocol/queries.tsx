@@ -1400,9 +1400,10 @@ export function useRunMutations() {
       onSuccess: (run) => invalidateRuns(run.id),
     }),
     resumeRun: useMutation({
+      // The answer comes once the resume is recorded, so its warnings show while the run goes on.
       mutationFn: (params: RunResumeParams) =>
         yuntaClient.call("run.resume", { ...params, return_after_commit: true }),
-      onSuccess: (run) => invalidateRuns(run.id),
+      onSuccess: ({ run }) => invalidateRuns(run.id),
     }),
     grantRun: useMutation({
       mutationFn: (params: RunGrantParams) => yuntaClient.call("run.grant", params),

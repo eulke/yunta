@@ -656,12 +656,29 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
     let (status, answer) = server.comment(&bridge, "PAY-1", 3, run).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answers(), [joined.as_str()]);
+
+    // The connector alone knows bob, who works there.
+    let bob = ("acct-bob", "atlassian");
+    let nothing = "/yunta run nothing --project mobile";
+    let sent = server.comment_by(bob, &bridge, "PAY-1", 4, nothing);
+    let (status, answer) = sent.await;
+    let refused = (status, &answer["refused"]["rule"]);
+    assert_eq!(refused, (200, &json!("not_found")), "{answer}");
+    let answers = || server.comments_that_say("PAY-1", "fix: ");
+    until("the answer on the issue", || !answers().is_empty()).await;
+    assert_eq!(
+        answers(),
+        [
+            "not found [not_found]: /yunta run nothing --project mobile\n\
+          fix: verify 'workflow' identifier 'nothing' exists"
+        ]
+    );
     server.stop(bridge).await;
 }
 
 /// Jira stamps and signs a delivery once, and sends it again for as long as 90 minutes, also to a
-/// connector that started again since. It counts once the daemon takes it. One that is a lot older
-/// or stamped ahead of the clock is turned away.
+/// connector that started again since. It counts once the daemon takes it, and nothing is said of it
+/// before. One that is a lot older or stamped ahead of the clock is turned away.
 /// Reached by: `crates/client/src/not_started.rs`, `crates/client/src/bridge.rs`
 #[tokio::test]
 async fn a_delivery_the_daemon_cannot_take_now_counts_when_jira_sends_it_again() {
@@ -673,9 +690,6 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_jira_sends_it_again()
         let (status, answer) = server.comment(&bridge, "PAY-1", 1, run).await;
         assert_eq!(status, 503, "{answer}");
     }
-    let told = "Workflow fix did not start in project shop. Yunta cannot take it now. \
-                If nothing starts in a few minutes, send your command again. Rule: http_status.";
-    assert_eq!(server.comments_that_say("PAY-1", "did not start"), [told]);
 
     server.refuse(None);
     bridge.stop().await;
@@ -687,7 +701,7 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_jira_sends_it_again()
         assert_eq!(status, answered, "{minutes} minutes later: {answer}");
     }
     assert_eq!(server.runs("PAY-1").len(), 1);
-    assert_eq!(server.comments_that_say("PAY-1", "did not start"), [told]);
+    assert_eq!(server.comments_that_say("PAY-1", "fix: "), [""; 0]);
     server.stop(bridge).await;
 }
 
@@ -1211,12 +1225,18 @@ async fn a_restricted_comment_is_not_repeated_on_its_issue() {
         }
 
         let (status, answer) = send(10 + id, "/yunta run leak --project acquired").await;
-        assert_eq!(status, 404, "{mark}: {answer}");
-        let answer = server.comments_that_say("PAY-1", "no such project").pop();
-        let answer = answer.unwrap();
-        for word in ["leak", "acquired"] {
-            assert_eq!(answer.contains(word), is_open, "{mark}: {answer}");
-        }
+        assert_eq!(status, 200, "{mark}: {answer}");
+        let answers = || server.comments_that_say("PAY-1", "fix: ");
+        let count = usize::try_from(id).unwrap();
+        until("the answer on the issue", || answers().len() == count).await;
+        let refused = if is_open {
+            "not found [not_found]: /yunta run leak --project acquired\n\
+             fix: verify 'project' identifier 'acquired' exists"
+        } else {
+            "not found [not_found]: a command that not everybody here can read\n\
+             fix: give it in Yunta to read why, because the reason can repeat it"
+        };
+        assert_eq!(answers().pop().unwrap(), refused, "{mark}");
     }
     server.stop(bridge).await;
 }

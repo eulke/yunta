@@ -48,19 +48,27 @@ const CODEX_MODELS: DoubleModel[] = [
   { id: "gpt-6.2-sol", name: "GPT-6.2-Sol", efforts: LEVELS, default_effort: "medium" },
 ];
 
-/** What a session of a model does: hands in `summary`, or ends because the quota is spent. */
+/** What a session does: hands in `summary`, or ends because the quota is spent. */
 type Session = "hands in" | "out of quota";
 
+const HANDS_IN = {
+  action: "call_bridge_tool",
+  tool: "submit",
+  arg: JSON.stringify({ output: "summary", value: "Done." }),
+};
+
 const TURNS: Record<Session, unknown[]> = {
-  "hands in": [
-    {
-      action: "call_bridge_tool",
-      tool: "submit",
-      arg: JSON.stringify({ output: "summary", value: "Done." }),
-    },
-  ],
+  "hands in": [HANDS_IN],
   "out of quota": [{ action: "fail_turn", message: "You've hit your limit" }],
 };
+
+/** One that hands in and goes on with the model `to`, as Claude Code does after a flagged request. */
+const goesOnWith = (to: string): unknown[] => [
+  { action: "voice", text: "I read the request." },
+  HANDS_IN,
+  { action: "swap_model", to, trigger: "refusal" },
+  { action: "voice", text: "The summary is in." },
+];
 
 const DOUBLES = ["fake-claude", "fake-codex"].map((name) => path.join(BIN_DIR, name));
 
@@ -70,6 +78,10 @@ export const HAS_DOUBLES = DOUBLES.every((double) => fs.existsSync(double));
 export interface Clis {
   /** An ID of Claude Code whose every session ends without quota. Any other one hands in its output. */
   spent?: string;
+  /** An ID of Claude Code whose every session goes on with `standIn`. */
+  flagged?: string;
+  /** The ID of the model that goes on. Haiku 5.5 when none is said. */
+  standIn?: string;
   /** Leaves Claude Code out, as on a machine that does not have it. */
   codexAlone?: boolean;
   /**
@@ -84,7 +96,7 @@ export interface Clis {
  * directory that holds them. A launch opens that one whole in its box, and a question about a run
  * sees nothing else of the machine, so the doubles and the scripts they read are in it.
  */
-export function plantClis(homeDir: string, { spent, codexAlone, answers }: Clis = {}): string {
+export function plantClis(homeDir: string, clis: Clis = {}): string {
   const dir = path.join(homeDir, ".local/bin");
   fs.mkdirSync(dir, { recursive: true });
   for (const double of DOUBLES) {
@@ -98,17 +110,21 @@ export function plantClis(homeDir: string, { spent, codexAlone, answers }: Clis 
     // As in `plant`: a page would wait for the first start of each.
     spawnSync(own);
   }
-  if (!codexAlone) plantClaude(dir, spent);
-  plantCodex(dir, homeDir, answers);
+  if (!clis.codexAlone) plantClaude(dir, clis);
+  plantCodex(dir, homeDir, clis.answers);
   return dir;
 }
 
-function plantClaude(dir: string, spent: string | undefined): void {
+function plantClaude(dir: string, { spent, flagged, standIn = "claude-haiku-5-5" }: Clis): void {
+  const sessionOf = (id: string | undefined): Session | unknown[] => {
+    if (id && id === spent) return "out of quota";
+    return id && id === flagged ? goesOnWith(standIn) : "hands in";
+  };
   for (const model of [null, ...CLAUDE_MODELS]) {
     writeScript(path.join(dir, model ? `claude.${model.id}.json` : "claude.json"), {
       models: CLAUDE_MODELS,
       resolved_model: model?.id ?? null,
-      session: model !== null && model.id === spent ? "out of quota" : "hands in",
+      session: sessionOf(model?.id),
     });
   }
   plant(

@@ -499,8 +499,8 @@ async fn a_run_is_introduced_after_slack_hangs_up() {
     server.stop().await;
 }
 
-/// Somebody the connector knows reads why a place started nothing, without the message of the
-/// daemon, or which run has the work already. The channel hears nothing of it.
+/// Somebody the connector knows reads why a place started nothing, or which run has the work
+/// already. The channel hears nothing of it.
 /// Reached by: `crates/client/src/not_started.rs`, `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn a_command_that_starts_nothing_is_answered_in_private() {
@@ -511,10 +511,9 @@ async fn a_command_that_starts_nothing_is_answered_in_private() {
     assert_eq!(answer["response_type"], "ephemeral");
     assert_eq!(
         answer["text"],
-        "Workflow `nothing` did not start in project `mobile`. \
-         There is no such project or workflow. Rule: `not_found`."
+        "not found [not_found]: /yunta run nothing Fix the cart --project mobile\n\
+         fix: verify `workflow` identifier `nothing` exists"
     );
-    assert_eq!(answer["run_ids"], json!([]));
     assert_eq!(server.messages.lock().unwrap().len(), 0);
 
     let thread = "1700000001.000000";

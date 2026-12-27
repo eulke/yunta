@@ -418,13 +418,14 @@ pub fn determine_auto_open_tui(
 }
 
 /// Returns the CLI command name that owns `method`, or `None` for internal
-/// transport and worker methods.
+/// transport, bridge and worker methods.
 #[must_use]
 pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
     match method {
         Method::Initialize
         | Method::Subscribe
         | Method::Unsubscribe
+        | Method::DelegationClaim
         | Method::WorkerRegister
         | Method::WorkerClaim
         | Method::WorkerHeartbeat

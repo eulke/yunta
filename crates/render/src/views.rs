@@ -18,22 +18,25 @@ use yunta_domain::event::{
     RunStatus, StopReason,
 };
 use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, RunnerName};
-use yunta_domain::model::{name_of, Model, ModelFamily};
+use yunta_domain::model::{at_effort, name_of, ExactModel, Model, ModelFamily};
+use yunta_domain::relay::{conversations, Conversation};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
-    DaemonNoticeTone, DaemonStatusView, Distinct, ExecutionRunner, ExecutionStep, LaunchIssueView,
-    MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
-    PackSummary, PreflightReport, ProviderModelsView, ProviderStatusView, RunTargetView, RunView,
-    RunnerModelView, SessionView, StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView,
-    WorkflowInputKind, WorkflowInputView, WorkflowSourceView, WorkflowSummaryView,
+    DaemonNoticeTone, DaemonStatusView, Distinct, ExecutionFallback, ExecutionRunner,
+    ExecutionStep, LaunchIssueView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
+    MigrationRisk, MigrationSeverity, PackSummary, PreflightReport, ProviderModelsView,
+    ProviderStatusView, RunTargetView, RunView, RunnerModelView, SessionView, StatsView,
+    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind, WorkflowInputView,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{
-    cell_plain, cell_strong, cell_toned, col_left, col_right, kv, kv_block, kv_code, list_block,
-    note, problem_callout, prose, ribbon_doc, section, section_toned, table_block, titled_doc,
+    cell_code, cell_plain, cell_strong, cell_toned, col_left, col_right, kv, kv_block, kv_code,
+    list_block, note, problem_callout, prose, ribbon_doc, section, section_toned, table_block,
+    titled_doc,
 };
 use crate::method_views::workflow_place_label;
-use crate::words::at_effort;
+use crate::plan::warning_line;
 
 pub use crate::method_views::{
     render_doctor_maintenance_report, render_doctor_report, render_method_result,
@@ -306,42 +309,48 @@ pub fn render_run_status(run: &RunView) -> Document {
     }
     doc = doc.with(kv_block(facts));
 
-    let sessions: Vec<_> = run
-        .sessions
+    let conversations: Vec<_> = conversations(&run.sessions)
         .iter()
-        .filter_map(|s| {
-            let a = s.accounting.as_ref()?;
-            let status = if a.uncertain {
+        .filter_map(|conversation| {
+            let measured = || {
+                conversation
+                    .sessions()
+                    .filter_map(|s| s.accounting.as_ref())
+            };
+            let last = conversation.last();
+            let reviewed = measured().last()?.reviewed_commit.as_ref();
+            let status = if measured().any(|a| a.uncertain) {
                 "uncertain"
-            } else if a.reviewed_commit.as_ref() == Some(&run.head_commit) {
+            } else if reviewed == Some(&run.head_commit) {
                 "review recorded"
-            } else if s.parked {
+            } else if last.parked {
                 "waiting"
-            } else if s.active {
+            } else if last.active {
                 "running"
             } else {
                 "closed"
             };
+            let weighted = measured().map(|a| a.tokens.weighted_tokens);
+            let weighted = weighted.fold(0_u64, u64::saturating_add);
             Some(TableRow::new(vec![
-                cell_strong(session_label(s)),
-                cell_plain(at_effort(&s.model_name, s.effort.as_deref())),
-                cell_plain(a.tokens.weighted_tokens.to_string()),
+                cell_strong(conversation_label(conversation)),
+                cell_plain(conversation.figure().to_string()),
+                cell_plain(weighted.to_string()),
                 cell_plain(status),
             ]))
         })
         .collect();
-    if !sessions.is_empty() {
-        let mut blocks = vec![table_block(
+    if !conversations.is_empty() {
+        let table = table_block(
             vec![
                 col_left("Task or role"),
                 col_left("Model"),
                 col_right("Weighted"),
                 col_left("State"),
             ],
-            sessions,
-        )];
-        blocks.extend(takeovers(&run.sessions, session_label));
-        doc = doc.with(section("Sessions", blocks));
+            conversations,
+        );
+        doc = doc.with(section("Sessions", vec![table]));
     }
     if !run.route.nodes.is_empty() {
         let rows: Vec<TableRow> = run
@@ -1116,9 +1125,17 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
             };
             if !each.fallback.is_empty() {
                 let next: Vec<String> = (each.fallback.iter())
-                    .map(|next| match runner(next) {
-                        Some(runner) => format!("{next} ({})", starts_with(runner)),
-                        None => next.to_string(),
+                    .map(|next| match next {
+                        ExecutionFallback::Runner { name } => match runner(name) {
+                            Some(runner) => format!("{name} ({})", starts_with(runner)),
+                            None => name.to_string(),
+                        },
+                        ExecutionFallback::Model {
+                            rule,
+                            model,
+                            effort,
+                            ..
+                        } => runs(model.as_ref(), rule, effort.as_deref()),
                     })
                     .collect();
                 line.push_str(&format!(" · if it can't run: {}", next.join(", then ")));
@@ -1145,12 +1162,20 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
     ))
 }
 
-/// The model a session of `runner` starts with: `Opus 5.6 · High`, or its rule while no list says
-/// the version.
 fn starts_with(runner: &ExecutionRunner) -> String {
-    match &runner.model {
+    runs(
+        runner.model.as_ref(),
+        &runner.rule,
+        runner.effort.as_deref(),
+    )
+}
+
+/// `Opus 5.6 · High` for `model`, or `rule` at the `effort` it asks for while no list says the
+/// version.
+fn runs(model: Option<&ExactModel>, rule: &str, effort: Option<&str>) -> String {
+    match model {
         Some(model) => model.to_string(),
-        None => at_effort(&runner.rule, runner.effort.as_deref()),
+        None => at_effort(rule, effort),
     }
 }
 
@@ -1172,38 +1197,13 @@ fn what_stops<'a>(
     }
 }
 
-/// What a session is for, in a word: its task, its review role, or else its step.
-fn session_label(session: &SessionView) -> &str {
-    let own = session.accounting.as_ref();
-    let own = own.and_then(|own| own.task.as_ref().or(own.review_role.as_ref()));
-    own.map_or(session.node.as_str(), String::as_str)
-}
-
-/// The lines under a table of `sessions` that say why a fallback's runs its model, each after
-/// its `label`. A cell has no room for the reason, and a table cuts what does not fit.
-pub(crate) fn takeovers<'a>(
-    sessions: impl IntoIterator<Item = &'a SessionView>,
-    label: impl Fn(&SessionView) -> &str,
-) -> Vec<Block> {
-    let mut lines: Vec<String> = Vec::new();
-    for session in sessions {
-        let line = format!("{}: {}", label(session), session_model(session));
-        if session.took_over.is_some() && !lines.contains(&line) {
-            lines.push(line);
-        }
-    }
-    lines.into_iter().map(note).collect()
-}
-
-/// The model a session runs: `Opus 5.6 · High`, and for a fallback's what it runs in place of:
-/// `GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota`.
-#[must_use]
-pub fn session_model(session: &SessionView) -> String {
-    let words = at_effort(&session.model_name, session.effort.as_deref());
-    match &session.took_over {
-        Some(before) => before.after(&words),
-        None => words,
-    }
+/// What a conversation is for, in a word: its task, its review role, or else its step.
+fn conversation_label<'a>(conversation: &Conversation<'a, SessionView>) -> &'a str {
+    let mut own = conversation
+        .sessions()
+        .filter_map(|s| s.accounting.as_ref());
+    let own = own.find_map(|own| own.task.as_ref().or(own.review_role.as_ref()));
+    own.map_or(conversation.first().node.as_str(), String::as_str)
 }
 
 /// Summarize the current launch in an interactive terminal.
@@ -1219,9 +1219,7 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
     for issue in &report.issues {
         doc = doc.with(problem_callout(&issue.message, Some(&issue.fix)));
     }
-    for warn in &report.warnings {
-        doc = doc.with(note(format!("warning: {warn}")));
-    }
+    doc = with_warnings(doc, &report.warnings);
     if !report.inputs.is_empty() {
         let items = report
             .inputs
@@ -1236,11 +1234,18 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
 /// Renders only preflight status and warnings for advisory stderr output when preflight passes.
 #[must_use]
 pub fn render_preflight_warnings(report: &PreflightReport) -> Document {
-    let mut doc = preflight_header(report);
-    for warn in &report.warnings {
-        doc = doc.with(note(format!("warning: {warn}")));
-    }
-    doc
+    with_warnings(preflight_header(report), &report.warnings)
+}
+
+/// Renders the warnings of an answer that takes a run on, for stderr.
+#[must_use]
+pub fn render_warnings(warnings: &[String]) -> Document {
+    with_warnings(Document::new(), warnings)
+}
+
+fn with_warnings(doc: Document, warnings: &[String]) -> Document {
+    let notes = warnings.iter().map(|warning| note(warning_line(warning)));
+    notes.fold(doc, Document::with)
 }
 
 /// Renders a run receipt for CLI display or compact summaries.
@@ -1265,6 +1270,16 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
             receipt.delivered_commit.as_deref().unwrap_or("none"),
         ),
         kv("sessions", receipt.sessions.len().to_string()),
+    ];
+    let mut models: Vec<String> = Vec::new();
+    for conversation in conversations(&receipt.sessions) {
+        let model = conversation.figure().to_string();
+        if !models.contains(&model) {
+            models.push(model);
+        }
+    }
+    rows.extend(models.into_iter().map(|model| kv("model", model)));
+    rows.extend([
         kv(
             "tokens",
             format!(
@@ -1276,7 +1291,7 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
             ),
         ),
         kv("cache hit rate", format!("{cache_hit_pct:.1}%")),
-    ];
+    ]);
     if let Some(target) = &receipt.target {
         append_target_facts(&mut rows, target, Some(receipt.delivered_commit.is_some()));
     }
@@ -1587,15 +1602,18 @@ pub fn render_receipt_pr_document(
     }
 
     if !receipt.sessions.is_empty() {
-        let rows: Vec<TableRow> = receipt
-            .sessions
+        let rows: Vec<TableRow> = conversations(&receipt.sessions)
             .iter()
-            .map(|s| {
+            .map(|conversation| {
+                let providers = conversation.each_once(|s| s.provider.as_str());
+                let boxes = conversation.each_once(|s| s.sandbox.as_str());
+                let launches = conversation.each_once(|s| s.launch.summary());
                 TableRow::new(vec![
-                    cell_strong(s.provider.as_str()),
-                    cell_plain(&s.model_name),
-                    cell_plain(&s.sandbox),
-                    cell_plain(s.launch.summary()),
+                    cell_strong(providers.join(", ")),
+                    // A gateway can name a model `@maker/model`.
+                    cell_code(conversation.figure().to_string()),
+                    cell_plain(boxes.join(", ")),
+                    cell_plain(launches.join(", ")),
                 ])
             })
             .collect();
@@ -2084,12 +2102,17 @@ pub fn render_error(err: &ProtocolError) -> Document {
     if let Some(report) = PreflightReport::of_refusal(err) {
         return render_preflight(&report);
     }
-    let code_text = error_code_label(err.code);
-    let title = match &err.rule {
-        Some(rule) => format!("{code_text} [{rule}]"),
-        None => code_text.to_string(),
-    };
-    Document::new().with(problem_callout(title, Some(&err.fix)))
+    Document::new().with(problem_callout(error_title(err), Some(&err.fix)))
+}
+
+/// `refused [parallel_runs]`: the kind of `err` and its rule, as every surface titles it.
+#[must_use]
+pub(crate) fn error_title(err: &ProtocolError) -> String {
+    let kind = error_code_label(err.code);
+    match &err.rule {
+        Some(rule) => format!("{kind} [{rule}]"),
+        None => kind.to_owned(),
+    }
 }
 
 /// Maps a [`RunStatus`] to its semantic [`Tone`].

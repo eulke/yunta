@@ -112,7 +112,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                     .map(|arr| {
                         arr.iter()
                             .filter_map(Value::as_str)
-                            .filter_map(|s| RunnerName::parse(s).ok())
+                            .filter_map(|each| each.parse().ok())
                             .collect()
                     })
                     .unwrap_or_default();

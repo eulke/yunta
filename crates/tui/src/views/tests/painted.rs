@@ -291,6 +291,8 @@ pub(in crate::views) struct PaintedPicker {
     pub(in crate::views) checked: String,
     /// The provider of the fold the keys are on.
     pub(in crate::views) on_fold: Option<String>,
+    /// The provider and the label of the row with the sign of the keys, where they pick nothing.
+    pub(in crate::views) on_row: Option<(String, String)>,
     /// The words of the action the keys are on.
     pub(in crate::views) on_action: Option<String>,
 }
@@ -328,6 +330,23 @@ impl PaintedPicker {
             checked,
             ..seen
         })
+    }
+
+    /// The models open inside a list, in `rows`: their search, and the providers under it.
+    pub(in crate::views) fn read_in_list(
+        grid: &Grid<'_>,
+        mut rows: Range<usize>,
+        columns: &Range<usize>,
+    ) -> Option<Self> {
+        let search = grid.text(rows.next()?, columns.clone());
+        let mut seen = Self {
+            search: Some(search.trim_end().strip_prefix("/ ")?.to_string()),
+            ..Self::default()
+        };
+        let is_blank = |y: &usize| grid.text(*y, columns.clone()).trim().is_empty();
+        let from = rows.clone().find(|y| !is_blank(y)).unwrap_or(rows.end);
+        seen.read_list(grid, from..rows.end, columns);
+        Some(seen)
     }
 
     /// The provider's name and the label of each model, from the top, with whether it is picked.
@@ -396,8 +415,10 @@ impl PaintedPicker {
                 Some(older) => &mut older.rows,
                 None => &mut section.rows,
             };
-            if signed("+") || signed("-") || signed(theme.cursor_glyph()) {
-                if signed(theme.cursor_glyph()) {
+            let is_on = signed(theme.cursor_glyph());
+            let is_fold = rest.contains(" older version");
+            if signed("+") || signed("-") || (is_on && is_fold) {
+                if is_on {
                     self.on_fold = Some(section.provider.clone());
                 }
                 section.older = Some(ShownFold {
@@ -412,13 +433,17 @@ impl PaintedPicker {
                     Some(why) => *why = Some(row.trim().to_string()),
                     None => {}
                 }
-            } else if sign == ' ' || signed(theme.in_force_glyph()) {
+            } else if sign == ' ' || is_on || signed(theme.in_force_glyph()) {
                 steps_back = grid.ink(columns.start + 2, y) == Ink::Muted;
                 let mut words = grid.words(y, columns.start + 2..columns.end).into_iter();
+                let label = words.next().map(|(_, label)| label).unwrap_or_default();
+                if is_on {
+                    self.on_row = Some((section.provider.clone(), label.clone()));
+                }
                 rows.push(ShownRow {
-                    label: words.next().map(|(_, label)| label).unwrap_or_default(),
+                    label,
                     tag: words.next().map(|(_, tag)| tag),
-                    picked: sign != ' ',
+                    picked: signed(theme.in_force_glyph()),
                     forbidden: None,
                 });
             } else {
@@ -508,8 +533,27 @@ impl PaintedPicker {
     }
 }
 
+/// Whether the models `seen` lists are the `stated` ones.
+pub(in crate::views) fn lists(
+    seen: PaintedPicker,
+    stated: &ShownList,
+    theme: &TuiTheme,
+) -> Outcome {
+    let shown = ShownList {
+        sections: seen.sections,
+        no_match: seen.no_match,
+    };
+    let sections = stated.sections.iter();
+    let no_match = stated.no_match.as_ref();
+    let stated = ShownList {
+        sections: sections.map(|each| in_text(each, theme)).collect(),
+        no_match: no_match.map(|words| theme.words(words)),
+    };
+    same(&shown, &stated)
+}
+
 /// `section` as this terminal paints it.
-pub(in crate::views) fn in_text(section: &ShownSection, theme: &TuiTheme) -> ShownSection {
+fn in_text(section: &ShownSection, theme: &TuiTheme) -> ShownSection {
     let words = |words: &Option<String>| words.as_ref().map(|words| theme.words(words));
     let rows = |rows: &[ShownRow]| {
         let row = |row: &ShownRow| ShownRow {
@@ -743,20 +787,7 @@ pub(in crate::views) trait PressesPicker {
                 self.press(KeyCode::Char('r'));
             }
             Step::ModelsOpen { open } => same(&self.seen_picker().is_some(), open)?,
-            Step::ModelsShow(stated) => {
-                let seen = self.models()?;
-                let shown = ShownList {
-                    sections: seen.sections,
-                    no_match: seen.no_match,
-                };
-                let sections = stated.sections.iter();
-                let no_match = stated.no_match.as_ref();
-                let stated = ShownList {
-                    sections: sections.map(|each| in_text(each, theme)).collect(),
-                    no_match: no_match.map(|words| theme.words(words)),
-                };
-                same(&shown, &stated)?;
-            }
+            Step::ModelsShow(stated) => lists(self.models()?, stated, theme)?,
             Step::PickedModelIs { provider, model } => {
                 self.models()?;
                 let picked = self.seen_picker().and_then(|models| models.picked());

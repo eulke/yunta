@@ -341,6 +341,7 @@ impl Server {
             "issue": {
                 "number": 7, "title": "Fix the cart", "body": "It is empty on Mondays",
                 "author_association": "MEMBER",
+                "labels": [{"name": "app-shop"}, {"name": "app-mobile"}],
             },
             "comment": {
                 "id": id, "body": body, "author_association": association, "user": person
@@ -401,11 +402,20 @@ impl Server {
     fn answers(&self) -> Vec<String> {
         let comments = self.forge.comments_for(7).into_iter();
         let answers = comments.filter(|comment| {
-            comment.contains("nothing new started") || comment.contains("did not start")
+            comment.contains("nothing new started") || comment.contains("`fix: ")
         });
         answers
             .map(|answer| answer.split("<!--").next().unwrap().trim().to_owned())
             .collect()
+    }
+
+    /// The last of `count` answers, once it is there: the webhook does not wait for a refusal to be
+    /// told.
+    async fn answer(&self, count: usize) -> String {
+        until("the answer on the issue", || self.answers().len() >= count).await;
+        let answers = self.answers();
+        assert_eq!(answers.len(), count, "{answers:?}");
+        answers.last().unwrap().clone()
     }
 
     async fn stop(self) {
@@ -506,7 +516,6 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
             .deliver_by(stranger, &format!("delivery-{id}"), id, body)
             .await;
     }
-    assert_eq!(server.answers(), [""; 0]);
 
     server.comment(5, run).await;
     let short = shop.id.short_id();
@@ -517,29 +526,35 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
     let joined = format!(
         "{is_there} To start again, close that run with `{close}` and send your command again."
     );
-    assert_eq!(server.answers(), [joined.as_str()]);
+    assert_eq!(server.answer(1).await, joined);
     let (status, answer) = server.deliver("delivery-5-again", 5, run).await;
     assert_eq!(status, 200, "{answer}");
-    assert_eq!(server.answers().len(), 1);
 
-    // The server knows alice, whatever GitHub says of her, and the connector alone knows carol.
-    let private = (10, "alice", "NONE");
+    // The server knows alice, whatever GitHub says of them, and the connector alone knows carol.
+    let (alice, carol) = ((10, "alice", "NONE"), (11, "carol", "MEMBER"));
     let elsewhere = "/yunta run fix --project payments";
-    server.deliver_by(private, "delivery-6", 6, elsewhere).await;
+    let (status, answer) = server.deliver_by(alice, "delivery-6", 6, elsewhere).await;
+    assert_eq!((status, &answer["relayed"]), (200, &json!(false)));
+    assert_eq!(answer["refused"]["rule"], "not_found", "{answer}");
+    assert_eq!(
+        server.answer(2).await,
+        "- `not found [not_found]: /yunta run fix --project payments`\n\
+         - `fix: verify 'project' identifier 'payments' exists`"
+    );
     let nothing = "/yunta run nothing --project mobile";
-    let (status, answer) = server.deliver("delivery-7", 7, nothing).await;
-    assert_eq!(status, 404, "{answer}");
-    let carol = (11, "carol", "MEMBER");
+    let (status, _) = server.deliver_by(carol, "delivery-7", 7, nothing).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        server.answer(3).await,
+        "- `not found [not_found]: /yunta run nothing --project mobile`\n\
+         - `fix: verify 'workflow' identifier 'nothing' exists`"
+    );
     server.deliver_by(carol, "delivery-8", 8, run).await;
     assert_eq!(
-        server.answers()[1..],
-        [
-            "Workflow `fix` did not start in project `payments`. \
-             There is no such project or workflow. Rule: `not_found`.",
-            "Workflow `nothing` did not start in project `mobile`. \
-             There is no such project or workflow. Rule: `not_found`.",
-            &format!("{is_there} To start again, somebody who can act on that run closes it in Yunta first."),
-        ]
+        server.answer(4).await,
+        format!(
+            "{is_there} To start again, somebody who can act on that run closes it in Yunta first."
+        )
     );
 
     assert_eq!(server.comment(9, &close).await, sent_to(&shop));
@@ -551,7 +566,76 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
     server.stop().await;
 }
 
+/// Two rules send the issue to two apps, and one of them cannot start. Its reason comes with the
+/// command for that app alone, because the comment sent again would ask for the other one too.
+/// Reached by: `crates/client/src/not_started.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn the_app_that_does_not_start_is_told_with_its_own_command() {
+    let server = Server::with_rules(RULES).await;
+    let mobile = server._tmp.path().join("mobile/.yunta/workflows/fix.yaml");
+    std::fs::remove_file(mobile).unwrap();
+    server.comment(1, "/yunta run").await;
+    let runs = server.runs();
+    let started: Vec<_> = runs.iter().map(|run| run.project.as_deref()).collect();
+    assert_eq!(started, [Some("shop")]);
+    assert_eq!(
+        server.answer(1).await,
+        "- `not found [not_found]: /yunta run fix --project mobile`\n\
+         - `fix: verify 'workflow' identifier 'fix' exists`"
+    );
+    server.stop().await;
+}
+
+/// GitHub alone knows carol, which is enough to ask for a run here. A person like that reads why
+/// their run did not start, also when the command is written wrong, and nothing of other commands.
+/// Reached by: `crates/client/src/bridge.rs`
+#[tokio::test]
+async fn a_member_reads_only_why_their_own_run_did_not_start() {
+    let server = Server::start().await;
+    server.run_for(7, "shop").await;
+    let carol = (11, "carol", "MEMBER");
+    for (id, command) in (1..).zip([
+        "/yunta grant lots",
+        "/yunta decide approve-run",
+        "/yunta run fix --project",
+    ]) {
+        let delivery = format!("delivery-{id}");
+        server.deliver_by(carol, &delivery, id, command).await;
+    }
+    assert_eq!(
+        server.answer(1).await,
+        "- `invalid [invalid_bridge_command]: /yunta run fix --project`\n\
+         - `fix: error: a value is required for '--project <PROJECT>' but none was supplied`"
+    );
+    server.stop().await;
+}
+
+/// Why a command did nothing goes on an issue that people from outside can read, so it names no
+/// folder of the server.
+/// Reached by: `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn no_folder_of_the_server_is_named_on_an_issue() {
+    let server = Server::start().await;
+    server.run_for(7, "mobile").await;
+    let folder = server._tmp.path();
+    std::fs::rename(folder.join("mobile"), folder.join("elsewhere")).unwrap();
+    let commands = ["/yunta run fix --project mobile", "/yunta say Hello"];
+    for (id, command) in (1..).zip(commands) {
+        server.comment(id, command).await;
+        let count = usize::try_from(id).unwrap();
+        assert_eq!(
+            server.answer(count).await,
+            format!(
+                "- `not found [not_found]: {command}`\n\
+                 - `fix: verify 'project_root' identifier 'mobile ([REDACTED])' exists`"
+            )
+        );
+    }
+    server.stop().await;
+}
+
 /// A delivery that comes while the daemon takes no work can be sent again, and starts it then.
+/// Nothing is said of it before, because no person has to do anything.
 /// Reached by: `crates/client/src/not_started.rs`, `crates/client/src/http.rs`
 #[tokio::test]
 async fn a_delivery_the_daemon_cannot_take_now_counts_when_it_comes_again() {
@@ -562,9 +646,6 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_it_comes_again() {
         let (status, answer) = server.deliver("delivery-1", 1, run).await;
         assert_eq!(status, 503, "{answer}");
     }
-    let told = "Workflow `fix` did not start in project `shop`. Yunta cannot take it now. \
-                If nothing starts in a few minutes, send your command again. Rule: `http_status`.";
-    assert_eq!(server.answers(), [told]);
     assert_eq!(server.runs().len(), 0);
 
     server.refuse(None);
@@ -572,7 +653,7 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_it_comes_again() {
     assert_eq!(status, 200, "{answer}");
     assert_eq!(server.runs().len(), 1);
     assert_eq!(server.deliver("delivery-1", 1, run).await.0, 409);
-    assert_eq!(server.answers(), [told]);
+    assert_eq!(server.answers(), [""; 0]);
     server.stop().await;
 }
 
@@ -605,12 +686,12 @@ async fn an_issue_is_not_left_out_while_the_daemon_does_not_answer() {
     server.stop().await;
 }
 
-/// Four runs at a time have a place. Work that finds none starts when its delivery comes again and
-/// one of them is over.
+/// Four runs at a time have a place. A label whose work finds none starts it when its delivery comes
+/// again and one of them is over. Whoever writes a command is told, and writes it again.
 /// Reached by: `crates/client/src/not_started.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn work_that_finds_no_place_counts_when_its_delivery_comes_again() {
-    let server = Server::start().await;
+async fn work_that_finds_no_place_starts_later() {
+    let server = Server::with_rules(RULES).await;
     let mut at_work = Vec::new();
     for (issue, project) in [(8, "shop"), (8, "mobile"), (9, "shop"), (9, "mobile")] {
         let run = server.run_for(issue, project).await;
@@ -621,20 +702,34 @@ async fn work_that_finds_no_place_counts_when_its_delivery_comes_again() {
         .await;
         at_work.push(run);
     }
-    let run = "/yunta run fix --project shop";
-    let (status, answer) = server.deliver("delivery-1", 1, run).await;
+    let labeled = labeled("ai-ready", &["app-shop", "ai-ready"]);
+    let label = async || {
+        server
+            .send_to(&server.bridge, "issues", "label", &labeled)
+            .await
+    };
+    let (status, answer) = label().await;
     assert_eq!(status, 503, "{answer}");
-    let told = "Workflow `fix` did not start in project `shop`. Yunta cannot take it now. \
-                If nothing starts in a few minutes, send your command again. Rule: `parallel_runs`.";
-    assert_eq!(server.answers(), [told]);
-    assert_eq!(server.runs().len(), 0);
-
-    server
-        .admin("run.close", json!({"run_id": at_work[0].id}))
-        .await;
+    let run = "/yunta run fix --project mobile";
     let (status, answer) = server.deliver("delivery-1", 1, run).await;
     assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["refused"]["rule"], "parallel_runs", "{answer}");
+    assert_eq!(
+        server.answer(1).await,
+        "- `refused [parallel_runs]: /yunta run fix --project mobile`\n\
+         - `fix: wait for an active run to pause or finish, or raise 'limits.parallel_runs'`"
+    );
+    assert_eq!(server.runs().len(), 0);
+
+    for run in &at_work[..2] {
+        server.admin("run.close", json!({"run_id": run.id})).await;
+    }
+    let (status, answer) = label().await;
+    assert_eq!(status, 200, "{answer}");
     assert_eq!(server.runs().len(), 1);
+    assert_eq!(server.deliver("delivery-1", 1, run).await.0, 409);
+    server.comment(2, run).await;
+    assert_eq!(server.runs().len(), 2);
     server.stop().await;
 }
 

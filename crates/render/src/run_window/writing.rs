@@ -15,7 +15,7 @@
 
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::id::Digest;
-use yunta_protocol::methods::{DecisionResolveParams, RunRequest};
+use yunta_protocol::methods::{DecisionResolveParams, RunRequest, RunStartResult};
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 use yunta_protocol::thread::DecisionDeadline;
 use yunta_protocol::views::{DecisionMenuEntry, DecisionSummaryView};
@@ -1292,7 +1292,7 @@ impl RunWindow {
     }
 
     /// The run that follows this one exists: the screen goes there.
-    pub fn started(&mut self, run: &RunId) -> Reaction {
+    pub fn started(&mut self, result: RunStartResult) -> Reaction {
         self.starts_a_follow_up = false;
         self.follow_up_refused = false;
         self.unanswered_start = None;
@@ -1300,9 +1300,17 @@ impl RunWindow {
         self.done.clear();
         self.drafts.remove("next");
         Reaction {
-            open: Some(Opens::Run(run.clone())),
+            open: Some(Opens::Run {
+                run: result.run.id,
+                warnings: result.warnings,
+            }),
             ..Reaction::default()
         }
+    }
+
+    /// This run is one that a person started just now, with these warnings of what they gave it.
+    pub fn began_with(&mut self, warnings: &[String]) {
+        self.done = warned(warnings);
     }
 
     // What a decision writes next to its notes.

@@ -528,6 +528,7 @@ export function renderRunApp(daemon: RunDaemon, at = "/work") {
       newRun,
       page("/work"),
       page("/health"),
+      page("/settings/$scope"),
       page("/editor/$workflow"),
     ]),
     history: createMemoryHistory({ initialEntries: [at] }),

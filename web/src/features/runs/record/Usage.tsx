@@ -2,7 +2,8 @@ import { Link } from "@tanstack/react-router";
 import { memo } from "react";
 import type { RunView } from "../../../protocol/generated";
 import { useMaintenanceState, usePolicyStatus } from "../../../protocol/queries";
-import { ModelInUse, sessionInUse } from "../../models/ModelInUse";
+import { ModelFigure } from "../../models/ModelFigure";
+import { alone, figureOf } from "../../models/relay";
 import { grouped } from "../../models/words";
 import {
   COUNT_NAMES,
@@ -73,7 +74,7 @@ function BySession({ measured }: { measured: readonly SessionCounts[] }) {
               <tr key={session.id}>
                 <th title={session.id}>{[about, ...marks].join(" · ")}</th>
                 <td>
-                  <ModelInUse of={sessionInUse(session)} />
+                  <ModelFigure of={figureOf(alone(session))} />
                 </td>
                 {COLUMNS.map((name) => (
                   <td key={name}>{shown(counts[COUNT_NAMES.indexOf(name)])}</td>

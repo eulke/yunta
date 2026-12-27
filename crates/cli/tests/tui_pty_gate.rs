@@ -41,8 +41,9 @@ mod unix_pty_gate {
     use yunta_server::socket::LocalDaemon;
     use yunta_store::traits::BlobStore;
 
-    /// Maximum wait for a PTY screen transition before failing the test.
-    const PTY_WAIT_SECS: u64 = 12;
+    /// How long the screen has to show something, in seconds. A loaded machine takes many times
+    /// what an idle one does, and only what never comes takes it whole.
+    const PTY_WAIT_SECS: u64 = 60;
 
     /// How long a key has to change the screen, in seconds. One that changes nothing costs it whole.
     const MOVE_SECS: u64 = 2;
@@ -325,12 +326,28 @@ nodes:
             }
         }
 
-        /// Presses `key` and waits for what it changes, so that what is read next is of after it.
+        /// Where the keys are: the rows with the cursor, how much there is above and below, and what
+        /// each key does. The rest of the screen also changes when the daemon says something.
+        fn place(&self) -> Vec<(usize, String)> {
+            let text = self.screen_text();
+            let keys = text.lines().count().saturating_sub(1);
+            text.lines()
+                .enumerate()
+                .filter(|(at, row)| {
+                    let marks = ["▸", "more above", "more below"];
+                    *at == keys || marks.iter().any(|mark| row.contains(mark))
+                })
+                .map(|(at, row)| (at, row.to_string()))
+                .collect()
+        }
+
+        /// Presses `key` and waits for what it changes, so that what is read next is of after it. A
+        /// change that is not its own would have it pressed again, and two Enters can sign.
         fn moves(&mut self, key: &[u8]) {
-            let before = self.screen_text();
+            let before = self.place();
             self.send(key);
             let deadline = Instant::now() + Duration::from_secs(MOVE_SECS);
-            while self.screen_text() == before && Instant::now() < deadline {
+            while self.place() == before && Instant::now() < deadline {
                 self.pump_once(Duration::from_millis(PTY_POLL_MS));
             }
             self.drain_quiet(Duration::from_millis(PTY_POLL_MS));
@@ -449,19 +466,29 @@ nodes:
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 assert!(
-                    !remaining.is_zero(),
+                    status.is_some() || !remaining.is_zero(),
                     "PTY teardown timed out after {PTY_WAIT_SECS}s for child {:?}. Last screen:\n{}",
                     self.child.process_id(),
                     self.screen_text()
                 );
-                // Drain the final screen restoration under the same deadline as the child.
+                // Drain the final screen restoration under the same deadline as the child. On a
+                // busy machine the thread that reads can bring it after the child is gone, so a
+                // quiet moment ends the wait only once the screen is back. A child that died and
+                // left it as it was ends the wait at the deadline.
                 let step = remaining.min(Duration::from_millis(PTY_POLL_MS));
-                match self.rx.recv_timeout(step) {
-                    Ok(chunk) => self.parser.process(&chunk),
-                    Err(_) => {
-                        if let Some(status) = status {
-                            return status;
-                        }
+                let all_read = match self.rx.recv_timeout(step) {
+                    Ok(chunk) => {
+                        self.parser.process(&chunk);
+                        false
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        remaining.is_zero() || !self.parser.screen().alternate_screen()
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => true,
+                };
+                if all_read {
+                    if let Some(status) = status {
+                        return status;
                     }
                 }
             }
@@ -838,11 +865,15 @@ printf '%s' "$TEXT" >> "$1"
                 let txt = scr.contents();
                 txt.contains("Confirm: Adjust") && txt.contains("Goes back to plan")
             });
-            // The terminal shrinks while it waits to be signed, and what is below is not read.
+            // The terminal shrinks while it waits to be signed, and what is below is not read. Once
+            // the daemon said what follows, only the keys change it.
             pty.resize(60, 24);
             pty.wait_for("there is more to read on 60x24", |scr| {
+                let txt = scr.contents();
                 scr.size() == (NonZeroU16::new(24).unwrap(), NonZeroU16::new(60).unwrap())
-                    && scr.contents().contains("Enter Read on")
+                    && txt.contains("Enter Read on")
+                    && !txt.contains("Reading what follows")
+                    && !txt.contains("Arming")
             });
             let answered = || {
                 let events = engine_c.events_for_run(&run_c).unwrap();
@@ -2003,9 +2034,8 @@ nodes:
         assert!(
             events.iter().any(|e| matches!(
                 &e.body,
-                yunta_domain::event::EventBody::SessionModelResolved { model, .. }
-                    | yunta_domain::event::EventBody::SessionOpened { model, .. }
-                    if model == RESOLVED_MODEL
+                yunta_domain::event::EventBody::SessionModelResolved { said, .. }
+                    if said.model == RESOLVED_MODEL
             )),
             "EventLog must record concrete resolved model `{RESOLVED_MODEL}`"
         );

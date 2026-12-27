@@ -127,7 +127,7 @@ impl Dispatcher {
                     workspace: to.workspace,
                     project: to.project_id,
                     workflow: to.workflow,
-                    error,
+                    error: self.told_to(auth, error),
                 }),
             }
         }
@@ -135,7 +135,9 @@ impl Dispatcher {
             self.outbox.notify_deliveries();
         }
         if answer.runs.is_empty() {
-            return Err(no_run_anywhere(answer.refused));
+            // A ticket can be read by people who do not know the projects of a team.
+            let names_them = auth.role != Role::BridgeRelay || sent.catalog.revision == 0;
+            return Err(no_run_anywhere(answer.refused, names_them));
         }
         to_val(answer)
     }
@@ -418,11 +420,21 @@ fn in_scope(scope: &str, project: &str) -> Result<(), ProtocolError> {
     ))
 }
 
-/// The error of a call that leaves every one of its destinations without a run: the one of the only
-/// destination as it is, or the first of several with a message that tells each of them.
-fn no_run_anywhere(mut refused: Vec<RefusedDestination>) -> ProtocolError {
-    if refused.len() == 1 {
-        return refused.remove(0).error;
+/// The error of a call that leaves every one of its destinations without a run. Whoever sent the
+/// event reads in its code and rule whether to send it again, so a reason that passes by itself
+/// goes first. It is the error of one destination as it is, and with `names_them` its message
+/// tells each of several.
+fn no_run_anywhere(refused: Vec<RefusedDestination>, names_them: bool) -> ProtocolError {
+    let passes = |one: &&RefusedDestination| match one.error.code {
+        ErrorCode::Unavailable | ErrorCode::Internal => 0,
+        _ if finds_no_place_yet(&one.error) => 1,
+        _ => 2,
+    };
+    let first = refused.iter().min_by_key(passes);
+    let first = first.map(|one| one.error.clone());
+    let first = first.unwrap_or_else(|| ProtocolError::internal("no destination to refuse"));
+    if refused.len() == 1 || !names_them {
+        return first;
     }
     let reasons = refused
         .iter()
@@ -438,8 +450,6 @@ fn no_run_anywhere(mut refused: Vec<RefusedDestination>) -> ProtocolError {
         })
         .collect::<Vec<_>>()
         .join("; ");
-    let first = refused.first().map(|one| one.error.clone());
-    let first = first.unwrap_or_else(|| ProtocolError::internal("no destination to refuse"));
     ProtocolError {
         fix: format!("No run started. {reasons}"),
         ..first

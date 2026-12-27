@@ -64,14 +64,15 @@ use yunta_protocol::methods::{
     PackParams, PolicySaveParams, PreflightMode, ProjectInitParams, ProjectParams,
     ResumeSubmission, RunActionParams, RunChangesParams, RunDeleteParams, RunEventsParams,
     RunGrantParams, RunIdParams, RunListParams, RunPlanParams, RunPreflightParams, RunPruneParams,
-    RunRequest, RunStartParams, RunStatsParams, RunSyncParams, RunVoiceParams, ScheduleCatchup,
-    ScheduleFireParams, ScheduleFireResult, ScheduleListParams, ScheduleNameParams,
-    ScheduleSetParams, SessionMessageParams, SideChatAskParams, SideChatGetParams, SubscribeParams,
-    SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
-    WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
-    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
-    WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
+    RunRequest, RunStartParams, RunStartResult, RunStatsParams, RunSyncParams, RunVoiceParams,
+    ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
+    ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SideChatAskParams,
+    SideChatGetParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
+    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
+    WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
+    WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
+    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
+    PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -1839,7 +1840,7 @@ impl Dispatcher {
             let answered = self.submit_ingestion(req.params, surface, auth, local_ctx);
             return match Box::pin(answered).await {
                 Ok(val) => RpcResponse::ok(id, val),
-                Err(err) => RpcResponse::err(id, err),
+                Err(err) => RpcResponse::err(id, self.told_to(auth, err)),
             };
         }
         match Box::pin(self.dispatch(
@@ -1887,9 +1888,34 @@ impl Dispatcher {
                     rule,
                 )
                 .await;
-                RpcResponse::err(id, err)
+                RpcResponse::err(id, self.told_to(auth, err))
             }
         }
+    }
+
+    /// `error` as `auth` gets it. A connector writes it on a ticket, where people from outside can
+    /// read it, so the folders of this machine are hidden in what it gets.
+    fn told_to(&self, auth: &AuthContext, mut error: ProtocolError) -> ProtocolError {
+        if auth.role != yunta_protocol::methods::Role::BridgeRelay {
+            return error;
+        }
+        let engine = &self.engine;
+        let projects = engine.store_arc().list_projects().unwrap_or_default();
+        let own = [
+            engine.host_paths().home.as_path(),
+            engine.data_dir(),
+            engine.person_root(),
+            engine.project_root(),
+        ];
+        let folders = projects.iter().map(|(_, root)| Path::new(root)).chain(own);
+        let folders = folders.flat_map(|folder| {
+            let real = std::fs::canonicalize(folder).ok();
+            [Some(folder.to_path_buf()), real].into_iter().flatten()
+        });
+        let hidden = SecretRedactor::of_folders(folders);
+        error.fix = hidden.redact(&error.fix);
+        redact_json_value(&mut error.data, &hidden);
+        error
     }
 
     fn method_accepts_run_ref(method: &str) -> bool {
@@ -2709,6 +2735,7 @@ impl Dispatcher {
                 p.run.project = Some(project_id.clone());
                 self.check_followed_run(p.follows.as_ref(), &project_id)?;
                 let reserved = self.reserve_workspace_run(&catalog, &actor.id, &mut p)?;
+                let mut warnings = Vec::new();
                 let launch_report = async |followed: Option<FollowedRun>| {
                     target_engine
                         .ask_for_models_of(
@@ -2728,7 +2755,11 @@ impl Dispatcher {
                             auth,
                         )
                         .await?;
-                    report.refusal().map_or(Ok(()), Err)
+                    if let Some(refusal) = report.refusal() {
+                        return Err(refusal);
+                    }
+                    warnings = report.warnings;
+                    Ok(())
                 };
                 let admission = target_engine
                     .admit_run_for_project_scoped(
@@ -2740,19 +2771,23 @@ impl Dispatcher {
                         launch_report,
                     )
                     .await?;
-                match admission {
+                let answer = match admission {
                     Admission::AlreadyStarted(run) => {
                         self.tell_after_a_drive(&run, auth.remote);
-                        to_val(*run)
+                        RunStartResult {
+                            run: *run,
+                            warnings: Vec::new(),
+                        }
                     }
                     Admission::Created(run_id) => {
                         let early = p.return_after_commit;
                         let run = self
                             .drive_on(&target_engine, &run_id, actor, auth.remote, early)
                             .await?;
-                        to_val(run)
+                        RunStartResult { run, warnings }
                     }
-                }
+                };
+                to_val(answer)
             }
             "run.get" => {
                 let p: RunIdParams = parse_params(params)?;
@@ -2841,10 +2876,7 @@ impl Dispatcher {
                     .resolve_run_spend_project(&p.run_id)
                     .or_else(|| auth.project.clone())
                     .unwrap_or_else(|| "default".to_string());
-                if let Some(pick) = &p.model {
-                    eng.ask_for_models_to_go_on(&p.run_id, pick.provider.as_ref(), auth.remote)
-                        .await?;
-                }
+                eng.ask_for_models_of_a_resume(&p, auth.remote).await?;
                 let (cfg, launches) = eng.launches_of_a_resume(&p)?;
                 self.policy.check_run_start_for_project_with_launches(
                     &project_id,
@@ -2854,12 +2886,9 @@ impl Dispatcher {
                     now_epoch_ms(),
                 )?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
-                if replay.is_some() {
-                    eng.validate_resume_run(&p)?;
-                    self.commit_delegated_approval_replay(replay.as_ref())?;
-                }
-                eng.commit_resume(&p, effective_actor.clone())?;
-                let run = self
+                let relay_key = replay.map(|r| r.replay_key);
+                let mut resumed = eng.commit_resume(&p, effective_actor.clone(), relay_key)?;
+                resumed.run = self
                     .drive_on(
                         &eng,
                         &p.run_id,
@@ -2868,7 +2897,7 @@ impl Dispatcher {
                         return_after_commit,
                     )
                     .await?;
-                to_val(run)
+                to_val(resumed)
             }
             "run.close" => {
                 let p: RunActionParams = parse_params(params)?;
@@ -3396,6 +3425,7 @@ impl Dispatcher {
                     rebound: applied.rebound,
                     granted: applied.granted,
                     picked: applied.picked,
+                    warnings: applied.warnings,
                 })
             }
             "session.steer" => {
@@ -4400,27 +4430,18 @@ impl Dispatcher {
                         }
                     }
                     if p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Project {
-                        // Validate merged cross-layer runner efforts (for example a runner in
-                        // project config referencing a custom provider `cli:` declared in another
-                        // layer, including fallback-only runners).
-                        for (runner_name, runner) in &report.effective.run.runners {
-                            if let Some(ref effort) = runner.effort {
-                                if let Err((message, fix)) =
-                                    yunta_domain::config::validate_runner_effort(
-                                        runner.provider.as_str(),
-                                        report.effective.host.providers.get(&runner.provider),
-                                        effort,
-                                    )
-                                {
-                                    diagnostics.push(WorkflowDiagnosticView {
-                                        rule: "invalid-effort".to_string(),
-                                        message: format!("runner `{runner_name}`: {message}"),
-                                        fix,
-                                        line: None,
-                                        column: None,
-                                        length: None,
-                                    });
-                                }
+                        let effective = &report.effective;
+                        diagnostics.extend(target_engine.levels_written_wrong(effective));
+                        for (runner_name, runner) in &effective.run.runners {
+                            for (message, fix) in runner.level_mistakes(&effective.host.providers) {
+                                diagnostics.push(WorkflowDiagnosticView {
+                                    rule: "invalid-effort".to_string(),
+                                    message: format!("runner `{runner_name}`: {message}"),
+                                    fix,
+                                    line: None,
+                                    column: None,
+                                    length: None,
+                                });
                             }
                         }
                         if !matches!(
@@ -6054,6 +6075,16 @@ impl Dispatcher {
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("appended {count} events")),
+                })
+            }
+            "delegation.claim" => {
+                let person: DelegatedActor = parse_params(params)?;
+                let (_, _, replay) =
+                    self.prepare_delegated_bridge_actor(auth, actor, Some(&person))?;
+                self.commit_delegated_approval_replay(replay.as_ref())?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: None,
                 })
             }
             "worker.voice_stream" => {
@@ -10378,6 +10409,7 @@ mod voice_preview_tests {
                 result: Some("hidden💡\n".repeat(3000)),
                 ..Default::default()
             })),
+            stand_in: None,
         };
         redact_voice(&mut message, &SecretRedactor::new(["hidden".into()]));
         assert!(!format!("{message:?}").contains("hidden"));

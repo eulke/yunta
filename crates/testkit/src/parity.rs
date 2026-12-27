@@ -17,23 +17,27 @@ use std::time::Duration;
 use serde_json::Value;
 use yunta_domain::event::{Event, Surface};
 
-/// How often [`until`] asks again: often enough that a test waits for nothing but the run.
-const ASKS_EVERY: Duration = Duration::from_millis(25);
+/// How long [`until`] lets go of the thread between two looks: short enough that a test waits for
+/// nothing but the run.
+const BETWEEN_LOOKS: Duration = Duration::from_millis(25);
 
-/// How long [`until`] waits: a run of these tests settles in well under a second, and a loaded
-/// machine takes longer.
-const GIVES_UP_AFTER: Duration = Duration::from_secs(20);
+/// How long [`until`] waits: a run of these tests settles in well under a second, a loaded machine
+/// takes many times that, and only what never comes takes it whole.
+const GIVES_UP_AFTER: Duration = Duration::from_secs(60);
 
 /// Waits for `holds` to be true of a run that goes on by itself after its daemon answered.
+///
+/// The run goes on in the thread that looks at it, so the pause is counted from the end of each
+/// look. Looks at a fixed rate would follow one another once each takes longer than the rate, and
+/// the run would never have its turn.
 ///
 /// # Panics
 ///
 /// When `what` did not happen in time.
 pub async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     let waits = async {
-        let mut asks = tokio::time::interval(ASKS_EVERY);
         while !holds() {
-            asks.tick().await;
+            tokio::time::sleep(BETWEEN_LOOKS).await;
         }
     };
     let waited = tokio::time::timeout(GIVES_UP_AFTER, waits).await;
@@ -404,6 +408,10 @@ pub fn assert_canonical_event_logs_match(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
     use yunta_domain::document::Part;
     use yunta_domain::event::{Actor, EventBody};
     use yunta_domain::id::{DecisionId, Digest, RunId, Seq, Timestamp};
@@ -423,6 +431,35 @@ mod tests {
                 text: Some(Digest::of_bytes(text.as_bytes())),
             },
         }
+    }
+
+    /// A run has its turn between two looks, however long each of them takes.
+    #[tokio::test]
+    async fn a_look_that_takes_long_leaves_the_run_its_turn() {
+        let turns = 5;
+        let taken = Arc::new(AtomicUsize::new(0));
+        let run = Arc::clone(&taken);
+        tokio::spawn(async move {
+            for _ in 0..turns {
+                tokio::task::yield_now().await;
+                run.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let mut looks = 0;
+        until("the run ending", || {
+            looks += 1;
+            let began = Instant::now();
+            while began.elapsed() < BETWEEN_LOOKS * 2 {
+                std::hint::spin_loop();
+            }
+            taken.load(Ordering::Relaxed) == turns
+        })
+        .await;
+        // Two looks, and one more for each turn at which the machine holds this thread for a pause.
+        assert!(
+            looks <= turns + 2,
+            "{looks} looks in {turns} turns of a run"
+        );
     }
 
     #[test]

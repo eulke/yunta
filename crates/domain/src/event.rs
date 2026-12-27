@@ -20,7 +20,8 @@ use crate::id::{
     OutputName, ProjectId, ProviderId, RunId, RunnerName, Seq, SessionId, SourceId, StepId, TaskId,
     Timestamp, WorkerId, WorkflowName,
 };
-use crate::model::{ExactModel, ModelPick, PickedModel, RunModels};
+use crate::model::{ModelPick, PickedModel, RunModels, RunnerVersions};
+use crate::session_model::{ModelSaid, RelayCause, StandInView};
 
 /// Lifecycle state of a run derived by folding the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -203,6 +204,7 @@ pub enum FailureKind {
     Merge,
     Forge,
     Session,
+    Independence,
     Contested,
     Cap,
     Checkout,
@@ -227,6 +229,7 @@ impl FailureKind {
             Self::Merge => "merge",
             Self::Forge => "forge",
             Self::Session => "session",
+            Self::Independence => "independence",
             Self::Contested => "contested",
             Self::Cap => "cap",
             Self::Checkout => "checkout",
@@ -251,6 +254,7 @@ impl FailureKind {
             "merge" => Some(Self::Merge),
             "forge" => Some(Self::Forge),
             "session" => Some(Self::Session),
+            "independence" => Some(Self::Independence),
             "contested" => Some(Self::Contested),
             "cap" => Some(Self::Cap),
             "checkout" => Some(Self::Checkout),
@@ -263,7 +267,8 @@ impl FailureKind {
 
     /// Declares who owns routing for this failure kind. Any step can have its launch refused, so
     /// `check` asks no workflow to route `launch_refused`; with no route the failure decision
-    /// opens.
+    /// opens. It asks for none of `independence` either: which models the reviewers of a step have
+    /// is up to the configuration and to the person, who picks another one there.
     pub fn routed_by(self) -> FailureRouteOwner {
         match self {
             Self::Criteria
@@ -278,6 +283,7 @@ impl FailureKind {
             | Self::Forge => FailureRouteOwner::Workflow,
             Self::Session | Self::Infra => FailureRouteOwner::EngineThenWorkflow,
             Self::Notes
+            | Self::Independence
             | Self::Contested
             | Self::Cap
             | Self::Checkout
@@ -305,6 +311,15 @@ pub enum SessionFailureCause {
     Silent,
     RefusedAuthentication,
     RefusedModel,
+    /// The model does not take a request that was flagged as unsafe, and the work goes to
+    /// whoever comes after it.
+    FlaggedRequest,
+    /// The CLI moved to `stand_in`, a model that the organization does not allow. `detail` says it
+    /// in whole sentences, with the rule.
+    DisallowedModel {
+        stand_in: StandInView,
+        detail: String,
+    },
     /// The CLI's own words for why it stopped, as it said them, followed by what the egress
     /// proxy recorded for the provider's hosts. Nothing in the words decides a cause.
     RefusedFinal {
@@ -334,6 +349,27 @@ pub enum SessionFailureCause {
 }
 
 impl SessionFailureCause {
+    /// Whether the work of a session it ended goes to the next one of its line: the same model
+    /// would meet it again, and another one may not.
+    #[must_use]
+    pub const fn hands_over(&self) -> bool {
+        match self {
+            Self::QuotaExhausted
+            | Self::RefusedAuthentication
+            | Self::RefusedModel
+            | Self::FlaggedRequest
+            | Self::DisallowedModel { .. } => true,
+            Self::Died
+            | Self::Silent
+            | Self::RefusedFinal { .. }
+            | Self::Unreachable
+            | Self::ContextExhausted
+            | Self::Limit { .. }
+            | Self::UntrustedCertificate { .. }
+            | Self::LoginAccountChanged { .. } => false,
+        }
+    }
+
     /// What happened, as every screen shows it.
     #[must_use]
     pub fn message(&self) -> String {
@@ -342,7 +378,8 @@ impl SessionFailureCause {
             Self::Silent => "the provider stopped responding".to_string(),
             Self::RefusedAuthentication => "the provider refused the credential".to_string(),
             Self::RefusedModel => "the provider refused the model".to_string(),
-            Self::RefusedFinal { detail } => detail.clone(),
+            Self::FlaggedRequest => format!("the model {}", RelayCause::Flagged.words()),
+            Self::DisallowedModel { detail, .. } | Self::RefusedFinal { detail } => detail.clone(),
             Self::Unreachable => "the provider could not be reached".to_string(),
             Self::QuotaExhausted => "the provider account's quota is exhausted".to_string(),
             Self::ContextExhausted => "the session's context window is exhausted".to_string(),
@@ -372,6 +409,8 @@ impl SessionFailureCause {
             | Self::Silent
             | Self::RefusedAuthentication
             | Self::RefusedModel
+            | Self::FlaggedRequest
+            | Self::DisallowedModel { .. }
             | Self::RefusedFinal { .. }
             | Self::Unreachable
             | Self::QuotaExhausted
@@ -520,6 +559,13 @@ pub enum Failure {
     Session {
         cause: SessionFailureCause,
     },
+    /// The reviews of a step are not by the different models or providers its `independence` asks
+    /// for, or nobody can tell. Not `Guards`: no check of the project broke.
+    Independence {
+        /// In words that follow `review failed: `, such as `both logic and compatibility ran on
+        /// Haiku 5.5, and this step asks for different models.`
+        reason: String,
+    },
     Contested {
         criterion: String,
         reason: String,
@@ -568,6 +614,7 @@ impl Failure {
             Self::Merge { .. } => FailureKind::Merge,
             Self::Forge { .. } => FailureKind::Forge,
             Self::Session { .. } => FailureKind::Session,
+            Self::Independence { .. } => FailureKind::Independence,
             Self::Contested { .. } => FailureKind::Contested,
             Self::Cap { .. } => FailureKind::Cap,
             Self::Checkout { .. } => FailureKind::Checkout,
@@ -577,11 +624,14 @@ impl Failure {
         }
     }
 
-    /// Whether a workflow's `on_failure` may take this failure, under its own key or `*`. A
-    /// session the provider account refused, its quota exhausted, or its credential or model
-    /// refused, once every runner of the chain was tried, never takes a route or an automatic
-    /// retry: the cause is the account's, not the step's, and a retry meets the same refusal. Its
+    /// The keys of a workflow's `on_failure` that may take this failure, the nearest first: its own
+    /// kind, then `*`. A session lost to a cause that [`SessionFailureCause::hands_over`], once
+    /// nobody was left in its line, never takes a route or an automatic retry: the cause is the
+    /// account's, the organization's or the model's, not the step's, and a retry meets it again. Its
     /// failure decision opens, where a person can pick another model or apply another runner.
+    ///
+    /// Reviews that share a model take only a route written for that. No work is at fault, so `*`
+    /// would send good work back, or make the same review again on the same model.
     ///
     /// A refused launch does take a route, because a workflow may send it to another node. An
     /// automatic retry of one is bounded by the route's count. When the refusal came before the
@@ -589,15 +639,13 @@ impl Failure {
     /// same refusal; when a check that closes a session was refused, the retry runs that
     /// session again before it meets the refusal.
     #[must_use]
-    pub fn takes_workflow_route(&self) -> bool {
-        !matches!(
-            self,
-            Self::Session {
-                cause: SessionFailureCause::QuotaExhausted
-                    | SessionFailureCause::RefusedAuthentication
-                    | SessionFailureCause::RefusedModel
-            }
-        )
+    pub fn route_keys(&self) -> Vec<&'static str> {
+        let own = self.kind().as_str();
+        match self {
+            Self::Session { cause } if cause.hands_over() => Vec::new(),
+            Self::Independence { .. } => vec![own],
+            _ => vec![own, "*"],
+        }
     }
 }
 
@@ -943,9 +991,19 @@ pub enum EventBody {
     RunStopped {
         reason: StopReason,
     },
+    /// The run goes on: a person started it again, or the engine did after a restart of its
+    /// daemon, which goes on with what that person left.
     RunResumed {
+        /// The runner a person named to go on with.
         #[serde(default)]
         runner_override: Option<RunnerName>,
+        /// The step whose seat that runner takes, which is the one the run goes back to. Absent
+        /// without a runner, and for a run that goes back to no session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<NodePath>,
+        /// The versions the run lacked of that runner and of everyone in its line.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        versions: BTreeMap<RunnerName, RunnerVersions>,
     },
     RunFinished {
         outcome: RunOutcome,
@@ -965,9 +1023,13 @@ pub enum EventBody {
     RunnerRebound {
         runner: RunnerName,
         config: RunnerConfig,
-        /// The version `config` stood for. Absent when no list said.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<ExactModel>,
+        /// What `config` and the models in its list stood for, and the versions the run lacked of
+        /// everyone else in its line.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        versions: BTreeMap<RunnerName, RunnerVersions>,
+        /// What the person was told of `config` when they applied it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
     },
     /// A person picked a model for the sessions a started run has yet to open. Not a rebind: the
     /// runner keeps its definition and its fallbacks.
@@ -976,6 +1038,9 @@ pub enum EventBody {
         /// What the person asked for, as the request wrote it: `opus`, where `pick` has the
         /// version it stood for. An answer sent again is the same one when it asks for the same.
         asked: ModelPick,
+        /// What the person was told when they asked, the same in every event of one request.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
     },
     NodeStarted {
         node: NodePath,
@@ -1042,13 +1107,12 @@ pub enum EventBody {
         node: NodePath,
         visit: u32,
         provider: ProviderId,
+        /// The model the CLI was asked to run, or `auto` when it chose. What it runs is what it
+        /// says, in [`Self::SessionModelResolved`].
         model: String,
         #[serde(default)]
         resume_handle: Option<String>,
-        /// The model the CLI was asked for (`None` when it chose).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        requested_model: Option<String>,
-        /// What people call the model, when the run fixed its version.
+        /// What people call the model. Absent when the CLI chose.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_name: Option<String>,
         /// The CLI it launched. Absent for an agent Yunta knows nothing about.
@@ -1064,13 +1128,19 @@ pub enum EventBody {
         /// Runner name that opened this session when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runner_name: Option<crate::id::RunnerName>,
+        /// The session whose work this one goes on with, without a person starting it again: the
+        /// one it took over from, or the one that a question, a restart of the daemon or a failed
+        /// native resume cut. Absent for one that begins the work.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goes_on_from: Option<SessionId>,
         /// How the CLI was launched: the host config in force, which a run never freezes.
         launch: crate::launch::SessionLaunch,
     },
-    /// Concrete model identifier resolved asynchronously by a provider after session open.
+    /// The CLI of a session said which model answers from here on.
     SessionModelResolved {
         session: SessionId,
-        model: String,
+        #[serde(flatten)]
+        said: ModelSaid,
     },
     TurnStarted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1889,6 +1959,10 @@ mod tests {
     fn failure_kind_routing_ownership_covers_all_variants() {
         assert_eq!(FailureKind::Forge.routed_by(), FailureRouteOwner::Workflow);
         assert_eq!(FailureKind::Checkout.routed_by(), FailureRouteOwner::Engine);
+        assert_eq!(
+            FailureKind::Independence.routed_by(),
+            FailureRouteOwner::Engine
+        );
         assert_eq!(
             FailureKind::Session.routed_by(),
             FailureRouteOwner::EngineThenWorkflow

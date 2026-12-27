@@ -28,7 +28,7 @@ use yunta_domain::config::{
     provider_name, Config, ConfigScope, HostConfig, KnownCli, LoadsPolicy, RunConfig,
 };
 use yunta_domain::id::{Digest, ProviderId};
-use yunta_domain::model::{models, ListedModel, ProviderModels};
+use yunta_domain::model::{models, ExactModel, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::ModelRefresh;
@@ -53,6 +53,22 @@ impl OfferedModels {
     pub fn of(&self, host: &HostConfig, provider: &ProviderId) -> ProviderModels {
         let provider = host.launches_as(provider);
         self.0.get(&provider).cloned().unwrap_or_default()
+    }
+
+    /// `model` as a person finds it under `host` among the ones to pick from: with the ID and the
+    /// name of its provider's list, whatever its CLI calls it. One that no list has keeps its own.
+    pub(crate) fn as_listed(&self, host: &HostConfig, model: ExactModel) -> ExactModel {
+        let provider = host.launches_as(&model.provider);
+        let offered = self.0.get(&provider);
+        match offered.and_then(|offered| offered.known_as(&model.id)) {
+            Some(listed) => ExactModel {
+                id: listed.id.clone(),
+                name: listed.name.clone(),
+                provider,
+                ..model
+            },
+            None => ExactModel { provider, ..model },
+        }
     }
 }
 

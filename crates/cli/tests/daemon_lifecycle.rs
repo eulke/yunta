@@ -12,6 +12,7 @@
     clippy::panic
 )]
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Once};
@@ -29,8 +30,10 @@ use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{Method, RunRequest};
 use yunta_protocol::views::{DaemonStatusView, RunView};
 use yunta_server::dispatch::Dispatcher;
+use yunta_server::logging::read_recent_log_lines;
 use yunta_server::socket::{DaemonLock, LocalDaemon};
 use yunta_store::lock::DatabaseFileLock;
+use yunta_testkit::parity::until;
 
 /// The program under test, already started once. macOS assesses a program at its first start, and
 /// cargo writes a new copy at each build: that start alone can outlast the five seconds a client
@@ -1453,6 +1456,15 @@ while IFS= read -r line; do
 done
 "#;
 
+/// The address a daemon over `data` says in its log that it listens at.
+fn listens_at(data: &Path) -> Option<SocketAddr> {
+    let lines = read_recent_log_lines(data, usize::MAX);
+    lines.iter().find_map(|line| {
+        let line: serde_json::Value = serde_json::from_str(line).ok()?;
+        line["fields"]["listen"].as_str()?.parse().ok()
+    })
+}
+
 /// Whoever waits for their run from another machine is told how far it came when the daemon stops
 /// while an agent works.
 ///
@@ -1463,7 +1475,7 @@ async fn whoever_waits_over_the_network_hears_from_a_daemon_that_stops() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let tmp = TempDir::new().unwrap();
-    let (repo, home, _data, sock) = init_temp_repo(tmp.path());
+    let (repo, home, data, sock) = init_temp_repo(tmp.path());
     let _cleanup = DaemonCleanupGuard {
         socket: sock.clone(),
         home: home.clone(),
@@ -1480,19 +1492,20 @@ async fn whoever_waits_over_the_network_hears_from_a_daemon_that_stops() {
     let workflow = "version: 1\ndefaults: { runner: builder, on_failure: { \"*\": ask } }\n\
                     nodes:\n  talk: { kind: agent, prompt: Talk, outputs: { said: text } }\n";
     std::fs::write(repo.join(".yunta/workflows/talks.yaml"), workflow).unwrap();
-    let nobodys = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let at = nobodys.local_addr().unwrap();
-    drop(nobodys);
     let mut daemon = Command::new(yunta_bin())
         .current_dir(&repo)
         .env("HOME", &home)
+        .env_remove("YUNTA_HOME")
+        .env("YUNTA_LOG", "info")
         .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
-        .args(["--listen", &at.to_string()])
+        .args(["--listen", "127.0.0.1:0"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("start a daemon");
     wait_for_daemon_ready(&sock, &mut daemon, "the daemon of a team").await;
+    until("the daemon listening", || listens_at(&data).is_some()).await;
+    let at = listens_at(&data).unwrap();
     let here = UnixSocketClient::connect(&sock, "test", "0.1.0", Surface::Cli)
         .await
         .unwrap();

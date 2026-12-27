@@ -114,7 +114,7 @@ impl Server {
         server
     }
 
-    /// With the teams of `workspaces`, where ana may run everything and the connector knows her.
+    /// With the teams of `workspaces`, where ana may run everything and the connector knows them.
     async fn managed(workspaces: &[(&str, &[&str], Value)]) -> Self {
         let server = Self::plain("version: 1\n").await;
         for (id, projects, automations) in workspaces {
@@ -733,6 +733,91 @@ async fn an_app_that_cannot_start_neither_holds_nor_hides_the_other() {
     let rest = server.sends(&both).await.unwrap();
     assert_eq!(places(&rest), ["shop fix started", "mobile fix started"]);
     assert_eq!(rest["runs"][0], one["runs"][0], "the run it started then");
+}
+
+/// A connector writes on the ticket why nothing started, where people from outside can read it. So
+/// it learns that the folder of a project is wrong and not where it is, which an administrator does.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_connector_is_told_no_folder_of_the_server() {
+    let server = Server::plain(BOTH_APPS).await;
+    let root = server.tmp.path().join("mobile");
+    std::fs::rename(&root, server.tmp.path().join("elsewhere")).unwrap();
+    let alone = server.sends(&ticket(&["mobile"])).await.unwrap_err();
+    let beside = server.sends(&ticket(&["shop", "mobile"])).await.unwrap();
+    assert_eq!(
+        places(&beside),
+        ["shop fix started", "mobile fix not_found"]
+    );
+    for told in [json!(alone), beside["refused"][0]["error"].clone()] {
+        assert_eq!(
+            told["fix"],
+            "verify `project_root` identifier `mobile ([REDACTED])` exists"
+        );
+        let folder = server.tmp.path().to_str().unwrap();
+        assert!(!told.to_string().contains(folder), "{told}");
+    }
+
+    let admin = AuthContext::remote_principal("admin".into(), Role::Admin, None);
+    let told = server.sends_as(&admin, &ticket(&["mobile"])).await;
+    let told = told.unwrap_err().fix;
+    assert!(told.contains(root.to_str().unwrap()), "{told}");
+}
+
+/// Whoever sent an event reads in the first reason whether to send it again. A lack of room passes
+/// by itself and a wrong configuration does not, whatever rule comes first.
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_reason_that_passes_goes_first_when_no_app_starts() {
+    let server = Server::plain(BOTH_APPS).await;
+    let write = |file: &str, text: &str| std::fs::write(server.tmp.path().join(file), text);
+    write("shop/.yunta/config.yaml", "version: 1\nnonsense: true\n").unwrap();
+    let no_room = "version: 1\nlimits: {parallel_runs: 0}\n";
+    write("mobile/.yunta/config.yaml", no_room).unwrap();
+    let works = "version: 1
+description: Works at once
+defaults: {on_failure: {'*': ask}}
+nodes:
+  look: {kind: command, permissions: read, script: 'true'}
+";
+    write("mobile/.yunta/workflows/fix.yaml", works).unwrap();
+    let neither = server.sends(&ticket(&["shop", "mobile"])).await;
+    let neither = neither.unwrap_err();
+    assert_eq!(
+        neither.rule.as_deref(),
+        Some("parallel_runs"),
+        "{}",
+        neither.fix
+    );
+    let place = |app: &str| neither.fix.find(&format!("`fix` in `{app}`")).unwrap();
+    assert!(place("shop") < place("mobile"), "{}", neither.fix);
+}
+
+/// A ticket can be read by people who do not know the projects of a team, so a connector gets one
+/// reason and no list of places. An administrator gets the list.
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_connector_is_told_no_place_of_a_team() {
+    let rules = json!([
+        automation("mends", "bug", "shop", "fix"),
+        automation("reads", "bug", "shop", "review"),
+    ]);
+    let server = Server::managed(&[("checkout", &["shop"], rules)]).await;
+    for workflow in ["fix", "review"] {
+        let file = format!("shop/.yunta/workflows/{workflow}.yaml");
+        std::fs::remove_file(server.tmp.path().join(file)).unwrap();
+    }
+    let sent = for_the_teams(ticket(&["bug"]));
+    let told = server.sends(&sent).await.unwrap_err();
+    assert_eq!(told.fix, "verify `workflow` identifier `fix` exists");
+    assert!(told.data.get("refused").is_none(), "{told:?}");
+
+    let admin = AuthContext::remote_principal("admin".into(), Role::Admin, None);
+    let told = server.sends_as(&admin, &another(&sent)).await.unwrap_err();
+    for workflow in ["fix", "review"] {
+        let place = format!("`{workflow}` in `shop` for `checkout`");
+        assert!(told.fix.contains(&place), "{}", told.fix);
+    }
 }
 
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/work.rs`

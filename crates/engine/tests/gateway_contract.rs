@@ -20,6 +20,7 @@ use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{PreflightMode, RunRequest, RunResumeParams};
 use yunta_protocol::views::{GatewayStatusState, PreflightIssueKind};
 use yunta_store::traits::{BlobStore as _, EventStore as _};
+use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -257,7 +258,7 @@ runners:
 }
 
 #[tokio::test]
-async fn validate_resume_run_refuses_unknown_or_ambiguous_runner_override_without_org_policy() {
+async fn resume_run_refuses_unknown_or_ambiguous_runner_override_without_org_policy() {
     let fixture = setup_repo(
         "\
 version: 1
@@ -275,15 +276,7 @@ runners:
   dev:
     provider: claude-us
 ",
-        "\
-version: 1
-defaults:
-  on_failure: { \"*\": ask }
-nodes:
-  cmd:
-    kind: command
-    run: echo
-",
+        &format!("{DEMO_WORKFLOW}    outputs: {{ summary: text }}\n"),
     );
 
     let engine = Engine::open(
@@ -297,13 +290,11 @@ nodes:
     )
     .unwrap();
 
-    // Update project config with an `echo` command so a run can be created cleanly.
-    std::fs::write(
-        fixture.repo.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  dev:\n    provider: claude-us\ncommands:\n  echo:\n    cmd: \"true\"\n",
-    )
-    .unwrap();
-
+    // The step fails, so a runner has it to take.
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::AlwaysQuotaExhausted,
+        TestProviderTrace::new(),
+    ));
     let run = engine
         .start_run(
             &RunRequest {
@@ -328,26 +319,34 @@ nodes:
 
     // 1. Unknown runner override fails closed even with zero OrgPolicy.
     let unknown_err = engine
-        .validate_resume_run(&RunResumeParams {
-            run_id: run.id.clone(),
-            grant_tokens: None,
-            runner_override: Some(RunnerName::parse("totally-unknown").unwrap()),
-            model: None,
-            delegated_actor: None,
-        })
-        .expect_err("unknown runner override must fail validate_resume_run");
+        .resume_run(
+            &RunResumeParams {
+                run_id: run.id.clone(),
+                grant_tokens: None,
+                runner_override: Some(RunnerName::parse("totally-unknown").unwrap()),
+                model: None,
+                delegated_actor: None,
+            },
+            yunta_domain::event::Actor::engine(),
+        )
+        .await
+        .expect_err("unknown runner override must fail resume_run");
     assert_eq!(unknown_err.rule.as_deref(), Some("unknown_provider"));
 
     // 2. Bare `claude` override under ambiguous `claude-us`/`claude-eu` bindings fails closed.
     let ambig_err = engine
-        .validate_resume_run(&RunResumeParams {
-            run_id: run.id,
-            grant_tokens: None,
-            runner_override: Some(RunnerName::parse("claude").unwrap()),
-            model: None,
-            delegated_actor: None,
-        })
-        .expect_err("ambiguous bare CLI runner override must fail validate_resume_run");
+        .resume_run(
+            &RunResumeParams {
+                run_id: run.id,
+                grant_tokens: None,
+                runner_override: Some(RunnerName::parse("claude").unwrap()),
+                model: None,
+                delegated_actor: None,
+            },
+            yunta_domain::event::Actor::engine(),
+        )
+        .await
+        .expect_err("ambiguous bare CLI runner override must fail resume_run");
     assert_eq!(
         ambig_err.rule.as_deref(),
         Some("ambiguous_cli_gateway_binding")

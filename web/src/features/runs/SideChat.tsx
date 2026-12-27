@@ -1,4 +1,4 @@
-import { ArrowUp, Check, CornerUpLeft, LoaderCircle, X } from "lucide-react";
+import { ArrowRightLeft, ArrowUp, Check, CornerUpLeft, LoaderCircle, X } from "lucide-react";
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -117,7 +117,7 @@ function Log({ asked, children }: { asked: number; children: ReactNode }) {
 }
 
 function Exchange({ exchange, act }: { exchange: ExchangeView; act: (act: ChatAct) => void }) {
-  const { id, about, question, reading, answer, cites, draft, used, problem } = exchange;
+  const { id, about, question, reading, answer, by, cites, draft, used, problem } = exchange;
   const writes = exchange.stops && answer !== "";
   const finished = answer !== "" && !exchange.stops && !problem;
   return (
@@ -138,6 +138,12 @@ function Exchange({ exchange, act }: { exchange: ExchangeView; act: (act: ChatAc
         </p>
       ) : null}
       <FinishedAloud answer={finished ? answer : null} />
+      {by === null ? null : (
+        <p className="run-answered-by">
+          <ArrowRightLeft aria-hidden />
+          {by}
+        </p>
+      )}
       {cites.length > 0 ? <Cites cites={cites} /> : null}
       {problem ? (
         <p className="run-line" data-tone="caution">

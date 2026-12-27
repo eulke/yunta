@@ -7,6 +7,7 @@
 
 pub(crate) mod models;
 pub(crate) mod new_run;
+mod relays;
 pub(crate) mod run_window;
 mod stopped;
 
@@ -32,6 +33,7 @@ use yunta_domain::outline::{BaseStatus, RouteStop, RouteStopKind, RouteStopMark}
 use yunta_domain::routing::{
     AutomationConditions, AutomationRule, AutomationSource, WorkspaceWorkflowEntry,
 };
+use yunta_domain::session_model::RelayCause;
 use yunta_domain::workspaces::{
     Access, Channel, Member, Operation, OperationContract, Organization, Team, WorkHistoryEntry,
     WorkItem, WorkRunSummary, WorkStatus, Workspace,
@@ -41,8 +43,8 @@ use yunta_protocol::views::{
     BaseCriterionView, ConfigSourceView, DecisionMenuEntry, DecisionSummaryView, DecisionView,
     DocumentDelivererView, FindingView, MigrationPlanView, NodeRouteView, NoteDestination,
     NoteState, NoteView, PackSummary, PartDiffState, ProviderStatusView, RecommendationView,
-    RoundComparisonView, RouteView, RunView, SessionView, TaskView, TookOverView, TreeView,
-    UsageView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    RoundComparisonView, RouteView, RunView, SessionView, TaskView, TreeView, UsageView,
+    WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::workspace::{ConfigScope, ProjectEntry, WorktreeFileEntry, WorktreeFileStatus};
@@ -81,8 +83,6 @@ pub fn build_preview_dataset() -> PreviewDataset {
         DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3").unwrap_or_else(|_| DecisionId::example());
     let sess_plan =
         SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FD4").unwrap_or_else(|_| SessionId::example());
-    let sess_impl =
-        SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FE5").unwrap_or_else(|_| SessionId::example());
 
     let node_plan = NodePath::parse("plan").unwrap_or_else(|_| NodePath::example());
     let node_gate = NodePath::parse("plan-gate").unwrap_or_else(|_| NodePath::example());
@@ -207,7 +207,11 @@ pub fn build_preview_dataset() -> PreviewDataset {
             model: "claude-opus-5-6".to_string(),
             model_name: "Opus 5.6".to_string(),
             effort: Some("high".to_string()),
+            distinct: None,
+            goes_on_from: None,
             took_over: None,
+            stand_in: None,
+            earlier_stand_ins: Vec::new(),
             active: false,
             parked: true,
             backend: yunta_domain::launch::SandboxBackend::Seatbelt,
@@ -237,6 +241,26 @@ pub fn build_preview_dataset() -> PreviewDataset {
         worker_recovery: None,
         work_item_fingerprint: None,
     };
+
+    // The account of the builder ran out, its list names the reviewer, and the CLI of that one went
+    // on with a smaller model.
+    let mut first_impl = relays::session(
+        "01ARZ3NDEKTSV4RRFFQ69G5FE4",
+        node_impl.as_str(),
+        "builder",
+        KnownCli::Claude,
+        "Opus 5.6",
+    );
+    let sess_impl = relays::session(
+        "01ARZ3NDEKTSV4RRFFQ69G5FE5",
+        node_impl.as_str(),
+        "reviewer",
+        KnownCli::Codex,
+        "GPT 6.3 Astra",
+    );
+    let mut sess_impl = relays::takes_over(&mut first_impl, RelayCause::OutOfQuota, sess_impl);
+    let sol = relays::stand_in(&sess_impl, "GPT 6.2 Sol", RelayCause::Flagged);
+    sess_impl.stand_in = Some(sol.clone());
 
     let running_run = RunView {
         target: None,
@@ -290,25 +314,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         }],
         decisions: Vec::new(),
         findings: Vec::new(),
-        sessions: vec![SessionView {
-            accounting: None,
-            id: sess_impl.clone(),
-            node: node_impl.clone(),
-            visit: 1,
-            runner: "reviewer".to_string(),
-            provider: "codex".to_string(),
-            cli: Some(KnownCli::Codex),
-            model: "gpt-6.3-astra".to_string(),
-            model_name: "GPT 6.3 Astra".to_string(),
-            effort: Some("medium".to_string()),
-            took_over: Some(TookOverView {
-                from: "Opus 5.6".to_string(),
-                because: "ran out of quota".to_string(),
-            }),
-            active: true,
-            parked: false,
-            backend: yunta_domain::launch::SandboxBackend::Seatbelt,
-        }],
+        sessions: vec![first_impl.clone(), sess_impl.clone()],
         usage: UsageView {
             tokens: TokenTotals {
                 uncached_input: 4_400,

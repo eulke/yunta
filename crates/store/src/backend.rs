@@ -265,7 +265,8 @@ impl ControlStore {
     /// Serializes admission with starts, resumes and each accepted incident, on the revision the
     /// caller looked at, which is `0` for a run that is created. A batch takes a place when it
     /// sets its run going, so not for a run that goes on already or that goes back to a question.
-    /// A failed resume leaves its optional token grant unapplied.
+    /// A failed resume leaves its optional token grant unapplied and the delivery of `relay_key`
+    /// unspent. One that records nothing, of a run that goes on as it is, spends it.
     pub fn append_admitted_batch(
         &self,
         run: &RunId,
@@ -273,11 +274,20 @@ impl ControlStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
         parallel_runs: u32,
+        relay_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         let expected = Some(expected_last_seq);
         dispatch_store!(
             self,
-            append_batch_internal(run, expected, at, items, None, Some(parallel_runs), None)
+            append_batch_internal(
+                run,
+                expected,
+                at,
+                items,
+                None,
+                Some(parallel_runs),
+                relay_key
+            )
         )
     }
 

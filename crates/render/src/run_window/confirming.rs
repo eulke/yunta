@@ -3,7 +3,8 @@
 //! An answer stands for one revision of the run. It is read with `decision.get` and the very words
 //! that would go with it, and is signed against the revision that read stood on, so nobody signs a
 //! destination they did not see. The run says part of it too, so a window whose run is older waits
-//! for that one. Whatever changes under it makes it unsignable: a run that went past it asks to be
+//! for that one. The notes a person just sent go before it, because each moves the run once the
+//! daemon has it. Whatever changes under it makes it unsignable: a run that went past it asks to be
 //! read again, and an offer that changed (the option's consequences, or the configuration `rebind`
 //! applies) closes it, since the person chose something that is no longer there. An act on a run
 //! that stands still is signed the same way, for the revision it was opened on.
@@ -20,7 +21,7 @@
 
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveParams, DecisionResolveResult, PartNote, RunGrantResult,
-    RunResumeParams,
+    RunResumeParams, RunResumeResult,
 };
 use yunta_protocol::views::{
     ConfigDriftView, DecisionMenuEntry, DecisionSummaryView, DecisionView, GrantProposalView,
@@ -33,7 +34,7 @@ use super::deciding::{
 use super::going_on::NextPick;
 use super::writing::{key, place_label, ANSWERED_BEFORE};
 use super::*;
-use crate::plan::{applied_lines, finding_severity_label, what_a_retry_repeats};
+use crate::plan::{applied_lines, finding_severity_label, goes_on_lines, what_a_retry_repeats};
 
 /// A key pressed twice by a tired hand falls inside 400 ms, and a person who read a line does
 /// not.
@@ -214,6 +215,11 @@ impl Confirming {
     /// It was read at a later revision than the run held here, which is at `held`.
     fn waits_for_its_run(&self, held: Option<u64>) -> bool {
         self.revision() > held
+    }
+
+    /// An answer whose decision was not read with the words that go.
+    fn is_unread(&self) -> bool {
+        self.act().is_none() && self.shown.is_none()
     }
 
     /// The run held here, at `held`, went past the revision it stands for.
@@ -417,12 +423,16 @@ impl RunWindow {
     }
 
     /// Asks what the words that go with the answer would do: where each one goes, and what an
-    /// amount adds.
+    /// amount adds. While a note is on its way it asks nothing: a read that got there first would
+    /// stand for a run that the note is about to move, whichever decision the note is of.
     fn read_with_the_words(&mut self) -> Reaction {
         let Some((decision, entry)) = self.chosen_entry().map(|(at, e)| (at.clone(), e.clone()))
         else {
             return Reaction::default();
         };
+        if self.desks.values().any(Desk::has_notes_on_their_way) {
+            return Reaction::default();
+        }
         let (text, notes) = self.what_goes(&decision, &entry);
         let ticket = self.ticket();
         if let Some(confirming) = &mut self.confirming {
@@ -452,6 +462,18 @@ impl RunWindow {
         let amount = self.amount_field(decision).map(|field| field.text);
         let amount = amount.map(|amount| amount.trim().to_string());
         (amount.filter(|amount| !amount.is_empty()), Vec::new())
+    }
+
+    /// A note got its answer. The confirmation that waited for it is read.
+    pub(super) fn read_once_the_notes_arrive(&mut self) -> Reaction {
+        let open = self.confirming.as_ref();
+        let waited = open.is_some_and(|open| {
+            open.is_unread() && open.waits_for.is_none() && open.outdated.is_none()
+        });
+        if waited {
+            return self.read_with_the_words();
+        }
+        Reaction::default()
     }
 
     /// The option about to be signed, as last read.
@@ -619,8 +641,10 @@ impl RunWindow {
         let dropped =
             ProtocolError::new(yunta_protocol::error::ErrorCode::Unavailable, None, DROPPED);
         let signed = self.confirming.as_mut().and_then(|confirming| {
-            if confirming.waits_for.take().is_some() {
-                confirming.outdated = Some(unread_says("the decision", &dropped));
+            confirming.waits_for = None;
+            if confirming.is_unread() {
+                let unread = || unread_says("the decision", &dropped);
+                confirming.outdated.get_or_insert_with(unread);
             }
             let signed = confirming.signed.take()?;
             confirming.outdated = Some(NOBODY_KNOWS.to_string());
@@ -891,14 +915,15 @@ impl RunWindow {
     pub fn answered(
         &mut self,
         ticket: Ticket,
-        result: DecisionResolveResult,
+        mut result: DecisionResolveResult,
         now: Timestamp,
     ) -> Reaction {
         let Some(decision) = self.answered_with(ticket) else {
             return self.run_read(result.run, now);
         };
-        let applied = applied_lines(&result).into_iter();
-        let applied = applied.map(|line| TonedLine::toned(LineTone::Good, line));
+        let warnings = std::mem::take(&mut result.warnings);
+        let applied = applied_lines(&result).into_iter().map(TonedLine::good);
+        let applied = applied.chain(warned(&warnings));
         if self.being_signed() != Some(&decision) {
             self.done.extend(applied);
             self.the_answer_is_in(&decision);
@@ -915,7 +940,14 @@ impl RunWindow {
     }
 
     pub fn granted(&mut self, result: RunGrantResult, now: Timestamp) -> Reaction {
-        self.done = vec![TonedLine::toned(LineTone::Good, result.granted)];
+        self.done = vec![TonedLine::good(result.granted)];
+        self.run_acted(result.run, now)
+    }
+
+    pub fn resumed(&mut self, result: RunResumeResult, now: Timestamp) -> Reaction {
+        let goes_on = goes_on_lines(result.model.as_ref(), &[]).into_iter();
+        let goes_on = goes_on.map(TonedLine::good);
+        self.done = goes_on.chain(warned(&result.warnings)).collect();
         self.run_acted(result.run, now)
     }
 
@@ -1073,7 +1105,7 @@ impl RunWindow {
         let fixed = |words: &str| Some(words.to_string());
         if stops.is_some() {
             stops
-        } else if open.waits_for.is_some() || open.waits_for_its_run(self.revision()) {
+        } else if open.is_unread() || open.waits_for_its_run(self.revision()) {
             fixed("Reading what follows from it…")
         } else if let Some(missing) = self.missing_questions(open) {
             Some(missing)
@@ -1149,7 +1181,7 @@ impl RunWindow {
             }));
         }
         it.unchecked_inputs = view.operation_inputs.clone();
-        let private = self.aside(decision).len() + desk.notes_not_kept();
+        let private = self.aside(decision).len() + desk.notes_refused();
         it.lines.extend(match private {
             0 => None,
             1 => Some(TonedLine::caution(
@@ -1195,7 +1227,9 @@ impl RunWindow {
             .iter()
             .any(|to| to.part == Part::Decision);
         // A note on its way has no route until the daemon says where it goes.
-        let carries = !entry.note_routing.is_empty() || !notes.is_empty();
+        let carries = !entry.note_routing.is_empty()
+            || !notes.is_empty()
+            || (self.desks.get(decision)).is_some_and(Desk::has_notes_on_their_way);
         match text {
             Some(_) if routed => None,
             Some(_) if view.kind == DecisionKind::Gate => Some(TonedLine::caution(

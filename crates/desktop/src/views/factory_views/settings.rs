@@ -8,7 +8,7 @@ mod editor;
 mod runners;
 
 use super::*;
-use crate::workspace::ConfigScopeEditorState;
+use crate::workspace::{ConfigScopeEditorState, SettingsAt};
 use choices::*;
 use runners::Place;
 pub(in crate::views::factory_views) use runners::{RunnerEdits, RunnersView};
@@ -328,10 +328,14 @@ impl FactoryWorkspaceView {
     }
 
     /// Tells the table of runners where it is before the page paints.
-    pub(super) fn place_runners(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn place_runners(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_open = self.active_section == FactorySection::Settings;
-        if is_open && self.store.read(cx).settings_at_runners {
-            self.store.update(cx, |s, _| s.settings_at_runners = false);
+        let at = is_open.then(|| self.store.update(cx, |s, _| s.settings_at.take()));
+        if let Some(at) = at.flatten() {
+            if let SettingsAt::FallbacksOf(runner) = at {
+                self.runners
+                    .update(cx, |runners, _| runners.opens_fallbacks_of(runner));
+            }
             self.settings.section = RUNNERS.into();
             self.settings.advanced = false;
             self.settings
@@ -345,7 +349,7 @@ impl FactoryWorkspaceView {
             query: self.settings.query(cx),
         };
         self.runners
-            .update(cx, |runners, cx| runners.paints_at(place, cx));
+            .update(cx, |runners, cx| runners.paints_at(place, window, cx));
     }
 
     pub(super) fn edit_runners(&mut self, edits: &RunnerEdits, cx: &mut Context<Self>) {

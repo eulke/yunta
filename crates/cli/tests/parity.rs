@@ -767,16 +767,24 @@ nodes:
     async fn cli_resume_grant_records_exactly_one_grant_with_exact_cap() {
         use yunta_domain::event::{CapKind, EventBody};
         use yunta_domain::id::RunId;
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
 
         let tmp = TempDir::new().unwrap();
         let (daemon, engine, _forge) = setup_daemon(tmp.path(), "resume-grant").await;
+        // The step fails, so the runner of the second resume has it to take.
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AlwaysQuotaExhausted,
+            TestProviderTrace::new(),
+        ));
         let tx = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
 
         let started =
             run_cli_with_transport(&argv(&["--json", "run", "parity", "Grant test"]), &tx).await;
         assert_eq!(
             started.exit_code, 3,
-            "attached run settling on waiting gate must exit 3: {}",
+            "attached run settling on the question of its failure must exit 3: {}",
             started.stderr
         );
         let run_json: Value = serde_json::from_str(&started.stdout).unwrap();
@@ -802,7 +810,11 @@ nodes:
 
         let resume1 =
             run_cli_with_transport(&argv(&["resume", &run_id_str, "--grant", "50000"]), &tx).await;
-        assert_eq!(resume1.exit_code, 0, "resume1 failed: {}", resume1.stderr);
+        assert_eq!(
+            resume1.exit_code, 3,
+            "a followed resume settling on that question exits as a run does: {}",
+            resume1.stderr
+        );
 
         let events1 = engine.events_for_run(&run_id).unwrap();
         let grants1: Vec<(CapKind, u64)> = events1
@@ -839,7 +851,7 @@ nodes:
             &tx,
         )
         .await;
-        assert_eq!(resume2.exit_code, 0, "resume2 failed: {}", resume2.stderr);
+        assert_eq!(resume2.exit_code, 3, "resume2 failed: {}", resume2.stderr);
 
         let events2 = engine.events_for_run(&run_id).unwrap();
         let grants2: Vec<(CapKind, u64)> = events2
@@ -858,7 +870,7 @@ nodes:
             matches!(
                 &ev.body,
                 EventBody::RunResumed {
-                    runner_override: Some(r),
+                    runner_override: Some(r), ..
                 } if r.as_str() == "reviewer"
             )
         });

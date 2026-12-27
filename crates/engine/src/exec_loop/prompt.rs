@@ -8,19 +8,17 @@ use std::time::Duration;
 
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::{Config, LoadsPolicy, ProviderLookupError, RunConfig};
+use yunta_domain::config::{Config, KnownCli, ProviderLookupError, RunConfig};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
 use yunta_domain::event::{Event, EventBody, NoteKey};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{
-    DecisionId, GateId, NodePath, OptionId, ProviderId, RunId, RunnerName, SessionId, TaskId,
-};
-use yunta_domain::model::{Candidate, RunModels};
+use yunta_domain::id::{GateId, NodePath, OptionId, ProviderId, RunId, SessionId, TaskId};
+use yunta_domain::model::Candidate;
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{
-    NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec, Seat,
-    SkillRef,
+    Node, NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec,
+    SkillRef, Workflow,
 };
 use yunta_exec::command::run_confined_command;
 use yunta_exec::prompt::{compile_visit_prompt, HandoverDigest, PromptLayers};
@@ -39,7 +37,7 @@ use crate::exec_loop::{
     DEFAULT_INLINE_LIMIT_BYTES, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::projection::decision_diff_files;
-use crate::reach::default_seat;
+use crate::reach::place;
 use crate::tools::session_handler::{CarriedNoteInfo, PlanDraft};
 use crate::tools::validate::is_safe_tree_relative_path;
 use crate::workflows::WorkflowStore;
@@ -63,53 +61,45 @@ pub(crate) struct ResolvedRunner {
     pub(crate) effort: Option<String>,
 }
 
-/// The runners a session of `node` that loads `loads` tries, in order. `named` is the seat the
-/// workflow gives it; without one it takes the first configured runner, or the default CLI.
-pub(crate) fn resolve_runner_chain(
-    config: &Config,
-    models: &RunModels,
-    events: &[Event],
-    node: &NodePath,
-    loads: LoadsPolicy,
-    named: Option<&Seat>,
-) -> Result<Vec<ResolvedRunner>, ProtocolError> {
-    // Only the interrupted visit owns a resume override. A newer resume
-    // without a runner clears it even if an older resume names one.
-    let resume_override = events.iter().rposition(|e| matches!(e.body, EventBody::RunResumed { .. }))
-        .and_then(|index| {
-            let (before, rest) = events.split_at(index);
-            let EventBody::RunResumed {runner_override: Some(name)} = &rest.first()?.body else {return None};
-            if rest.iter().any(|event| matches!(&event.body, EventBody::NodeFinished {node: completed, ..} if completed == node)) {
-                return None;
-            }
-            let owner = before.iter().rev().find_map(|e| match &e.body {
-                EventBody::SessionOpened { node, .. } | EventBody::NodeStarted { node, .. } => Some(node),
-                _ => None,
-            });
-            (owner == Some(node)).then(|| name.clone())
-        });
-
-    let mut seats: Vec<Seat> = resume_override.map(Seat::alone).into_iter().collect();
-    seats.extend(named.cloned());
-    let of_nobody = seats.is_empty();
-    if of_nobody {
-        seats.extend(default_seat(&config.run));
+impl ResolvedRunner {
+    /// The CLI whose levels it takes one of for each task, by how hard the task is. `None` when it
+    /// asks for one level, and for a custom profile, which owns its effort vocabulary, a literal
+    /// `adaptive` included.
+    pub(crate) fn adapts_to_the_task(&self) -> Option<KnownCli> {
+        (self.effort.as_deref() == Some("adaptive"))
+            .then_some(self.declaration.builtin)
+            .flatten()
     }
-    let candidates = models.candidates_of(&config.run, loads, node, &seats);
-    let resolved = candidates.into_iter().map(|candidate| {
-        let is_default_cli = of_nobody && !config.run.runners.contains_key(&candidate.runner);
-        let name = if is_default_cli {
-            "default"
-        } else {
-            candidate.runner.as_str()
-        };
-        resolve_single_runner(name, &candidate, config)
+}
+
+/// The models that the sessions of `node` of `workflow`, at `path`, try in order, for a step with
+/// one seat.
+pub(crate) fn line_of_the_step(
+    config: &Config,
+    state: &RunState,
+    path: &NodePath,
+    node: &Node,
+    workflow: &Workflow,
+) -> Result<Vec<ResolvedRunner>, ProtocolError> {
+    let taken = &state.taken_seats;
+    let place = place(path.clone(), node, workflow, &state.config, taken);
+    let line = place.and_then(|place| {
+        let seat = place.seats.first()?;
+        Some(place.line(config, &state.models, seat))
     });
+    resolve_line(&line.unwrap_or_default(), config)
+}
+
+/// What a session needs to launch each model of `line`.
+pub(crate) fn resolve_line(
+    line: &[Candidate],
+    config: &Config,
+) -> Result<Vec<ResolvedRunner>, ProtocolError> {
+    let resolved = line.iter().map(|next| resolve_single_runner(next, config));
     resolved.collect()
 }
 
 pub(crate) fn resolve_single_runner(
-    name: &str,
     candidate: &Candidate,
     config: &Config,
 ) -> Result<ResolvedRunner, ProtocolError> {
@@ -137,7 +127,7 @@ pub(crate) fn resolve_single_runner(
         .map_err(|msg| ProtocolError::invalid("unknown_provider", msg))?;
     let kind = decl.kind;
     Ok(ResolvedRunner {
-        name: name.to_string(),
+        name: candidate.runner.to_string(),
         provider_id: canonical_id,
         kind,
         declaration: decl,
@@ -321,19 +311,9 @@ pub(crate) fn build_system_rules(offered: &[yunta_contract::tools::ToolSpec]) ->
     out
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParkedResumeCandidate {
-    pub(crate) session_id: SessionId,
-    pub(crate) provider: ProviderId,
-    pub(crate) model: String,
-    pub(crate) requested_model: Option<String>,
-    pub(crate) runner_name: Option<RunnerName>,
-    pub(crate) resume_handle: Option<String>,
-}
-
-/// Builds a concise follow-up turn prompt delivered into a natively resumed session
-/// after a parked decision resolves.
-pub(crate) fn build_parked_resume_turn_prompt(inv: &SessionInvocation) -> String {
+/// What a session that a provider resumed natively is told: why its work was cut, and what it does
+/// not know yet. Its conversation holds the rest.
+pub(crate) fn build_resumed_turn_prompt(inv: &SessionInvocation, answered: bool) -> String {
     let mut out = format!("## Resumed Visit `{}` (visit #{})\n", inv.node, inv.visit);
     if !inv.decision_resolutions.is_empty() {
         out.push_str("\n### Person Decision Responses\n");
@@ -353,207 +333,35 @@ pub(crate) fn build_parked_resume_turn_prompt(inv: &SessionInvocation) -> String
             }
         }
     }
-    out.push_str(
-        "\nContinue your visit using the person's decision response above and complete the work.\n",
-    );
+    if let Some(feedback) = &inv.recovered_feedback {
+        out.push_str("\nRecovered checkout needs correction.\n");
+        out.push_str(feedback);
+        out.push('\n');
+    }
+    out.push_str(if answered {
+        "\nContinue your visit using the person's decision response above and complete the work.\n"
+    } else {
+        "\nYunta restarted while you worked. Continue your visit where you left it and complete the work.\n"
+    });
     out
 }
 
-/// Recovers the parked session metadata (provider, model, and durable `resume_handle`)
-/// Restricts `events` to the current invocation of `node`'s enclosing `kind: call` frame
-/// (if any) so repeatable or re-routed calls never inherit prior invocation session state.
-fn events_for_active_invocation<'a>(events: &'a [Event], node: &NodePath) -> &'a [Event] {
-    let Some(call_path) = node.parent() else {
+/// The events since `step` was last entered: a called workflow that runs again takes nothing
+/// from the time before.
+pub(crate) fn events_of_this_call<'e>(events: &'e [Event], step: &NodePath) -> &'e [Event] {
+    let Some(call) = step.parent() else {
         return events;
     };
-    let start_idx = events
-        .iter()
-        .rposition(|ev| {
-            matches!(
-                &ev.body,
-                EventBody::CallEntered { node: entered, .. } if entered == &call_path
-            )
-        })
-        .unwrap_or(0);
-    events.get(start_idx..).unwrap_or(&[])
-}
-
-/// Finds the latest parked session candidate matching `(node, task_id)` whose
-/// for a node visit resuming after a resolved parked decision.
-pub(crate) fn find_parked_resume_candidate(
-    events: &[Event],
-    node: &NodePath,
-    task_id: Option<&TaskId>,
-) -> Option<ParkedResumeCandidate> {
-    let events = events_for_active_invocation(events, node);
-    struct SessionMeta {
-        node: NodePath,
-        task: Option<TaskId>,
-        provider: ProviderId,
-        model: String,
-        requested_model: Option<String>,
-        runner_name: Option<RunnerName>,
-        resume_handle: Option<String>,
-    }
-
-    let mut sessions: BTreeMap<SessionId, SessionMeta> = BTreeMap::new();
-    let mut active_tasks_by_node: BTreeMap<NodePath, BTreeSet<TaskId>> = BTreeMap::new();
-    let mut open_parked: BTreeMap<
-        DecisionId,
-        (yunta_domain::event::DecisionKind, NodePath, SessionId),
-    > = BTreeMap::new();
-    let mut candidate: Option<ParkedResumeCandidate> = None;
-
-    for ev in events {
-        match &ev.body {
-            EventBody::NodeStarted { node: snode, .. } => {
-                active_tasks_by_node.remove(snode);
-            }
-            EventBody::TaskStarted {
-                node: tnode, task, ..
-            } => {
-                active_tasks_by_node
-                    .entry(tnode.clone())
-                    .or_default()
-                    .insert(task.clone());
-            }
-            EventBody::TaskClosed {
-                node: tnode, task, ..
-            } => {
-                if let Some(set) = active_tasks_by_node.get_mut(tnode) {
-                    set.remove(task);
-                }
-                if tnode == node && task_id == Some(task) {
-                    candidate = None;
-                }
-            }
-            EventBody::NodeFinished { node: fnode, .. }
-            | EventBody::NodeFailed { node: fnode, .. } => {
-                active_tasks_by_node.remove(fnode);
-                if fnode == node {
-                    candidate = None;
-                }
-            }
-            EventBody::NodeRouted { .. } => {
-                candidate = None;
-            }
-            EventBody::SessionOpened {
-                session,
-                node: snode,
-                task,
-                provider,
-                model,
-                requested_model,
-                runner_name,
-                resume_handle,
-                ..
-            } => {
-                let current_task = task.clone().or_else(|| {
-                    active_tasks_by_node
-                        .get(snode)
-                        .filter(|set| set.len() == 1)
-                        .and_then(|set| set.iter().next().cloned())
-                });
-                let clean_handle = resume_handle
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|h| !h.is_empty())
-                    .map(str::to_string);
-                sessions.insert(
-                    session.clone(),
-                    SessionMeta {
-                        node: snode.clone(),
-                        task: current_task.clone(),
-                        provider: provider.clone(),
-                        model: model.clone(),
-                        requested_model: requested_model.clone(),
-                        runner_name: runner_name.clone(),
-                        resume_handle: clean_handle,
-                    },
-                );
-                if snode == node && (task_id.is_none() || current_task.as_ref() == task_id) {
-                    // A new session has already started for this node/task after any earlier resolution.
-                    candidate = None;
-                }
-            }
-            EventBody::SessionModelResolved { session, model } => {
-                if let Some(meta) = sessions.get_mut(session) {
-                    meta.model = model.clone();
-                }
-                if let Some(c) = candidate.as_mut() {
-                    if &c.session_id == session {
-                        c.model = model.clone();
-                    }
-                }
-            }
-            EventBody::SessionClosed {
-                session,
-                resume_handle: Some(handle),
-                ..
-            } => {
-                let trimmed = handle.trim();
-                if !trimmed.is_empty() {
-                    if let Some(meta) = sessions.get_mut(session) {
-                        meta.resume_handle = Some(trimmed.to_string());
-                    }
-                    if let Some(c) = candidate.as_mut() {
-                        if &c.session_id == session {
-                            c.resume_handle = Some(trimmed.to_string());
-                        }
-                    }
-                }
-            }
-            EventBody::DecisionOpened {
-                decision,
-                decision_kind:
-                    kind @ (yunta_domain::event::DecisionKind::Questions
-                    | yunta_domain::event::DecisionKind::Scope
-                    | yunta_domain::event::DecisionKind::Contest
-                    | yunta_domain::event::DecisionKind::JudgeChange
-                    | yunta_domain::event::DecisionKind::Reopen),
-                node: dnode,
-                parked_session: Some(sess),
-                ..
-            } => {
-                open_parked.insert(decision.clone(), (*kind, dnode.clone(), sess.clone()));
-            }
-            EventBody::DecisionResolved {
-                decision, option, ..
-            } => {
-                if let Some((kind, dnode, sess)) = open_parked.remove(decision) {
-                    if let Some(meta) = sessions.get(&sess) {
-                        let same_node = &dnode == node || &meta.node == node;
-                        let same_task = task_id.is_none() || meta.task.as_ref() == task_id;
-                        if same_node && same_task {
-                            if kind == yunta_domain::event::DecisionKind::Reopen
-                                && option.as_str() != "keep"
-                            {
-                                // Reopen routed back to an earlier gate/node; never resume pre-reopen session.
-                                candidate = None;
-                            } else {
-                                candidate = Some(ParkedResumeCandidate {
-                                    session_id: sess,
-                                    provider: meta.provider.clone(),
-                                    model: meta.model.clone(),
-                                    requested_model: meta.requested_model.clone(),
-                                    runner_name: meta.runner_name.clone(),
-                                    resume_handle: meta.resume_handle.clone(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    candidate
+    let entered = events.iter().rposition(
+        |event| matches!(&event.body, EventBody::CallEntered { node, .. } if *node == call),
+    );
+    events.get(entered.unwrap_or(0)..).unwrap_or_default()
 }
 
 /// Restores durable per-visit tool state (`accepted_outputs`, `accepted_tasks`, `accepted_spec`,
-/// `answered_notes`, and `posted_findings`) recorded before a visit parked so resumed closing
+/// `answered_notes`, and `posted_findings`) recorded before a visit was cut so resumed closing
 /// judgment does not reject outputs or `plan: self` plans already accepted earlier in the visit.
-pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
+pub(crate) fn hydrate_tool_state<B: yunta_store::traits::BlobStore>(
     blobs: &B,
     events: &[Event],
     node: &NodePath,
@@ -759,9 +567,7 @@ pub(crate) fn task_effort(
     task: Option<&TaskItem>,
     repair: bool,
 ) -> Option<String> {
-    let (Some("adaptive"), Some(cli)) = (runner.effort.as_deref(), runner.declaration.builtin)
-    else {
-        // Custom profiles own their effort vocabulary, including a literal "adaptive".
+    let Some(cli) = runner.adapts_to_the_task() else {
         return runner.effort.clone();
     };
     let t = task?;
@@ -976,6 +782,7 @@ pub(crate) fn build_handover_digest(
         green_criteria: green_criteria.to_vec(),
         red_criteria: red_criteria.to_vec(),
         open_notes,
+        person_said: Vec::new(),
         last_turn_summary: summary,
     }
 }
@@ -1912,7 +1719,7 @@ pub(crate) fn collect_resolved_parked_context(
     let mut granted_scope = Vec::new();
     let mut resolutions = Vec::new();
 
-    let events = events_for_active_invocation(events, node);
+    let events = events_of_this_call(events, node);
     for ev in events {
         match &ev.body {
             EventBody::NodeStarted { node: n, .. } if n == node => active.clear(),
@@ -2094,7 +1901,7 @@ pub(crate) fn collect_carried_notes(
     type DocSlotBinding = (PlanSource, super::DocIdentity);
     let full_events = events;
     let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
-    let events = events_for_active_invocation(full_events, node);
+    let events = events_of_this_call(full_events, node);
     let (current_plan_id, current_plan_source, plan, current_spec_id, current_spec_source, spec) =
         if let Some((pd, po, ps, p)) = bound_plan {
             (
@@ -3244,7 +3051,9 @@ pub(crate) fn collect_note_answers_from_log(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yunta_domain::config::{KnownCli, ProviderConfig};
+    use yunta_domain::config::ProviderConfig;
+    use yunta_domain::id::{DecisionId, RunnerName};
+    use yunta_domain::model::RunModels;
 
     #[test]
     fn task_context_preserves_dependencies_without_copying_every_assignment() {
@@ -3286,10 +3095,7 @@ mod tests {
 
     /// Reached by: `crates/domain/src/config.rs`, `crates/providers/src/declaration.rs`, `crates/engine/src/exec_loop/session.rs`
     #[test]
-    fn effort_follows_the_effective_profile_after_an_override() {
-        use yunta_domain::event::Actor;
-        use yunta_domain::id::{Seq, Timestamp};
-
+    fn a_task_takes_the_effort_of_the_runner_it_starts_on() {
         let config = yunta_domain::config::parse_single_config(
             r#"version: 1
 providers:
@@ -3306,12 +3112,10 @@ runners:
         )
         .unwrap();
         let models = RunModels::default();
-        let seat = |runner: &str| Seat::alone(RunnerName::parse(runner).unwrap());
-        let node = NodePath::parse("build").unwrap();
-        let chain = |events: &[Event], runner: &str| {
-            let seat = seat(runner);
-            let loads = config.run.default_loads;
-            resolve_runner_chain(&config, &models, events, &node, loads, Some(&seat)).unwrap()
+        let chain = |runner: &str| {
+            let runner = RunnerName::parse(runner).unwrap();
+            let line = models.line_of_a_runner(&config, config.run.default_loads, &runner);
+            resolve_line(&line, &config).unwrap()
         };
         let mut simple = TasksDocument::example().tasks[0].clone();
         simple.invariants.clear();
@@ -3335,7 +3139,7 @@ runners:
                 Some("adaptive"),
             ),
         ] {
-            let chain = chain(&[], name);
+            let chain = chain(name);
             assert_eq!(
                 task_effort(&chain[0], Some(&simple), false).as_deref(),
                 narrow,
@@ -3357,41 +3161,6 @@ runners:
                 "{name}"
             );
         }
-        let event = |seq, body| Event {
-            run: RunId::example(),
-            seq: Seq::new(seq).unwrap(),
-            body,
-            actor: Actor::engine(),
-            at: Timestamp::from_millis(100),
-        };
-        let events = [
-            event(
-                1,
-                EventBody::NodeStarted {
-                    node: node.clone(),
-                    visit: 1,
-                    base_commit: "base".into(),
-                    reads: Vec::new(),
-                    owed_by_route: None,
-                    run_changed_digest: None,
-                },
-            ),
-            event(
-                2,
-                EventBody::RunResumed {
-                    runner_override: Some(RunnerName::parse("explicit").unwrap()),
-                },
-            ),
-        ];
-        let chain = chain(&events, "native");
-        assert_eq!(
-            task_effort(&chain[0], Some(&complex), false).as_deref(),
-            Some("medium")
-        );
-        assert_eq!(
-            task_effort(&chain[1], Some(&complex), false).as_deref(),
-            Some("high")
-        );
     }
 
     #[test]
@@ -3442,9 +3211,8 @@ nodes:
                 assert_eq!(runner.effort.as_deref(), Some("Custom"));
                 let dev = RunnerName::parse("dev").unwrap();
                 let models = RunModels::default();
-                let candidates =
-                    models.candidates_without_picks(&cfg.run, cfg.run.default_loads, &dev);
-                let resolved = resolve_single_runner("dev", &candidates[0], &cfg).unwrap();
+                let line = models.line_of_a_runner(&cfg, cfg.run.default_loads, &dev);
+                let resolved = resolve_single_runner(&line[0], &cfg).unwrap();
                 assert_eq!(resolved.model.as_deref(), Some("haiku"));
                 assert_eq!(resolved.kind, ProviderKind::Acp);
                 assert_eq!(resolved.declaration.builtin, None);
@@ -3476,8 +3244,8 @@ nodes:
         );
         let runner = RunnerName::parse("my-acp").unwrap();
         let models = RunModels::default();
-        let candidates = models.candidates_without_picks(&cfg.run, cfg.run.default_loads, &runner);
-        let resolved = resolve_single_runner("my-acp", &candidates[0], &cfg).unwrap();
+        let line = models.line_of_a_runner(&cfg, cfg.run.default_loads, &runner);
+        let resolved = resolve_single_runner(&line[0], &cfg).unwrap();
         assert_eq!(resolved.kind, ProviderKind::Acp);
         assert_eq!(resolved.declaration.id, "my-acp");
         assert_eq!(resolved.declaration.binary, "my-agent");
@@ -3522,6 +3290,7 @@ nodes:
                 binding_seq: None,
             },
             EventBody::SessionOpened {
+                goes_on_from: None,
                 review_role: None,
                 session: session.clone(),
                 node: node.clone(),
@@ -3529,7 +3298,6 @@ nodes:
                 visit: 1,
                 provider: ProviderId::parse("test").unwrap(),
                 model: "auto".into(),
-                requested_model: None,
                 model_name: None,
                 cli: None,
                 effort: None,
@@ -3594,257 +3362,7 @@ nodes:
     }
 
     #[test]
-    fn find_parked_resume_candidate_clears_on_reopen_routed_and_node_failed() {
-        use yunta_domain::event::{
-            Actor, DecisionKind, DecisionResolutionHow, Failure,
-            SessionFailureCause as DomainSessionFailureCause,
-        };
-        use yunta_domain::id::{Seq, Timestamp};
-
-        let run = RunId::example();
-        let node = NodePath::parse("implement").expect("node");
-        let t1 = TaskId::parse("t1").expect("t1");
-        let t2 = TaskId::parse("t2").expect("t2");
-        let s1 = SessionId::parse("01JABCDEFGHJKMNPQRSTVWXY01").expect("s1");
-        let s2 = SessionId::parse("01JABCDEFGHJKMNPQRSTVWXY02").expect("s2");
-        let d1 = DecisionId::parse("01JABCDEFGHJKMNPQRSTVWXY11").expect("d1");
-        let d2 = DecisionId::parse("01JABCDEFGHJKMNPQRSTVWXY12").expect("d2");
-        let pid = ProviderId::parse("claude").expect("pid");
-
-        let mk = |seq: u32, body: EventBody| Event {
-            run: run.clone(),
-            seq: Seq::new(u64::from(seq)).expect("seq"),
-            at: Timestamp::from_millis(1_760_000_000_000 + i64::from(seq)),
-            actor: Actor::engine(),
-            body,
-        };
-
-        // 1. Reopen resolved with non-`"keep"` option must NOT leave a stale resume candidate.
-        let reopen_events = vec![
-            mk(
-                1,
-                EventBody::SessionOpened {
-                    review_role: None,
-                    task: None,
-                    session: s1.clone(),
-                    node: node.clone(),
-                    visit: 1,
-                    provider: pid.clone(),
-                    model: "sonnet".into(),
-                    requested_model: None,
-                    model_name: None,
-                    cli: None,
-                    effort: None,
-                    runner_name: None,
-                    resume_handle: Some("handle-reopen".into()),
-                    launch: yunta_domain::launch::SessionLaunch::example(),
-                },
-            ),
-            mk(
-                2,
-                EventBody::DecisionOpened {
-                    decision: d1.clone(),
-                    decision_kind: DecisionKind::Reopen,
-                    node: node.clone(),
-                    menu: Vec::new(),
-                    commit: None,
-                    expires_at: None,
-                    parked_session: Some(s1.clone()),
-                    discarded_auto: None,
-                    allowed_approvers: None,
-                },
-            ),
-            mk(
-                3,
-                EventBody::DecisionResolved {
-                    decision: d1.clone(),
-                    option: OptionId::parse("reopen").expect("opt"),
-                    text: None,
-                    checked_revision: None,
-                    how: DecisionResolutionHow::Person,
-                },
-            ),
-        ];
-        assert!(
-            find_parked_resume_candidate(&reopen_events, &node, None).is_none(),
-            "non-keep Reopen must clear resume candidate"
-        );
-
-        // 2. NodeRouted clears any earlier resolved parked candidate.
-        let routed_events = vec![
-            mk(
-                1,
-                EventBody::SessionOpened {
-                    review_role: None,
-                    task: None,
-                    session: s1.clone(),
-                    node: node.clone(),
-                    visit: 1,
-                    provider: pid.clone(),
-                    model: "sonnet".into(),
-                    requested_model: None,
-                    model_name: None,
-                    cli: None,
-                    effort: None,
-                    runner_name: None,
-                    resume_handle: Some("handle-q".into()),
-                    launch: yunta_domain::launch::SessionLaunch::example(),
-                },
-            ),
-            mk(
-                2,
-                EventBody::DecisionOpened {
-                    decision: d1.clone(),
-                    decision_kind: DecisionKind::Questions,
-                    node: node.clone(),
-                    menu: Vec::new(),
-                    commit: None,
-                    expires_at: None,
-                    parked_session: Some(s1.clone()),
-                    discarded_auto: None,
-                    allowed_approvers: None,
-                },
-            ),
-            mk(
-                3,
-                EventBody::DecisionResolved {
-                    decision: d1.clone(),
-                    option: OptionId::parse("answer").expect("opt"),
-                    text: None,
-                    checked_revision: None,
-                    how: DecisionResolutionHow::Person,
-                },
-            ),
-            mk(
-                4,
-                EventBody::NodeRouted {
-                    from: node.clone(),
-                    to: NodePath::parse("plan").expect("plan"),
-                    round: 1,
-                    rule: "re-plan".into(),
-                },
-            ),
-        ];
-        assert!(
-            find_parked_resume_candidate(&routed_events, &node, None).is_none(),
-            "NodeRouted must clear stale resume candidate"
-        );
-
-        // 3. NodeFailed on t1 clears active_tasks_by_node so subsequent t2 parks and resumes cleanly!
-        let failed_then_t2 = vec![
-            mk(
-                1,
-                EventBody::NodeStarted {
-                    node: node.clone(),
-                    visit: 1,
-                    base_commit: "abc".into(),
-                    reads: Vec::new(),
-                    owed_by_route: None,
-                    run_changed_digest: None,
-                },
-            ),
-            mk(
-                2,
-                EventBody::TaskStarted {
-                    repair: None,
-                    isolated: false,
-                    binding_seq: None,
-                    node: node.clone(),
-                    task: t1.clone(),
-                    attempt: 1,
-                    base_commit: "abc".into(),
-                },
-            ),
-            mk(
-                3,
-                EventBody::NodeFailed {
-                    node: node.clone(),
-                    visit: 1,
-                    failure: Failure::Session {
-                        cause: DomainSessionFailureCause::Died,
-                    },
-                    retry_at: None,
-                },
-            ),
-            mk(
-                4,
-                EventBody::NodeStarted {
-                    node: node.clone(),
-                    visit: 2,
-                    base_commit: "abc".into(),
-                    reads: Vec::new(),
-                    owed_by_route: None,
-                    run_changed_digest: None,
-                },
-            ),
-            mk(
-                5,
-                EventBody::TaskStarted {
-                    repair: None,
-                    isolated: false,
-                    binding_seq: None,
-                    node: node.clone(),
-                    task: t2.clone(),
-                    attempt: 2,
-                    base_commit: "abc".into(),
-                },
-            ),
-            mk(
-                6,
-                EventBody::SessionOpened {
-                    review_role: None,
-                    task: None,
-                    session: s2.clone(),
-                    node: node.clone(),
-                    visit: 2,
-                    provider: pid.clone(),
-                    model: "sonnet".into(),
-                    requested_model: None,
-                    model_name: None,
-                    cli: None,
-                    effort: None,
-                    runner_name: None,
-                    resume_handle: Some("handle-t2".into()),
-                    launch: yunta_domain::launch::SessionLaunch::example(),
-                },
-            ),
-            mk(
-                7,
-                EventBody::DecisionOpened {
-                    decision: d2.clone(),
-                    decision_kind: DecisionKind::Questions,
-                    node: node.clone(),
-                    menu: Vec::new(),
-                    commit: None,
-                    expires_at: None,
-                    parked_session: Some(s2.clone()),
-                    discarded_auto: None,
-                    allowed_approvers: None,
-                },
-            ),
-            mk(
-                8,
-                EventBody::DecisionResolved {
-                    decision: d2,
-                    option: OptionId::parse("answer").expect("opt"),
-                    text: None,
-                    checked_revision: None,
-                    how: DecisionResolutionHow::Person,
-                },
-            ),
-        ];
-        let cand = find_parked_resume_candidate(&failed_then_t2, &node, Some(&t2))
-            .expect("t2 must still match resume candidate after earlier t1 NodeFailed");
-        assert_eq!(cand.session_id, s2);
-        assert_eq!(cand.resume_handle.as_deref(), Some("handle-t2"));
-        assert!(
-            find_parked_resume_candidate(&failed_then_t2, &node, Some(&t1)).is_none(),
-            "t1 must not receive t2's resume candidate"
-        );
-    }
-
-    #[test]
-    fn hydrate_parked_tool_state_preserves_document_shapes_and_scopes_findings_to_node() {
+    fn hydrate_tool_state_preserves_document_shapes_and_scopes_findings_to_node() {
         use tempfile::TempDir;
         use yunta_domain::document::{
             DocumentKind, FindingItem, FindingLocation, FindingSeverity, FindingsDocument,
@@ -3989,7 +3507,7 @@ nodes:
             (out_txt.clone(), OutputType::Document(DocumentKind::Text)),
         ]);
 
-        let hydrated = hydrate_parked_tool_state(
+        let hydrated = hydrate_tool_state(
             &blobs,
             &events,
             &node_b,

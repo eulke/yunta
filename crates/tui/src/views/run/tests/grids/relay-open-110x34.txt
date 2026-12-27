@@ -1,0 +1,34 @@
+ yunta / Runs / ECB43W                                                                              Connected
+      Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
+      Running  Nothing for you until the plan is ready                             r Record  a Side chat
+      ● plan ── spec ── ◆ approve-plan ── implement ── review ── tests ── ◆ ship ── pr
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      › Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
+
+      ● plan builder · Opus 5.6 · High                                                             5 s ▴
+        The overflow comes from one row.
+     ▸⇄ Opus 5.6 → Opus 4.8 · flagged request ▴
+      ┆ Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8 for this one.
+      ┆ Choose who takes over
+      ┆ I changed it.                                                                           Opus 4.8
+      ┆ ✓ Check                                                                                    14 ms
+      ┆ The tests pass.                                                                         Opus 4.8
+        Both paths hold.
+        · Check                                                                           active 5 s ago
+
+
+
+
+
+
+
+
+
+
+
+
+     ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+     │ Message builder…                                                                                 │
+     │ To plan · builder                                                      [Interrupt turn…]  [Send] │
+     └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+  Enter Close  f Choose who takes over  m Message  Tab Next  a Side chat  r Record  Esc Back  ? Keys

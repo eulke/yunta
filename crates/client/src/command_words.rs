@@ -139,6 +139,16 @@ pub fn arguments(line: &str, more_run_flags: &[&str]) -> Option<Vec<String>> {
     Some(arguments)
 }
 
+/// `word` as [`arguments`] reads it back whole, in quotes when it needs them.
+#[must_use]
+pub fn quoted(word: &str) -> String {
+    let is_plain = |c: char| c.is_alphanumeric() || "-_./@:".contains(c);
+    if !word.is_empty() && !word.starts_with("--") && word.chars().all(is_plain) {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
 /// `line` as it was written, without the flag that names a run.
 #[must_use]
 pub fn without_run(line: &str) -> String {
@@ -276,6 +286,19 @@ mod tests {
         }
         for line in ["it's", "say \"no", "a 'b", "\"\\"] {
             assert!(read(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_word_reads_back_whole() {
+        assert_eq!(quoted("yunta/fix"), "yunta/fix");
+        for word in ["", "My site", "it's", "--project", "#42", r"C:\", "a\"b"] {
+            let line = format!("run {}", quoted(word));
+            assert_eq!(
+                arguments(&line, &[]).unwrap(),
+                ["run", "--", word],
+                "{line}"
+            );
         }
     }
 }

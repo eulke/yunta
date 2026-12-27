@@ -350,6 +350,8 @@ pub(super) fn one_answer(run: &RecordedRun) -> SideChat {
             question: "Why 30 seconds and not 60?".to_string(),
             about: None,
             state: ExchangeState::Answered,
+            model_name: None,
+            stand_in: None,
             answer: "The request says so. Nothing in the repository asks for another limit, and \
                      the provider gives up after a minute."
                 .to_string(),

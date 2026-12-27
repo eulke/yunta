@@ -5,13 +5,13 @@
 
 mod card;
 mod code;
+pub(super) mod relay;
 
 use gpui::{
     div, linear_color_stop, linear_gradient, percentage, prelude::*, px, relative, AnyElement,
     ClickEvent, Context, Div, FontWeight, HighlightStyle, Hsla, Role, SharedString, Stateful,
     StyledText, Transformation,
 };
-use yunta_domain::config::KnownCli;
 use yunta_domain::document::FindingSeverity;
 use yunta_protocol::thread::StepState;
 use yunta_render::run_window::{span, LineTone, ToolRow};
@@ -19,10 +19,10 @@ use yunta_render::voice::CallStatus;
 
 use super::piece::{Aside, Does, EventLine, Mark, NamedValue, Piece, StepLine, Voice};
 use super::roll::{Frame, Row};
-use super::text::{Spot, Words};
+use super::text::{End, Spot, Words};
 use super::{RunWindowView, Side};
 use crate::theme::{mono_font_family, DesktopTheme};
-use crate::views::components::{agent_mark, Icon};
+use crate::views::components::Icon;
 use crate::views::picker::focus_ring;
 use crate::views::writing_box::COLUMN_WIDTH;
 
@@ -78,7 +78,11 @@ impl Mark {
 impl Does {
     const fn role(&self) -> Role {
         match self {
-            Self::Show(..) | Self::GoTo(_) | Self::OpenRun(_) | Self::Browse(_) => Role::Link,
+            Self::Show(..)
+            | Self::GoTo(_)
+            | Self::OpenRun(_)
+            | Self::Browse(_)
+            | Self::ChooseWhoTakesOver { .. } => Role::Link,
             _ => Role::Button,
         }
     }
@@ -121,6 +125,7 @@ impl RunWindowView {
         };
         let marked = self.marked_now(side, &row.of, cx);
         let (seen, rise) = self.arrival_of(side, &row.of, cx);
+        let beside = self.line_beside(&row, &t, cx);
         let selector = row.key.clone();
         div()
             .debug_selector(move || format!("row:{selector}"))
@@ -148,6 +153,7 @@ impl RunWindowView {
                             .rounded(t.scaled(8.))
                             .bg(t.tone_accent_bg().opacity(strength))
                     })
+                    .children(beside)
                     .child(framed),
             )
             .into_any_element()
@@ -183,11 +189,21 @@ impl RunWindowView {
                 let mine = side == Side::Thread;
                 padded(in_card, line.when(mine, Styled::justify_end), t)
             }
-            Piece::Say { spot, words, voice } => padded(
-                in_card,
-                div().child(self.say(side, spot, words, *voice, t, cx)),
-                t,
-            ),
+            Piece::Say {
+                spot,
+                words,
+                voice,
+                by,
+            } => {
+                let end = End {
+                    goes_on: *voice == Voice::Writes,
+                    by: by.as_ref(),
+                };
+                let written = self.written(spot, words, end, t, cx);
+                let name = by.as_ref().map(|by| relay::who_wrote(&row.key, by, t));
+                let said = in_the_voice(*voice, side, t).relative().child(written);
+                padded(in_card, div().child(said.children(name)), t)
+            }
             Piece::Printed {
                 spot,
                 words,
@@ -202,7 +218,7 @@ impl RunWindowView {
                 let link = self.link(&row.key, label, does, 13., t, cx);
                 padded(in_card, div().flex().child(link), t)
             }
-            Piece::Model { cli, words } => padded(in_card, model(&row.key, *cli, words, t), t),
+            Piece::Who(who) => padded(in_card, relay::who(&row.key, who, t), t),
             Piece::Values(values) => padded(in_card, self.values(&row.key, values, t, cx), t),
             Piece::Buttons(buttons) => {
                 let buttons: Vec<_> = (buttons.iter().enumerate())
@@ -242,6 +258,7 @@ impl RunWindowView {
                 t,
             ),
             Piece::Call { call, open } => self.call(row, call, *open, t, cx),
+            Piece::Relay { relay, open } => self.relay(row, relay, *open, t, cx),
             Piece::Title(title) => self.card_title(row, title, t, cx),
             Piece::Task {
                 document,
@@ -304,6 +321,7 @@ impl RunWindowView {
                 )
                 .into_any_element(),
             Piece::Moment(words) => moment(&row.key, words, t),
+            Piece::By(words) => relay::by(&row.key, words, t).into_any_element(),
             Piece::Reading(words) => div()
                 .id(row.key.clone())
                 .role(Role::Status)
@@ -567,43 +585,6 @@ impl RunWindowView {
         line
     }
 
-    fn say(
-        &self,
-        side: Side,
-        spot: &Spot,
-        words: &Words,
-        voice: Voice,
-        t: &DesktopTheme,
-        cx: &Context<Self>,
-    ) -> Div {
-        let written = self.written(spot, words, voice == Voice::Writes, t, cx);
-        let (letter, line) = if side == Side::Evidence {
-            (13., 20.)
-        } else {
-            (14., 21.)
-        };
-        let words = div()
-            .max_w(t.scaled(LONGEST_LINE))
-            .text_size(t.scaled(letter))
-            .line_height(t.scaled(line));
-        let quiet = |words: Div, ink| {
-            words
-                .text_size(t.scaled(13.))
-                .line_height(t.scaled(20.))
-                .text_color(ink)
-        };
-        let words = match voice {
-            Voice::Talk | Voice::Writes | Voice::Body => words.text_color(t.ink_body()),
-            Voice::Strong => words
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.ink_primary()),
-            Voice::Soft => quiet(words, t.ink_muted()),
-            Voice::Caution => quiet(words, t.tone_warning_fg()),
-            Voice::Bad => quiet(words, t.tone_danger_fg()),
-        };
-        words.child(written)
-    }
-
     fn printed(
         &self,
         spot: &Spot,
@@ -715,7 +696,8 @@ impl RunWindowView {
         let state = Mark::from(line.state);
         let sign = self.mark(state, 16., t);
         let says_why = line.state == StepState::Failed && !line.says_who;
-        let said = [state.words(), &*line.says, &*took];
+        let who = line.changed.as_deref().unwrap_or_default();
+        let said = [state.words(), &*line.says, who, &*took];
         let said: Vec<&str> = said.into_iter().filter(|part| !part.is_empty()).collect();
         self.control(&row.key, Role::Button, line.label.clone(), &turn, t, cx)
             .aria_description(said.join(", "))
@@ -748,6 +730,7 @@ impl RunWindowView {
                     .when(says_why, |says| says.text_color(t.tone_danger_fg()))
                     .child(line.says.clone()),
             )
+            .children((line.changed.clone()).map(|who| relay::changed(&row.key, who, t)))
             .child(div().flex_shrink_0().child(took))
             .child(chevron(line.open, t))
             .into_any_element()
@@ -954,6 +937,34 @@ impl RunWindowView {
     }
 }
 
+/// The letters of `voice`, in lines of the longest a person reads with ease.
+fn in_the_voice(voice: Voice, side: Side, t: &DesktopTheme) -> Div {
+    let (letter, line) = if side == Side::Evidence {
+        (13., 20.)
+    } else {
+        (14., 21.)
+    };
+    let words = div()
+        .max_w(t.scaled(LONGEST_LINE))
+        .text_size(t.scaled(letter))
+        .line_height(t.scaled(line));
+    let quiet = |words: Div, ink| {
+        words
+            .text_size(t.scaled(13.))
+            .line_height(t.scaled(20.))
+            .text_color(ink)
+    };
+    match voice {
+        Voice::Talk | Voice::Writes | Voice::Body => words.text_color(t.ink_body()),
+        Voice::Strong => words
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.ink_primary()),
+        Voice::Soft => quiet(words, t.ink_muted()),
+        Voice::Caution => quiet(words, t.tone_warning_fg()),
+        Voice::Bad => quiet(words, t.tone_danger_fg()),
+    }
+}
+
 struct Said<'a> {
     spot: &'a Spot,
     place: Option<&'a SharedString>,
@@ -1029,25 +1040,6 @@ fn item(key: &SharedString, words: &SharedString, mono: bool, t: &DesktopTheme) 
                     .child(words.clone()),
             ),
     )
-}
-
-fn model(key: &SharedString, cli: Option<KnownCli>, words: &SharedString, t: &DesktopTheme) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(t.scaled(6.))
-        .text_size(t.scaled(13.))
-        .line_height(t.scaled(20.))
-        .text_color(t.ink_muted())
-        .child(agent_mark(cli, t, 14., t.ink_muted()))
-        .child(
-            div()
-                .id(key.clone())
-                .role(Role::Label)
-                .aria_label(words.clone())
-                .min_w_0()
-                .child(words.clone()),
-        )
 }
 
 fn noted(

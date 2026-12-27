@@ -26,7 +26,7 @@ fn recorded() -> Vec<RecordedRun> {
 }
 
 /// Compares `grid` with the file `name`, or writes it.
-fn holds(name: &str, grid: &str) -> Outcome {
+pub(super) fn holds(name: &str, grid: &str) -> Outcome {
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/views/run/tests/grids")
         .join(format!("{name}.txt"));
@@ -45,7 +45,7 @@ fn holds(name: &str, grid: &str) -> Outcome {
     ))
 }
 
-fn all_hold(outcomes: impl IntoIterator<Item = Outcome>) {
+pub(super) fn all_hold(outcomes: impl IntoIterator<Item = Outcome>) {
     let failed: Vec<String> = outcomes.into_iter().filter_map(Result::err).collect();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }

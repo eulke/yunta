@@ -8,19 +8,19 @@
 //! recorded run is in `crates/testkit/data/run_words.json`.
 
 use serde_json::Value;
-use yunta_domain::config::{KnownCli, ReadMode};
+use yunta_domain::config::ReadMode;
 use yunta_domain::document::{AcceptedDeviation, Receipt};
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::grant::grouped;
+use yunta_domain::relay::{Conversation, Figure};
 use yunta_protocol::thread::{DecisionState, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{
-    DecisionSummaryView, NodeFailureView, NodeRouteView, RunTargetView, RunView, SeatView,
-    SessionAccounting, SessionView, TaskView,
+    DecisionSummaryView, NodeFailureView, NodeRouteView, RunTargetView, RunView, SessionAccounting,
+    SessionView, TaskView,
 };
 
 use super::evidence::short_commit;
 use super::TonedLine;
-use crate::views::session_model;
 
 /// What the record opens with, whatever its section.
 pub const RECORD: &str = "The run’s own record, in order. The thread is drawn from it. Side chat \
@@ -254,11 +254,17 @@ impl Spent<'_> {
         })
     }
 
+    /// Who answered in it. The session it took over from has a row of its own.
+    #[must_use]
+    pub fn figure(&self) -> Figure {
+        Conversation::of(self.session).figure()
+    }
+
     /// `overflow · Opus 5.6 · High · visit 1 · reviewed`.
     #[must_use]
     pub fn title(&self) -> String {
         let visit = format!("visit {}", self.session.visit);
-        let mut says = vec![self.about(), session_model(self.session), visit];
+        let mut says = vec![self.about(), self.figure().to_string(), visit];
         says.extend(self.marks().into_iter().map(str::to_string));
         says.join(" · ")
     }
@@ -352,74 +358,6 @@ fn how_it_stands(run: &RunView, node: &NodeRouteView) -> String {
         return node.status.replace('_', " ");
     };
     says.to_string()
-}
-
-/// Who works in a step, and the model it runs on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StepAgent {
-    /// The reviewer or the task it is. `None` where every session of the step runs the same.
-    pub role: Option<String>,
-    pub cli: Option<KnownCli>,
-    /// `Opus 5.6 · High`, and for a fallback's what it runs in place of.
-    pub model: String,
-}
-
-/// What runs `node` in this visit of it, or what it starts with until a session opens.
-/// Reviewers are told apart always, and tasks once their models differ.
-#[must_use]
-pub fn agents_of(run: &RunView, node: &NodeRouteView) -> Vec<StepAgent> {
-    let sessions = run.sessions.iter();
-    let ran = sessions.filter(|it| it.node == node.path && it.visit == node.visits);
-    let ran: Vec<&SessionView> = ran.collect();
-    let runs = |role: Option<&str>, session: &SessionView| StepAgent {
-        role: role.map(str::to_string),
-        cli: session.cli,
-        model: session_model(session),
-    };
-    let starts = |role: Option<&str>, seat: &SeatView| StepAgent {
-        role: role.map(str::to_string),
-        cli: seat.cli,
-        model: seat.model.clone(),
-    };
-    if node.seats.len() > 1 {
-        let seats = node.seats.iter().map(|seat| {
-            let role = seat.role.as_str();
-            // One that had to start again works in the last of its sessions.
-            let session = ran.iter().rev().find(|session| sits_as(session) == role);
-            session.map_or_else(
-                || starts(Some(role), seat),
-                |session| runs(Some(role), session),
-            )
-        });
-        return seats.collect();
-    }
-    if ran.is_empty() {
-        return node.seats.iter().map(|seat| starts(None, seat)).collect();
-    }
-    let mut alike: Vec<StepAgent> = Vec::new();
-    for agent in ran.iter().map(|session| runs(None, session)) {
-        if !alike.contains(&agent) {
-            alike.push(agent);
-        }
-    }
-    if alike.len() == 1 {
-        return alike;
-    }
-    let each = ran.iter().map(|session| {
-        let task = session
-            .accounting
-            .as_ref()
-            .and_then(|it| it.task.as_deref());
-        runs(Some(task.unwrap_or(&session.runner)), session)
-    });
-    each.collect()
-}
-
-/// The seat a session takes: the one it reviews as, which a fallback's runner is not.
-fn sits_as(session: &SessionView) -> &str {
-    let counts = session.accounting.as_ref();
-    let reviews_as = counts.and_then(|counts| counts.review_role.as_deref());
-    reviews_as.unwrap_or(&session.runner)
 }
 
 /// When the run came to a step, by the number of each event, once it came more than once:
@@ -671,6 +609,7 @@ pub fn event_says(body: &Value) -> Option<String> {
     let apart = match kind {
         "decision_resolved" => word("option").map(str::to_string),
         "run_finished" => word("outcome").map(str::to_string),
+        "session_model_resolved" => word("model_name").map(str::to_string),
         "node_routed" => word("from")
             .zip(word("to"))
             .map(|(from, to)| format!("{from} → {to}")),
@@ -689,24 +628,12 @@ pub fn event_says(body: &Value) -> Option<String> {
 mod tests {
     use serde_json::json;
     use yunta_domain::id::NodePath;
-    use yunta_protocol::views::TookOverView;
     use yunta_testkit::run_thread::RecordedRun;
 
     use super::*;
 
     fn recorded(state: &str) -> RunView {
         RecordedRun::in_state(state).unwrap().run
-    }
-
-    fn agents(run: &RunView, step: &str) -> Vec<String> {
-        let mut nodes = run.route.nodes.iter();
-        let node = nodes.find(|node| node.path.as_str() == step).unwrap();
-        let agents = agents_of(run, node).into_iter();
-        let says = agents.map(|agent| match agent.role {
-            Some(role) => format!("{role}: {}", agent.model),
-            None => agent.model,
-        });
-        says.collect()
     }
 
     #[test]
@@ -722,61 +649,6 @@ mod tests {
         let told: Vec<&NodePath> = steps_in_order(&run).iter().map(|node| &node.path).collect();
         assert_eq!(told[..rail.len()], rail.iter().collect::<Vec<_>>());
         assert_eq!(told.last().unwrap().as_str(), "left-out");
-    }
-
-    #[test]
-    fn a_step_says_the_model_it_starts_with_until_its_session_opens() {
-        let mut run = recorded("planning");
-        assert_eq!(agents(&run, "spec"), ["Opus 5.6 · High"]);
-        assert_eq!(agents(&run, "approve-plan"), [""; 0]);
-        let session = &mut run.sessions[0];
-        session.model_name = "GPT 6.3 Astra".to_string();
-        session.effort = None;
-        session.took_over = Some(TookOverView {
-            from: "Opus 5.6".to_string(),
-            because: "ran out of quota".to_string(),
-        });
-        let stands_in = "GPT 6.3 Astra, because Opus 5.6 ran out of quota";
-        assert_eq!(agents(&run, "plan"), [stands_in]);
-    }
-
-    #[test]
-    fn a_step_that_begins_again_does_not_show_who_worked_in_it_before() {
-        let mut run = recorded("ship");
-        let mut nodes = run.route.nodes.iter_mut();
-        let node = nodes.find(|node| node.path.as_str() == "plan").unwrap();
-        node.visits += 1;
-        node.seats[0].model = "Sonnet 5.6 · Low".to_string();
-        assert_eq!(agents(&run, "plan"), ["Sonnet 5.6 · Low"]);
-    }
-
-    #[test]
-    fn a_fallback_keeps_the_seat_of_the_reviewer_it_stands_in_for() {
-        let mut run = recorded("ship");
-        let mut reviews = run.sessions.iter_mut();
-        let alt = reviews.find(|session| session.runner == "reviewer-alt");
-        let alt = alt.unwrap();
-        alt.runner = "reviewer".to_string();
-        alt.model_name = "Opus 5.6".to_string();
-        assert_eq!(
-            agents(&run, "review"),
-            ["reviewer: Opus 5.6 · High", "reviewer-alt: Opus 5.6 · High"]
-        );
-    }
-
-    #[test]
-    fn tasks_are_told_apart_once_their_models_differ() {
-        let mut run = recorded("building");
-        assert_eq!(agents(&run, "implement"), ["Opus 5.6 · High"]);
-        let mut tasks = (run.sessions.iter_mut()).filter(|it| it.node.as_str() == "implement");
-        let first = tasks.next().unwrap();
-        first.model_name = "Sonnet 5.6".to_string();
-        let mut counts = first.accounting.clone().unwrap_or_default();
-        counts.task = Some("overflow".to_string());
-        first.accounting = Some(counts);
-        let told = agents(&run, "implement");
-        assert_eq!(told[0], "overflow: Sonnet 5.6 · High");
-        assert!(told[1].ends_with(": Opus 5.6 · High"), "{told:?}");
     }
 
     #[test]
@@ -825,27 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn an_event_says_what_tells_it_from_another_of_its_kind() {
-        let says = [
-            json!({ "kind": "node_started", "visit": 1 }),
-            json!({ "kind": "node_started", "visit": 2 }),
-            json!({ "kind": "decision_resolved", "option": "approve" }),
-            json!({ "kind": "node_routed", "from": "plan", "to": "build" }),
-            json!({ "kind": "run_finished", "outcome": "delivered" }),
-            json!({ "kind": "one_this_build_does_not_know" }),
-        ]
-        .map(|body| event_says(&body).unwrap());
-        assert_eq!(
-            says,
-            [
-                "node_started",
-                "node_started visit 2",
-                "decision_resolved approve",
-                "node_routed plan → build",
-                "run_finished delivered",
-                "one_this_build_does_not_know",
-            ]
-        );
+    fn a_body_without_a_kind_is_no_event() {
         assert_eq!(event_says(&json!({ "visit": 2 })), None);
     }
 

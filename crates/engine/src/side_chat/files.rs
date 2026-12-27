@@ -26,6 +26,7 @@ use yunta_workspace::git::HermeticGit;
 
 use super::brief::DeskFile;
 use crate::tools::schemas::schema_object;
+use crate::tools::SessionGate;
 use crate::workflows::{open_confined_regular_file, MAX_CONFINED_TEXT_FILE_BYTES};
 
 /// 400 lines at a time: most files of code are read in one or two goes.
@@ -90,6 +91,7 @@ pub(super) struct Files {
     /// The run's own tree, while it exists.
     code: Option<PathBuf>,
     git: HermeticGit,
+    gate: SessionGate,
 }
 
 impl Files {
@@ -98,12 +100,14 @@ impl Files {
         beside: &[DeskFile],
         code: Option<PathBuf>,
         git: HermeticGit,
+        gate: SessionGate,
     ) -> Self {
         Self {
             desk,
             beside: beside.iter().map(|file| file.name.clone()).collect(),
             code,
             git,
+            gate,
         }
     }
 
@@ -335,6 +339,9 @@ fn tool<Asked: JsonSchema + DeserializeOwned + 'static>(
         description,
         input: Value::Object(schema_object::<Asked>()),
         read: Arc::new(move |arguments| {
+            if files.gate.is_closed() {
+                return Err(SessionGate::CLOSED.to_string());
+            }
             let asked = Asked::deserialize(arguments).map_err(|why| why.to_string())?;
             answers(&files, &asked)
         }),
@@ -432,7 +439,8 @@ mod tests {
                 called: "the record".to_string(),
                 content: String::new(),
             };
-            Files::of(self.at("desk"), &[beside], code, self.git.clone()).tools()
+            let (git, gate) = (self.git.clone(), SessionGate::default());
+            Files::of(self.at("desk"), &[beside], code, git, gate).tools()
         }
 
         fn call(&self, name: &str, arguments: Value) -> Result<String, String> {

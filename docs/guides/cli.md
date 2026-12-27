@@ -33,7 +33,7 @@ In your own repository, preview setup with `yunta init --dry-run`. Choose a work
 
 ## Choose the models of one run
 
-For a workflow with agents, `--preflight` shows the model each step starts with, what each runner stands for and which runner takes over from it:
+For a workflow with agents, `--preflight` shows the model each step starts with, what each runner stands for and what takes over from it:
 
 ```sh
 yunta run yunta/fragua 'Cap the retry backoff at 30 seconds' --preflight
@@ -74,7 +74,7 @@ yunta config set runners.builder.model claude-opus-5-5 --dry-run
 yunta config unset runners.builder.model --dry-run
 ```
 
-`yunta config options runners.builder.effort` lists the levels of the model that rule stands for, and `config set` refuses a level the model lacks. Replace `builder` with a runner in the selected layer. For `runners.builder.fallback`, list the runner names or provider IDs in retry order. Preview the array with `yunta config set runners.builder.fallback '["review","codex"]' --dry-run`. Check unresolved names before launch.
+`yunta config options runners.builder.effort` lists the levels of the model that rule stands for, and `config set` refuses a level the model lacks, here and in a list. Replace `builder` with a runner in the selected layer. For `runners.builder.fallback`, list in order what takes over: runners, provider IDs, or models as `<provider>/<model>[:<effort>]`. `config options` offers all three, and marks a provider whose default your organization refuses. Preview the array with `yunta config set runners.builder.fallback '["codex/gpt-6.3-astra","review"]' --dry-run`. [What each entry runs](../reference/language.md#fallbacks-and-picks). Check unresolved names before launch.
 
 With `config options`, `--tsv` prints one candidate per line. `--json` includes the field rules, blocked reasons and whether choices are closed. An unavailable catalog leaves manual entry open. For a count, pass a whole number. Use units for durations such as `'1h 30m'`. A size accepts bytes or a value such as `16MiB`. Supply secret names only.
 
@@ -132,6 +132,17 @@ Without a question, the command shows what you asked before and what you could a
 - If the commit of that change is no longer in the repository, nothing starts. Name a branch with `--base`.
 
 Add `--preflight` to see where the run would start. The earlier run stays as it is, and `yunta status <run-id>` of the new one names it.
+
+## See which model answered
+
+`yunta status <run-id>`, `yunta receipt <run-id>` and the pull request name the model you picked. When another one answers, they name both, with the reason of the last change:
+
+- `Opus 5.6 → Opus 4.8 (flagged request)`: Opus 4.8 answers now, or answered last.
+- `Opus 5.6 + Opus 4.8 (flagged request)`: Opus 4.8 answered a part, and Opus 5.6 is back.
+- `(no reason given)`: the CLI moved to another model and did not say why.
+- `Opus 5.6 → GPT 6.3 Astra (changed by a person)`: somebody picked another model while the work was half done.
+
+Sessions that go on with the same work have one row in the **Sessions** table, whoever takes over. The **Session** column has the ID of the last one. `--json` keeps every session and [the fields of each change](../reference/protocol.md#exact-models). [When a CLI changes the model](../reference/language.md#when-a-cli-changes-the-model).
 
 ## Use a script
 

@@ -48,6 +48,8 @@ pub(super) struct Desk {
     pub(super) amount: Option<String>,
     opened: OpenedPlaces,
     keeping: Vec<Keeping>,
+    /// The notes sent to be kept or removed that the daemon did not answer. Each one moves the run.
+    notes_sent: Vec<Ticket>,
     /// The last answer that went, while nobody knows what became of it.
     pub(super) went: Option<Went>,
 }
@@ -227,13 +229,19 @@ impl Desk {
         self.view = Some(view);
     }
 
-    /// The notes of the person nobody else has: put aside in the box, on their way, or refused.
-    pub(super) fn notes_not_kept(&self) -> usize {
-        self.keeping.len()
+    /// The notes the daemon did not keep.
+    pub(super) fn notes_refused(&self) -> usize {
+        let refused = |note: &&Keeping| note.refused.is_some();
+        self.keeping.iter().filter(refused).count()
+    }
+
+    pub(super) fn has_notes_on_their_way(&self) -> bool {
+        !self.notes_sent.is_empty()
     }
 
     /// Nobody knows whether the notes on their way arrived.
     pub(super) fn notes_are_lost(&mut self, why: &str) {
+        self.notes_sent.clear();
         for note in &mut self.keeping {
             note.refused.get_or_insert_with(|| why.to_string());
         }
@@ -884,7 +892,7 @@ impl RunWindow {
         };
         let text = std::mem::take(&mut draft.text).trim().to_string();
         let addressed = draft.addressed.clone();
-        let call = self.note_call(ticket, &decision, &quoted.part, quoted.passage, &text);
+        let sends = self.send_note(ticket, &decision, &quoted.part, quoted.passage, &text);
         self.desk(&decision).keeping.push(Keeping {
             ticket,
             addressed,
@@ -892,18 +900,19 @@ impl RunWindow {
             text,
             refused: None,
         });
-        Reaction::send(call).and(Reaction::focus(Focus::Text))
+        sends.and(Reaction::focus(Focus::Text))
     }
 
-    fn note_call(
-        &self,
+    fn send_note(
+        &mut self,
         ticket: Ticket,
         decision: &DecisionId,
         part: &Part,
         passage: Option<Passage>,
         text: &str,
-    ) -> Call {
-        Call::KeepNote(
+    ) -> Reaction {
+        self.desk(decision).notes_sent.push(ticket);
+        Reaction::send(Call::KeepNote(
             ticket,
             DecisionNoteParams {
                 run_id: self.id.clone(),
@@ -913,7 +922,7 @@ impl RunWindow {
                 text: text.to_string(),
                 delegated_actor: None,
             },
-        )
+        ))
     }
 
     /// The daemon has the note, or let go of it.
@@ -923,7 +932,15 @@ impl RunWindow {
             desk.keeping.retain(|note| note.ticket != ticket);
             desk.shows(view);
         }
-        Reaction::default()
+        self.note_answered(ticket)
+    }
+
+    /// An answer that waited for this note alone is read with it.
+    fn note_answered(&mut self, ticket: Ticket) -> Reaction {
+        for desk in self.desks.values_mut() {
+            desk.notes_sent.retain(|sent| *sent != ticket);
+        }
+        self.read_once_the_notes_arrive()
     }
 
     /// The daemon did not keep it. Its words stay, with why.
@@ -939,7 +956,7 @@ impl RunWindow {
                 error.fix
             ))];
         }
-        Reaction::default()
+        self.note_answered(ticket)
     }
 
     /// The decision in the box, while `note` is one of its rows. Several can stand on one place,
@@ -1014,8 +1031,7 @@ impl RunWindow {
         match note.standing {
             NoteStanding::Kept { .. } if self.link == Link::Online => {
                 let ticket = self.ticket();
-                let call = self.note_call(ticket, &decision, &note.part, note.passage, "");
-                return Reaction::send(call);
+                return self.send_note(ticket, &decision, &note.part, note.passage, "");
             }
             NoteStanding::NotKept { .. } => {
                 self.desk(&decision).keeping.retain(|held| !held.is(note));
