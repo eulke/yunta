@@ -511,7 +511,7 @@ pub fn wrap_with_bin(
 
     // The sockets of other programs that the mounts so far leave in sight, outside the folders
     // that the box writes.
-    let named = named_sockets(confinement);
+    let named = named_places(confinement);
     let in_sight = |socket: &Path| {
         let innermost = ops
             .iter()
@@ -676,8 +676,13 @@ pub fn wrap_with_bin(
         pinned_forwards.push((ep.port, canon));
     }
 
-    for socket in named.iter().filter(|socket| socket.exists()) {
-        bwrap_args.extend(["--bind".to_string(), path_str(socket), path_str(socket)]);
+    for place in named.iter().filter(|place| place.exists()) {
+        let mount = if is_a_device(place) {
+            "--dev-bind"
+        } else {
+            "--bind"
+        };
+        bwrap_args.extend([mount.to_string(), path_str(place), path_str(place)]);
     }
 
     // Bind absolute executable binaries read-only if they live under a covered directory
@@ -770,9 +775,9 @@ pub fn wrap_with_bin(
     })
 }
 
-/// The Unix sockets that the box is given by name: the one of its session, those of the services
-/// around it, and the one of its proxy.
-fn named_sockets(confinement: &Confinement) -> BTreeSet<PathBuf> {
+/// What the box is given by name: the sockets of its session, of the services around it and of
+/// its proxy, and the sockets and devices that a person lets it use.
+fn named_places(confinement: &Confinement) -> BTreeSet<PathBuf> {
     let of_services = confinement.env_endpoints.iter().map(|ep| &ep.socket_path);
     let of_ports = confinement
         .pinned_loopback
@@ -789,7 +794,17 @@ fn named_sockets(confinement: &Confinement) -> BTreeSet<PathBuf> {
         .chain(of_ports)
         .chain(of_the_proxy)
         .map(|socket| canonicalize_best_effort(socket))
+        .chain(confinement.system_paths())
         .collect()
+}
+
+/// Whether `path` is a device, which works only in a mount that says so.
+fn is_a_device(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(path).is_ok_and(|meta| {
+        let kind = meta.file_type();
+        kind.is_char_device() || kind.is_block_device()
+    })
 }
 
 /// Locates `bwrap` in standard system directories or `PATH`.
@@ -1476,7 +1491,7 @@ pub fn active_markers_under(tree: &Path) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::confinement::ResourceLimits;
+    use crate::confinement::{ResourceLimits, SystemPart};
     use std::collections::BTreeMap;
 
     #[test]
@@ -1498,6 +1513,7 @@ mod tests {
             readable: vec![codex.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -1611,6 +1627,7 @@ mod tests {
             readable: vec![tree.clone(), home_codex.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -1808,6 +1825,7 @@ mod tests {
             readable: vec![tree.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -1885,6 +1903,7 @@ mod tests {
             readable: vec![tree.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: vec![crate::confinement::EnvEndpoint {
                 service: "pg".to_string(),
                 socket_path: sock,
@@ -1931,6 +1950,7 @@ mod tests {
             readable: vec![tree.clone(), cfg_dir.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -2058,6 +2078,7 @@ mod tests {
             readable: vec![tree.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -2189,6 +2210,7 @@ mod tests {
             readable: vec![tree.clone(), sub.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -2223,6 +2245,32 @@ mod tests {
         );
     }
 
+    /// `bwrap` takes from a device what makes it one, unless the mount says otherwise.
+    #[test]
+    fn a_device_that_a_person_names_works_in_the_box() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tree = canonicalize_best_effort(tmp.path());
+        let mut conf = crate::confinement::tests::writable_box(&tree, vec![tree.clone()]);
+        let socket = tree.join("theirs.sock");
+        let _listening = std::os::unix::net::UnixListener::bind(&socket).expect("socket");
+        let named = [Path::new("/dev/null"), &socket, &tree.join("not there")];
+        conf.system = named.map(|path| SystemPart::Path(path.into())).to_vec();
+
+        let bwrap = PathBuf::from("/usr/bin/bwrap");
+        let mode = DevProcMode::FreshDevProc;
+        let wrapped = wrap_with_bin(&conf, Path::new("/bin/true"), &[], mode, bwrap).expect("wrap");
+        let mounts = |path: &Path| -> Vec<&str> {
+            let three = wrapped.args.windows(3);
+            let of_it = three.filter(|three| three.iter().skip(1).all(|at| *at == path_str(path)));
+            of_it
+                .filter_map(|three| three.first().map(String::as_str))
+                .collect()
+        };
+        assert_eq!(mounts(Path::new("/dev/null")), ["--dev-bind"]);
+        assert_eq!(mounts(&socket), ["--bind"]);
+        assert_eq!(mounts(&tree.join("not there")), [""; 0]);
+    }
+
     #[test]
     fn wrap_with_bin_fails_closed_when_env_endpoints_present_without_helper_binary() {
         use crate::confinement::EnvEndpoint;
@@ -2241,6 +2289,7 @@ mod tests {
             readable: vec![tree.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: vec![EnvEndpoint {
                 service: "postgres".to_string(),
                 socket_path: sock,
@@ -2308,6 +2357,7 @@ mod tests {
                 token: "proxy-token".to_string(),
             }),
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -2390,6 +2440,7 @@ mod tests {
             readable: vec![tree.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -2495,6 +2546,7 @@ mod tests {
             ],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env,
             limits: ResourceLimits::default(),
@@ -2605,6 +2657,7 @@ mod tests {
             readable: vec![tree.clone(), session.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -2671,6 +2724,7 @@ mod tests {
             readable: vec![tree.clone(), session.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -2726,6 +2780,7 @@ mod tests {
             readable: vec![tree.clone(), session.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -2780,6 +2835,7 @@ mod tests {
             readable: vec![tree.clone(), session.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -2902,6 +2958,7 @@ mod tests {
             readable: vec![home.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: crate::confinement::ResourceLimits::default(),
@@ -3057,6 +3114,7 @@ mod tests {
             readable: vec![codex.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env,
             limits: ResourceLimits::default(),

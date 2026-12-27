@@ -83,12 +83,13 @@ enum Stand {
 
 /// A folder that a tool writes in, what stands for it in a box that reaches hosts, and what in one
 /// that reaches none.
-const WRITTEN: [(&str, Stand, Stand); 12] = [
+const WRITTEN: [(&str, Stand, Stand); 13] = [
     (".bun/install/cache", Stand::Copy, Stand::Theirs),
     (".cache/pip", Stand::Copy, Stand::Theirs),
     (".cache/uv", Stand::Copy, Stand::Nothing),
     (".gradle", Stand::Nothing, Stand::Nothing),
     (".gradle/wrapper", Stand::Copy, Stand::Copy),
+    (".local/share/pnpm", Stand::Copy, Stand::Nothing),
     (".m2/repository", Stand::Copy, Stand::Theirs),
     (".m2/wrapper", Stand::Copy, Stand::Theirs),
     (".npm", Stand::Copy, Stand::Theirs),

@@ -26,7 +26,7 @@ mod unix_contract {
     use yunta_sandbox::ca_bundle::{CaBundle, CaBundleSite};
     use yunta_sandbox::confinement::{
         wrap_command, CacheTemplates, Confinement, Network, ProxyEndpoint, ReplaceableFile,
-        ResourceLimits, SandboxError,
+        ResourceLimits, SandboxError, SystemPart,
     };
     use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
     use yunta_sandbox::probe::probe_sandbox;
@@ -71,6 +71,7 @@ mod unix_contract {
             readable,
             network,
             sockets,
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env,
             limits: ResourceLimits::default(),
@@ -1074,6 +1075,7 @@ mod unix_contract {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env,
             limits: ResourceLimits::default(),
@@ -1878,6 +1880,73 @@ E"#)
         assert!(!reached, "a box reached a program outside it");
         let (reached, _, err) = run_sh(&conf, &connect(&own), "contract-seen").await;
         assert!(reached, "{err}");
+    }
+
+    /// What a person names of this machine is open to a box, also in a folder that it does not see,
+    /// and what is beside it stays closed.
+    #[tokio::test]
+    async fn a_box_uses_the_socket_that_a_person_names_and_not_the_one_beside_it() {
+        let plain = PlainBox::new("contract-named");
+        let hidden = plain.tree.with_file_name("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(hidden.join("note"), "theirs").unwrap();
+        let (named, beside) = (hidden.join("named.sock"), hidden.join("beside.sock"));
+        let _listening = [&named, &beside].map(|socket| UnixListener::bind(socket).unwrap());
+        let mut conf = plain.conf.clone();
+        conf.unreadable.push(hidden.clone());
+        conf.system.push(SystemPart::Path(named.clone()));
+
+        let connect = |socket: &Path| {
+            format!(
+                "python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{}\")'",
+                socket.display()
+            )
+        };
+        let (reached, _, err) = run_sh(&conf, &connect(&named), "contract-named").await;
+        assert!(reached, "{err}");
+        for closed in [connect(&beside), format!("cat {}/note", hidden.display())] {
+            assert!(outside(&closed).status.success(), "{closed}");
+            let (did, _, _) = run_sh(&conf, &closed, "contract-named").await;
+            assert!(!did, "{closed}");
+        }
+    }
+
+    /// A device, a service and a driver of macOS are closed until a person names each of them.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_box_uses_the_devices_and_the_services_of_macos_that_a_person_names() {
+        let mut plain = PlainBox::new("contract-parts");
+        let write = "echo x > /dev/random";
+        let open_a_driver = r#"python3 - <<'E'
+import ctypes
+iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+iokit.IOServiceMatching.restype = ctypes.c_void_p
+iokit.IOServiceGetMatchingService.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+driver = iokit.IOServiceGetMatchingService(0, iokit.IOServiceMatching(b"IOSurfaceRoot"))
+me, opened = ctypes.c_uint.in_dll(libc, "mach_task_self_"), ctypes.c_uint()
+raise SystemExit(iokit.IOServiceOpen(driver, me, 0, ctypes.byref(opened)) != 0)
+E"#;
+        let services = ["com.apple.audio.audiohald", "com.apple.tccd"];
+        for act in [write, open_a_driver] {
+            assert!(outside(act).status.success(), "{act}");
+            assert!(!plain.sh(act).await.0, "{act}");
+        }
+        let shut = asked_of_macos(&plain.conf, &services).await;
+        assert!(shut.values().all(|open| !open), "{shut:?}");
+
+        plain.conf.system = vec![
+            SystemPart::Path("/dev/random".into()),
+            SystemPart::Name("IOSurfaceRootUserClient".into()),
+            SystemPart::Name("com.apple.audio.*".into()),
+        ];
+        for act in [write, open_a_driver] {
+            let (did, _, err) = plain.sh(act).await;
+            assert!(did, "{act}: {err}");
+        }
+        let asked = asked_of_macos(&plain.conf, &services).await;
+        assert!(asked["com.apple.audio.audiohald"], "{asked:?}");
+        assert!(!asked["com.apple.tccd"], "{asked:?}");
     }
 
     /// Two doors of the kernel of Linux go around the network of a box: the families of socket that

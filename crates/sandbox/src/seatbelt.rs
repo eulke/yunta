@@ -52,7 +52,7 @@ use crate::confinement::{
     canonicalize_best_effort, canonicalize_parent_preserving_leaf, intermediate_ancestors,
     intermediate_ancestors_preserving_leaf, is_leaf_glob, open_nofollow_regular_file,
     verify_declared_paths, verify_no_nested_writable_link, verify_no_protected_symlink_escapes,
-    Confinement, Network, ProxyEndpoint, SandboxError, WrappedCommand,
+    Confinement, Network, ProxyEndpoint, SandboxError, SystemPart, WrappedCommand,
 };
 use crate::ports::ports_in_use;
 use crate::refusal::Limit;
@@ -216,6 +216,7 @@ pub fn render_profile_for(
     network(&mut profile, confinement, &places, taken);
     writes(&mut profile, confinement, &places);
     reads(&mut profile, confinement, &places, program);
+    system(&mut profile, confinement);
     profile.0
 }
 
@@ -450,6 +451,7 @@ fn reads(
             .chain(&confinement.sockets)
             .map(|socket| canonicalize_best_effort(socket)),
     );
+    files.extend(confinement.system_paths());
 
     // The parents of all that is open can be crossed and not listed: `getcwd` and `realpath` ask
     // about each one.
@@ -476,6 +478,22 @@ fn reads(
         "deny file-read* (with no-report)",
         "(regex #\"/\\.CFUserTextEncoding$\")",
     );
+}
+
+/// What a person lets the box use of this machine, over all that the other rules close.
+fn system(profile: &mut Profile, confinement: &Confinement) {
+    for place in confinement.system_paths() {
+        profile.rule("use-at", &format!("\"{}\"", escape_scheme(&place)));
+    }
+    for part in &confinement.system {
+        let SystemPart::Name(name) = part else {
+            continue;
+        };
+        let (word, name) = name
+            .strip_suffix('*')
+            .map_or(("use", name.as_str()), |start| ("use-all", start));
+        profile.rule(word, &format!("\"{}\"", escape_scheme(Path::new(name))));
+    }
 }
 
 /// Wraps `(program, args)` in `/usr/bin/sandbox-exec -p <profile>`.
@@ -660,6 +678,7 @@ mod tests {
                 token: "tok".to_string(),
             }),
             sockets: vec![PathBuf::from("/tmp/s/run.sock")],
+            system: Vec::new(),
             env_endpoints: vec![],
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -712,6 +731,7 @@ mod tests {
             ],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -783,6 +803,7 @@ mod tests {
             ],
             network: Network::None,
             sockets: vec![sock.clone()],
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -849,6 +870,7 @@ mod tests {
             readable: vec![home.join(".config")],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -944,6 +966,7 @@ mod tests {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -1014,6 +1037,7 @@ mod tests {
             readable: vec![tree.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -1197,6 +1221,7 @@ mod tests {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: crate::confinement::ResourceLimits::default(),

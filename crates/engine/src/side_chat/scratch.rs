@@ -86,7 +86,8 @@ impl Scratch {
     }
 
     /// A path the configuration lets every agent read is open here only when the CLI's program is
-    /// in it, for an installation Yunta does not find by itself.
+    /// in it, for an installation Yunta does not find by itself. An answer needs nothing else of
+    /// this machine.
     pub(super) fn confine(
         &self,
         engine: &Engine,
@@ -99,6 +100,7 @@ impl Scratch {
             let program = [&needs.program.launch_path, &needs.program.canonical_path];
             program.iter().any(|path| path.starts_with(&allowed))
         });
+        config.host.system.allow.clear();
         let desk = self.desk();
         let session = self.session();
         let knowledge = self.knowledge();

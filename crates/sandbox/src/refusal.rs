@@ -83,10 +83,14 @@ enum Refusal {
     Port(u16),
     /// A connection to the socket of another program.
     Socket(PathBuf),
+    /// Something that this device was asked to do.
+    Device(PathBuf),
     /// A process that is not of the box.
     Process,
     Hidden(PathBuf),
-    /// A service or an operation of the system.
+    /// A service or a driver of the system, which a person can open by its name.
+    Service(String),
+    /// Another operation of the system, and what it was about.
     System(String),
 }
 
@@ -227,6 +231,9 @@ fn of_a_report(report: &str, name: &str) -> Option<Refusal> {
             .and_then(|(_, port)| port.parse().ok())
     };
     Some(match limit {
+        Limit::Write | Limit::System if target.starts_with("/dev/") => {
+            Refusal::Device(target.into())
+        }
         Limit::Write | Limit::Link => Refusal::Write(Some(target.into())),
         Limit::Protected => Refusal::Protected(target.into()),
         Limit::Hidden => Refusal::Hidden(target.into()),
@@ -235,7 +242,12 @@ fn of_a_report(report: &str, name: &str) -> Option<Refusal> {
         Limit::Network if target.starts_with('/') => Refusal::Socket(target.into()),
         Limit::Network if operation == "network-outbound" => Refusal::Port(port()?),
         Limit::Network => Refusal::Server(port().filter(|port| *port != 0)),
-        Limit::System => Refusal::System(target.to_string()),
+        Limit::System => match operation {
+            "mach-lookup" | "mach-register" | "iokit-open-user-client" => {
+                Refusal::Service(target.trim_end_matches(" (xpc)").to_string())
+            }
+            _ => Refusal::System(format!("{operation} {target}")),
+        },
     })
 }
 
@@ -343,7 +355,7 @@ fn covers(rule: &Path, path: &Path) -> bool {
 fn told(refused: BTreeSet<Refusal>, confinement: &Confinement) -> Option<String> {
     let services = refused
         .iter()
-        .take_while(|refusal| !matches!(refusal, Refusal::System(_)))
+        .take_while(|refusal| !matches!(refusal, Refusal::Service(_) | Refusal::System(_)))
         .count();
     let count = if services == 0 {
         refused.len()
@@ -370,6 +382,7 @@ impl Refusal {
     fn sentence(&self, confinement: &Confinement) -> String {
         const OPENS_HOSTS: &str = "`network` of the step or the command opens hosts.";
         const OPENS_PORTS: &str = "`network: [localhost]` opens the ports of this machine.";
+        const OPENS_THE_SYSTEM: &str = "A person opens it with `permissions.system.allow`.";
         const ITS_PLACES: &str = "It writes in its worktree, `$HOME` and `$TMPDIR`.";
         match self {
             Self::Write(Some(path)) => {
@@ -412,9 +425,12 @@ impl Refusal {
             ),
             Self::Socket(path) => {
                 format!(
-                    "A connection to `{}`, a socket of another program.",
+                    "A connection to `{}`, a socket of another program. {OPENS_THE_SYSTEM}",
                     path.display()
                 )
+            }
+            Self::Device(path) => {
+                format!("`{}`, a device. {OPENS_THE_SYSTEM}", path.display())
             }
             Self::Process => {
                 "A signal or a question to a process that it did not start.".to_string()
@@ -430,7 +446,10 @@ impl Refusal {
                     path.display()
                 )
             }
-            Self::System(name) => format!("`{name}`, a service of the system."),
+            Self::Service(name) => {
+                format!("`{name}`, a service of the system. {OPENS_THE_SYSTEM}")
+            }
+            Self::System(asked) => format!("`{asked}`, an operation of the system."),
         }
     }
 }
@@ -494,7 +513,27 @@ mod tests {
             (
                 of_python("mach-lookup com.apple.pasteboard.1"),
                 "system",
-                Refusal::System("com.apple.pasteboard.1".into()),
+                Refusal::Service("com.apple.pasteboard.1".into()),
+            ),
+            (
+                of_python("mach-lookup com.apple.MTLCompilerService (xpc)"),
+                "system",
+                Refusal::Service("com.apple.MTLCompilerService".into()),
+            ),
+            (
+                of_python("iokit-open-user-client AGXDeviceUserClient"),
+                "system",
+                Refusal::Service("AGXDeviceUserClient".into()),
+            ),
+            (
+                of_python("file-ioctl /dev/cu.usbserial-10"),
+                "system",
+                Refusal::Device("/dev/cu.usbserial-10".into()),
+            ),
+            (
+                of_python("appleevent-send com.apple.finder"),
+                "system",
+                Refusal::System("appleevent-send com.apple.finder".into()),
             ),
         ] {
             assert_eq!(read(&report, word), [refused], "{report}");
@@ -604,7 +643,7 @@ mod tests {
     #[test]
     fn the_text_says_what_was_refused_and_what_opens_it() {
         let plain = writable_box(Path::new("/w"), vec!["/w".into()]);
-        let service = Refusal::System("com.apple.lsd.modifydb".into());
+        let service = Refusal::Service("com.apple.lsd.modifydb".into());
         let refused = |host: &str| {
             of_the_proxy(&ProxyDenial {
                 host: Some(host.into()),

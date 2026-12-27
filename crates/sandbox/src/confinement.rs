@@ -108,6 +108,25 @@ pub struct ReplaceableFile {
     pub temporary: PathBuf,
 }
 
+/// Something of this machine, outside the box, that a person lets its programs use. It acts from
+/// outside, so what it does for them there has no limit but its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SystemPart {
+    /// The Unix socket of another program, or a device.
+    Path(PathBuf),
+    /// A service or a driver of macOS. One that ends in `*` is every name that starts so.
+    Name(String),
+}
+
+impl std::fmt::Display for SystemPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(path) => write!(f, "{}", path.display()),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
+}
+
 /// Complete declarative confinement specification enforced for one child process tree. Its
 /// `Debug` prints the keys of `env` and none of its values, which carry secrets and run tokens.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +149,9 @@ pub struct Confinement {
     pub network: Network,
     /// Explicit Unix domain sockets reachable from inside the box.
     pub sockets: Vec<PathBuf>,
+    /// What else of this machine its programs use, as `permissions.system.allow` says.
+    #[serde(default)]
+    pub system: Vec<SystemPart>,
     /// Dedicated forwarders for ephemeral environment services.
     pub env_endpoints: Vec<EnvEndpoint>,
     /// Complete fresh environment passed to the child (never inherits daemon env).
@@ -184,6 +206,7 @@ impl std::fmt::Debug for Confinement {
             readable,
             network,
             sockets,
+            system,
             env_endpoints,
             env,
             limits,
@@ -207,6 +230,7 @@ impl std::fmt::Debug for Confinement {
             .field("readable", readable)
             .field("network", network)
             .field("sockets", sockets)
+            .field("system", system)
             .field("env_endpoints", env_endpoints)
             .field("env", &env.keys().collect::<Vec<_>>())
             .field("limits", limits)
@@ -231,6 +255,14 @@ impl Confinement {
         self.env
             .get("YUNTA_SESSION")
             .map_or("yunta", String::as_str)
+    }
+
+    /// The sockets and the devices of `system`, each at the place where its links lead.
+    pub(crate) fn system_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.system.iter().filter_map(|part| match part {
+            SystemPart::Path(path) => Some(canonicalize_best_effort(path)),
+            SystemPart::Name(_) => None,
+        })
     }
 
     /// The variables of the commands that run in this box: its own process when it is a command,
@@ -315,6 +347,8 @@ pub enum SandboxError {
     ProtectedSymlinkEscape { path: PathBuf, detail: String },
     #[error("`{list}` entry `{path}` contains `*`, which no sandbox backend matches there; list each path")]
     WildcardPath { list: &'static str, path: PathBuf },
+    #[error("`permissions.system.allow` names `{path}`, which is neither a socket nor a device; `permissions.read.allow` opens files")]
+    NotOfTheSystem { path: PathBuf },
     #[error("replaceable file `{target}` names its temporary files `{temporary}`, which is not a leaf glob in the target's own directory")]
     ReplaceableTemporaryNotSibling { target: PathBuf, temporary: PathBuf },
     #[error("writable entry `{path}` passes through a symbolic link inside another writable entry, where an earlier launch could have planted it; grant the path the link points at instead, or remove the link")]
@@ -781,6 +815,12 @@ pub(crate) fn verify_declared_paths(confinement: &Confinement) -> Result<(), San
             });
         }
     }
+    if let Some(path) = confinement
+        .system_paths()
+        .find(|path| is_file_or_folder(path))
+    {
+        return Err(SandboxError::NotOfTheSystem { path });
+    }
     for file in &confinement.replaceable {
         if has_wildcard(&file.target) {
             return Err(SandboxError::WildcardPath {
@@ -798,6 +838,11 @@ pub(crate) fn verify_declared_paths(confinement: &Confinement) -> Result<(), San
         }
     }
     Ok(())
+}
+
+/// Whether `path` is a file or a folder, and not a socket or a device.
+fn is_file_or_folder(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() || meta.is_dir())
 }
 
 /// Refuses a writable entry whose path passes through a symbolic link that stands inside a
@@ -1291,6 +1336,7 @@ pub(crate) mod tests {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -1342,6 +1388,7 @@ pub(crate) mod tests {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -1379,6 +1426,15 @@ pub(crate) mod tests {
                 list: "readable",
                 ..
             })
+        ));
+
+        let opens_a_folder = Confinement {
+            system: vec![SystemPart::Path(td.path().to_path_buf())],
+            ..base.clone()
+        };
+        assert!(matches!(
+            wrap(&opens_a_folder),
+            Err(SandboxError::NotOfTheSystem { .. })
         ));
 
         for temporary in [
@@ -1424,6 +1480,7 @@ pub(crate) mod tests {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),

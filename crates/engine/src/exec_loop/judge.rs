@@ -2464,10 +2464,15 @@ fn render_receipt_markdown(
 /// that moment, never this machine's current config.
 fn receipt_sandbox_label(launch: &yunta_domain::launch::SessionLaunch) -> String {
     let backend = launch.sandbox.as_str();
-    if launch.read_mode == ReadMode::Open {
-        format!("{backend} (read.mode=open)")
-    } else {
+    let opened = [
+        (launch.read_mode == ReadMode::Open).then_some("read.mode=open"),
+        launch.system_allow.then_some("system.allow"),
+    ];
+    let opened: Vec<&str> = opened.into_iter().flatten().collect();
+    if opened.is_empty() {
         backend.to_string()
+    } else {
+        format!("{backend} ({})", opened.join(", "))
     }
 }
 
@@ -3681,9 +3686,9 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// A receipt labels each session's box from the backend its launch recorded, so a read mode
-    /// or sandbox changed on the machine afterwards, or a receipt read on another machine, never
-    /// relabels it.
+    /// A receipt labels each session's box from what its launch recorded, so a read mode, a
+    /// sandbox or a service opened on the machine afterwards, or a receipt read on another
+    /// machine, never relabels it.
     /// Reached by: `crates/engine/src/exec_loop/judge.rs`
     #[test]
     fn a_receipt_labels_the_box_from_the_recorded_launch() {
@@ -3705,6 +3710,14 @@ mod tests {
             assert_eq!(
                 receipt_sandbox_label(&open),
                 format!("{label} (read.mode=open)")
+            );
+            let more = SessionLaunch {
+                system_allow: true,
+                ..open
+            };
+            assert_eq!(
+                receipt_sandbox_label(&more),
+                format!("{label} (read.mode=open, system.allow)")
             );
         }
     }

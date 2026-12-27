@@ -18,7 +18,7 @@ use yunta_providers::launch::normalize_host;
 use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::confinement::{
     canonicalize_best_effort, is_safe_readable_override, CacheTemplates, Confinement, Network,
-    ProxyEndpoint, ResourceLimits,
+    ProxyEndpoint, ResourceLimits, SystemPart,
 };
 use yunta_sandbox::env::{
     build_session_env, resolve_secret_source, write_session_git_config, SecretRedactor,
@@ -1157,6 +1157,7 @@ pub fn build_command_confinement(
         readable,
         network,
         sockets,
+        system: opened_of_the_system(input.config, input.host_paths),
         env_endpoints: Vec::new(),
         env,
         limits: ResourceLimits {
@@ -1300,6 +1301,7 @@ pub fn build_session_box(input: &SessionBoxInput<'_>) -> Result<Confinement, std
         readable,
         network,
         sockets,
+        system: opened_of_the_system(input.config, host_paths),
         env_endpoints: Vec::new(),
         env,
         limits: ResourceLimits {
@@ -1397,6 +1399,19 @@ fn roots_of_people_and_services() -> Vec<PathBuf> {
         })
         .map(|entry| entry.path())
         .collect()
+}
+
+/// What the configuration lets every box use of this machine, with its paths as this host has them.
+fn opened_of_the_system(config: &Config, host_paths: &HostPaths) -> Vec<SystemPart> {
+    let entries = config.host.system.allow.iter();
+    let parts = entries.map(|entry| {
+        if entry.starts_with(['/', '~']) {
+            SystemPart::Path(host_paths.expand_tilde(entry))
+        } else {
+            SystemPart::Name(entry.clone())
+        }
+    });
+    parts.collect()
 }
 
 fn build_read_boundaries(

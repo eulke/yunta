@@ -26,6 +26,19 @@
 (define (cross . places) (apply allow (append looks places)))
 (define (keep limit . places) (apply deny (append (list file-write* (refused limit)) places)))
 
+; The words of what a person lets a box use of this machine: a socket or a device by its path, a
+; service or a driver by its name, and every service whose name starts so.
+(define (use-at place)
+  (allow network-outbound (literal place))
+  (allow file-read* file-write* file-ioctl
+    (require-all (literal place)
+      (require-any (vnode-type CHARACTER-DEVICE) (vnode-type BLOCK-DEVICE)))))
+(define (use name)
+  (allow mach-lookup mach-register (global-name name))
+  (if (defined? 'iokit-open-user-client)
+    (allow iokit-open-user-client (iokit-user-client-class name))))
+(define (use-all start) (allow mach-lookup mach-register (global-name-prefix start)))
+
 (deny default (refused "system"))
 
 ; Processes. A box starts what it wants, and sees and signals only its own: another may be an

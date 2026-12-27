@@ -1805,6 +1805,7 @@ async fn network_ca_bundle_stages_0444_and_sets_all_seven_tls_env_vars() {
         readable: Vec::new(),
         network: yunta_sandbox::confinement::Network::None,
         sockets: Vec::new(),
+        system: Vec::new(),
         env_endpoints: Vec::new(),
         env: BTreeMap::new(),
         limits: yunta_sandbox::confinement::ResourceLimits::default(),

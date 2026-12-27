@@ -383,6 +383,7 @@ async fn prepare_canary_session(
         readable: vec![yunta_bin.to_path_buf()],
         network: Network::Proxy(proxy.endpoint().clone()),
         sockets: vec![server.socket_path().to_path_buf()],
+        system: Vec::new(),
         env_endpoints: Vec::new(),
         env,
         limits: ResourceLimits::default(),

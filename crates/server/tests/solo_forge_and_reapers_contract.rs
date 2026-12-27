@@ -831,6 +831,8 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         "      - ~/.pnpm-store\n",
         "      - ~/.cache/uv\n",
         "      - ~/.cache/pip\n",
+        "      - ~/Library/Caches/pip\n",
+        "      - ~/Library/pnpm\n",
         "      - ~/.local/bin\n",
         "      - ~/.m2\n",
         "      - ~/.gradle\n",
@@ -838,7 +840,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     );
     let parsed_ok = parse_config(ok_yaml, ConfigScope::Project).unwrap();
     let resolved_ok = resolve_layers(&[parsed_ok]);
-    assert_eq!(resolved_ok.host.read.allow.len(), 9);
+    assert_eq!(resolved_ok.host.read.allow.len(), 11);
     for cred in [
         "~/.m2/settings.xml",
         "~/.m2/settings-security.xml",

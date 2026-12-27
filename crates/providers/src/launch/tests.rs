@@ -123,6 +123,7 @@ impl Machine {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: box_env,
             limits: ResourceLimits::default(),
@@ -2258,6 +2259,21 @@ fn a_dynamic_gateway_reaches_an_agent_through_its_base_url_env() {
         recorded.gateway.map(|g| g.redacted_for_remote().origin),
         Some("<redacted>".to_string())
     );
+}
+
+/// A receipt says that a box had something of the machine open. What it was stays on the machine.
+#[test]
+fn a_launch_records_that_its_box_uses_the_machine_and_not_what() {
+    let machine = Machine::new();
+    let mut config = Config::default();
+    let recorded =
+        |config: &Config| resolve(&machine, config, "claude", |_| {}).session_launch(&config.host);
+    assert!(!recorded(&config).summary().contains("system.allow"));
+
+    config.host.system.allow = vec!["/run/one.sock".to_string()];
+    let opened = recorded(&config);
+    assert!(opened.summary().contains("system.allow"));
+    assert!(!format!("{opened:?}").contains("one.sock"));
 }
 
 /// A sandbox that cannot let a rename land grants a replaced file as writable, and a launch that

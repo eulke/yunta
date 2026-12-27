@@ -655,6 +655,7 @@ fn build_worker_confinement(
         readable: Vec::new(),
         network: Network::None,
         sockets: Vec::new(),
+        system: Vec::new(),
         env_endpoints: Vec::new(),
         env,
         limits: ResourceLimits {

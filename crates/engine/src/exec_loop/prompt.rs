@@ -356,6 +356,13 @@ pub(crate) fn build_box_rules(
     } else {
         "- The ports of this machine are closed, also to a test that starts its own server.\n"
     });
+    if !confinement.system.is_empty() {
+        let parts: Vec<String> = confinement.system.iter().map(ToString::to_string).collect();
+        out.push_str(&format!(
+            "- A command also uses {} of this machine.\n",
+            quoted(&parts)
+        ));
+    }
     out
 }
 
@@ -3129,7 +3136,8 @@ mod tests {
     #[test]
     fn an_agent_is_told_the_rules_of_its_box() {
         let td = tempfile::tempdir().unwrap();
-        let config = Config::default();
+        let mut config = Config::default();
+        config.host.system.allow = vec!["/run/one.sock".into(), "com.apple.one".into()];
         let host_paths = yunta_testkit::host::host_paths(td.path().join("home"));
         let rules = |writable_tree: bool, external_sandbox: bool, network: &[&str]| {
             let confinement = build_command_confinement(&CommandConfinementInput {
@@ -3167,6 +3175,7 @@ mod tests {
             "- `.envrc`, `.vscode/` start programs on the person's computer",
             "reaches `crates.io`, through the proxy of `HTTPS_PROXY`.",
             "starts servers on this machine",
+            "also uses `/run/one.sock`, `com.apple.one` of this machine.",
         ] {
             assert!(edits.contains(said), "{said:?} is not in {edits}");
         }

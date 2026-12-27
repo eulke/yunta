@@ -24662,6 +24662,11 @@
                 "$ref": "#/$defs/SandboxBackend",
                 "description": "The sandbox that confined the session. A receipt labels its box from this, and the\n`runs.confined` projection counts a run confined while no session ran `external`."
               },
+              "system_allow": {
+                "default": false,
+                "description": "Whether `permissions.system.allow` opened something of the machine to the box, which a\nreceipt labels too. What it opened is a fact of the machine, so the record does not say.",
+                "type": "boolean"
+              },
               "upstream_proxy": {
                 "type": "boolean"
               }
@@ -25809,6 +25814,11 @@
                 "$ref": "#/$defs/SandboxBackend",
                 "description": "The sandbox that confined the session. A receipt labels its box from this, and the\n`runs.confined` projection counts a run confined while no session ran `external`."
               },
+              "system_allow": {
+                "default": false,
+                "description": "Whether `permissions.system.allow` opened something of the machine to the box, which a\nreceipt labels too. What it opened is a fact of the machine, so the record does not say.",
+                "type": "boolean"
+              },
               "upstream_proxy": {
                 "type": "boolean"
               }
@@ -26836,6 +26846,11 @@
               "sandbox": {
                 "$ref": "#/$defs/SandboxBackend",
                 "description": "The sandbox that confined the session. A receipt labels its box from this, and the\n`runs.confined` projection counts a run confined while no session ran `external`."
+              },
+              "system_allow": {
+                "default": false,
+                "description": "Whether `permissions.system.allow` opened something of the machine to the box, which a\nreceipt labels too. What it opened is a fact of the machine, so the record does not say.",
+                "type": "boolean"
               },
               "upstream_proxy": {
                 "type": "boolean"
@@ -40388,6 +40403,12 @@
                 },
                 "type": "array"
               },
+              "system": {
+                "$ref": "#/$defs/SystemPermissions",
+                "default": {
+                  "allow": []
+                }
+              },
               "upstream_proxy": {
                 "default": null,
                 "type": [
@@ -41477,6 +41498,20 @@
               "require_reapproval"
             ],
             "type": "string"
+          },
+          "SystemPermissions": {
+            "description": "What of this machine, outside the box, its programs may use: `permissions.system.allow`.",
+            "properties": {
+              "allow": {
+                "default": [],
+                "description": "Each is the path of a Unix socket or of a device, `~/...` or absolute, or the name of a\nservice or of a driver of macOS, where `*` at the end stands for any ending.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
           },
           "WorkItemPriority": {
             "description": "Scheduling priority for an ingested work item (`urgent > high > normal > low`).",
@@ -61706,6 +61741,11 @@
               "sandbox": {
                 "$ref": "#/$defs/SandboxBackend",
                 "description": "The sandbox that confined the session. A receipt labels its box from this, and the\n`runs.confined` projection counts a run confined while no session ran `external`."
+              },
+              "system_allow": {
+                "default": false,
+                "description": "Whether `permissions.system.allow` opened something of the machine to the box, which a\nreceipt labels too. What it opened is a fact of the machine, so the record does not say.",
+                "type": "boolean"
               },
               "upstream_proxy": {
                 "type": "boolean"
