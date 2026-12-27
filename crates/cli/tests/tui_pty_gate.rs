@@ -41,8 +41,9 @@ mod unix_pty_gate {
     use yunta_server::socket::LocalDaemon;
     use yunta_store::traits::BlobStore;
 
-    /// Maximum wait for a PTY screen transition before failing the test.
-    const PTY_WAIT_SECS: u64 = 12;
+    /// How long the screen has to show something, in seconds. A loaded machine takes many times
+    /// what an idle one does, and only what never comes takes it whole.
+    const PTY_WAIT_SECS: u64 = 60;
 
     /// How long a key has to change the screen, in seconds. One that changes nothing costs it whole.
     const MOVE_SECS: u64 = 2;

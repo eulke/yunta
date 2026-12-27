@@ -21,9 +21,9 @@ use yunta_domain::event::{Event, Surface};
 /// nothing but the run.
 const BETWEEN_LOOKS: Duration = Duration::from_millis(25);
 
-/// How long [`until`] waits: a run of these tests settles in well under a second, and a loaded
-/// machine takes longer.
-const GIVES_UP_AFTER: Duration = Duration::from_secs(20);
+/// How long [`until`] waits: a run of these tests settles in well under a second, a loaded machine
+/// takes many times that, and only what never comes takes it whole.
+const GIVES_UP_AFTER: Duration = Duration::from_secs(60);
 
 /// Waits for `holds` to be true of a run that goes on by itself after its daemon answered.
 ///
