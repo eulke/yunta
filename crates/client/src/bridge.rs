@@ -19,6 +19,7 @@ use url::Url;
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, RunnerName, SessionId};
+use yunta_domain::ingestion::AskedWork;
 use yunta_domain::model::{ModelPick, NotAPick};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -146,11 +147,10 @@ pub fn verify_prefixed_hmac_sha256(
 /// Canonical `/yunta` slash command parsed identically across GitHub, Jira, and Slack bridges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeCommand {
-    /// `/yunta run [workflow] [--prompt <text>] [prompt...]`
-    Run {
-        workflow: Option<String>,
-        prompt: Option<String>,
-    },
+    /// `/yunta run [workflow] [--project <name>] [--workspace <id>] [--prompt <text>] [words...]`
+    ///
+    /// `--project` and `--workspace` stand anywhere, also after the words.
+    Run(AskedWork),
     /// `/yunta say [--interrupt] [--session <node_or_id>] <message...>`
     Say {
         message: Option<String>,
@@ -208,12 +208,16 @@ struct RawBridgeCli {
 
 #[derive(Debug, Subcommand)]
 enum RawBridgeSubcommand {
+    // [`command_words::arguments`] puts these flags before the words, which may begin with a dash.
     Run {
-        workflow: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
         #[arg(long)]
         prompt: Option<String>,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        extra: Vec<String>,
+        workflow: Option<String>,
+        words: Vec<String>,
     },
     Say {
         #[arg(long)]
@@ -308,6 +312,22 @@ pub fn parse_bridge_command_args(args_str: &str) -> Result<BridgeCommand, Protoc
     Ok(cmd)
 }
 
+/// `written` without the spaces around it, or `None` when it says nothing.
+fn said(written: &str) -> Option<String> {
+    Some(written.trim().to_owned()).filter(|written| !written.is_empty())
+}
+
+/// The place a flag of `/yunta run` names. A flag that names none is refused: without it the run
+/// would start somewhere the person did not mean.
+fn read_place(flag: &str, written: Option<String>) -> Result<Option<String>, ProtocolError> {
+    let Some(written) = written else {
+        return Ok(None);
+    };
+    said(&written).map(Some).ok_or_else(|| {
+        ProtocolError::invalid("invalid_bridge_command", format!("`{flag}` needs a name"))
+    })
+}
+
 fn read_model(written: Option<String>) -> Result<Option<ModelPick>, ProtocolError> {
     let model = written.map(|text| text.parse()).transpose();
     model.map_err(|why: NotAPick| ProtocolError::invalid("invalid_model", why.to_string()))
@@ -325,7 +345,7 @@ pub fn parse_bridge_command_args_with_run(
             "missing subcommand after `/yunta` (expected run, say, decide, note, stop, resume, close, or grant)",
         ));
     }
-    let tokens = command_words::split(trimmed).ok_or_else(|| {
+    let tokens = command_words::arguments(trimmed, &[]).ok_or_else(|| {
         ProtocolError::invalid(
             "invalid_bridge_command",
             "unclosed quote in `/yunta` command arguments",
@@ -359,35 +379,19 @@ pub fn parse_bridge_command_args_with_run(
 
     let cmd = match parsed.cmd {
         RawBridgeSubcommand::Run {
-            workflow,
+            workspace,
+            project,
             prompt,
-            extra,
+            workflow,
+            words,
         } => {
-            let mut prompt_parts = Vec::new();
-            if let Some(p) = prompt {
-                let t = p.trim();
-                if !t.is_empty() {
-                    prompt_parts.push(t.to_string());
-                }
-            }
-            if !extra.is_empty() {
-                let joined = extra.join(" ");
-                let t = joined.trim();
-                if !t.is_empty() {
-                    prompt_parts.push(t.to_string());
-                }
-            }
-            let combined_prompt = if prompt_parts.is_empty() {
-                None
-            } else {
-                Some(prompt_parts.join(" "))
-            };
-            Ok(BridgeCommand::Run {
-                workflow: workflow
-                    .map(|w| w.trim().to_string())
-                    .filter(|w| !w.is_empty()),
-                prompt: combined_prompt,
-            })
+            let words: Vec<String> = prompt.into_iter().chain(words).collect();
+            Ok(BridgeCommand::Run(AskedWork {
+                workspace: read_place("--workspace", workspace)?,
+                project: read_place("--project", project)?,
+                workflow: workflow.as_deref().and_then(said),
+                words: said(&words.join(" ")),
+            }))
         }
         RawBridgeSubcommand::Say {
             interrupt,
@@ -675,7 +679,7 @@ pub async fn execute_bridge_command(
     explicit_decision_id: Option<DecisionId>,
 ) -> Result<BridgeCommandOutcome, ProtocolError> {
     match cmd {
-        BridgeCommand::Run { .. } => Err(ProtocolError::invalid(
+        BridgeCommand::Run(_) => Err(ProtocolError::invalid(
             "run_command_requires_ingestion",
             "`/yunta run` starts a new run through bridge ingestion rather than mutating an existing run",
         )),
@@ -1214,17 +1218,15 @@ mod tests {
     fn parse_bridge_command_supports_all_commands_quotes_and_flags() {
         assert_eq!(
             parse_bridge_command("/yunta run").unwrap(),
-            Some(BridgeCommand::Run {
-                workflow: None,
-                prompt: None
-            })
+            Some(BridgeCommand::Run(AskedWork::default()))
         );
         assert_eq!(
             parse_bridge_command("/yunta run yunta/bugfix-repro fix timeout on login").unwrap(),
-            Some(BridgeCommand::Run {
+            Some(BridgeCommand::Run(AskedWork {
                 workflow: Some("yunta/bugfix-repro".into()),
-                prompt: Some("fix timeout on login".into()),
-            })
+                words: Some("fix timeout on login".into()),
+                ..AskedWork::default()
+            }))
         );
         assert_eq!(
             parse_bridge_command("/yunta say --interrupt --session build hold everything").unwrap(),
@@ -1397,6 +1399,97 @@ mod tests {
                 }),
                 "{line}"
             );
+        }
+    }
+
+    /// `/yunta run` takes `--project` and `--workspace` wherever a person writes them. Everything else
+    /// among the words is a word, also what looks like a flag of another program.
+    /// Reached by: `crates/client/src/command_words.rs`
+    #[test]
+    fn a_run_reads_its_flags_anywhere_and_keeps_the_rest_as_words() {
+        let run = |line: &str| match parse_bridge_command(&format!("/yunta run {line}")) {
+            Ok(Some(BridgeCommand::Run(asked))) => asked,
+            other => panic!("not a run: {line}: {other:?}"),
+        };
+        let asked = |place: [Option<&str>; 2], workflow: Option<&str>, words: Option<&str>| {
+            let [workspace, project] = place.map(|name| name.map(str::to_owned));
+            let (workflow, words) = (workflow.map(str::to_owned), words.map(str::to_owned));
+            AskedWork {
+                workspace,
+                project,
+                workflow,
+                words,
+            }
+        };
+
+        let everything = asked(
+            [Some("checkout"), Some("mobile")],
+            Some("fix"),
+            Some("Fix the cart"),
+        );
+        for line in [
+            "--workspace checkout --project mobile fix Fix the cart",
+            "fix --workspace checkout --project mobile Fix the cart",
+            "fix Fix --project mobile the --workspace checkout cart",
+            "fix Fix the cart --project mobile --workspace checkout",
+            "fix Fix the cart --project=mobile --workspace=checkout",
+            "fix --prompt 'Fix the cart' --project 'mobile' --workspace=\"checkout\"",
+            "--prompt 'Fix the' fix cart --project mobile --workspace checkout",
+            "--project mobile --workspace checkout -- fix Fix the cart",
+        ] {
+            assert_eq!(run(line), everything, "{line}");
+        }
+
+        for (line, words) in [
+            (
+                "fix Use '--project mobile' in the help",
+                "Use --project mobile in the help",
+            ),
+            (
+                "fix Name it with \"--project\" mobile",
+                "Name it with --project mobile",
+            ),
+            (
+                "fix Name it with \\--project mobile",
+                "Name it with --project mobile",
+            ),
+            ("fix -- --project is a flag", "--project is a flag"),
+            (
+                "fix Name it -- with --project mobile",
+                "Name it -- with --project mobile",
+            ),
+            (
+                "fix Fail on --strict and -v too",
+                "Fail on --strict and -v too",
+            ),
+            ("fix --strict is ignored", "--strict is ignored"),
+            ("fix Add --projects mobile", "Add --projects mobile"),
+            (
+                "fix Add --prompt and --run to the help",
+                "Add --prompt and --run to the help",
+            ),
+            ("fix -1 is not a price", "-1 is not a price"),
+        ] {
+            let expected = asked([None, None], Some("fix"), Some(words));
+            assert_eq!(run(line), expected, "{line}");
+        }
+        assert_eq!(
+            run("--project mobile"),
+            asked([None, Some("mobile")], None, None)
+        );
+
+        for line in [
+            "fix Fix the cart --project",
+            "fix --project --workspace checkout Fix the cart",
+            "fix Fix the cart --workspace --project mobile",
+            "fix --project= Fix the cart",
+            "fix --project ' ' Fix the cart",
+            "fix --project shop --project mobile Fix the cart",
+        ] {
+            let refused = parse_bridge_command(&format!("/yunta run {line}")).unwrap_err();
+            let rule = refused.rule.as_deref();
+            assert_eq!(rule, Some("invalid_bridge_command"), "{line}");
+            assert!(refused.fix.contains("--"), "{line}: {}", refused.fix);
         }
     }
 

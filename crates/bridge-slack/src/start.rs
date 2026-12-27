@@ -1,0 +1,151 @@
+//! What `/yunta run` starts from Slack on a server without workspaces.
+//!
+//! One command can start a run in each of several projects. Each run gets a message of its own that
+//! names it, and the thread of that message is where people talk to that run and to no other. A
+//! server with workspaces chooses the project with the person instead, in `workspaces`.
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+use yunta_domain::ingestion::{
+    AskedWork, ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
+    WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
+};
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::{IngestedRun, IngestionSubmitParams, IngestionSubmitResult};
+
+use super::{
+    map_err_response, markdown_section_block, workspaces, SlackServerState, SlackSlashForm,
+    MILLIS_PER_SECOND,
+};
+
+/// Submits what the person `asked` for and presents each run that starts in the channel.
+pub(super) async fn start_work(
+    state: &SlackServerState,
+    form: &SlackSlashForm,
+    asked: AskedWork,
+) -> Response {
+    let config = &state.config;
+    let channel = Some(form.channel_id.trim())
+        .filter(|channel| !channel.is_empty())
+        .unwrap_or(&config.default_channel);
+    let thread = (form.thread_ts.as_deref())
+        .map(str::trim)
+        .filter(|thread| !thread.is_empty());
+    // A command in a chat has no ticket to take a title from.
+    let title = asked.words.clone().unwrap_or_else(|| {
+        let workflow = asked.workflow.as_ref().unwrap_or(&config.default_workflow);
+        format!("Slack run ({workflow})")
+    });
+    let envelope = envelope_of(state, form, channel, thread, &title, asked);
+    let submitted: Result<IngestionSubmitResult, ProtocolError> = state
+        .client
+        .call(
+            "ingestion.submit",
+            &IngestionSubmitParams {
+                envelope,
+                cooldown_ms: None,
+            },
+        )
+        .await;
+    let runs = match submitted {
+        Ok(submitted) => submitted.runs,
+        Err(error) if error.code == ErrorCode::Forbidden => return workspaces::unavailable(),
+        Err(error) => return map_err_response(error),
+    };
+    let started: Vec<_> = runs.iter().filter(|run| run.started).collect();
+    // The thread of the command can hold one run. Several get a message each in the channel.
+    let thread = thread.filter(|_| started.len() == 1);
+    for run in &started {
+        present(state, channel, thread, run, &title).await;
+    }
+    let ids: Vec<_> = runs.iter().map(|run| run.run_id.as_str()).collect();
+    let text = format!("Run submitted ({}).", ids.join(", "));
+    let answer = json!({"response_type": "ephemeral", "text": text, "run_ids": ids});
+    (StatusCode::OK, Json(answer)).into_response()
+}
+
+fn envelope_of(
+    state: &SlackServerState,
+    form: &SlackSlashForm,
+    channel: &str,
+    thread: Option<&str>,
+    title: &str,
+    asked: AskedWork,
+) -> WorkItemEnvelope {
+    let config = &state.config;
+    let command = if form.trigger_id.trim().is_empty() {
+        let now_secs = (state.now_ms)() / MILLIS_PER_SECOND;
+        format!("{}-{now_secs}", form.channel_id)
+    } else {
+        form.trigger_id.clone()
+    };
+    let external_id = format!("slack:{channel}:{command}");
+    let known = config.allowed_users.contains(&form.user_id);
+    WorkItemEnvelope {
+        source: WorkItemSource::Slack,
+        fingerprint: format!("slack:{channel}:{}", thread.unwrap_or(&command)),
+        idempotency_key: format!("slack:{external_id}"),
+        external_id,
+        target: WorkItemTarget {
+            workspace: None,
+            work_item: None,
+            project_id: config.default_project_id.clone(),
+            workflow: config.default_workflow.clone(),
+            priority: WorkItemPriority::default(),
+        },
+        trigger_actor: WorkItemTriggerActor {
+            external_account_id: form.user_id.clone(),
+            trusted: known,
+        },
+        content_trust: if known {
+            ContentTrust::Internal
+        } else {
+            ContentTrust::ExternalUntrusted
+        },
+        payload: WorkItemPayload {
+            title: title.to_owned(),
+            issue_type: Some("SlackCommand".into()),
+            ..WorkItemPayload::default()
+        },
+        asked: Some(asked),
+        before: None,
+        callback: Some(WorkItemCallback {
+            bridge: config.reader_name.clone(),
+            thread_ref: channel.to_owned(),
+        }),
+    }
+}
+
+/// Posts the message of `run` in `thread`, or in the channel, where it begins the run's own thread.
+async fn present(
+    state: &SlackServerState,
+    channel: &str,
+    thread: Option<&str>,
+    run: &IngestedRun,
+    title: &str,
+) {
+    // Before the message, so that an event of the run that comes meanwhile finds its channel.
+    state
+        .record_submitted_run(channel.into(), thread.map(Into::into), run.run_id.clone())
+        .await;
+    let mut posted = None;
+    if let Some(api) = state.api.as_ref().filter(|_| !channel.is_empty()) {
+        let IngestedRun {
+            run_id,
+            project,
+            workflow,
+            ..
+        } = run;
+        let intro = format!("Started Yunta run `{run_id}` (`{project}`, `{workflow}`): {title}");
+        let blocks = vec![markdown_section_block(intro.clone())];
+        let message = api.post_message(channel, thread, &intro, &blocks);
+        posted = message.await.ok().filter(|ts| !ts.is_empty());
+    }
+    if thread.is_none() {
+        state
+            .attach_posted_thread_root(channel.into(), posted, run.run_id.clone())
+            .await;
+    }
+}

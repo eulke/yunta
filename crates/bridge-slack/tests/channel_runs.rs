@@ -1,0 +1,323 @@
+//! A Slack channel on a server without workspaces that has two projects: what a signed `/yunta run`
+//! starts, the message and the thread each run gets, and where the commands of the channel go.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::State;
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use yunta_bridge_slack::api::SlackApiClient;
+use yunta_bridge_slack::{sign_slack_request, SlackBridgeConfig, SlackBridgeServer};
+use yunta_client::http::{ClientCaBundle, HttpClient};
+use yunta_domain::event::{RunStatus, Surface};
+use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::policy::OrgPolicy;
+use yunta_engine::engine::Engine;
+use yunta_forge::port::InMemoryForge;
+use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::rpc::{RpcId, RpcRequest};
+use yunta_protocol::views::RunView;
+use yunta_server::auth::AuthContext;
+use yunta_server::dispatch::Dispatcher;
+use yunta_server::http::RemoteServer;
+use yunta_testkit::agent_double::OpenHold;
+use yunta_testkit::parity::until;
+
+const SECRET: &str = "slack-channel-secret";
+
+/// The time of the daemon and of the connector, which signs and checks its requests with it.
+const NOW_SECS: i64 = 1_760_000_000;
+
+const FIX_WF: &str = r#"version: 1
+description: Fix what the person says
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  fix:
+    kind: agent
+    prompt: Fix it.
+    outputs: { summary: text }
+"#;
+
+type Messages = Arc<Mutex<Vec<Value>>>;
+
+/// Keeps a message and gives it the timestamp that names its thread.
+async fn keep(State(messages): State<Messages>, Json(message): Json<Value>) -> Json<Value> {
+    let mut messages = messages.lock().unwrap();
+    messages.push(message);
+    Json(json!({"ok": true, "ts": thread_of(messages.len() - 1)}))
+}
+
+/// The timestamp Slack gives the message at `place`.
+fn thread_of(place: usize) -> String {
+    format!("1700000000.{place:06}")
+}
+
+/// A daemon with the projects `shop` and `mobile` behind a Slack connector that knows alice. Agents
+/// open their session once `hold` lets them.
+struct Server {
+    _tmp: TempDir,
+    daemon: Arc<Dispatcher>,
+    remote: RemoteServer,
+    bridge: SlackBridgeServer,
+    messages: Messages,
+    _hold: OpenHold,
+    http: reqwest::Client,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("person")).unwrap();
+        for project in ["shop", "mobile"] {
+            let root = tmp.path().join(project);
+            std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
+            std::fs::write(
+                root.join(".yunta/config.yaml"),
+                "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+            )
+            .unwrap();
+            std::fs::write(root.join(".yunta/workflows/fix.yaml"), FIX_WF).unwrap();
+            for args in [
+                &["init", "-b", "main"][..],
+                &["config", "user.email", "test@example.com"][..],
+                &["config", "user.name", "Test"][..],
+                &["add", "."][..],
+                &["commit", "-m", "init"][..],
+            ] {
+                let git = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&root)
+                    .output();
+                assert!(git.unwrap().status.success());
+            }
+        }
+
+        let data = tmp.path().join("data");
+        let engine = Engine::open(
+            tmp.path().join("shop"),
+            tmp.path().join("person"),
+            data.clone(),
+            Arc::new(InMemoryForge::new()),
+            Arc::new(|| Timestamp::from_millis(NOW_SECS * 1_000)),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap();
+        let hold = OpenHold::default();
+        engine.set_provider_factory(hold.factory());
+        let daemon =
+            Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap();
+        let daemon = Arc::new(daemon);
+        daemon.attach_self(&daemon);
+        let policy = OrgPolicy {
+            trusted_identity_mapping: true,
+            ..OrgPolicy::default()
+        };
+        // The daemon compares the age of a policy with the system's clock.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = i64::try_from(now.as_millis()).unwrap();
+        let saved = daemon.policy().save_policy(policy, now, None, false);
+        saved.unwrap();
+        let engine = daemon.engine();
+        engine.set_active_policy(daemon.policy().active_policy());
+        engine
+            .set_identity_mapping("slack", "U_ALICE", "alice")
+            .unwrap();
+
+        let token = |name: &str, role| {
+            let token = TokenCreateParams {
+                name: name.into(),
+                role,
+                project: None,
+                purpose: TokenPurpose::Service,
+                expires_at_ms: None,
+            };
+            daemon.tokens().create(&token).unwrap().token
+        };
+        token("alice", Role::Admin);
+        let relay = token("slack-relay", Role::BridgeRelay);
+        let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&daemon));
+        let remote = remote.await.unwrap();
+        let messages = Messages::default();
+        let slack = Router::new()
+            .route("/chat.postMessage", post(keep))
+            .with_state(Arc::clone(&messages));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, slack).await });
+        let api = SlackApiClient::new(&api, "token", &ClientCaBundle::default()).unwrap();
+
+        let address = remote.local_addr().to_string();
+        let client = HttpClient::connect(&address, &relay, "slack-runs", "0.1.0", Surface::Bridge);
+        let config = SlackBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            signing_secret: SECRET.into(),
+            default_workflow: "fix".into(),
+            allowed_users: BTreeSet::from(["U_ALICE".to_owned()]),
+            poll_interval: Duration::from_millis(25),
+            ..SlackBridgeConfig::default()
+        };
+        let bridge = SlackBridgeServer::bind_with_clock(
+            config,
+            client.await.unwrap(),
+            Some(api),
+            Arc::new(|| NOW_SECS * 1_000),
+        );
+        let server = Self {
+            bridge: bridge.await.unwrap(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            _tmp: tmp,
+            daemon,
+            remote,
+            messages,
+            _hold: hold,
+        };
+        for project in ["shop", "mobile"] {
+            let path = server._tmp.path().join(project);
+            server
+                .admin("project.add", json!({"name": project, "path": path}))
+                .await;
+        }
+        server
+    }
+
+    async fn admin(&self, method: &str, params: Value) -> Value {
+        let request = RpcRequest::new(RpcId::Number(1), method, params);
+        let admin = AuthContext::local_admin("admin".into());
+        let answer = self.daemon.handle_with_auth(request, Surface::Cli, &admin);
+        let answer = answer.await;
+        assert!(answer.error.is_none(), "{method}: {:?}", answer.error);
+        answer.result.unwrap()
+    }
+
+    /// Sends `body` to `path` as Slack does and gives back what the connector answers.
+    async fn send(&self, path: &str, kind: &str, body: String) -> (u16, Value) {
+        let signature = sign_slack_request(SECRET, NOW_SECS, body.as_bytes());
+        let sent = self
+            .http
+            .post(format!("http://{}{path}", self.bridge.local_addr()))
+            .header("content-type", kind)
+            .header("x-slack-request-timestamp", NOW_SECS.to_string())
+            .header("x-slack-signature", signature)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        (sent.status().as_u16(), sent.json().await.unwrap())
+    }
+
+    /// Types `/yunta <text>` in the channel, by alice, as the command `trigger`.
+    async fn command(&self, trigger: &str, text: &str) -> Value {
+        let form = [
+            ("command", "/yunta"),
+            ("text", text),
+            ("user_id", "U_ALICE"),
+            ("channel_id", "C_APPS"),
+            ("trigger_id", trigger),
+        ];
+        let form = serde_urlencoded::to_string(form).unwrap();
+        let kind = "application/x-www-form-urlencoded";
+        let (status, answer) = self.send("/slack/commands", kind, form).await;
+        assert_eq!(status, 200, "{text}: {answer}");
+        answer
+    }
+
+    /// Writes `text` in `thread`, by alice.
+    async fn reply(&self, thread: &str, text: &str) -> Value {
+        let event = json!({
+            "type": "event_callback",
+            "event_id": format!("{thread}/{text}"),
+            "event": {
+                "type": "message", "user": "U_ALICE", "channel": "C_APPS",
+                "thread_ts": thread, "text": text,
+            },
+        });
+        let sent = self.send("/slack/events", "application/json", event.to_string());
+        let (status, answer) = sent.await;
+        assert_eq!(status, 200, "{text}: {answer}");
+        answer
+    }
+
+    /// The run of `project`, the only one it has.
+    fn run_of(&self, project: &str) -> RunView {
+        let mut runs = self.daemon.engine().list_runs().unwrap();
+        runs.retain(|run| run.project.as_deref() == Some(project));
+        assert_eq!(runs.len(), 1, "{project}");
+        runs.remove(0)
+    }
+
+    fn status(&self, run: &RunId) -> RunStatus {
+        self.daemon.engine().get_run(run).unwrap().status
+    }
+
+    /// The place of the message that presents `run` in the channel.
+    fn message_of(&self, run: &RunView) -> usize {
+        let messages = self.messages.lock().unwrap();
+        let presents = |message: &Value| {
+            let text = message["text"].as_str().unwrap();
+            text.starts_with(&format!("Started Yunta run `{}`", run.id))
+        };
+        let mut places = (0..messages.len()).filter(|place| presents(&messages[*place]));
+        let place = places.next().unwrap();
+        assert_eq!(places.next(), None, "one message presents a run");
+        place
+    }
+
+    async fn stop(self) {
+        self.bridge.stop().await;
+        self.remote.stop().await;
+    }
+}
+
+/// `--project` stands anywhere in the command. Each run has a message that names it and its project,
+/// and a thread that leads to it alone.
+/// Reached by: `crates/client/src/command_words.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn each_project_gets_a_run_with_a_thread_of_its_own() {
+    let server = Server::start().await;
+    server
+        .command("one", "run fix --project mobile Fix the cart in #42")
+        .await;
+    server
+        .command("two", "run fix Fix the cart too --project shop")
+        .await;
+
+    let (mobile, shop) = (server.run_of("mobile"), server.run_of("shop"));
+    for (run, project, request) in [
+        (&mobile, "mobile", "Fix the cart in #42"),
+        (&shop, "shop", "Fix the cart too"),
+    ] {
+        assert_eq!(run.request.as_deref(), Some(request));
+        let place = server.message_of(run);
+        let message = server.messages.lock().unwrap()[place].clone();
+        let name = format!("(`{project}`, `fix`): {request}");
+        assert!(
+            message["text"].as_str().unwrap().ends_with(&name),
+            "{message}"
+        );
+        assert_eq!(message["channel"], "C_APPS");
+        assert_eq!(message["thread_ts"], Value::Null);
+    }
+
+    for (run, other) in [(&mobile, Some(&shop)), (&shop, None)] {
+        let thread = thread_of(server.message_of(run));
+        let answer = server.reply(&thread, "/yunta stop").await;
+        assert_eq!(answer["run_id"], json!(run.id));
+        until("the run of the thread stopped", || {
+            server.status(&run.id) == RunStatus::Stopped
+        })
+        .await;
+        if let Some(other) = other {
+            assert_eq!(server.status(&other.id), RunStatus::Running);
+        }
+    }
+    server.stop().await;
+}

@@ -806,7 +806,7 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         result
     };
     let cmd_json = submit().await;
-    let run_id_str = cmd_json["run_id"].as_str().unwrap().to_string();
+    let run_id_str = cmd_json["run_ids"][0].as_str().unwrap().to_string();
     assert_eq!(submit().await, cmd_json, "Slack retries must reuse the run");
     assert_eq!(disp.engine().list_runs().unwrap().len(), 1);
     let introductions = posted

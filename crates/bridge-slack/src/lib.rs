@@ -12,12 +12,14 @@
 //! Modules:
 //! - [`api`]: Slack Web API client (`chat.postMessage`, `views.open` with jittered retries).
 //! - `mentions`: natural Slack `@yunta` mentions with private ephemeral replies.
+//! - `start`: what `/yunta run` starts on a server without workspaces, with a thread for each run.
 //! - `workspaces`: private Slack intake, project confirmation and scoped status.
 //! - [`blocks`]: validated Block Kit decision card, review-link button, confirmation modal, and receipt builders.
 
 pub mod api;
 pub mod blocks;
 mod mentions;
+mod start;
 mod workspaces;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,15 +52,11 @@ use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{DecisionId, OptionId, RunId};
-use yunta_domain::ingestion::{
-    ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
-    WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
-};
 use yunta_domain::model::ModelPick;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveParams, DecisionResolveResult, DecisionSubmission,
-    DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, PublicEventRecord, RunIdParams,
+    DelegatedActor, PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, Page, RunView};
 
@@ -2580,141 +2578,7 @@ async fn handle_slack_commands(
     };
 
     match cmd {
-        BridgeCommand::Run { workflow, prompt } => {
-            let wf = workflow.unwrap_or_else(|| state.config.default_workflow.clone());
-            let title = prompt
-                .clone()
-                .unwrap_or_else(|| format!("Slack run ({wf})"));
-            let now_secs = (state.now_ms)() / MILLIS_PER_SECOND;
-            let trigger_key = if form.trigger_id.trim().is_empty() {
-                format!("{}-{now_secs}", form.channel_id)
-            } else {
-                form.trigger_id.clone()
-            };
-            let target_channel = if form.channel_id.trim().is_empty() {
-                state.config.default_channel.clone()
-            } else {
-                form.channel_id.clone()
-            };
-            let fp_key = form
-                .thread_ts
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&trigger_key);
-            let external_id = format!("slack:{target_channel}:{trigger_key}");
-            let content_trust = if !state.config.allowed_users.is_empty()
-                && state.config.allowed_users.contains(&form.user_id)
-            {
-                ContentTrust::Internal
-            } else {
-                ContentTrust::ExternalUntrusted
-            };
-            let envelope = WorkItemEnvelope {
-                source: WorkItemSource::Slack,
-                external_id: external_id.clone(),
-                fingerprint: format!("slack:{target_channel}:{fp_key}"),
-                idempotency_key: format!("slack:{external_id}"),
-                target: WorkItemTarget {
-                    workspace: None,
-                    work_item: None,
-                    project_id: state.config.default_project_id.clone(),
-                    workflow: wf.clone(),
-                    priority: WorkItemPriority::default(),
-                },
-                trigger_actor: WorkItemTriggerActor {
-                    external_account_id: form.user_id.clone(),
-                    trusted: false,
-                },
-                content_trust,
-                payload: WorkItemPayload {
-                    title: title.clone(),
-                    body_markdown: prompt.unwrap_or_default(),
-                    issue_type: Some("SlackCommand".to_string()),
-                    labels: Vec::new(),
-                    acceptance_criteria: Vec::new(),
-                    artifacts: Vec::new(),
-                },
-                asked: None,
-                before: None,
-                callback: Some(WorkItemCallback {
-                    bridge: state.config.reader_name.clone(),
-                    thread_ref: target_channel.clone(),
-                }),
-            };
-            let res: Result<IngestionSubmitResult, ProtocolError> = state
-                .client
-                .call(
-                    "ingestion.submit",
-                    &IngestionSubmitParams {
-                        envelope,
-                        cooldown_ms: None,
-                    },
-                )
-                .await;
-            match res {
-                Ok(ingested) => {
-                    let run = ingested.runs.first();
-                    if let Some(rid) = run.filter(|run| run.started).map(|run| &run.run_id) {
-                        let initial_ts = form
-                            .thread_ts
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        state
-                            .record_submitted_run(
-                                target_channel.clone(),
-                                initial_ts.clone(),
-                                rid.clone(),
-                            )
-                            .await;
-                        let posted_ts = if let Some(ref api) = state.api {
-                            if !target_channel.is_empty() {
-                                let intro = format!(
-                                    "Started Yunta run `{}` (`{wf}`): {title}",
-                                    rid.as_str()
-                                );
-                                let blocks = vec![markdown_section_block(intro.clone())];
-                                api.post_message(
-                                    &target_channel,
-                                    initial_ts.as_deref(),
-                                    &intro,
-                                    &blocks,
-                                )
-                                .await
-                                .ok()
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        if initial_ts.is_none() {
-                            state
-                                .attach_posted_thread_root(
-                                    target_channel,
-                                    posted_ts.filter(|s| !s.is_empty()),
-                                    rid.clone(),
-                                )
-                                .await;
-                        }
-                    }
-                    (
-                        StatusCode::OK,
-                        Json(json!({
-                            "response_type": "ephemeral",
-                            "text": format!(
-                                "Run submitted ({}).",
-                                run.map_or("queued", |run| run.run_id.as_str())
-                            ),
-                            "run_id": run.map(|run| &run.run_id)
-                        })),
-                    )
-                        .into_response()
-                }
-                Err(err) => map_err_response(err),
-            }
-        }
+        BridgeCommand::Run(asked) => start::start_work(&state, &form, asked).await,
         BridgeCommand::Decide {
             option,
             text,

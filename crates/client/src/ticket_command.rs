@@ -62,7 +62,7 @@ impl TicketCommand {
             return Ok(None);
         };
         let (named, command) = parse_bridge_command_args_with_run(line)?;
-        let starts_a_run = matches!(command, BridgeCommand::Run { .. });
+        let starts_a_run = matches!(command, BridgeCommand::Run(_));
         if named.is_some() && starts_a_run {
             return Err(ProtocolError::invalid(
                 "unsupported_run_flag",
@@ -144,7 +144,7 @@ impl TicketCommand {
             BridgeCommand::Say { .. } | BridgeCommand::Close | BridgeCommand::Grant { .. } => {
                 !run.status.is_final()
             }
-            BridgeCommand::Run { .. } => false,
+            BridgeCommand::Run(_) => false,
         }
     }
 

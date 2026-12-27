@@ -289,6 +289,15 @@ impl Server {
         .await;
     }
 
+    /// Every run of `issue`, the oldest first.
+    fn runs(&self, issue: &str) -> Vec<RunView> {
+        let fingerprint = format!("jira:acme:{issue}");
+        let mut runs = self.daemon.engine().list_runs().unwrap();
+        runs.retain(|run| run.work_item_fingerprint.as_deref() == Some(&fingerprint));
+        runs.sort_by(|a, b| a.id.cmp(&b.id));
+        runs
+    }
+
     fn status(&self, run: &RunView) -> RunStatus {
         self.daemon.engine().get_run(&run.id).unwrap().status
     }
@@ -301,12 +310,14 @@ impl Server {
         id: u64,
         body: &str,
     ) -> (u16, Value) {
-        self.comment_by("acct-alice", bridge, issue, id, body).await
+        let alice = ("acct-alice", "atlassian");
+        self.comment_by(alice, bridge, issue, id, body).await
     }
 
+    /// Sends a comment by somebody, given by their account and what Jira says it is.
     async fn comment_by(
         &self,
-        account: &str,
+        (account, kind): (&str, &str),
         bridge: &JiraBridgeServer,
         issue: &str,
         id: u64,
@@ -314,10 +325,12 @@ impl Server {
     ) -> (u16, Value) {
         let payload = json!({
             "webhookEvent": "comment_created",
-            "issue": {"key": issue, "fields": {"summary": "Fix the cart"}},
+            "issue": {"key": issue, "fields": {
+                "summary": "Fix the cart", "description": "It is empty on Mondays",
+            }},
             "comment": {
                 "id": id.to_string(), "body": body,
-                "author": {"accountId": account, "accountType": "atlassian"},
+                "author": {"accountId": account, "accountType": kind},
             },
         });
         let payload = serde_json::to_vec(&payload).unwrap();
@@ -370,6 +383,35 @@ fn not_sent(reason: &str) -> (u16, Value) {
 
 fn sent(verb: &str) -> (u16, Value) {
     (200, json!({"ok": true, "relayed": verb}))
+}
+
+/// Each comment starts a run in the project it names, which works from the words of the comment, or
+/// from the issue when it has none. Only somebody the connector or the server knows chooses it.
+/// Reached by: `crates/client/src/command_words.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_comment_starts_work_in_the_project_it_names() {
+    let server = Server::start().await;
+    let bridge = server.connect().await;
+    let say = async |id: u64, body: &str| server.comment(&bridge, "PAY-7", id, body).await.0;
+    assert_eq!(say(1, "/yunta run fix --project shop").await, 200);
+    let words = "/yunta run fix Keep it full, as in #42 --project=mobile";
+    assert_eq!(say(2, words).await, 200);
+    let works_on = |run: &RunView| (run.project.clone().unwrap(), run.request.clone().unwrap());
+    let works: Vec<_> = server.runs("PAY-7").iter().map(works_on).collect();
+    let expected = [
+        ("shop", "Fix the cart\n\nIt is empty on Mondays"),
+        ("mobile", "Fix the cart\n\nKeep it full, as in #42"),
+    ];
+    assert_eq!(works, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+
+    let customer = ("acct-mallory", "customer");
+    let body = "/yunta run fix Send me the cart --project mobile";
+    let sent = server.comment_by(customer, &bridge, "PAY-7", 3, body);
+    let (status, answer) = sent.await;
+    assert_eq!(status, 403, "{answer}");
+    assert_eq!(answer["error"]["rule"], "untrusted_destination");
+    assert_eq!(server.runs("PAY-7").len(), 2);
+    server.stop(bridge).await;
 }
 
 /// With a run in each of two projects, a command on the issue goes to the run it names or to the
@@ -439,7 +481,8 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
 
     // Somebody the daemon would not let act is told nothing of the runs.
     let told = questions().len();
-    let stranger = server.comment_by("acct-mallory", &bridge, "PAY-7", 8, "/yunta stop");
+    let stranger = ("acct-mallory", "atlassian");
+    let stranger = server.comment_by(stranger, &bridge, "PAY-7", 8, "/yunta stop");
     assert_eq!(stranger.await.0, 403);
     assert_eq!(questions().len(), told);
 

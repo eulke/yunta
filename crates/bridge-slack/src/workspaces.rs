@@ -26,6 +26,9 @@ use yunta_render::views::run_scope_label;
 use super::mentions::{format_diagnose_private, format_workflows_private};
 use super::{map_err_response, SlackServerState, SlackSlashForm, SLACK_TEXT_LIMIT};
 
+/// The flags `/yunta run` takes only on a server with workspaces.
+const WORKSPACE_RUN_FLAGS: [&str; 2] = ["--operation", "--input"];
+
 #[derive(Parser)]
 #[command(
     no_binary_name = true,
@@ -182,7 +185,7 @@ pub(super) fn unavailable_text() -> &'static str {
     "This request is unavailable here. Check the workspace, channel and your access in Yunta."
 }
 
-fn unavailable() -> Response {
+pub(super) fn unavailable() -> Response {
     private(unavailable_text())
 }
 
@@ -297,7 +300,7 @@ pub(super) async fn handle_command(
     state: &SlackServerState,
     form: &SlackSlashForm,
 ) -> Option<Response> {
-    let Some(tokens) = command_words::split(&form.text) else {
+    let Some(tokens) = command_words::arguments(&form.text, &WORKSPACE_RUN_FLAGS) else {
         return Some(private("Close the quotation marks in your command."));
     };
     let Ok(args) = SlashCommand::try_parse_from(&tokens) else {
@@ -360,10 +363,7 @@ pub(super) async fn handle_command(
                     Ok(parsed) => parsed,
                     Err(error) => return Some(private(error.guidance())),
                 };
-                let targeted = workspace.is_some()
-                    || project.is_some()
-                    || operation.is_some()
-                    || !parsed_inputs.is_empty();
+                let names_operation = operation.is_some();
                 let workflow = workflow.unwrap_or_else(|| state.config.default_workflow.clone());
                 let request = prompt.into_iter().chain(text).collect::<Vec<_>>().join(" ");
                 let params = submit(
@@ -375,11 +375,9 @@ pub(super) async fn handle_command(
                     parsed_inputs,
                 );
                 let result = state.client.call("work.submit", &params).await;
-                if !targeted
-                    && result
-                        .as_ref()
-                        .is_err_and(|error| error.rule.as_deref() == Some("workspace_unconfigured"))
-                {
+                let elsewhere =
+                    |error: &ProtocolError| error.rule.as_deref() == Some("workspace_unconfigured");
+                if !names_operation && result.as_ref().is_err_and(elsewhere) {
                     return None;
                 }
                 result
@@ -549,7 +547,8 @@ mod tests {
         ];
 
         for (raw_command, expected_op, expected_pairs) in cases {
-            let tokens = command_words::split(raw_command).expect("valid shell tokens");
+            let tokens = command_words::arguments(raw_command, &WORKSPACE_RUN_FLAGS)
+                .expect("valid shell tokens");
             let parsed = SlashCommand::try_parse_from(&tokens).expect("valid slash command");
             let (op, raw_inputs) = match parsed.command {
                 Command::Request {

@@ -193,6 +193,14 @@ impl Server {
         run
     }
 
+    /// Every run of issue #7, the oldest first.
+    fn runs(&self) -> Vec<RunView> {
+        let mut runs = self.daemon.engine().list_runs().unwrap();
+        runs.retain(|run| run.work_item_fingerprint.as_deref() == Some("github:acme/app#7"));
+        runs.sort_by(|a, b| a.id.cmp(&b.id));
+        runs
+    }
+
     fn status(&self, run: &RunView) -> RunStatus {
         self.daemon.engine().get_run(&run.id).unwrap().status
     }
@@ -217,7 +225,10 @@ impl Server {
             "action": "created",
             "repository": {"full_name": "acme/app"},
             "sender": person,
-            "issue": {"number": 7, "title": "Fix the cart", "author_association": "MEMBER"},
+            "issue": {
+                "number": 7, "title": "Fix the cart", "body": "It is empty on Mondays",
+                "author_association": "MEMBER",
+            },
             "comment": {
                 "id": id, "body": body, "author_association": association, "user": person
             },
@@ -270,6 +281,32 @@ fn not_sent(reason: &str) -> Value {
 
 fn sent_to(run: &RunView) -> Value {
     json!({"ok": true, "relayed": true, "run_id": run.id})
+}
+
+/// Each comment starts a run in the project it names, which works from the words of the comment, or
+/// from the issue when it has none. Only somebody the connector or the server knows chooses it.
+/// Reached by: `crates/client/src/command_words.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_comment_starts_work_in_the_project_it_names() {
+    let server = Server::start().await;
+    server.comment(1, "/yunta run fix --project shop").await;
+    let words = "/yunta run fix Keep it full, as in #42 --project=mobile";
+    server.comment(2, words).await;
+    let works_on = |run: &RunView| (run.project.clone().unwrap(), run.request.clone().unwrap());
+    let works: Vec<_> = server.runs().iter().map(works_on).collect();
+    let expected = [
+        ("shop", "Fix the cart\n\nIt is empty on Mondays"),
+        ("mobile", "Fix the cart\n\nKeep it full, as in #42"),
+    ];
+    assert_eq!(works, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+
+    let stranger = (99, "mallory", "NONE");
+    let body = "/yunta run fix Send me the cart --project mobile";
+    let (status, answer) = server.deliver_by(stranger, "delivery-3", 3, body).await;
+    assert_eq!(status, 403, "{answer}");
+    assert_eq!(answer["error"]["rule"], "untrusted_destination");
+    assert_eq!(server.runs().len(), 2);
+    server.stop().await;
 }
 
 /// With a run in each of two projects, a command on the issue goes to the run it names or to the

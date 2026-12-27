@@ -49,7 +49,7 @@ use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, RunId};
 use yunta_domain::ingestion::{
-    ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
+    AskedWork, ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
     WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -731,15 +731,20 @@ fn jira_replay_key(ev: &JiraWebhookEvent, raw_body: &[u8]) -> String {
     format!("sha256:{}", const_hex::encode(Sha256::digest(raw_body)))
 }
 
-/// Classifies whether an inbound Jira issue or comment webhook originates from an
-/// internal staff member or untrusted external reporter/creator/author.
-pub fn classify_jira_trust(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> ContentTrust {
-    let actor_trust = WorkItemEnvelope::trust_from_jira_account(
+/// Whether the person who did what `ev` says is one of the organization. Not
+/// [`classify_jira_trust`], which also looks at who wrote the issue.
+fn trust_of_actor(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> ContentTrust {
+    WorkItemEnvelope::trust_from_jira_account(
         &ev.actor_account_type,
         &ev.actor_groups,
         &config.allowed_org_groups,
-    );
-    if actor_trust != ContentTrust::Internal {
+    )
+}
+
+/// Classifies whether an inbound Jira issue or comment webhook originates from an
+/// internal staff member or untrusted external reporter/creator/author.
+pub fn classify_jira_trust(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> ContentTrust {
+    if trust_of_actor(config, ev) != ContentTrust::Internal {
         return ContentTrust::ExternalUntrusted;
     }
     let Some(ref reporter_type) = ev.reporter_account_type else {
@@ -791,10 +796,8 @@ async fn dispatch_jira_event(
     };
 
     if let Some(mut command) = command {
-        if let BridgeCommand::Run { workflow, prompt } = command.command {
-            let wf = workflow.unwrap_or_else(|| config.default_workflow.clone());
-            let body_md = prompt.unwrap_or_else(|| ev.description_markdown.clone());
-            let res = submit_jira_envelope(client, config, &ev, wf, body_md).await?;
+        if let BridgeCommand::Run(asked) = command.command {
+            let res = submit_jira_envelope(client, config, &ev, Some(asked)).await?;
             return Ok(JiraWebhookOutcome::Ingested(res));
         }
         // A relay that signs its own payload can name the decision and the run beside the comment,
@@ -872,23 +875,16 @@ async fn dispatch_jira_event(
         return Ok(JiraWebhookOutcome::IgnoredNoTrigger);
     }
 
-    let res = submit_jira_envelope(
-        client,
-        config,
-        &ev,
-        config.default_workflow.clone(),
-        ev.description_markdown.clone(),
-    )
-    .await?;
+    let res = submit_jira_envelope(client, config, &ev, None).await?;
     Ok(JiraWebhookOutcome::Ingested(res))
 }
 
+/// Submits the issue of `ev`, with what a person `asked` for in a comment when one did.
 async fn submit_jira_envelope(
     client: &HttpClient,
     config: &JiraBridgeConfig,
     ev: &JiraWebhookEvent,
-    workflow: String,
-    body_markdown: String,
+    asked: Option<AskedWork>,
 ) -> Result<IngestionSubmitResult, ProtocolError> {
     let envelope = WorkItemEnvelope {
         source: WorkItemSource::Jira,
@@ -902,23 +898,23 @@ async fn submit_jira_envelope(
             workspace: None,
             work_item: None,
             project_id: config.default_project_id.clone(),
-            workflow,
+            workflow: config.default_workflow.clone(),
             priority: WorkItemPriority::default(),
         },
         trigger_actor: WorkItemTriggerActor {
             external_account_id: ev.actor_account_id.clone(),
-            trusted: false,
+            trusted: trust_of_actor(config, ev) == ContentTrust::Internal,
         },
         content_trust: classify_jira_trust(config, ev),
         payload: WorkItemPayload {
             title: ev.summary.clone(),
-            body_markdown,
+            body_markdown: ev.description_markdown.clone(),
             issue_type: ev.issue_type.clone(),
             labels: ev.labels.clone(),
             acceptance_criteria: Vec::new(),
             artifacts: Vec::new(),
         },
-        asked: None,
+        asked,
         before: None,
         callback: Some(WorkItemCallback {
             bridge: config.reader_name.clone(),
@@ -938,7 +934,7 @@ async fn submit_jira_envelope(
 
 fn bridge_command_verb(cmd: &BridgeCommand) -> &'static str {
     match cmd {
-        BridgeCommand::Run { .. } => "run",
+        BridgeCommand::Run(_) => "run",
         BridgeCommand::Say { .. } => "say",
         BridgeCommand::Decide { .. } => "decide",
         BridgeCommand::Note { .. } => "note",

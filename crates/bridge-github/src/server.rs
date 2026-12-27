@@ -851,7 +851,7 @@ async fn dispatch_github_event_inner(
                 .as_ref()
                 .or(payload.sender.as_ref())
                 .map_or_else(|| "unknown".to_string(), GhActor::account_id);
-            if let BridgeCommand::Run { workflow, prompt } = command.command {
+            if let BridgeCommand::Run(asked) = command.command {
                 let from_fork = if issue.pull_request.is_some() {
                     pr_is_from_fork(&state.forge, issue.number).await
                 } else {
@@ -866,8 +866,6 @@ async fn dispatch_github_event_inner(
                 } else {
                     ContentTrust::ExternalUntrusted
                 };
-                let wf = workflow.unwrap_or_else(|| state.config.default_workflow.clone());
-                let body_md = prompt.unwrap_or_else(|| issue.body.clone().unwrap_or_default());
                 let labels: Vec<String> = issue.labels.iter().map(|l| l.name.clone()).collect();
                 let external_id = format!("{owner}/{repo}#{}", issue.number);
                 let event_suffix = comment
@@ -884,17 +882,17 @@ async fn dispatch_github_event_inner(
                         workspace: None,
                         work_item: None,
                         project_id: state.config.default_project_id.clone(),
-                        workflow: wf,
+                        workflow: state.config.default_workflow.clone(),
                         priority: WorkItemPriority::default(),
                     },
                     trigger_actor: WorkItemTriggerActor {
                         external_account_id: actor,
-                        trusted: false,
+                        trusted: comment_trust == ContentTrust::Internal,
                     },
                     content_trust,
                     payload: WorkItemPayload {
                         title: issue.title,
-                        body_markdown: body_md,
+                        body_markdown: issue.body.unwrap_or_default(),
                         issue_type: Some(
                             if issue.pull_request.is_some() {
                                 "PullRequest"
@@ -907,7 +905,7 @@ async fn dispatch_github_event_inner(
                         acceptance_criteria: Vec::new(),
                         artifacts: Vec::new(),
                     },
-                    asked: None,
+                    asked: Some(asked),
                     before: None,
                     callback: Some(WorkItemCallback {
                         bridge: state.config.reader_name.clone(),

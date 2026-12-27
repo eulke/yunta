@@ -451,16 +451,19 @@ impl WorkItemEnvelope {
 
     /// Maps this envelope deterministically into workflow `inputs` (`request` defaults to
     /// `title + "\n\n" + body`, plus artifact digests and the typed `bindings`).
+    ///
+    /// A command in a chat has no ticket, so its words are its title too. `request` says them once.
     #[must_use]
     pub fn to_workflow_inputs(
         &self,
         bindings: &IngestionInputBindings,
     ) -> BTreeMap<String, String> {
         let mut inputs = BTreeMap::new();
-        let request = if self.body().trim().is_empty() {
-            self.payload.title.clone()
+        let (title, body) = (&self.payload.title, self.body());
+        let request = if body.trim().is_empty() || body.trim() == title.trim() {
+            title.clone()
         } else {
-            format!("{}\n\n{}", self.payload.title, self.body())
+            format!("{title}\n\n{body}")
         };
         inputs.insert("request".to_string(), request);
         inputs.insert("work_item_id".to_string(), self.external_id.clone());
@@ -1040,6 +1043,9 @@ mod tests {
             assert_eq!(asked["request"], "The cart is empty\n\nIt was not.");
             assert_eq!(asked["body"], "It was not.");
         }
+        let words_of_a_chat = inputs(Some("The cart is empty"));
+        assert_eq!(words_of_a_chat["request"], "The cart is empty");
+        assert_eq!(words_of_a_chat["body"], "The cart is empty");
     }
 
     #[test]
