@@ -165,6 +165,8 @@ The relay identifies the service. Human actions also need a verified mapping to 
 
 Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. Enable the issue label trigger if you want to start from a label. A label added later starts only the work it asks for, not the work the ticket asked for before. Pull request reviews can request a forge sync.
 
+A bridge speaks in the repository you give it with `--repo`. When the run of an issue opens its pull request in another repository, the issue gets the link and goes on hearing from the run. To hear from it on the pull request too, start a bridge for that repository, with a `--reader` name of its own.
+
 Post `/yunta note <anchor> <text>` on one line in its own comment. If the comment spans multiple lines, the bridge leaves the original text in GitHub and replies **Note not added**. To keep the line breaks, copy the note into **Add note** in the linked review. To try again in GitHub, post a new single-line comment. Edits to an existing comment do not trigger another attempt.
 
 For direct runs, each review summarizes the open findings, the note count and the effect of each available option. Check the required answers in Yunta. A comment can name a choice but cannot supply structured answers. Use the decision ID in the note command so your feedback reaches the intended review.

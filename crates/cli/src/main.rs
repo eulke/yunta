@@ -692,6 +692,13 @@ async fn bridge_ca_bundle(bridge: &str) -> Result<yunta_client::http::ClientCaBu
         })
 }
 
+/// The file `name` of the bridge that reads events as `reader`. Two bridges of one machine, such as
+/// those of two repositories, would write over each other in a file they shared.
+#[cfg(unix)]
+fn bridge_file(reader: &str, name: &str) -> PathBuf {
+    default_data_dir().join(format!("{reader}-{name}"))
+}
+
 #[cfg(unix)]
 async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) -> ExitCode {
     use std::net::SocketAddr;
@@ -847,7 +854,7 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| env_non_empty("YUNTA_PUBLIC_URL")),
                 poll_interval: Duration::from_millis((*poll_interval_ms).max(50)),
-                replay_store_path: Some(default_data_dir().join("github-bridge-deliveries.log")),
+                replay_store_path: Some(bridge_file(reader, "deliveries.log")),
                 configured_repo,
             };
             match yunta_bridge_github::run_github_bridge_server(cfg, client, forge, shutdown_rx)
@@ -976,7 +983,7 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| env_non_empty("YUNTA_PUBLIC_URL")),
                 poll_interval: Duration::from_millis((*poll_interval_ms).max(50)),
-                replay_store_path: Some(default_data_dir().join("jira-bridge-deliveries.log")),
+                replay_store_path: Some(bridge_file(reader, "deliveries.log")),
             };
             match yunta_bridge_jira::run_jira_bridge_server(cfg, client, api, shutdown_rx).await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -1079,7 +1086,7 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| env_non_empty("YUNTA_PUBLIC_URL")),
                 poll_interval: Duration::from_millis((*poll_interval_ms).max(50)),
-                thread_store_path: Some(default_data_dir().join("bridge-slack-threads.json")),
+                thread_store_path: Some(bridge_file(reader, "threads.json")),
             };
             match yunta_bridge_slack::run_slack_bridge_server(cfg, client, api, shutdown_rx).await {
                 Ok(()) => ExitCode::SUCCESS,
