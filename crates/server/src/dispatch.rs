@@ -6782,65 +6782,6 @@ impl Dispatcher {
         Ok(rev)
     }
 
-    /// Resolves the initiating [`Actor`] for `ingestion.submit` when submitted by a
-    /// `bridge_relay` token, mapping `trigger_actor.external_account_id` through
-    /// `identity_mappings` so `run_starters` and `RunCreated.actor` record the human
-    /// initiator rather than the relay service account.
-    fn resolve_ingestion_actor(
-        &self,
-        auth: &AuthContext,
-        actor: Actor,
-        envelope: &yunta_domain::ingestion::WorkItemEnvelope,
-    ) -> Result<Actor, ProtocolError> {
-        if auth.role != yunta_protocol::methods::Role::BridgeRelay {
-            return Ok(actor);
-        }
-        let ext_id = envelope.trigger_actor.external_account_id.trim();
-        if ext_id.is_empty() {
-            return Ok(actor);
-        }
-        let provider = match envelope.source {
-            yunta_domain::ingestion::WorkItemSource::Schedule => {
-                if envelope.fingerprint.starts_with("slack:")
-                    || envelope.external_id.starts_with("slack:")
-                    || envelope
-                        .callback
-                        .as_ref()
-                        .is_some_and(|c| c.bridge.to_ascii_lowercase().contains("slack"))
-                {
-                    "slack"
-                } else if envelope.fingerprint.starts_with("github:")
-                    || envelope
-                        .callback
-                        .as_ref()
-                        .is_some_and(|c| c.bridge.to_ascii_lowercase().contains("github"))
-                {
-                    "github"
-                } else if envelope.fingerprint.starts_with("jira:")
-                    || envelope
-                        .callback
-                        .as_ref()
-                        .is_some_and(|c| c.bridge.to_ascii_lowercase().contains("jira"))
-                {
-                    "jira"
-                } else {
-                    envelope.source.as_str()
-                }
-            }
-            other => other.as_str(),
-        };
-        let resolved_id = match self.engine.resolve_identity_mapping(provider, ext_id)? {
-            Some(oidc_subject) => oidc_subject,
-            None => format!("{provider}:{ext_id}"),
-        };
-        Ok(Actor {
-            kind: ActorKind::Person,
-            id: resolved_id,
-            via: Surface::Bridge,
-            relayed_by: Some(auth.actor_id.clone()),
-        })
-    }
-
     /// Validates `bridge_relay` delegated-actor rules on human-triggered mutations WITHOUT
     /// consuming `webhook_event_id` yet: only `Role::BridgeRelay` may supply `delegated_actor`,
     /// and `Role::BridgeRelay` cannot act as itself and must carry a `DelegatedActor` verified

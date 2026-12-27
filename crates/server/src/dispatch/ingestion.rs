@@ -38,6 +38,13 @@ use yunta_protocol::methods::{
 /// The project a request is for when nobody names one.
 const DEFAULT_PROJECT: &str = "default";
 
+/// Who an envelope comes from.
+struct Sender {
+    actor: Actor,
+    /// Whether an administrator tied their account elsewhere to a person of this server.
+    mapped: bool,
+}
+
 /// An envelope and what all of its destinations have in common.
 struct Submission<'a> {
     auth: &'a AuthContext,
@@ -146,7 +153,7 @@ impl Dispatcher {
             cooldown_ms,
         } = parse_params(params)?;
         let caller = Actor::person(&auth.actor_id, surface);
-        let starter = self.resolve_ingestion_actor(auth, caller, &envelope)?;
+        let sender = self.sender_of(&envelope, auth, caller)?;
         let catalog = self.catalog()?;
         let managed = catalog.revision > 0;
         let relayed = auth.role == Role::BridgeRelay;
@@ -158,7 +165,7 @@ impl Dispatcher {
             return Err(denied());
         }
 
-        let known_person = managed || !relayed || envelope.trigger_actor.trusted;
+        let known_person = managed || !relayed || sender.mapped || envelope.trigger_actor.trusted;
         let asked = envelope.asked.as_ref();
         let asked_project = asked.and_then(|asked| trim_non_empty(asked.project.as_deref()));
         let asked_workspace = asked.and_then(|asked| trim_non_empty(asked.workspace.as_deref()));
@@ -168,7 +175,7 @@ impl Dispatcher {
             return Err(ProtocolError::new(
                 ErrorCode::Forbidden,
                 Some("untrusted_destination"),
-                "Only somebody the connector knows can choose the project or the workspace. Leave `--project` and `--workspace` out, or have a member of the organization send the command.",
+                "Only a member of the organization, or somebody an administrator mapped to an identity, can choose the project or the workspace. Leave `--project` and `--workspace` out, or have one of them send the command.",
             ));
         }
         if !managed && (asked_workspace.is_some() || envelope.target.workspace.is_some()) {
@@ -208,10 +215,10 @@ impl Dispatcher {
                     envelope.source,
                     WorkItemSource::Github | WorkItemSource::Jira
                 );
-                if !from_tickets || starter.relayed_by.is_none() {
+                if !from_tickets || sender.actor.relayed_by.is_none() {
                     return Err(denied());
                 }
-                person.actor_id = starter.id.clone();
+                person.actor_id = sender.actor.id.clone();
                 person.groups.clear();
                 envelope.content_trust = ContentTrust::ExternalUntrusted;
             }
@@ -235,7 +242,7 @@ impl Dispatcher {
             auth,
             surface,
             at_ms,
-            starter,
+            starter: sender.actor,
             envelope,
             cooldown_ms,
             known_person,
@@ -243,6 +250,57 @@ impl Dispatcher {
             only_project: checked,
         };
         Ok((sent, places))
+    }
+
+    /// Who sent `envelope`: the person a connector speaks for, so that a run names whoever asked
+    /// for it and not the account of the connector, or the `caller` itself.
+    fn sender_of(
+        &self,
+        envelope: &WorkItemEnvelope,
+        auth: &AuthContext,
+        caller: Actor,
+    ) -> Result<Sender, ProtocolError> {
+        let account = envelope.trigger_actor.external_account_id.trim();
+        if auth.role != Role::BridgeRelay || account.is_empty() {
+            return Ok(Sender {
+                actor: caller,
+                mapped: false,
+            });
+        }
+        let through = |connector: &str| {
+            let callback = envelope.callback.as_ref();
+            callback.is_some_and(|c| c.bridge.to_ascii_lowercase().contains(connector))
+        };
+        let provider = match envelope.source {
+            WorkItemSource::Schedule
+                if envelope.fingerprint.starts_with("slack:")
+                    || envelope.external_id.starts_with("slack:")
+                    || through("slack") =>
+            {
+                "slack"
+            }
+            WorkItemSource::Schedule
+                if envelope.fingerprint.starts_with("github:") || through("github") =>
+            {
+                "github"
+            }
+            WorkItemSource::Schedule
+                if envelope.fingerprint.starts_with("jira:") || through("jira") =>
+            {
+                "jira"
+            }
+            other => other.as_str(),
+        };
+        let identity = self.engine.resolve_identity_mapping(provider, account)?;
+        Ok(Sender {
+            mapped: identity.is_some(),
+            actor: Actor {
+                kind: ActorKind::Person,
+                id: identity.unwrap_or_else(|| format!("{provider}:{account}")),
+                via: Surface::Bridge,
+                relayed_by: Some(auth.actor_id.clone()),
+            },
+        })
     }
 
     /// The run that does the work of `sent` in one place, or why there is none, which the audit

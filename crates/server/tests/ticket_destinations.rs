@@ -386,6 +386,15 @@ async fn only_somebody_known_names_a_project_and_only_inside_the_scope_of_the_to
     assert_eq!(server.goes(&without_place).await, ["default fix started"]);
     assert_eq!(server.goes(&to_mobile(true)).await, ["mobile fix started"]);
 
+    // GitHub does not tell a connector who keeps their membership private, and an administrator does.
+    let engine = server.dispatcher.engine();
+    engine
+        .set_identity_mapping("github", "ana-gh", "ana")
+        .unwrap();
+    let words = json!({ "project": "mobile", "words": "Only on the phone" });
+    let mapped = commanded(ticket(&[]), words, false);
+    assert_eq!(server.goes(&mapped).await, ["mobile fix started"]);
+
     let shop = connector(Some("shop"));
     let elsewhere = server.sends_as(&shop, &to_mobile(true)).await.unwrap_err();
     assert_eq!(elsewhere.code, ErrorCode::Forbidden);
