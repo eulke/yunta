@@ -1592,6 +1592,8 @@ class Desk {
   amount: string | null = null;
   readonly opened = new Set<string>();
   keeping: Keeping[] = [];
+  /** The notes sent to be kept or removed that the daemon did not answer. Each one moves the run. */
+  readonly notesSent = new Set<Ticket>();
   /** The last answer that went, while nobody knows what became of it. */
   went: Went | null = null;
 
@@ -1948,6 +1950,11 @@ function confirmingOf(
  */
 function revisionOf({ shown, openedOn }: Confirming): number | null {
   return shown?.revision ?? openedOn;
+}
+
+/** An answer whose decision was not read with the words that go. */
+function isUnread({ asks, shown }: Confirming): boolean {
+  return asks.kind === "answer" && shown === null;
 }
 
 /** It was read at a later revision than the run `held` here. */
@@ -3608,6 +3615,7 @@ export class RunWindow {
   }
 
   private sendNote(ticket: Ticket, decision: string, place: At, text: string): Reaction {
+    this.desk(decision).notesSent.add(ticket);
     const params = {
       run_id: this.id,
       decision_id: decision,
@@ -3626,7 +3634,13 @@ export class RunWindow {
       desk.keeping = desk.keeping.filter((note) => note.ticket !== ticket);
       desk.shows(view);
     }
-    return NOTHING;
+    return this.noteAnswered(ticket);
+  }
+
+  /** An answer that waited for this note alone is read with it. */
+  private noteAnswered(ticket: Ticket): Reaction {
+    for (const desk of this.desks.values()) desk.notesSent.delete(ticket);
+    return this.readOnceTheNotesArrive();
   }
 
   /** The daemon did not keep it. Its words stay, with why. */
@@ -3637,7 +3651,7 @@ export class RunWindow {
     else if (this.outgoing_.some((message) => message.ticket === ticket)) {
       return this.messageRefused(ticket, error);
     } else this.done = [bad(`The note is still there. ${error.fix}`)];
-    return NOTHING;
+    return this.noteAnswered(ticket);
   }
 
   /**
@@ -3944,12 +3958,14 @@ export class RunWindow {
 
   /**
    * Asks what the words that go with the answer would do: where each one goes, and what an amount
-   * adds.
+   * adds. While a note is on its way it asks nothing: a read that got there first would stand for a
+   * run that the note is about to move, whichever decision the note is of.
    */
   private readWithTheWords(): Reaction {
     const chosen = this.chosenEntry();
     if (!chosen || !this.confirming) return NOTHING;
     const { decision, entry } = chosen;
+    if ([...this.desks.values()].some((desk) => desk.notesSent.size > 0)) return NOTHING;
     const { text, notes } = this.whatGoes(decision, entry);
     const ticket = this.ticket();
     this.confirming.waitsFor = ticket;
@@ -3961,6 +3977,13 @@ export class RunWindow {
       ...(notes.length > 0 ? { notes } : {}),
     };
     return send({ kind: "read_decision", ticket, params });
+  }
+
+  /** A note got its answer. The confirmation that waited for it is read. */
+  private readOnceTheNotesArrive(): Reaction {
+    const open = this.confirming;
+    const waited = open && isUnread(open) && open.waitsFor === null && open.outdated === null;
+    return waited ? this.readWithTheWords() : NOTHING;
   }
 
   /** The text and the notes that go with an answer. A grant's text is its amount. */
@@ -4075,10 +4098,10 @@ export class RunWindow {
     if (this.leftAt() !== null) this.leaveWhatIsDone();
     const { confirming } = this;
     if (confirming) {
-      const { signed, waitsFor } = confirming;
-      if (waitsFor !== null) {
-        confirming.waitsFor = null;
-        confirming.outdated = unreadSays("the decision", { fix: DROPPED });
+      const { signed } = confirming;
+      confirming.waitsFor = null;
+      if (isUnread(confirming)) {
+        confirming.outdated ??= unreadSays("the decision", { fix: DROPPED });
       }
       if (signed) {
         confirming.signed = null;
@@ -4099,6 +4122,7 @@ export class RunWindow {
     }
     for (const desk of this.desks.values()) {
       for (const note of desk.keeping) note.refused ??= DROPPED;
+      desk.notesSent.clear();
       if (desk.went) desk.went.ticket = null;
     }
   }
@@ -4415,7 +4439,7 @@ export class RunWindow {
   private blocked(open: Confirming, now: number, armedAt: number): string | null {
     const stops = this.linkLine()?.text ?? this.whyReadAgain(open);
     if (stops) return stops;
-    if (open.waitsFor !== null || waitsForItsRun(open, this.held)) {
+    if (isUnread(open) || waitsForItsRun(open, this.held)) {
       return "Reading what follows from it…";
     }
     if (open.asks.kind === "answer") {
@@ -4459,12 +4483,13 @@ export class RunWindow {
         lines.push(bad(`Accepts ${severity} as it is: ${summary} (${id}).`));
       }
     }
-    const kept = this.aside(decision).length + desk.keeping.length;
-    if (kept === 1) {
+    const refused = desk.keeping.filter((note) => note.refused !== null);
+    const stay = this.aside(decision).length + refused.length;
+    if (stay === 1) {
       lines.push(caution("One private note stays here. Go back to send it with your answer."));
-    } else if (kept > 1) {
+    } else if (stay > 1) {
       lines.push(
-        caution(`${kept} private notes stay here. Go back to send them with your answer.`),
+        caution(`${stay} private notes stay here. Go back to send them with your answer.`),
       );
     }
     const unopened = desk.unopened();
@@ -4503,7 +4528,9 @@ export class RunWindow {
     }
     if (text === null) {
       // A note on its way has no route until the daemon says where it goes.
-      return entry.to_node != null && routes.length === 0 && notes.length === 0
+      const onItsWay = !!this.desks.get(decision)?.notesSent.size;
+      const carries = routes.length > 0 || notes.length > 0 || onItsWay;
+      return entry.to_node != null && !carries
         ? [caution("Nothing goes with it. The agent only learns that you sent it back.")]
         : [];
     }
