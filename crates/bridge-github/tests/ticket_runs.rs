@@ -296,6 +296,12 @@ impl Server {
 
     /// Adds `label` to issue #7, which has `labels` then, and gives back the webhook's answer.
     async fn label(&self, label: &str, labels: &[&str]) -> Value {
+        let delivery = format!("label/{label}/{}", labels.len());
+        self.label_in(&delivery, label, labels).await
+    }
+
+    /// Adds `label` with an event that comes as `delivery`, which is empty when GitHub names none.
+    async fn label_in(&self, delivery: &str, label: &str, labels: &[&str]) -> Value {
         let named = |name: &&str| json!({"name": name});
         let payload = json!({
             "action": "labeled",
@@ -307,8 +313,7 @@ impl Server {
                 "author_association": "MEMBER", "labels": labels.iter().map(named).collect::<Vec<_>>(),
             },
         });
-        let delivery = format!("label/{label}/{}", labels.len());
-        let (status, answer) = self.send("issues", &delivery, &payload).await;
+        let (status, answer) = self.send("issues", delivery, &payload).await;
         assert_eq!(status, 200, "{label}: {answer}");
         answer
     }
@@ -590,6 +595,16 @@ async fn a_label_added_later_starts_the_work_it_brings() {
         .collect();
     projects.sort_unstable();
     assert_eq!(projects, ["mobile", "shop"]);
+    server.stop().await;
+
+    // Events that come without the name of their delivery are not one event.
+    let server = Server::with_rules(RULES).await;
+    for new in [true, false] {
+        let answer = server.label_in("", "ai-ready", &both).await;
+        let runs = answer["ingested"]["runs"].as_array().unwrap();
+        let started: Vec<_> = runs.iter().map(|run| &run["started"]).collect();
+        assert_eq!(started, [new, new], "{answer}");
+    }
     server.stop().await;
 }
 

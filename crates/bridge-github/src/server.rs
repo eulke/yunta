@@ -771,7 +771,10 @@ async fn dispatch_github_event_inner(
                 .map_or_else(|| "unknown".to_string(), GhActor::account_id);
             let content_trust = classify_github_trust(&issue.author_association, false);
             let external_id = format!("{owner}/{repo}#{}", issue.number);
-            let delivery_suffix = delivery_id.unwrap_or("no-delivery");
+            // Without the name of its delivery, nothing tells this event from another one of the issue.
+            let idempotency_key = delivery_id
+                .map(|delivery| format!("github:{external_id}:{delivery}"))
+                .unwrap_or_default();
             let payload = WorkItemPayload {
                 title: issue.title,
                 body_markdown: issue_body.to_string(),
@@ -791,7 +794,7 @@ async fn dispatch_github_event_inner(
                 source: WorkItemSource::Github,
                 external_id: external_id.clone(),
                 fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
-                idempotency_key: format!("github:{external_id}:{delivery_suffix}"),
+                idempotency_key,
                 target: WorkItemTarget {
                     workspace: None,
                     work_item: None,
@@ -875,16 +878,11 @@ async fn dispatch_github_event_inner(
                 };
                 let labels: Vec<String> = issue.labels.iter().map(|l| l.name.clone()).collect();
                 let external_id = format!("{owner}/{repo}#{}", issue.number);
-                let event_suffix = comment
-                    .id
-                    .map(|id| format!("comment-{id}"))
-                    .or_else(|| delivery_id.map(ToString::to_string))
-                    .unwrap_or_else(|| "comment".to_string());
                 let envelope = WorkItemEnvelope {
                     source: WorkItemSource::Github,
                     external_id: external_id.clone(),
                     fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
-                    idempotency_key: format!("github:{external_id}:{event_suffix}"),
+                    idempotency_key: format!("github:{external_id}:comment-{source}"),
                     target: WorkItemTarget {
                         workspace: None,
                         work_item: None,
