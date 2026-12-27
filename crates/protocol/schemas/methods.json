@@ -1,5 +1,5 @@
 {
-  "protocol_version": 5,
+  "protocol_version": 6,
   "error_codes": [
     "invalid",
     "not_found",
@@ -11,6 +11,29 @@
     "unavailable",
     "internal"
   ],
+  "on_behalf_of": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "OnBehalfOf",
+    "description": "The person a bridge makes a request for.",
+    "type": "object",
+    "properties": {
+      "account": {
+        "description": "The account of the person, written as in the [`AccountLink`].",
+        "type": "string"
+      },
+      "delivery": {
+        "description": "What names the event of the tool that this request comes from. It is used up when the\nrequest is applied, so an event that arrives twice counts once.",
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "account"
+    ]
+  },
   "methods": [
     {
       "method": "initialize",
@@ -5754,6 +5777,7 @@
       "mcp_tool": "run_get",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "either",
       "errors": [
         "invalid",
         "not_found",
@@ -7433,6 +7457,7 @@
       "mcp_tool": "run_list",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "either",
       "errors": [
         "invalid",
         "not_found",
@@ -7445,28 +7470,6 @@
         "internal"
       ],
       "params_schema": {
-        "$defs": {
-          "DelegatedActor": {
-            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
-            "properties": {
-              "external_account_id": {
-                "type": "string"
-              },
-              "provider": {
-                "type": "string"
-              },
-              "webhook_event_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "provider",
-              "external_account_id",
-              "webhook_event_id"
-            ],
-            "type": "object"
-          }
-        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `run.list`.",
         "properties": {
@@ -7481,16 +7484,12 @@
               "null"
             ]
           },
-          "delegated_actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/DelegatedActor"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Who a connector looks the runs up for. The call is refused when that person cannot act on a\nrun, so what the connector then says on a public ticket reaches no stranger."
+          "external_refs": {
+            "description": "Only the runs that one of these names from outside Yunta: the fingerprint of the work item\nthat started the run, or the web address of the pull request it opened. Each is compared as\nit is written.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "limit": {
             "default": null,
@@ -7502,13 +7501,6 @@
             ]
           },
           "project": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "ticket": {
-            "description": "Only the runs of this ticket, named by its fingerprint in any case: those it started and,\nfor a GitHub number, those whose pull request it is.",
             "type": [
               "string",
               "null"
@@ -9187,6 +9179,7 @@
       "mcp_tool": "run_stop",
       "internal": false,
       "min_role": "runner",
+      "for_bridges": "once_per_delivery",
       "errors": [
         "invalid",
         "not_found",
@@ -9200,44 +9193,14 @@
       ],
       "params_schema": {
         "$defs": {
-          "DelegatedActor": {
-            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
-            "properties": {
-              "external_account_id": {
-                "type": "string"
-              },
-              "provider": {
-                "type": "string"
-              },
-              "webhook_event_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "provider",
-              "external_account_id",
-              "webhook_event_id"
-            ],
-            "type": "object"
-          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `run.stop` and `run.close`, carrying an optional bridge-relayed actor.",
+        "description": "Parameters for a method that takes one run and nothing else.",
         "properties": {
-          "delegated_actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/DelegatedActor"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "run_id": {
             "$ref": "#/$defs/RunId"
           }
@@ -9245,7 +9208,7 @@
         "required": [
           "run_id"
         ],
-        "title": "RunActionParams",
+        "title": "RunIdParams",
         "type": "object"
       },
       "result_schema": {
@@ -10896,6 +10859,7 @@
       "mcp_tool": "run_resume",
       "internal": false,
       "min_role": "runner",
+      "for_bridges": "once_per_delivery",
       "errors": [
         "invalid",
         "not_found",
@@ -10909,26 +10873,6 @@
       ],
       "params_schema": {
         "$defs": {
-          "DelegatedActor": {
-            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
-            "properties": {
-              "external_account_id": {
-                "type": "string"
-              },
-              "provider": {
-                "type": "string"
-              },
-              "webhook_event_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "provider",
-              "external_account_id",
-              "webhook_event_id"
-            ],
-            "type": "object"
-          },
           "ModelPick": {
             "additionalProperties": false,
             "description": "A model a person asks for in one run, as a request writes it. The most specific pick of a\nrequest wins: one reviewer of a step, a step and its runner, a step, a runner, every step.",
@@ -11003,16 +10947,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `run.resume`, with whether the call waits for the run.",
         "properties": {
-          "delegated_actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/DelegatedActor"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "grant_tokens": {
             "default": null,
             "format": "uint64",
@@ -12736,6 +12670,7 @@
       "mcp_tool": "run_close",
       "internal": false,
       "min_role": "runner",
+      "for_bridges": "once_per_delivery",
       "errors": [
         "invalid",
         "not_found",
@@ -12749,44 +12684,14 @@
       ],
       "params_schema": {
         "$defs": {
-          "DelegatedActor": {
-            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
-            "properties": {
-              "external_account_id": {
-                "type": "string"
-              },
-              "provider": {
-                "type": "string"
-              },
-              "webhook_event_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "provider",
-              "external_account_id",
-              "webhook_event_id"
-            ],
-            "type": "object"
-          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `run.stop` and `run.close`, carrying an optional bridge-relayed actor.",
+        "description": "Parameters for a method that takes one run and nothing else.",
         "properties": {
-          "delegated_actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/DelegatedActor"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "run_id": {
             "$ref": "#/$defs/RunId"
           }
@@ -12794,7 +12699,7 @@
         "required": [
           "run_id"
         ],
-        "title": "RunActionParams",
+        "title": "RunIdParams",
         "type": "object"
       },
       "result_schema": {
@@ -14624,6 +14529,7 @@
       "mcp_tool": "run_grant",
       "internal": false,
       "min_role": "approver",
+      "for_bridges": "once_per_delivery",
       "errors": [
         "invalid",
         "not_found",
@@ -14677,26 +14583,6 @@
               }
             ]
           },
-          "DelegatedActor": {
-            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
-            "properties": {
-              "external_account_id": {
-                "type": "string"
-              },
-              "provider": {
-                "type": "string"
-              },
-              "webhook_event_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "provider",
-              "external_account_id",
-              "webhook_event_id"
-            ],
-            "type": "object"
-          },
           "NodePath": {
             "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
             "type": "string"
@@ -14715,16 +14601,6 @@
           },
           "cap": {
             "$ref": "#/$defs/CapKind"
-          },
-          "delegated_actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/DelegatedActor"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "node": {
             "anyOf": [
@@ -16414,6 +16290,7 @@
       "mcp_tool": "run_sync",
       "internal": false,
       "min_role": "runner",
+      "for_bridges": "itself",
       "errors": [
         "invalid",
         "not_found",
@@ -18191,6 +18068,10 @@
               "when_needed",
               "always"
             ],
+            "type": "string"
+          },
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
             "type": "string"
           },
           "ByteSize": {
@@ -22128,14 +22009,14 @@
             ]
           },
           "IngestionRouteMatch": {
-            "description": "Match predicate inside `server.ingestion.routing`.",
+            "description": "Match predicate inside `server.ingestion.routing`. What a rule leaves out holds for any item.",
             "properties": {
-              "issue_type": {
-                "default": null,
-                "type": [
-                  "string",
-                  "null"
-                ]
+              "facts": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
               },
               "labels": {
                 "default": [],
@@ -22144,9 +22025,9 @@
                 },
                 "type": "array"
               },
-              "repo_or_project": {
+              "project": {
                 "default": null,
-                "description": "The project the envelope is for, or how its external id starts, such as `acme/shop`.",
+                "description": "The project the item is for before any rule: what the person asked for, or the bridge's\ntarget.",
                 "type": [
                   "string",
                   "null"
@@ -22155,13 +22036,14 @@
               "source": {
                 "anyOf": [
                   {
-                    "$ref": "#/$defs/WorkItemSource"
+                    "$ref": "#/$defs/BridgeName"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "default": null
+                "default": null,
+                "description": "The bridge that brings the item."
               }
             },
             "type": "object"
@@ -25139,21 +25021,6 @@
             ],
             "type": "string"
           },
-          "WorkItemSource": {
-            "description": "Origin system of an ingested work item.",
-            "enum": [
-              "github",
-              "jira",
-              "sentry",
-              "datadog",
-              "snyk",
-              "zendesk",
-              "slack",
-              "workspace",
-              "schedule"
-            ],
-            "type": "string"
-          },
           "WorkerId": {
             "description": "Unique ULID identifier of a registered worker node.",
             "type": "string"
@@ -25248,6 +25115,7 @@
       "mcp_tool": "run_receipt",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "either",
       "errors": [
         "invalid",
         "not_found",
@@ -29279,6 +29147,7 @@
       "mcp_tool": "decision_list",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "either",
       "errors": [
         "invalid",
         "not_found",
@@ -29448,6 +29317,7 @@
       "mcp_tool": "decision_get",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "either",
       "errors": [
         "invalid",
         "not_found",
@@ -31433,6 +31303,13 @@
           "open": {
             "type": "boolean"
           },
+          "opened_places": {
+            "description": "The places of the evidence that whoever reads this has opened, on any screen.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "operation_inputs": {
             "additionalProperties": {
               "type": "string"
@@ -31546,6 +31423,7 @@
       "mcp_tool": "decision_note",
       "internal": false,
       "min_role": "approver",
+      "for_bridges": "once_per_delivery",
       "errors": [
         "invalid",
         "not_found",
@@ -31568,16 +31446,6 @@
             "properties": {
               "decision_id": {
                 "$ref": "#/$defs/DecisionId"
-              },
-              "delegated_actor": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/DelegatedActor"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "part": {
                 "$ref": "#/$defs/Part"
@@ -31605,26 +31473,6 @@
               "decision_id",
               "part",
               "text"
-            ],
-            "type": "object"
-          },
-          "DelegatedActor": {
-            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
-            "properties": {
-              "external_account_id": {
-                "type": "string"
-              },
-              "provider": {
-                "type": "string"
-              },
-              "webhook_event_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "provider",
-              "external_account_id",
-              "webhook_event_id"
             ],
             "type": "object"
           },
@@ -33562,6 +33410,13 @@
           "open": {
             "type": "boolean"
           },
+          "opened_places": {
+            "description": "The places of the evidence that whoever reads this has opened, on any screen.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "operation_inputs": {
             "additionalProperties": {
               "type": "string"
@@ -33675,6 +33530,7 @@
       "mcp_tool": "decision_resolve",
       "internal": false,
       "min_role": "approver",
+      "for_bridges": "once_per_delivery",
       "errors": [
         "invalid",
         "not_found",
@@ -33691,26 +33547,6 @@
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
             "type": "string"
-          },
-          "DelegatedActor": {
-            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
-            "properties": {
-              "external_account_id": {
-                "type": "string"
-              },
-              "provider": {
-                "type": "string"
-              },
-              "webhook_event_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "provider",
-              "external_account_id",
-              "webhook_event_id"
-            ],
-            "type": "object"
           },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
@@ -34106,16 +33942,6 @@
           },
           "decision_id": {
             "$ref": "#/$defs/DecisionId"
-          },
-          "delegated_actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/DelegatedActor"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "expected_revision": {
             "format": "uint64",
@@ -35887,6 +35713,7 @@
       "mcp_tool": "decision_mark_opened",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "for_a_person",
       "errors": [
         "invalid",
         "not_found",
@@ -35904,26 +35731,6 @@
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
             "type": "string"
           },
-          "DelegatedActor": {
-            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
-            "properties": {
-              "external_account_id": {
-                "type": "string"
-              },
-              "provider": {
-                "type": "string"
-              },
-              "webhook_event_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "provider",
-              "external_account_id",
-              "webhook_event_id"
-            ],
-            "type": "object"
-          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -35934,16 +35741,6 @@
         "properties": {
           "decision_id": {
             "$ref": "#/$defs/DecisionId"
-          },
-          "delegated_actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/DelegatedActor"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "place": {
             "type": "string"
@@ -35986,6 +35783,7 @@
       "mcp_tool": "session_steer",
       "internal": false,
       "min_role": "runner",
+      "for_bridges": "once_per_delivery",
       "errors": [
         "invalid",
         "not_found",
@@ -35999,26 +35797,6 @@
       ],
       "params_schema": {
         "$defs": {
-          "DelegatedActor": {
-            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
-            "properties": {
-              "external_account_id": {
-                "type": "string"
-              },
-              "provider": {
-                "type": "string"
-              },
-              "webhook_event_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "provider",
-              "external_account_id",
-              "webhook_event_id"
-            ],
-            "type": "object"
-          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -36031,16 +35809,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `session.steer` and `session.interrupt`.",
         "properties": {
-          "delegated_actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/DelegatedActor"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "idempotency_key": {
             "description": "What its sender calls it. Sent again under the same key it is recorded once, and the thread\ngives the key back to its sender.",
             "type": [
@@ -36102,6 +35870,7 @@
       "mcp_tool": "session_interrupt",
       "internal": false,
       "min_role": "runner",
+      "for_bridges": "once_per_delivery",
       "errors": [
         "invalid",
         "not_found",
@@ -36115,26 +35884,6 @@
       ],
       "params_schema": {
         "$defs": {
-          "DelegatedActor": {
-            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
-            "properties": {
-              "external_account_id": {
-                "type": "string"
-              },
-              "provider": {
-                "type": "string"
-              },
-              "webhook_event_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "provider",
-              "external_account_id",
-              "webhook_event_id"
-            ],
-            "type": "object"
-          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -36147,16 +35896,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `session.steer` and `session.interrupt`.",
         "properties": {
-          "delegated_actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/DelegatedActor"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "idempotency_key": {
             "description": "What its sender calls it. Sent again under the same key it is recorded once, and the thread\ngives the key back to its sender.",
             "type": [
@@ -40094,6 +39833,10 @@
             ],
             "type": "string"
           },
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          },
           "ByteSize": {
             "description": "Parsed byte size (`512KiB`, `4MiB`, `2GiB`, or plain integer bytes).",
             "format": "uint64",
@@ -40837,14 +40580,14 @@
             "type": "object"
           },
           "IngestionRouteMatch": {
-            "description": "Match predicate inside `server.ingestion.routing`.",
+            "description": "Match predicate inside `server.ingestion.routing`. What a rule leaves out holds for any item.",
             "properties": {
-              "issue_type": {
-                "default": null,
-                "type": [
-                  "string",
-                  "null"
-                ]
+              "facts": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
               },
               "labels": {
                 "default": [],
@@ -40853,9 +40596,9 @@
                 },
                 "type": "array"
               },
-              "repo_or_project": {
+              "project": {
                 "default": null,
-                "description": "The project the envelope is for, or how its external id starts, such as `acme/shop`.",
+                "description": "The project the item is for before any rule: what the person asked for, or the bridge's\ntarget.",
                 "type": [
                   "string",
                   "null"
@@ -40864,13 +40607,14 @@
               "source": {
                 "anyOf": [
                   {
-                    "$ref": "#/$defs/WorkItemSource"
+                    "$ref": "#/$defs/BridgeName"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "default": null
+                "default": null,
+                "description": "The bridge that brings the item."
               }
             },
             "type": "object"
@@ -41532,21 +41276,6 @@
             ],
             "type": "string"
           },
-          "WorkItemSource": {
-            "description": "Origin system of an ingested work item.",
-            "enum": [
-              "github",
-              "jira",
-              "sentry",
-              "datadog",
-              "snyk",
-              "zendesk",
-              "slack",
-              "workspace",
-              "schedule"
-            ],
-            "type": "string"
-          },
           "WorkspaceConfig": {
             "description": "Workspace naming, warm paths, test paths, and ephemeral environment declarations.",
             "properties": {
@@ -42186,6 +41915,7 @@
       "mcp_tool": "daemon_status",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "itself",
       "errors": [
         "invalid",
         "not_found",
@@ -43149,6 +42879,7 @@
       "mcp_tool": "token_create",
       "internal": false,
       "min_role": "admin",
+      "for_bridges": "itself",
       "errors": [
         "invalid",
         "not_found",
@@ -43874,6 +43605,7 @@
       "mcp_tool": "events_since",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "itself",
       "errors": [
         "invalid",
         "not_found",
@@ -43977,6 +43709,7 @@
       "mcp_tool": "events_ack",
       "internal": false,
       "min_role": "runner",
+      "for_bridges": "itself",
       "errors": [
         "invalid",
         "not_found",
@@ -45399,6 +45132,13 @@
                   "null"
                 ]
               },
+              "relayed_by": {
+                "description": "The bridge that carried the command, when it was for a person of its tool.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "role": {
                 "$ref": "#/$defs/Role"
               },
@@ -45618,12 +45358,12 @@
               "run_id": {
                 "type": "string"
               },
-              "work_item_issue_type": {
-                "default": null,
-                "type": [
-                  "string",
-                  "null"
-                ]
+              "work_item_facts": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
               },
               "work_item_key": {
                 "default": null,
@@ -45780,7 +45520,7 @@
               "edit_id": null,
               "project_slug": "",
               "run_id": "",
-              "work_item_issue_type": null,
+              "work_item_facts": {},
               "work_item_key": null,
               "work_item_title": null,
               "workflow_name": ""
@@ -45843,6 +45583,7 @@
       "mcp_tool": "workspace_workflows",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "for_a_person",
       "errors": [
         "invalid",
         "not_found",
@@ -45855,53 +45596,18 @@
         "internal"
       ],
       "params_schema": {
-        "$defs": {
-          "SlackOrigin": {
-            "properties": {
-              "channel_id": {
-                "type": "string"
-              },
-              "team_id": {
-                "type": "string"
-              },
-              "thread_ts": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "trigger_id": {
-                "type": "string"
-              },
-              "user_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "team_id",
-              "channel_id",
-              "user_id",
-              "trigger_id"
-            ],
-            "type": "object"
-          }
-        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `workspace.workflows`.",
         "properties": {
-          "slack": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/SlackOrigin"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Optional signed Slack origin when invoked by a `bridge_relay` service token."
+          "facts": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "What a bridge knows of where it was asked, for the rules that lead to a workspace.",
+            "type": "object"
           },
           "workspace": {
-            "description": "Target workspace identifier; optional for signed Slack relay calls bound to one channel.",
+            "description": "Can be left out when the rules or the grants of the caller lead to one workspace.",
             "type": [
               "string",
               "null"
@@ -45978,6 +45684,7 @@
       "mcp_tool": "work_diagnose",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "for_a_person",
       "errors": [
         "invalid",
         "not_found",
@@ -45990,40 +45697,21 @@
         "internal"
       ],
       "params_schema": {
-        "$defs": {
-          "SlackOrigin": {
-            "properties": {
-              "channel_id": {
-                "type": "string"
-              },
-              "team_id": {
-                "type": "string"
-              },
-              "thread_ts": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "trigger_id": {
-                "type": "string"
-              },
-              "user_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "team_id",
-              "channel_id",
-              "user_id",
-              "trigger_id"
-            ],
-            "type": "object"
-          }
-        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for read-only `work.diagnose`.",
         "properties": {
+          "facts": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "project": {
             "type": [
               "string",
@@ -46033,16 +45721,6 @@
           "request": {
             "type": "string"
           },
-          "slack": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/SlackOrigin"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "workflow": {
             "type": [
               "string",
@@ -46050,7 +45728,7 @@
             ]
           },
           "workspace": {
-            "description": "Target workspace identifier; optional for signed Slack relay calls bound to one channel.",
+            "description": "Can be left out when the rules or the grants of the caller lead to one workspace.",
             "type": [
               "string",
               "null"
@@ -46155,6 +45833,7 @@
       "mcp_tool": "work_respond",
       "internal": false,
       "min_role": "runner",
+      "for_bridges": "for_a_person",
       "errors": [
         "invalid",
         "not_found",
@@ -46168,35 +45847,6 @@
       ],
       "params_schema": {
         "$defs": {
-          "SlackOrigin": {
-            "properties": {
-              "channel_id": {
-                "type": "string"
-              },
-              "team_id": {
-                "type": "string"
-              },
-              "thread_ts": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "trigger_id": {
-                "type": "string"
-              },
-              "user_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "team_id",
-              "channel_id",
-              "user_id",
-              "trigger_id"
-            ],
-            "type": "object"
-          },
           "WorkAction": {
             "enum": [
               "select",
@@ -46219,16 +45869,6 @@
             "type": [
               "string",
               "null"
-            ]
-          },
-          "slack": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/SlackOrigin"
-              },
-              {
-                "type": "null"
-              }
             ]
           }
         },
@@ -46535,18 +46175,7 @@
             "type": "object"
           },
           "WorkItemSource": {
-            "description": "Origin system of an ingested work item.",
-            "enum": [
-              "github",
-              "jira",
-              "sentry",
-              "datadog",
-              "snyk",
-              "zendesk",
-              "slack",
-              "workspace",
-              "schedule"
-            ],
+            "description": "Where a work item comes from. One word outside this type: `workspace`, or the bridge's name.",
             "type": "string"
           },
           "WorkRunSummary": {
@@ -46678,6 +46307,13 @@
             ],
             "description": "Origin and decision explanation under the caller's live grants (populated on detail queries)."
           },
+          "external_ref": {
+            "description": "What the bridge in `source` finds this item by, shown to whoever asked for it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "history": {
             "description": "Chronological revisions and lifecycle milestones (populated on detail queries).",
             "items": {
@@ -46795,6 +46431,7 @@
       "mcp_tool": "work_submit",
       "internal": false,
       "min_role": "runner",
+      "for_bridges": "for_a_person",
       "errors": [
         "invalid",
         "not_found",
@@ -46807,39 +46444,23 @@
         "internal"
       ],
       "params_schema": {
-        "$defs": {
-          "SlackOrigin": {
-            "properties": {
-              "channel_id": {
-                "type": "string"
-              },
-              "team_id": {
-                "type": "string"
-              },
-              "thread_ts": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "trigger_id": {
-                "type": "string"
-              },
-              "user_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "team_id",
-              "channel_id",
-              "user_id",
-              "trigger_id"
-            ],
-            "type": "object"
-          }
-        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "A request for work. What it leaves out of the destination is for the rules of the workspaces to\nsay, and then for whoever asked to choose.",
         "properties": {
+          "external_ref": {
+            "description": "What a bridge finds this item by later. It starts with the name of the bridge and `:`, and\nthe rest is the bridge's own.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "facts": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "What a bridge knows of the request beside its words, which rules can ask for.",
+            "type": "object"
+          },
           "idempotency_key": {
             "type": "string"
           },
@@ -46848,6 +46469,13 @@
               "type": "string"
             },
             "type": "object"
+          },
+          "labels": {
+            "description": "Labels of the request, which rules can ask for.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "operation": {
             "type": [
@@ -46863,16 +46491,6 @@
           },
           "request": {
             "type": "string"
-          },
-          "slack": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/SlackOrigin"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "workflow": {
             "type": "string"
@@ -47188,18 +46806,7 @@
             "type": "object"
           },
           "WorkItemSource": {
-            "description": "Origin system of an ingested work item.",
-            "enum": [
-              "github",
-              "jira",
-              "sentry",
-              "datadog",
-              "snyk",
-              "zendesk",
-              "slack",
-              "workspace",
-              "schedule"
-            ],
+            "description": "Where a work item comes from. One word outside this type: `workspace`, or the bridge's name.",
             "type": "string"
           },
           "WorkRunSummary": {
@@ -47331,6 +46938,13 @@
             ],
             "description": "Origin and decision explanation under the caller's live grants (populated on detail queries)."
           },
+          "external_ref": {
+            "description": "What the bridge in `source` finds this item by, shown to whoever asked for it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "history": {
             "description": "Chronological revisions and lifecycle milestones (populated on detail queries).",
             "items": {
@@ -47448,6 +47062,7 @@
       "mcp_tool": "work_list",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "for_a_person",
       "errors": [
         "invalid",
         "not_found",
@@ -47460,50 +47075,17 @@
         "internal"
       ],
       "params_schema": {
-        "$defs": {
-          "SlackOrigin": {
-            "properties": {
-              "channel_id": {
-                "type": "string"
-              },
-              "team_id": {
-                "type": "string"
-              },
-              "thread_ts": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "trigger_id": {
-                "type": "string"
-              },
-              "user_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "team_id",
-              "channel_id",
-              "user_id",
-              "trigger_id"
-            ],
-            "type": "object"
-          }
-        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
-          "slack": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/SlackOrigin"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "external_refs": {
+            "description": "Only the items submitted with one of these references.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "target": {
+            "description": "One item, by its own id or by the id of a run or an initiative of it.",
             "type": [
               "string",
               "null"
@@ -47839,6 +47421,13 @@
                 ],
                 "description": "Origin and decision explanation under the caller's live grants (populated on detail queries)."
               },
+              "external_ref": {
+                "description": "What the bridge in `source` finds this item by, shown to whoever asked for it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "history": {
                 "description": "Chronological revisions and lifecycle milestones (populated on detail queries).",
                 "items": {
@@ -47950,18 +47539,7 @@
             "type": "object"
           },
           "WorkItemSource": {
-            "description": "Origin system of an ingested work item.",
-            "enum": [
-              "github",
-              "jira",
-              "sentry",
-              "datadog",
-              "snyk",
-              "zendesk",
-              "slack",
-              "workspace",
-              "schedule"
-            ],
+            "description": "Where a work item comes from. One word outside this type: `workspace`, or the bridge's name.",
             "type": "string"
           },
           "WorkRunSummary": {
@@ -48175,56 +47753,28 @@
           },
           "AutomationConditions": {
             "additionalProperties": false,
-            "description": "Explicit source-validated conditions narrowing when an [`AutomationRule`] matches.",
+            "description": "What a rule asks for beside its pattern. All of it has to hold.",
             "properties": {
-              "channel_id": {
-                "description": "Bound Slack channel identifier (valid only for `source == slack`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "issue_key_prefix": {
-                "description": "Jira issue key prefix such as `PAY-` or `PAY` (valid only for `source == jira`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "issue_type": {
-                "description": "Required issue type such as `Bug` or `Issue` (`github` or `jira`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
+              "facts": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Facts the bridge says of the item, in any case. `*` stands for any text and `?` for any\ncharacter.",
+                "type": "object"
               },
               "labels": {
-                "description": "Required issue labels; every listed label must match case-insensitively (`github` or `jira`).",
+                "description": "Labels the item has, in any case.",
                 "items": {
                   "type": "string"
                 },
                 "type": "array"
-              },
-              "repository": {
-                "description": "GitHub `owner/repo` slug (valid only for `source == github`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "site_id": {
-                "description": "Jira site identifier matching `jira:<site_id>:` fingerprints (valid only for `source == jira`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
               }
             },
             "type": "object"
           },
           "AutomationRule": {
             "additionalProperties": false,
-            "description": "Declarative workspace routing and automation rule connecting an origin trigger\nand explicit conditions to a workspace project and installed workflow.",
+            "description": "Which requests are for a workspace, and as much of where they go as the rule knows.\n\nWith a workflow, the work starts by itself when a bridge brings an item the rule holds for.\nWithout one the rule is a default. See [`Workspace::deciding_rules`].",
             "properties": {
               "conditions": {
                 "$ref": "#/$defs/AutomationConditions"
@@ -48237,54 +47787,38 @@
                 "type": "string"
               },
               "pattern": {
+                "description": "Words of the request, its labels or how people name the item. `*` alone holds for any.",
                 "type": "string"
               },
               "project": {
-                "type": "string"
-              },
-              "source": {
-                "$ref": "#/$defs/AutomationSource"
-              },
-              "workflow": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "source",
-              "pattern",
-              "project",
-              "workflow"
-            ],
-            "type": "object"
-          },
-          "AutomationSource": {
-            "description": "Origin system accepted by workspace automation and routing rules.",
-            "enum": [
-              "slack",
-              "github",
-              "jira"
-            ],
-            "type": "string"
-          },
-          "Channel": {
-            "properties": {
-              "channel_id": {
-                "type": "string"
-              },
-              "project": {
+                "description": "Absent for a default that only says which workspace a request is for.",
                 "type": [
                   "string",
                   "null"
                 ]
               },
-              "team_id": {
-                "type": "string"
+              "source": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkItemSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Where the request comes from: `workspace` for what people write in Yunta, or the name of a\nbridge. Absent for a rule that holds wherever the request comes from."
+              },
+              "workflow": {
+                "description": "Absent for a default.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
-              "team_id",
-              "channel_id"
+              "id",
+              "pattern"
             ],
             "type": "object"
           },
@@ -48295,12 +47829,6 @@
               },
               "project": {
                 "type": "string"
-              },
-              "slack_user_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
               },
               "subject": {
                 "type": "string"
@@ -48379,6 +47907,10 @@
             ],
             "type": "object"
           },
+          "WorkItemSource": {
+            "description": "Where a work item comes from. One word outside this type: `workspace`, or the bridge's name.",
+            "type": "string"
+          },
           "Workspace": {
             "properties": {
               "administrators": {
@@ -48388,7 +47920,7 @@
                 "type": "array"
               },
               "automations": {
-                "description": "Declarative workspace routing and automation rules. Only callers with configuration permission view or modify them.",
+                "description": "The rules that say which requests are for this workspace and where they go. Whoever manages\nthe workspace sees and edits its defaults, and whoever configures it all of them.",
                 "items": {
                   "$ref": "#/$defs/AutomationRule"
                 },
@@ -48416,18 +47948,11 @@
                 ]
               },
               "can_manage": {
-                "description": "Derived for the caller. Indicates whether the caller can edit members and channels on this workspace.\nNot `can_configure`, which covers full workspace configuration and deletion.",
+                "description": "Derived for the caller. Indicates whether the caller can edit the members of this workspace and\nthe rules that only give its requests a project.\nNot `can_configure`, which covers full workspace configuration and deletion.",
                 "type": [
                   "boolean",
                   "null"
                 ]
-              },
-              "channels": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/Channel"
-                },
-                "type": "array"
               },
               "id": {
                 "type": "string"
@@ -48517,56 +48042,28 @@
           },
           "AutomationConditions": {
             "additionalProperties": false,
-            "description": "Explicit source-validated conditions narrowing when an [`AutomationRule`] matches.",
+            "description": "What a rule asks for beside its pattern. All of it has to hold.",
             "properties": {
-              "channel_id": {
-                "description": "Bound Slack channel identifier (valid only for `source == slack`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "issue_key_prefix": {
-                "description": "Jira issue key prefix such as `PAY-` or `PAY` (valid only for `source == jira`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "issue_type": {
-                "description": "Required issue type such as `Bug` or `Issue` (`github` or `jira`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
+              "facts": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Facts the bridge says of the item, in any case. `*` stands for any text and `?` for any\ncharacter.",
+                "type": "object"
               },
               "labels": {
-                "description": "Required issue labels; every listed label must match case-insensitively (`github` or `jira`).",
+                "description": "Labels the item has, in any case.",
                 "items": {
                   "type": "string"
                 },
                 "type": "array"
-              },
-              "repository": {
-                "description": "GitHub `owner/repo` slug (valid only for `source == github`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "site_id": {
-                "description": "Jira site identifier matching `jira:<site_id>:` fingerprints (valid only for `source == jira`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
               }
             },
             "type": "object"
           },
           "AutomationRule": {
             "additionalProperties": false,
-            "description": "Declarative workspace routing and automation rule connecting an origin trigger\nand explicit conditions to a workspace project and installed workflow.",
+            "description": "Which requests are for a workspace, and as much of where they go as the rule knows.\n\nWith a workflow, the work starts by itself when a bridge brings an item the rule holds for.\nWithout one the rule is a default. See [`Workspace::deciding_rules`].",
             "properties": {
               "conditions": {
                 "$ref": "#/$defs/AutomationConditions"
@@ -48579,54 +48076,38 @@
                 "type": "string"
               },
               "pattern": {
+                "description": "Words of the request, its labels or how people name the item. `*` alone holds for any.",
                 "type": "string"
               },
               "project": {
-                "type": "string"
-              },
-              "source": {
-                "$ref": "#/$defs/AutomationSource"
-              },
-              "workflow": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "source",
-              "pattern",
-              "project",
-              "workflow"
-            ],
-            "type": "object"
-          },
-          "AutomationSource": {
-            "description": "Origin system accepted by workspace automation and routing rules.",
-            "enum": [
-              "slack",
-              "github",
-              "jira"
-            ],
-            "type": "string"
-          },
-          "Channel": {
-            "properties": {
-              "channel_id": {
-                "type": "string"
-              },
-              "project": {
+                "description": "Absent for a default that only says which workspace a request is for.",
                 "type": [
                   "string",
                   "null"
                 ]
               },
-              "team_id": {
-                "type": "string"
+              "source": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkItemSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Where the request comes from: `workspace` for what people write in Yunta, or the name of a\nbridge. Absent for a rule that holds wherever the request comes from."
+              },
+              "workflow": {
+                "description": "Absent for a default.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
-              "team_id",
-              "channel_id"
+              "id",
+              "pattern"
             ],
             "type": "object"
           },
@@ -48637,12 +48118,6 @@
               },
               "project": {
                 "type": "string"
-              },
-              "slack_user_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
               },
               "subject": {
                 "type": "string"
@@ -48720,6 +48195,10 @@
               "name"
             ],
             "type": "object"
+          },
+          "WorkItemSource": {
+            "description": "Where a work item comes from. One word outside this type: `workspace`, or the bridge's name.",
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -48731,7 +48210,7 @@
             "type": "array"
           },
           "automations": {
-            "description": "Declarative workspace routing and automation rules. Only callers with configuration permission view or modify them.",
+            "description": "The rules that say which requests are for this workspace and where they go. Whoever manages\nthe workspace sees and edits its defaults, and whoever configures it all of them.",
             "items": {
               "$ref": "#/$defs/AutomationRule"
             },
@@ -48759,18 +48238,11 @@
             ]
           },
           "can_manage": {
-            "description": "Derived for the caller. Indicates whether the caller can edit members and channels on this workspace.\nNot `can_configure`, which covers full workspace configuration and deletion.",
+            "description": "Derived for the caller. Indicates whether the caller can edit the members of this workspace and\nthe rules that only give its requests a project.\nNot `can_configure`, which covers full workspace configuration and deletion.",
             "type": [
               "boolean",
               "null"
             ]
-          },
-          "channels": {
-            "default": [],
-            "items": {
-              "$ref": "#/$defs/Channel"
-            },
-            "type": "array"
           },
           "id": {
             "type": "string"
@@ -48842,6 +48314,7 @@
       "mcp_tool": "workspace_enabled",
       "internal": false,
       "min_role": "viewer",
+      "for_bridges": "itself",
       "errors": [
         "invalid",
         "not_found",
@@ -48899,56 +48372,28 @@
           },
           "AutomationConditions": {
             "additionalProperties": false,
-            "description": "Explicit source-validated conditions narrowing when an [`AutomationRule`] matches.",
+            "description": "What a rule asks for beside its pattern. All of it has to hold.",
             "properties": {
-              "channel_id": {
-                "description": "Bound Slack channel identifier (valid only for `source == slack`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "issue_key_prefix": {
-                "description": "Jira issue key prefix such as `PAY-` or `PAY` (valid only for `source == jira`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "issue_type": {
-                "description": "Required issue type such as `Bug` or `Issue` (`github` or `jira`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
+              "facts": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Facts the bridge says of the item, in any case. `*` stands for any text and `?` for any\ncharacter.",
+                "type": "object"
               },
               "labels": {
-                "description": "Required issue labels; every listed label must match case-insensitively (`github` or `jira`).",
+                "description": "Labels the item has, in any case.",
                 "items": {
                   "type": "string"
                 },
                 "type": "array"
-              },
-              "repository": {
-                "description": "GitHub `owner/repo` slug (valid only for `source == github`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "site_id": {
-                "description": "Jira site identifier matching `jira:<site_id>:` fingerprints (valid only for `source == jira`).",
-                "type": [
-                  "string",
-                  "null"
-                ]
               }
             },
             "type": "object"
           },
           "AutomationRule": {
             "additionalProperties": false,
-            "description": "Declarative workspace routing and automation rule connecting an origin trigger\nand explicit conditions to a workspace project and installed workflow.",
+            "description": "Which requests are for a workspace, and as much of where they go as the rule knows.\n\nWith a workflow, the work starts by itself when a bridge brings an item the rule holds for.\nWithout one the rule is a default. See [`Workspace::deciding_rules`].",
             "properties": {
               "conditions": {
                 "$ref": "#/$defs/AutomationConditions"
@@ -48961,54 +48406,38 @@
                 "type": "string"
               },
               "pattern": {
+                "description": "Words of the request, its labels or how people name the item. `*` alone holds for any.",
                 "type": "string"
               },
               "project": {
-                "type": "string"
-              },
-              "source": {
-                "$ref": "#/$defs/AutomationSource"
-              },
-              "workflow": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "source",
-              "pattern",
-              "project",
-              "workflow"
-            ],
-            "type": "object"
-          },
-          "AutomationSource": {
-            "description": "Origin system accepted by workspace automation and routing rules.",
-            "enum": [
-              "slack",
-              "github",
-              "jira"
-            ],
-            "type": "string"
-          },
-          "Channel": {
-            "properties": {
-              "channel_id": {
-                "type": "string"
-              },
-              "project": {
+                "description": "Absent for a default that only says which workspace a request is for.",
                 "type": [
                   "string",
                   "null"
                 ]
               },
-              "team_id": {
-                "type": "string"
+              "source": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkItemSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Where the request comes from: `workspace` for what people write in Yunta, or the name of a\nbridge. Absent for a rule that holds wherever the request comes from."
+              },
+              "workflow": {
+                "description": "Absent for a default.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
-              "team_id",
-              "channel_id"
+              "id",
+              "pattern"
             ],
             "type": "object"
           },
@@ -49019,12 +48448,6 @@
               },
               "project": {
                 "type": "string"
-              },
-              "slack_user_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
               },
               "subject": {
                 "type": "string"
@@ -49103,6 +48526,10 @@
             ],
             "type": "object"
           },
+          "WorkItemSource": {
+            "description": "Where a work item comes from. One word outside this type: `workspace`, or the bridge's name.",
+            "type": "string"
+          },
           "Workspace": {
             "properties": {
               "administrators": {
@@ -49112,7 +48539,7 @@
                 "type": "array"
               },
               "automations": {
-                "description": "Declarative workspace routing and automation rules. Only callers with configuration permission view or modify them.",
+                "description": "The rules that say which requests are for this workspace and where they go. Whoever manages\nthe workspace sees and edits its defaults, and whoever configures it all of them.",
                 "items": {
                   "$ref": "#/$defs/AutomationRule"
                 },
@@ -49140,18 +48567,11 @@
                 ]
               },
               "can_manage": {
-                "description": "Derived for the caller. Indicates whether the caller can edit members and channels on this workspace.\nNot `can_configure`, which covers full workspace configuration and deletion.",
+                "description": "Derived for the caller. Indicates whether the caller can edit the members of this workspace and\nthe rules that only give its requests a project.\nNot `can_configure`, which covers full workspace configuration and deletion.",
                 "type": [
                   "boolean",
                   "null"
                 ]
-              },
-              "channels": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/Channel"
-                },
-                "type": "array"
               },
               "id": {
                 "type": "string"
@@ -49836,10 +49256,406 @@
       }
     },
     {
+      "method": "bridge.list",
+      "mcp_tool": "bridge_list",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "BridgeField": {
+            "description": "One text of a bridge that a person writes in Yunta.",
+            "properties": {
+              "example": {
+                "type": "string"
+              },
+              "hint": {
+                "description": "Where in the tool a person finds it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "example"
+            ],
+            "type": "object"
+          },
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          },
+          "KnownBridge": {
+            "description": "A bridge that presented itself, under the name its token gives it.",
+            "properties": {
+              "account": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/BridgeField"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How the account of a person in the tool is written. Absent when its people have none to link."
+              },
+              "facts": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/BridgeField"
+                },
+                "description": "The facts its work items come with, which a rule can ask for.",
+                "type": "object"
+              },
+              "name": {
+                "$ref": "#/$defs/BridgeName"
+              },
+              "title": {
+                "description": "What people call the tool, such as `Acme Tracker`.",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "title",
+              "version"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `bridge.list`: every bridge that presented itself, by name.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/$defs/KnownBridge"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "BridgeListResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "bridge.remove",
+      "mcp_tool": "bridge_remove",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `bridge.remove`.",
+        "properties": {
+          "name": {
+            "$ref": "#/$defs/BridgeName"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BridgeNameParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "identity.link",
+      "mcp_tool": "identity_link",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Whose account in the tool of a bridge is whose. It holds for everything the person does through\nthat bridge, in any workspace.",
+        "properties": {
+          "account": {
+            "description": "Written as the bridge writes it. Yunta compares it and never reads it.",
+            "type": "string"
+          },
+          "bridge": {
+            "$ref": "#/$defs/BridgeName"
+          },
+          "subject": {
+            "description": "The person, as they sign in to Yunta.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bridge",
+          "account",
+          "subject"
+        ],
+        "title": "AccountLink",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Whose account in the tool of a bridge is whose. It holds for everything the person does through\nthat bridge, in any workspace.",
+        "properties": {
+          "account": {
+            "description": "Written as the bridge writes it. Yunta compares it and never reads it.",
+            "type": "string"
+          },
+          "bridge": {
+            "$ref": "#/$defs/BridgeName"
+          },
+          "subject": {
+            "description": "The person, as they sign in to Yunta.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bridge",
+          "account",
+          "subject"
+        ],
+        "title": "AccountLink",
+        "type": "object"
+      }
+    },
+    {
+      "method": "identity.unlink",
+      "mcp_tool": "identity_unlink",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `identity.unlink`.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "bridge": {
+            "$ref": "#/$defs/BridgeName"
+          }
+        },
+        "required": [
+          "bridge",
+          "account"
+        ],
+        "title": "IdentityUnlinkParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "identity.list",
+      "mcp_tool": "identity_list",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `identity.list`. What is left out is not asked for.",
+        "properties": {
+          "bridge": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BridgeName"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "IdentityListParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "AccountLink": {
+            "description": "Whose account in the tool of a bridge is whose. It holds for everything the person does through\nthat bridge, in any workspace.",
+            "properties": {
+              "account": {
+                "description": "Written as the bridge writes it. Yunta compares it and never reads it.",
+                "type": "string"
+              },
+              "bridge": {
+                "$ref": "#/$defs/BridgeName"
+              },
+              "subject": {
+                "description": "The person, as they sign in to Yunta.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "bridge",
+              "account",
+              "subject"
+            ],
+            "type": "object"
+          },
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `identity.list`, by bridge and account.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/$defs/AccountLink"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "IdentityListResult",
+        "type": "object"
+      }
+    },
+    {
       "method": "ingestion.submit",
       "mcp_tool": "ingestion_submit",
       "internal": false,
       "min_role": "runner",
+      "for_bridges": "itself",
       "errors": [
         "invalid",
         "not_found",
@@ -49854,7 +49670,7 @@
       "params_schema": {
         "$defs": {
           "AskedWork": {
-            "description": "What a person asked for in a command on the ticket, such as\n`/yunta run yunta/fix --project mobile Fix the cart`. What they left out is decided by the\nrules, then by the connector's target. Not [`WorkItemTarget`], the connector's own default.",
+            "description": "What a person asked for in a command, such as `run yunta/fix --project mobile Fix the cart`.\nWhat they left out is decided by the rules, then by the bridge's target. Not\n[`WorkItemTarget`], the bridge's own default.",
             "properties": {
               "project": {
                 "type": [
@@ -49863,7 +49679,7 @@
                 ]
               },
               "words": {
-                "description": "The person's own words. The run works from them in place of the ticket's body.",
+                "description": "The person's own words. The run works from them in place of the item's body.",
                 "type": [
                   "string",
                   "null"
@@ -49912,22 +49728,6 @@
             ],
             "type": "object"
           },
-          "WorkItemCallback": {
-            "description": "Outbound bridge callback metadata for status comments and transitions.",
-            "properties": {
-              "bridge": {
-                "type": "string"
-              },
-              "thread_ref": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "bridge",
-              "thread_ref"
-            ],
-            "type": "object"
-          },
           "WorkItemEnvelope": {
             "description": "Canonical inbound work-item envelope submitted via `ingestion.submit`.",
             "properties": {
@@ -49951,27 +49751,18 @@
                     "type": "null"
                   }
                 ],
-                "description": "The ticket as it was before the event that sent this, when the event only changed it. A\nrule that already held then starts nothing, because an earlier event started its run.\nAbsent for a ticket that is new to Yunta and for a command."
-              },
-              "callback": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/WorkItemCallback"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
+                "description": "The item as it was before the event that sent this, when the event only changed it. A\nrule that already held then starts nothing, because an earlier event started its run.\nAbsent for an item that is new to Yunta and for a command."
               },
               "content_trust": {
                 "$ref": "#/$defs/ContentTrust",
                 "default": "external_untrusted"
               },
               "external_id": {
+                "description": "The item as people of its tool name it.",
                 "type": "string"
               },
               "fingerprint": {
+                "description": "What names the item among all there are. Two envelopes are about one item when their\nfingerprints are the same text, so a bridge always writes it in one way.",
                 "type": "string"
               },
               "idempotency_key": {
@@ -50007,13 +49798,6 @@
           "WorkItemPayload": {
             "description": "Normalized work-item body fields mapped into workflow `inputs`.",
             "properties": {
-              "acceptance_criteria": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
               "artifacts": {
                 "default": [],
                 "items": {
@@ -50025,12 +49809,12 @@
                 "default": "",
                 "type": "string"
               },
-              "issue_type": {
-                "default": null,
-                "type": [
-                  "string",
-                  "null"
-                ]
+              "facts": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "What the bridge knows of the item beside its words. Rules, expressions and the names of\nbranches ask for a fact by its name.",
+                "type": "object"
               },
               "labels": {
                 "default": [],
@@ -50059,18 +49843,7 @@
             "type": "string"
           },
           "WorkItemSource": {
-            "description": "Origin system of an ingested work item.",
-            "enum": [
-              "github",
-              "jira",
-              "sentry",
-              "datadog",
-              "snyk",
-              "zendesk",
-              "slack",
-              "workspace",
-              "schedule"
-            ],
+            "description": "Where a work item comes from. One word outside this type: `workspace`, or the bridge's name.",
             "type": "string"
           },
           "WorkItemTarget": {
@@ -50113,7 +49886,7 @@
               },
               "trusted": {
                 "default": false,
-                "description": "Whether the connector knows this person as one of the organization's own.\nNot [`ContentTrust`], which also covers whoever wrote the ticket.",
+                "description": "Whether the bridge knows this person as one of the organization's own.\nNot [`ContentTrust`], which also covers whoever wrote the item.",
                 "type": "boolean"
               }
             },
@@ -54870,10 +54643,11 @@
       }
     },
     {
-      "method": "delegation.claim",
+      "method": "delivery.claim",
       "mcp_tool": null,
       "internal": true,
-      "min_role": "admin",
+      "min_role": "viewer",
+      "for_bridges": "once_per_delivery",
       "errors": [
         "invalid",
         "not_found",
@@ -54887,24 +54661,8 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
-        "properties": {
-          "external_account_id": {
-            "type": "string"
-          },
-          "provider": {
-            "type": "string"
-          },
-          "webhook_event_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "provider",
-          "external_account_id",
-          "webhook_event_id"
-        ],
-        "title": "DelegatedActor",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
         "type": "object"
       },
       "result_schema": {
@@ -54925,6 +54683,156 @@
           "ok"
         ],
         "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "bridge.register",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "for_bridges": "itself",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeField": {
+            "description": "One text of a bridge that a person writes in Yunta.",
+            "properties": {
+              "example": {
+                "type": "string"
+              },
+              "hint": {
+                "description": "Where in the tool a person finds it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "example"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "A bridge in its own words.",
+        "properties": {
+          "account": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BridgeField"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How the account of a person in the tool is written. Absent when its people have none to link."
+          },
+          "facts": {
+            "additionalProperties": {
+              "$ref": "#/$defs/BridgeField"
+            },
+            "description": "The facts its work items come with, which a rule can ask for.",
+            "type": "object"
+          },
+          "title": {
+            "description": "What people call the tool, such as `Acme Tracker`.",
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "version"
+        ],
+        "title": "BridgeDescription",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "BridgeField": {
+            "description": "One text of a bridge that a person writes in Yunta.",
+            "properties": {
+              "example": {
+                "type": "string"
+              },
+              "hint": {
+                "description": "Where in the tool a person finds it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "example"
+            ],
+            "type": "object"
+          },
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "A bridge that presented itself, under the name its token gives it.",
+        "properties": {
+          "account": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BridgeField"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How the account of a person in the tool is written. Absent when its people have none to link."
+          },
+          "facts": {
+            "additionalProperties": {
+              "$ref": "#/$defs/BridgeField"
+            },
+            "description": "The facts its work items come with, which a rule can ask for.",
+            "type": "object"
+          },
+          "name": {
+            "$ref": "#/$defs/BridgeName"
+          },
+          "title": {
+            "description": "What people call the tool, such as `Acme Tracker`.",
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "title",
+          "version"
+        ],
+        "title": "KnownBridge",
         "type": "object"
       }
     },
@@ -55436,6 +55344,10 @@
               "when_needed",
               "always"
             ],
+            "type": "string"
+          },
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
             "type": "string"
           },
           "ByteSize": {
@@ -59345,14 +59257,14 @@
             ]
           },
           "IngestionRouteMatch": {
-            "description": "Match predicate inside `server.ingestion.routing`.",
+            "description": "Match predicate inside `server.ingestion.routing`. What a rule leaves out holds for any item.",
             "properties": {
-              "issue_type": {
-                "default": null,
-                "type": [
-                  "string",
-                  "null"
-                ]
+              "facts": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
               },
               "labels": {
                 "default": [],
@@ -59361,9 +59273,9 @@
                 },
                 "type": "array"
               },
-              "repo_or_project": {
+              "project": {
                 "default": null,
-                "description": "The project the envelope is for, or how its external id starts, such as `acme/shop`.",
+                "description": "The project the item is for before any rule: what the person asked for, or the bridge's\ntarget.",
                 "type": [
                   "string",
                   "null"
@@ -59372,13 +59284,14 @@
               "source": {
                 "anyOf": [
                   {
-                    "$ref": "#/$defs/WorkItemSource"
+                    "$ref": "#/$defs/BridgeName"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "default": null
+                "default": null,
+                "description": "The bridge that brings the item."
               }
             },
             "type": "object"
@@ -62340,21 +62253,6 @@
               "high",
               "normal",
               "low"
-            ],
-            "type": "string"
-          },
-          "WorkItemSource": {
-            "description": "Origin system of an ingested work item.",
-            "enum": [
-              "github",
-              "jira",
-              "sentry",
-              "datadog",
-              "snyk",
-              "zendesk",
-              "slack",
-              "workspace",
-              "schedule"
             ],
             "type": "string"
           },

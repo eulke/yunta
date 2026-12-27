@@ -8,6 +8,7 @@ use yunta_domain::organizations::{
     subject_matches_principal, Organization, OrganizationListResult, OrganizationRemoveParams,
     OrganizationSaveParams, Team, TeamListParams, TeamListResult, TeamRemoveParams, TeamSaveParams,
 };
+use yunta_domain::routing::AutomationRule;
 use yunta_domain::workspaces::{Access, Member, Workspace};
 use yunta_protocol::methods::EmptyParams;
 
@@ -235,7 +236,6 @@ pub(super) fn expand_workspace_teams(workspace: &mut Workspace, teams: &[Team]) 
             }
             expanded.push(Member {
                 subject: member.clone(),
-                slack_user_id: None,
                 project: grant.project.clone(),
                 access: grant.access,
             });
@@ -248,7 +248,7 @@ fn workspace_admin_scope_err() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Forbidden,
         Some("workspace_admin_scope"),
-        "Workspace administrators can only update members and channels for their workspace.",
+        "Workspace administrators can only update the members of their workspace and its rules without a workflow.",
     )
 }
 
@@ -270,8 +270,8 @@ fn organization_admin_scope_err() -> ProtocolError {
 
 impl Dispatcher {
     /// Authorizes `workspace.save`, checks optimistic concurrency, and returns the
-    /// persisted workspace record. Delegated workspace administrators patch only
-    /// `members` and `channels` onto the existing record while preserving hidden fields.
+    /// persisted workspace record. Delegated workspace administrators patch only the members and
+    /// the defaults of the rules onto the existing record, which keeps what is hidden from them.
     pub(super) fn prepare_workspace_save(
         &self,
         catalog: &Catalog,
@@ -314,8 +314,9 @@ impl Dispatcher {
         self.apply_delegated_workspace_patch(catalog, old, incoming, auth)
     }
 
-    /// Merges only `members` and `channels` from a delegated workspace administrator
-    /// into `old`, refusing any edit to hidden or non-delegated fields and any self-elevation.
+    /// Merges into `old` only what a delegated workspace administrator edits, the members and the
+    /// defaults of the rules, and refuses any edit to the rest and any self-elevation. A rule with a
+    /// workflow starts work by itself, so it is for whoever configures the workspace.
     fn apply_delegated_workspace_patch(
         &self,
         catalog: &Catalog,
@@ -331,7 +332,6 @@ impl Dispatcher {
             projects,
             members,
             administrators,
-            channels,
             knowledge,
             operations,
             automations,
@@ -341,9 +341,9 @@ impl Dispatcher {
             can_configure: _,
             project_access: _,
         } = incoming;
-        // Automations are redacted from delegated admins on read, so any non-empty
-        // submission is an unauthorized hidden-field edit rather than a round-tripped copy.
-        if !automations.is_empty()
+        // The rules with a workflow are redacted from delegated admins on read, so one that comes
+        // back is an unauthorized hidden-field edit rather than a round-tripped copy.
+        if !automations.iter().all(AutomationRule::is_default)
             || id != old.id
             || name != old.name
             || revision != old.revision
@@ -358,16 +358,15 @@ impl Dispatcher {
         let mut merged = old.clone();
         merged.clear_derived();
         merged.members = members;
-        merged.channels = channels;
-        // Prevent any direct, group:, or team: self-elevation or Slack identity binding.
+        merged.automations.retain(|rule| !rule.is_default());
+        merged.automations.extend(automations);
+        // Prevent any direct, group:, or team: self-elevation.
         for grant in &merged.members {
             if catalog.subject_matches_auth(&grant.subject, auth) {
                 let preserved = old.members.iter().any(|prev| {
                     prev.subject == grant.subject
                         && prev.project == grant.project
                         && prev.access >= grant.access
-                        && (grant.slack_user_id.is_none()
-                            || grant.slack_user_id == prev.slack_user_id)
                 });
                 if !preserved {
                     return Err(workspace_self_elevation_err());

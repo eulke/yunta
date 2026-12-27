@@ -7020,6 +7020,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "yunta-bridge"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "backon",
+ "clap",
+ "const-hex",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "yunta-client",
+ "yunta-domain",
+ "yunta-protocol",
+ "yunta-render",
+]
+
+[[package]]
 name = "yunta-bridge-github"
 version = "0.2.0"
 dependencies = [
@@ -7107,12 +7131,9 @@ dependencies = [
  "axum",
  "backon",
  "base64 0.23.1",
- "clap",
- "const-hex",
  "directories",
  "futures-util",
  "getrandom 0.4.4",
- "hmac",
  "http",
  "jiff 1.1.1",
  "reqwest",
@@ -7128,7 +7149,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "url",
- "yunta-domain",
  "yunta-protocol",
  "zeroize",
 ]

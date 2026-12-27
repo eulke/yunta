@@ -1,0 +1,33 @@
+[package]
+name = "yunta-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "What a bridge between Yunta and another tool is built from: its connection, the people it asks for, /yunta commands, work, events and the start of its program."
+
+[dependencies]
+axum.workspace = true
+backon.workspace = true
+clap.workspace = true
+const-hex.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+yunta-client = { workspace = true, features = ["https"] }
+yunta-domain.workspace = true
+yunta-protocol.workspace = true
+yunta-render.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

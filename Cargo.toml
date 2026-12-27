@@ -20,6 +20,7 @@ members = [
     "crates/render",
     "crates/tui",
     "crates/mcp",
+    "crates/bridge",
     "crates/bridge-github",
     "crates/bridge-jira",
     "crates/bridge-slack",
@@ -49,6 +50,7 @@ default-members = [
     "crates/render",
     "crates/tui",
     "crates/mcp",
+    "crates/bridge",
     "crates/bridge-github",
     "crates/bridge-jira",
     "crates/bridge-slack",
@@ -86,6 +88,7 @@ yunta-client = { path = "crates/client" }
 yunta-render = { path = "crates/render" }
 yunta-tui = { path = "crates/tui" }
 yunta-mcp = { path = "crates/mcp" }
+yunta-bridge = { path = "crates/bridge" }
 yunta-bridge-github = { path = "crates/bridge-github" }
 yunta-bridge-jira = { path = "crates/bridge-jira" }
 yunta-bridge-slack = { path = "crates/bridge-slack" }

@@ -21,6 +21,7 @@ use yunta_domain::id::{
     Digest, NodeId, NodePath, OptionId, OutputName, RunId, Seq, SessionId, StepId, StepKind,
     Timestamp,
 };
+use yunta_domain::ingestion::facts_in;
 use yunta_domain::launch::LaunchIssue;
 use yunta_domain::naming::{
     BranchNamingConfig, NamingContext, WorkspaceNamingConfig, WorkspaceVarSpec,
@@ -144,7 +145,7 @@ pub fn execute_lease_tree(
                 .get("work_item_title")
                 .or_else(|| state.inputs.get("request"))
                 .cloned(),
-            work_item_issue_type: state.inputs.get("issue_type").cloned(),
+            work_item_facts: facts_in(&state.inputs),
         };
         let commit = if state.head_commit.is_empty() {
             state.base_sha.as_str()

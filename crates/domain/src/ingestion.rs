@@ -3,24 +3,32 @@
 //! modes, Ed25519 `packs.lock` signature verification, and gradual adoption
 //! levels (`0..=3`, `wasm32`-ready).
 //!
-//! One ticket can need work in several places. [`plain_destinations`] says which ones an envelope
+//! Nothing here knows what brings an item. A bridge names itself ([`WorkItemSource`]), writes the
+//! references of its items in one way and says what it knows of them as [`Facts`] under names of its
+//! own. Yunta compares all of it as text and reads none of it, so a rule serves a bridge that nobody
+//! had written when this was built.
+//!
+//! One item can need work in several places. [`plain_destinations`] says which ones an envelope
 //! asks for on a server without workspaces: what somebody known asked for wins over a rule, and a
-//! rule wins over the connector's own target and over what anybody else named. Each [`Destination`]
+//! rule wins over the bridge's own target and over what anybody else named. Each [`Destination`]
 //! gets a run of its own, and [`IncidentKey`] says when a later event joins that run instead of
 //! starting another.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_compact::{PublicKey, Signature};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::document::LockedPack;
-use crate::id::{Digest, PackRef};
+use crate::id::{BridgeName, Digest, FactName, IdError, PackRef};
 use crate::policy::PolicyKeyPair;
+use crate::routing::glob_match_ci;
 
 /// Maximum adoption level permitted across all deployment profiles (`Level 3`).
 pub const MAX_ADOPTION_LEVEL: u8 = 3;
@@ -32,36 +40,106 @@ pub const UNTRUSTED_ENTRY_NODE_PATH: &str = "untrusted-entry";
 /// Default incident deduplication cooldown window in milliseconds (30 minutes).
 pub const DEFAULT_INCIDENT_COOLDOWN_MS: i64 = 30 * 60 * 1_000;
 
-/// Origin system of an ingested work item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+/// What a work item says of itself where people wrote it in Yunta.
+const WORKSPACE: &str = "workspace";
+
+/// Where a work item comes from. One word outside this type: `workspace`, or the bridge's name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema)]
+#[schemars(with = "String")]
 pub enum WorkItemSource {
-    Github,
-    Jira,
-    Sentry,
-    Datadog,
-    Snyk,
-    Zendesk,
-    Slack,
+    /// Somebody wrote it in Yunta: the web, the desktop, the terminal or a tool of an agent.
     Workspace,
-    Schedule,
+    Bridge(BridgeName),
 }
 
 impl WorkItemSource {
-    /// Canonical lowercase label used in fingerprints and routing rules.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
-            Self::Github => "github",
-            Self::Jira => "jira",
-            Self::Sentry => "sentry",
-            Self::Datadog => "datadog",
-            Self::Snyk => "snyk",
-            Self::Slack => "slack",
-            Self::Workspace => "workspace",
-            Self::Zendesk => "zendesk",
-            Self::Schedule => "schedule",
+            Self::Workspace => WORKSPACE,
+            Self::Bridge(name) => name.as_str(),
         }
+    }
+
+    /// The bridge that brought the item, or `None` when somebody wrote it in Yunta.
+    #[must_use]
+    pub const fn bridge(&self) -> Option<&BridgeName> {
+        match self {
+            Self::Workspace => None,
+            Self::Bridge(name) => Some(name),
+        }
+    }
+}
+
+impl From<BridgeName> for WorkItemSource {
+    fn from(name: BridgeName) -> Self {
+        Self::Bridge(name)
+    }
+}
+
+impl fmt::Display for WorkItemSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WorkItemSource {
+    type Err = IdError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw == WORKSPACE {
+            return Ok(Self::Workspace);
+        }
+        BridgeName::parse(raw).map(Self::Bridge)
+    }
+}
+
+impl Serialize for WorkItemSource {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkItemSource {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// What a bridge says of an item under names of its own, such as `repository` → `acme/shop`.
+pub type Facts = BTreeMap<FactName, String>;
+
+/// The labels and the facts of an item, or the ones a rule asks for.
+#[derive(Debug, Clone, Copy)]
+pub struct Marks<'a> {
+    pub labels: &'a [String],
+    pub facts: &'a Facts,
+}
+
+static NO_FACTS: Facts = Facts::new();
+
+impl Marks<'_> {
+    /// The marks of words nobody marked.
+    #[must_use]
+    pub fn none() -> Marks<'static> {
+        Marks {
+            labels: &[],
+            facts: &NO_FACTS,
+        }
+    }
+
+    /// Whether every one of `wanted` is here, in any case. What a rule wants of a fact can hold `*`
+    /// for any text and `?` for any character.
+    #[must_use]
+    pub fn include(self, wanted: Marks<'_>) -> bool {
+        let labelled = |wanted: &String| self.labels.iter().any(|l| l.eq_ignore_ascii_case(wanted));
+        wanted.labels.iter().all(labelled)
+            && wanted.facts.iter().all(|(name, wanted)| {
+                self.facts
+                    .get(name)
+                    .is_some_and(|fact| glob_match_ci(wanted, fact))
+            })
     }
 }
 
@@ -190,9 +268,9 @@ pub struct WorkItemTarget {
     pub priority: WorkItemPriority,
 }
 
-/// What a person asked for in a command on the ticket, such as
-/// `/yunta run yunta/fix --project mobile Fix the cart`. What they left out is decided by the
-/// rules, then by the connector's target. Not [`WorkItemTarget`], the connector's own default.
+/// What a person asked for in a command, such as `run yunta/fix --project mobile Fix the cart`.
+/// What they left out is decided by the rules, then by the bridge's target. Not
+/// [`WorkItemTarget`], the bridge's own default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AskedWork {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,7 +279,7 @@ pub struct AskedWork {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
-    /// The person's own words. The run works from them in place of the ticket's body.
+    /// The person's own words. The run works from them in place of the item's body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
 }
@@ -210,8 +288,8 @@ pub struct AskedWork {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkItemTriggerActor {
     pub external_account_id: String,
-    /// Whether the connector knows this person as one of the organization's own.
-    /// Not [`ContentTrust`], which also covers whoever wrote the ticket.
+    /// Whether the bridge knows this person as one of the organization's own.
+    /// Not [`ContentTrust`], which also covers whoever wrote the item.
     #[serde(default)]
     pub trusted: bool,
 }
@@ -230,27 +308,33 @@ pub struct WorkItemPayload {
     #[serde(default)]
     pub body_markdown: String,
     #[serde(default)]
-    pub issue_type: Option<String>,
-    #[serde(default)]
     pub labels: Vec<String>,
-    #[serde(default)]
-    pub acceptance_criteria: Vec<String>,
+    /// What the bridge knows of the item beside its words. Rules, expressions and the names of
+    /// branches ask for a fact by its name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: Facts,
     #[serde(default)]
     pub artifacts: Vec<WorkItemArtifact>,
 }
 
-/// Outbound bridge callback metadata for status comments and transitions.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct WorkItemCallback {
-    pub bridge: String,
-    pub thread_ref: String,
+impl WorkItemPayload {
+    #[must_use]
+    pub fn marks(&self) -> Marks<'_> {
+        Marks {
+            labels: &self.labels,
+            facts: &self.facts,
+        }
+    }
 }
 
 /// Canonical inbound work-item envelope submitted via `ingestion.submit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkItemEnvelope {
     pub source: WorkItemSource,
+    /// The item as people of its tool name it.
     pub external_id: String,
+    /// What names the item among all there are. Two envelopes are about one item when their
+    /// fingerprints are the same text, so a bridge always writes it in one way.
     pub fingerprint: String,
     pub idempotency_key: String,
     pub target: WorkItemTarget,
@@ -262,17 +346,15 @@ pub struct WorkItemEnvelope {
     /// Present when a person's command sent this, absent for a label or any other event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<AskedWork>,
-    /// The ticket as it was before the event that sent this, when the event only changed it. A
+    /// The item as it was before the event that sent this, when the event only changed it. A
     /// rule that already held then starts nothing, because an earlier event started its run.
-    /// Absent for a ticket that is new to Yunta and for a command.
+    /// Absent for an item that is new to Yunta and for a command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<WorkItemPayload>,
-    #[serde(default)]
-    pub callback: Option<WorkItemCallback>,
 }
 
 /// Where a piece of work of an envelope goes, and what its run is given. One envelope can have
-/// several. Not [`WorkItemTarget`], the connector's own default, which a rule or a person replaces.
+/// several. Not [`WorkItemTarget`], the bridge's own default, which a rule or a person replaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Destination {
     /// The team the work is for, on a server that has teams.
@@ -287,7 +369,7 @@ pub struct Destination {
 }
 
 impl Destination {
-    /// The connector's own target, for work no rule and no person sends elsewhere.
+    /// The bridge's own target, for work no rule and no person sends elsewhere.
     #[must_use]
     pub fn of_target(target: &WorkItemTarget) -> Self {
         Self {
@@ -301,18 +383,18 @@ impl Destination {
 }
 
 /// Which work an event asks for. Two events with one key ask for the same work, so the second joins
-/// the run of the first. Not the ticket: one ticket can need work in several projects, for several
+/// the run of the first. Not the item: one item can need work in several projects, for several
 /// teams, with several workflows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncidentKey {
-    /// The ticket, or whatever else the event comes from.
+    /// The item the event is about.
     pub fingerprint: String,
     pub project_id: String,
     pub workspace: Option<String>,
     /// `None` when somebody unknown chose it in place of the configured one. All that they choose
-    /// on a ticket is one work, or each workflow there is would give them another run.
+    /// on an item is one work, or each workflow there is would give them another run.
     pub workflow: Option<String>,
-    /// Digest of the words of a person the connector or the server knows.
+    /// Digest of the words of a person the bridge or the server knows.
     pub words: Option<Digest>,
 }
 
@@ -372,8 +454,8 @@ impl Cooldown {
 }
 
 /// Workflow input bindings overlaid onto a [`WorkItemEnvelope`]'s implicit metadata
-/// (`request`, `work_item_id`, `work_item_source`, `work_item_title`, `issue_type`,
-/// `work_item_labels`, and `artifact_*`).
+/// (`request`, `work_item_id`, `work_item_source`, `work_item_title`, `work_item_labels`,
+/// `work_item_facts`, and `artifact_*`).
 ///
 /// Keeps unrendered routing-rule expressions distinct from already-rendered literal
 /// values so user-approved inputs never trigger envelope expression substitution.
@@ -381,7 +463,7 @@ impl Cooldown {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestionInputBindings {
     /// Routing-rule `input_map` expressions (`payload.title`, `payload.body_markdown`,
-    /// `payload.issue_type`, `external_id`, `fingerprint`, or fallback constant)
+    /// `payload.facts.<name>`, `external_id`, `fingerprint`, or fallback constant)
     /// evaluated against the [`WorkItemEnvelope`].
     Expressions(BTreeMap<String, String>),
     /// Already-rendered literal values (such as owner-approved operation inputs or
@@ -390,47 +472,6 @@ pub enum IngestionInputBindings {
 }
 
 impl WorkItemEnvelope {
-    /// Builds the canonical GitHub Issue deduplication fingerprint (`github:<owner>/<repo>#<number>`).
-    #[must_use]
-    pub fn github_fingerprint(owner: &str, repo: &str, number: u64) -> String {
-        format!("github:{owner}/{repo}#{number}")
-    }
-
-    /// Builds the canonical Jira Issue deduplication fingerprint (`jira:<site_id>:<issue_key>`).
-    #[must_use]
-    pub fn jira_fingerprint(site_id: &str, issue_key: &str) -> String {
-        format!("jira:{site_id}:{issue_key}")
-    }
-
-    /// Classifies GitHub `author_association` into [`ContentTrust`].
-    #[must_use]
-    pub fn trust_from_github_association(author_association: &str) -> ContentTrust {
-        match author_association.to_ascii_uppercase().as_str() {
-            "MEMBER" | "OWNER" => ContentTrust::Internal,
-            _ => ContentTrust::ExternalUntrusted,
-        }
-    }
-
-    /// Classifies Jira account type and group membership into [`ContentTrust`].
-    #[must_use]
-    pub fn trust_from_jira_account(
-        account_type: &str,
-        actor_groups: &[String],
-        allowed_org_groups: &[String],
-    ) -> ContentTrust {
-        if !account_type.eq_ignore_ascii_case("atlassian") {
-            return ContentTrust::ExternalUntrusted;
-        }
-        if !allowed_org_groups.is_empty()
-            && !allowed_org_groups
-                .iter()
-                .any(|g| actor_groups.iter().any(|ag| ag == g))
-        {
-            return ContentTrust::ExternalUntrusted;
-        }
-        ContentTrust::Internal
-    }
-
     /// What names this request, the same each time it is sent again. `None` when its sender gives it
     /// no key, and then nothing says that two envelopes are one request.
     #[must_use]
@@ -439,7 +480,7 @@ impl WorkItemEnvelope {
     }
 
     /// What the run works from beside the title: the words of the person who asked for it, or the
-    /// ticket's body when they wrote none.
+    /// item's body when they wrote none.
     #[must_use]
     pub fn body(&self) -> &str {
         self.asked
@@ -452,7 +493,8 @@ impl WorkItemEnvelope {
     /// Maps this envelope deterministically into workflow `inputs` (`request` defaults to
     /// `title + "\n\n" + body`, plus artifact digests and the typed `bindings`).
     ///
-    /// A command in a chat has no ticket, so its words are its title too. `request` says them once.
+    /// A command in a chat is about no item, so its words are its title too. `request` says them
+    /// once.
     #[must_use]
     pub fn to_workflow_inputs(
         &self,
@@ -474,12 +516,14 @@ impl WorkItemEnvelope {
         if !self.payload.title.is_empty() {
             inputs.insert("work_item_title".to_string(), self.payload.title.clone());
         }
-        if let Some(ref issue_type) = self.payload.issue_type {
-            inputs.insert("issue_type".to_string(), issue_type.clone());
-        }
         if !self.payload.labels.is_empty() {
             if let Ok(encoded) = serde_json::to_string(&self.payload.labels) {
                 inputs.insert("work_item_labels".to_string(), encoded);
+            }
+        }
+        if !self.payload.facts.is_empty() {
+            if let Ok(encoded) = serde_json::to_string(&self.payload.facts) {
+                inputs.insert(FACTS_INPUT.to_string(), encoded);
             }
         }
         for (idx, art) in self.payload.artifacts.iter().enumerate() {
@@ -494,10 +538,14 @@ impl WorkItemEnvelope {
                     let val = match source_expr.as_str() {
                         "payload.title" => self.payload.title.clone(),
                         "payload.body_markdown" => self.body().to_string(),
-                        "payload.issue_type" => self.payload.issue_type.clone().unwrap_or_default(),
                         "external_id" => self.external_id.clone(),
                         "fingerprint" => self.fingerprint.clone(),
-                        literal => literal.to_string(),
+                        other => match fact_asked_for(other) {
+                            Some(name) => {
+                                self.payload.facts.get(&name).cloned().unwrap_or_default()
+                            }
+                            None => other.to_string(),
+                        },
                     };
                     inputs.insert(dest_key.clone(), val);
                 }
@@ -512,6 +560,23 @@ impl WorkItemEnvelope {
     }
 }
 
+/// The input a run keeps the facts of its work item in.
+const FACTS_INPUT: &str = "work_item_facts";
+
+/// The facts of the work item a run started from, read back from the `inputs` of the run.
+#[must_use]
+pub fn facts_in(inputs: &BTreeMap<String, String>) -> Facts {
+    inputs
+        .get(FACTS_INPUT)
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default()
+}
+
+/// The fact `payload.facts.<name>` asks for, or `None` for any other text.
+fn fact_asked_for(expression: &str) -> Option<FactName> {
+    FactName::parse(expression.strip_prefix("payload.facts.")?).ok()
+}
+
 /// The project of a server that has no other registered.
 const DEFAULT_PROJECT: &str = "default";
 
@@ -520,33 +585,35 @@ fn named(raw: &str) -> Option<&str> {
     Some(raw.trim()).filter(|name| !name.is_empty())
 }
 
-/// Match predicate inside `server.ingestion.routing`.
+/// Match predicate inside `server.ingestion.routing`. What a rule leaves out holds for any item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct IngestionRouteMatch {
+    /// The bridge that brings the item.
     #[serde(default)]
-    pub source: Option<WorkItemSource>,
-    /// The project the envelope is for, or how its external id starts, such as `acme/shop`.
+    pub source: Option<BridgeName>,
+    /// The project the item is for before any rule: what the person asked for, or the bridge's
+    /// target.
     #[serde(default)]
-    pub repo_or_project: Option<String>,
+    pub project: Option<String>,
     #[serde(default)]
     pub labels: Vec<String>,
     #[serde(default)]
-    pub issue_type: Option<String>,
+    pub facts: Facts,
 }
 
 impl IngestionRouteMatch {
-    /// Whether this holds for `envelope` with the ticket as `payload` has it. `project` is the one
-    /// the envelope is for before any rule: what the person asked for, or the connector's target.
+    /// Whether this holds for `envelope` with the item as `payload` has it, for work in `project`.
     fn holds(&self, envelope: &WorkItemEnvelope, project: &str, payload: &WorkItemPayload) -> bool {
-        self.source.is_none_or(|source| source == envelope.source)
-            && self.repo_or_project.as_ref().is_none_or(|wanted| {
-                project == wanted || envelope.external_id.starts_with(wanted.as_str())
-            })
-            && (self.issue_type.is_none() || self.issue_type == payload.issue_type)
+        let wanted = Marks {
+            labels: &self.labels,
+            facts: &self.facts,
+        };
+        (self.source.is_none() || self.source.as_ref() == envelope.source.bridge())
             && self
-                .labels
-                .iter()
-                .all(|label| payload.labels.contains(label))
+                .project
+                .as_deref()
+                .is_none_or(|wanted| wanted == project)
+            && payload.marks().include(wanted)
     }
 }
 
@@ -570,11 +637,11 @@ pub struct IngestionRouteRule {
 /// `rules` are walked in order until one matches that does not say `continue`. A person who names a
 /// project leaves only the rules of that project. A workflow they name takes the place of the
 /// rule's when they are a `known_person`, and of the target's whoever they are. When no rule
-/// matches, the work goes where the person said, or to the connector's target.
+/// matches, the work goes where the person said, or to the bridge's target.
 ///
-/// An envelope that says how the ticket was `before` asks only for what its event brought: a rule
+/// An envelope that says how the item was `before` asks only for what its event brought: a rule
 /// that already held gives no destination, though it still ends the walk, and neither does the
-/// connector's target. So the answer can be empty.
+/// bridge's target. So the answer can be empty.
 #[must_use]
 pub fn plain_destinations(
     rules: &[IngestionRouteRule],
@@ -798,12 +865,21 @@ mod tests {
         assert_eq!(effective_adoption_level(3, 3, 0), AdoptionLevel::ReproOnly);
     }
 
-    /// A ticket with `labels`, for the connector's own `yunta/fix` in `shop`.
-    fn ticket(labels: &[&str]) -> WorkItemEnvelope {
+    fn tracker() -> BridgeName {
+        BridgeName::parse("tracker").unwrap()
+    }
+
+    fn facts(facts: &[(&str, &str)]) -> Facts {
+        let named = |(name, fact): &(&str, &str)| (FactName::parse(name).unwrap(), (*fact).into());
+        facts.iter().map(named).collect()
+    }
+
+    /// An item with `labels`, for the bridge's own `yunta/fix` in `shop`.
+    fn item(labels: &[&str]) -> WorkItemEnvelope {
         WorkItemEnvelope {
-            source: WorkItemSource::Github,
-            external_id: "acme/shop#7".into(),
-            fingerprint: "github:acme/shop#7".into(),
+            source: tracker().into(),
+            external_id: "cart-7".into(),
+            fingerprint: "tracker:cart-7".into(),
             idempotency_key: "7".into(),
             target: WorkItemTarget {
                 project_id: "shop".into(),
@@ -815,7 +891,6 @@ mod tests {
             payload: labelled(labels),
             asked: None,
             before: None,
-            callback: None,
         }
     }
 
@@ -828,7 +903,7 @@ mod tests {
         }
     }
 
-    /// A rule that sends the tickets with `label` to `workflow` in `project` with inputs of its own.
+    /// A rule that sends the items with `label` to `workflow` in `project` with inputs of its own.
     fn rule(label: &str, project: &str, workflow: &str) -> IngestionRouteRule {
         IngestionRouteRule {
             r#match: IngestionRouteMatch {
@@ -866,7 +941,7 @@ mod tests {
 
     #[test]
     fn a_rule_that_says_continue_leaves_the_next_ones_their_turn() {
-        let both = ticket(&["web", "app"]);
+        let both = item(&["web", "app"]);
         let (web, app) = (rule("web", "shop", "fix"), rule("app", "mobile", "fix"));
         let last = rule("web", "docs", "write");
 
@@ -880,9 +955,9 @@ mod tests {
             "the first match that does not say so ends the walk"
         );
         assert_eq!(
-            places(&[web, app], &ticket(&["other"])),
+            places(&[web, app], &item(&["other"])),
             ["shop yunta/fix"],
-            "a ticket no rule knows goes where the connector sends it"
+            "an item no rule knows goes where the bridge sends it"
         );
     }
 
@@ -894,13 +969,13 @@ mod tests {
             rule("urgent", "shop", "review"),
         ];
         assert_eq!(
-            places(&rules, &ticket(&["web", "urgent"])),
+            places(&rules, &item(&["web", "urgent"])),
             ["shop fix of web", "shop review of urgent"]
         );
     }
 
-    /// [`ticket`] with a command on it that names a project and a workflow, by somebody the
-    /// connector knows or not.
+    /// [`item`] with a command on it that names a project and a workflow, by somebody the bridge
+    /// knows or not.
     fn commanded(
         labels: &[&str],
         project: Option<&str>,
@@ -917,7 +992,7 @@ mod tests {
                 trusted,
                 ..WorkItemTriggerActor::default()
             },
-            ..ticket(labels)
+            ..item(labels)
         }
     }
 
@@ -943,12 +1018,71 @@ mod tests {
                 assert_eq!(
                     at(label, "yunta/fix", known),
                     is("yunta/fix", false),
-                    "{label}: it is the connector's own"
+                    "{label}: it is the bridge's own"
                 );
             }
         }
         let fed = commanded(&["web"], None, Some("review"), false);
         assert_eq!(places(&rules, &fed), ["shop fix of web"]);
+    }
+
+    /// Nothing in Yunta knows this bridge or its facts, and a rule asks for them all the same.
+    #[test]
+    fn a_rule_asks_a_bridge_nobody_knows_for_its_own_facts() {
+        let marked = |labels: &[&str], of: &[(&str, &str)]| {
+            let mut item = item(labels);
+            item.payload.facts = facts(of);
+            item
+        };
+        let holds = |change: fn(&mut IngestionRouteMatch), item: &WorkItemEnvelope| {
+            let mut asked = IngestionRouteMatch {
+                source: Some(tracker()),
+                labels: vec!["Web".into()],
+                facts: facts(&[("team", "check*"), ("kind", "Bug")]),
+                ..IngestionRouteMatch::default()
+            };
+            change(&mut asked);
+            let rule = IngestionRouteRule {
+                r#match: asked,
+                ..rule("any", "mobile", "fix")
+            };
+            places(&[rule], item) == ["mobile fix of any"]
+        };
+        let found = marked(&["web"], &[("team", "Checkout"), ("kind", "bug")]);
+        assert!(holds(|_| (), &found), "in any case, and `*` for the rest");
+        assert!(holds(|asked| asked.source = None, &found));
+
+        assert!(!holds(
+            |asked| asked.source = BridgeName::parse("chat").ok(),
+            &found
+        ));
+        for less in [
+            marked(&["web"], &[("team", "Checkout")]),
+            marked(&["web"], &[("team", "Payments"), ("kind", "bug")]),
+            marked(&[], &[("team", "Checkout"), ("kind", "bug")]),
+        ] {
+            assert!(!holds(|_| (), &less), "{:?}", less.payload);
+        }
+        let typed = WorkItemEnvelope {
+            source: WorkItemSource::Workspace,
+            ..found
+        };
+        assert!(!holds(|_| (), &typed), "no bridge brought it");
+    }
+
+    #[test]
+    fn a_source_is_one_word() {
+        let read = |word: &str| serde_json::from_value::<WorkItemSource>(word.into());
+        for (word, source) in [
+            ("workspace", WorkItemSource::Workspace),
+            ("tracker", tracker().into()),
+        ] {
+            assert_eq!(read(word).unwrap(), source);
+            assert_eq!(serde_json::to_value(&source).unwrap(), word);
+        }
+        for none in ["", "Tracker", "acme/tracker"] {
+            assert!(read(none).is_err(), "{none}");
+        }
     }
 
     #[test]
@@ -979,13 +1113,13 @@ mod tests {
 
         let by_project = IngestionRouteRule {
             r#match: IngestionRouteMatch {
-                repo_or_project: Some("mobile".into()),
+                project: Some("mobile".into()),
                 ..IngestionRouteMatch::default()
             },
             ..rule("web", "mobile", "release")
         };
         let rules = [by_project];
-        assert_eq!(places(&rules, &ticket(&["web"])), ["shop yunta/fix"]);
+        assert_eq!(places(&rules, &item(&["web"])), ["shop yunta/fix"]);
         assert_eq!(
             places(&rules, &asks(Some("mobile"), None)),
             ["mobile release of web"],
@@ -994,14 +1128,14 @@ mod tests {
     }
 
     #[test]
-    fn an_event_that_changed_a_ticket_asks_only_for_what_it_brought() {
+    fn an_event_that_changed_an_item_asks_only_for_what_it_brought() {
         let rules = [
             and_the_next(rule("web", "shop", "fix")),
             rule("app", "mobile", "fix"),
         ];
         let changed = |before: &[&str], now: &[&str]| WorkItemEnvelope {
             before: Some(labelled(before)),
-            ..ticket(now)
+            ..item(now)
         };
         assert_eq!(
             places(&rules, &changed(&["web"], &["web", "app"])),
@@ -1010,7 +1144,7 @@ mod tests {
         assert!(places(&rules, &changed(&["web"], &["web", "later"])).is_empty());
         assert!(
             places(&rules, &changed(&[], &["later"])).is_empty(),
-            "the connector's own target is no news either"
+            "the bridge's own target is no news either"
         );
 
         let first_only = [rule("web", "shop", "fix"), rule("app", "mobile", "fix")];
@@ -1029,7 +1163,7 @@ mod tests {
                     words: words.map(Into::into),
                     ..AskedWork::default()
                 }),
-                ..ticket(&[])
+                ..item(&[])
             };
             envelope.to_workflow_inputs(&IngestionInputBindings::Expressions(
                 of_the_body.clone().into(),
@@ -1067,20 +1201,19 @@ mod tests {
             payload: WorkItemPayload {
                 title: "Check this order".into(),
                 body_markdown: "Details".into(),
-                issue_type: Some("Incident".into()),
                 labels: vec!["urgent".into()],
-                acceptance_criteria: Vec::new(),
+                facts: facts(&[("kind", "Incident")]),
                 artifacts: Vec::new(),
             },
             asked: None,
             before: None,
-            callback: None,
         };
 
         let raw_map: BTreeMap<String, String> = [
             ("a-title".into(), "payload.title".into()),
             ("b-body".into(), "payload.body_markdown".into()),
-            ("c-type".into(), "payload.issue_type".into()),
+            ("c-kind".into(), "payload.facts.kind".into()),
+            ("c-none".into(), "payload.facts.team".into()),
             ("d-ext".into(), "external_id".into()),
             ("e-fp".into(), "fingerprint".into()),
             ("f-plain".into(), "ORD-42".into()),
@@ -1098,8 +1231,8 @@ mod tests {
             Some("payload.body_markdown")
         );
         assert_eq!(
-            rendered_literals.get("c-type").map(String::as_str),
-            Some("payload.issue_type")
+            rendered_literals.get("c-kind").map(String::as_str),
+            Some("payload.facts.kind")
         );
         assert_eq!(
             rendered_literals.get("d-ext").map(String::as_str),
@@ -1138,9 +1271,11 @@ mod tests {
             Some("Details")
         );
         assert_eq!(
-            rendered_exprs.get("c-type").map(String::as_str),
+            rendered_exprs.get("c-kind").map(String::as_str),
             Some("Incident")
         );
+        assert_eq!(rendered_exprs["c-none"], "", "nobody said that fact");
+        assert_eq!(facts_in(&rendered_exprs), env.payload.facts);
         assert_eq!(
             rendered_exprs.get("d-ext").map(String::as_str),
             Some("work-123")

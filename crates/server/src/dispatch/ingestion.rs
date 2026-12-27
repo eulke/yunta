@@ -1,4 +1,7 @@
-//! `ingestion.submit`: the runs an event of a ticket starts, and what its sender is told.
+//! `ingestion.submit`: the runs an event of a work item starts, and what its sender is told.
+//!
+//! A bridge sends it, and this module does not know which tool is behind one. The name of the bridge
+//! only tells whose accounts, facts and rules a request is about.
 //!
 //! One event can ask for work in several places, so it goes through three steps:
 //!
@@ -18,17 +21,18 @@
 //! Every destination leaves its record in the audit. The one of a run goes in the transaction that
 //! writes the run, so the two are never apart and the start pays for one commit.
 
-use super::routing::{join_rule_ids, stamp_rule_trace, trim_non_empty};
+use super::bridges::{bridge_of, not_linked, own_reference};
+use super::routing::{
+    join_rule_ids, project_required, stamp_rule_trace, trim_non_empty, workflow_required,
+    workspace_required,
+};
 use super::workspaces::{denied, permitted, Catalog};
 use super::*;
 use yunta_domain::ingestion::{
-    plain_destinations, ContentTrust, Destination, IngestionInputBindings, WorkItemEnvelope,
-    WorkItemPayload, WorkItemSource,
+    plain_destinations, AskedWork, ContentTrust, Destination, IngestionInputBindings,
+    WorkItemEnvelope, WorkItemPayload, WorkItemSource,
 };
-use yunta_domain::routing::{
-    extract_github_repository, extract_jira_site_id, rule_matches, AutomationRule,
-    AutomationSource, RoutingInput,
-};
+use yunta_domain::routing::{rule_matches, AutomationRule, NamedPlace, RoutingInput};
 use yunta_domain::workspaces::{Access, Workspace};
 use yunta_engine::engine::{Engine, PreloadedStartConfig, WorkToAdmit};
 use yunta_protocol::methods::{
@@ -41,22 +45,22 @@ const DEFAULT_PROJECT: &str = "default";
 
 /// Who an envelope comes from.
 struct Sender {
+    /// Whose access decides: whoever calls, the person a bridge brings the item for, or the bridge
+    /// itself when nobody in particular did.
+    auth: AuthContext,
+    /// Who the runs are recorded for.
     actor: Actor,
-    /// Whether an administrator tied their account elsewhere to a person of this server.
-    mapped: bool,
+    /// Whether the server or the bridge knows them as one of the organization's own.
+    known: bool,
 }
 
 /// An envelope and what all of its destinations have in common.
 struct Submission<'a> {
     auth: &'a AuthContext,
-    surface: Surface,
     at_ms: i64,
-    /// Who the runs are recorded for: the person a connector speaks for, or whoever calls.
-    starter: Actor,
+    sender: Sender,
     envelope: WorkItemEnvelope,
     cooldown_ms: Option<i64>,
-    /// Whether the connector, the grants of the teams or this daemon know whoever sent this.
-    known_person: bool,
     catalog: Catalog,
     /// The checked configuration of the default project, when it is the only project and no policy
     /// or scope has more to say. A run in it needs no other check.
@@ -66,12 +70,14 @@ struct Submission<'a> {
 impl Submission<'_> {
     /// What the audit keeps of the work for `to`: allowed, or refused for `error`.
     fn record(&self, to: &Destination, error: Option<&ProtocolError>) -> AuditRecord {
+        let Sender { auth, actor, .. } = &self.sender;
         AuditRecord {
             seq: 0,
             timestamp_ms: self.at_ms,
-            actor_id: self.auth.actor_id.clone(),
-            role: self.auth.role,
-            surface: self.surface,
+            actor_id: actor.id.clone(),
+            relayed_by: actor.relayed_by.clone(),
+            role: auth.role,
+            surface: actor.via,
             method: Method::IngestionSubmit.name().into(),
             allowed: error.is_none(),
             error_code: error.map(|error| error.code),
@@ -102,17 +108,9 @@ impl Dispatcher {
             // Without a place to go to there is one thing to record: the call itself.
             nowhere => {
                 let error = nowhere.err();
-                self.record_audit(
-                    at_ms,
-                    &auth.actor_id,
-                    auth.role,
-                    surface,
-                    Method::IngestionSubmit.name(),
-                    error.is_none(),
-                    error.as_ref().map(|error| error.code),
-                    error.as_ref().and_then(|error| error.rule.clone()),
-                )
-                .await;
+                let method = Method::IngestionSubmit.name();
+                self.record_audit(at_ms, auth, surface, method, error.as_ref())
+                    .await;
                 return error.map_or_else(|| to_val(IngestionSubmitResult::default()), Err);
             }
         };
@@ -135,7 +133,7 @@ impl Dispatcher {
             self.outbox.notify_deliveries();
         }
         if answer.runs.is_empty() {
-            // A ticket can be read by people who do not know the projects of a team.
+            // A bridge can write this where people read it who do not know the projects of a team.
             let names_them = auth.role != Role::BridgeRelay || sent.catalog.revision == 0;
             return Err(no_run_anywhere(answer.refused, names_them));
         }
@@ -155,30 +153,26 @@ impl Dispatcher {
             mut envelope,
             cooldown_ms,
         } = parse_params(params)?;
-        let caller = Actor::person(&auth.actor_id, surface);
-        let sender = self.sender_of(&envelope, auth, caller)?;
-        let catalog = self.catalog()?;
-        let managed = catalog.revision > 0;
-        let relayed = auth.role == Role::BridgeRelay;
         if envelope.target.work_item.is_some()
             || envelope.fingerprint.starts_with("workspace:")
             || envelope.source == WorkItemSource::Workspace
-            || (envelope.source == WorkItemSource::Slack && (managed || !relayed))
         {
             return Err(denied());
         }
+        let catalog = self.catalog()?;
+        let managed = catalog.revision > 0;
+        let sender = self.sender_of(&envelope, auth, surface, managed)?;
 
-        let known_person = managed || !relayed || sender.mapped || envelope.trigger_actor.trusted;
         let asked = envelope.asked.as_ref();
         let asked_project = asked.and_then(|asked| trim_non_empty(asked.project.as_deref()));
         let asked_workspace = asked.and_then(|asked| trim_non_empty(asked.workspace.as_deref()));
-        if !known_person && (asked_project.is_some() || asked_workspace.is_some()) {
-            // A comment on a public issue would start work in another project, and the connector
-            // would publish there what comes of it.
+        if !sender.known && (asked_project.is_some() || asked_workspace.is_some()) {
+            // Words anybody can write would start work in another project, and the bridge would
+            // publish there what comes of it.
             return Err(ProtocolError::new(
                 ErrorCode::Forbidden,
                 Some("untrusted_destination"),
-                "Only a member of the organization, or somebody an administrator mapped to an identity, can choose the project or the workspace. Leave `--project` and `--workspace` out, or have one of them send the command.",
+                "Only a member of the organization, or somebody whose account is linked to a person, can choose the project or the workspace. Leave both out, or have one of them ask.",
             ));
         }
         if !managed && (asked_workspace.is_some() || envelope.target.workspace.is_some()) {
@@ -212,24 +206,17 @@ impl Dispatcher {
 
         let mut checked = None;
         let places = if managed {
-            let mut person = auth.clone();
-            if relayed {
-                let from_tickets = matches!(
-                    envelope.source,
-                    WorkItemSource::Github | WorkItemSource::Jira
-                );
-                if !from_tickets || sender.actor.relayed_by.is_none() {
-                    return Err(denied());
-                }
-                person.actor_id = sender.actor.id.clone();
-                person.groups.clear();
+            if auth.role == Role::BridgeRelay {
                 envelope.content_trust = ContentTrust::ExternalUntrusted;
             }
-            managed_destinations(&catalog, &person, &envelope)?
+            let installed = |project: &str, workflow: &str| {
+                self.workflow_available(project, workflow).unwrap_or(false)
+            };
+            managed_destinations(&catalog, &sender.auth, &envelope, installed)?
         } else if only_project {
             let config = self.config_for_start(&engine, auth.remote).await?;
-            let places =
-                plain_destinations(&config.config.run.ingestion_routes, &envelope, known_person);
+            let routes = &config.config.run.ingestion_routes;
+            let places = plain_destinations(routes, &envelope, sender.known);
             checked = Some(config);
             places
         } else {
@@ -240,74 +227,82 @@ impl Dispatcher {
                     .map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
                     })?;
-            plain_destinations(
-                &loaded.effective.run.ingestion_routes,
-                &envelope,
-                known_person,
-            )
+            let routes = &loaded.effective.run.ingestion_routes;
+            plain_destinations(routes, &envelope, sender.known)
         };
         let sent = Submission {
             auth,
-            surface,
             at_ms,
-            starter: sender.actor,
+            sender,
             envelope,
             cooldown_ms,
-            known_person,
             catalog,
             only_project: checked,
         };
         Ok((sent, places))
     }
 
-    /// Who sent `envelope`: the person a connector speaks for, so that a run names whoever asked
-    /// for it and not the account of the connector, or the `caller` itself.
+    /// Who sent `envelope`: whoever calls, or the person a bridge brings it for, so that a run names
+    /// whoever asked for it and not the bridge. An item nobody in particular brought is the bridge's
+    /// own, and a workspace gives access to the name of a bridge as to any other.
+    ///
+    /// On a server with workspaces nobody is let in by an account that is not linked. On a plain one
+    /// they are recorded by it, and `known` says how much of what they write counts.
     fn sender_of(
         &self,
         envelope: &WorkItemEnvelope,
         auth: &AuthContext,
-        caller: Actor,
+        surface: Surface,
+        managed: bool,
     ) -> Result<Sender, ProtocolError> {
-        let account = envelope.trigger_actor.external_account_id.trim();
-        if auth.role != Role::BridgeRelay || account.is_empty() {
+        if auth.role != Role::BridgeRelay {
             return Ok(Sender {
-                actor: caller,
-                mapped: false,
+                auth: auth.clone(),
+                actor: auth.actor(surface),
+                known: true,
             });
         }
-        let through = |connector: &str| {
-            let callback = envelope.callback.as_ref();
-            callback.is_some_and(|c| c.bridge.to_ascii_lowercase().contains(connector))
-        };
-        let provider = match envelope.source {
-            WorkItemSource::Schedule
-                if envelope.fingerprint.starts_with("slack:")
-                    || envelope.external_id.starts_with("slack:")
-                    || through("slack") =>
-            {
-                "slack"
-            }
-            WorkItemSource::Schedule
-                if envelope.fingerprint.starts_with("github:") || through("github") =>
-            {
-                "github"
-            }
-            WorkItemSource::Schedule
-                if envelope.fingerprint.starts_with("jira:") || through("jira") =>
-            {
-                "jira"
-            }
-            other => other.as_str(),
-        };
-        let identity = self.engine.resolve_identity_mapping(provider, account)?;
+        let bridge = bridge_of(auth)?;
+        if envelope.source.bridge() != Some(&bridge) {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("bridge_source"),
+                format!(
+                    "`{bridge}` brings its own items, and this one says it is of `{}`",
+                    envelope.source
+                ),
+            ));
+        }
+        own_reference(Some(&bridge), &envelope.fingerprint)?;
+
+        let known = managed || envelope.trigger_actor.trusted;
+        let itself = auth.actor(Surface::Bridge);
+        let account = &envelope.trigger_actor.external_account_id;
+        if account.trim().is_empty() {
+            return Ok(Sender {
+                auth: auth.clone(),
+                actor: itself,
+                known,
+            });
+        }
+        if let Some(person) = self.linked_person(auth, &bridge, account, None)? {
+            return Ok(Sender {
+                actor: person.actor(Surface::Bridge),
+                auth: person,
+                known: true,
+            });
+        }
+        if managed {
+            return Err(not_linked(&bridge, account));
+        }
         Ok(Sender {
-            mapped: identity.is_some(),
+            auth: auth.clone(),
             actor: Actor {
-                kind: ActorKind::Person,
-                id: identity.unwrap_or_else(|| format!("{provider}:{account}")),
-                via: Surface::Bridge,
-                relayed_by: Some(auth.actor_id.clone()),
+                id: format!("{bridge}:{account}"),
+                relayed_by: Some(bridge.to_string()),
+                ..itself
             },
+            known,
         })
     }
 
@@ -320,7 +315,8 @@ impl Dispatcher {
     ) -> Result<IngestedRun, ProtocolError> {
         let outcome = Box::pin(self.start_or_join(sent, to)).await;
         if let Err(error) = &outcome {
-            self.audit.record_entry(sent.record(to, Some(error))).await;
+            // best-effort: a row the store does not take stays queued for the next flush.
+            let _ = self.audit.record(sent.record(to, Some(error))).await;
         }
         outcome
     }
@@ -362,7 +358,7 @@ impl Dispatcher {
         let work = WorkToAdmit {
             envelope: sent.envelope.clone(),
             destination: to.clone(),
-            known_person: sent.known_person,
+            known_person: sent.sender.known,
             cooldown_ms: sent.cooldown_ms,
         };
         let audit_row = AuditLog::store_row(&sent.record(to, None));
@@ -370,14 +366,14 @@ impl Dispatcher {
             .admit_work_item(
                 &work,
                 policy.as_ref(),
-                &sent.starter,
+                &sent.sender.actor,
                 Some(config),
                 audit_row,
                 !remote,
             )
             .await?;
         if let Some(run) = &admitted.to_drive {
-            self.drive_on(&engine, run, sent.starter.clone(), remote, true)
+            self.drive_on(&engine, run, sent.sender.actor.clone(), remote, true)
                 .await?;
         }
         if let Some(workspace) = &to.workspace {
@@ -422,7 +418,7 @@ fn in_scope(scope: &str, project: &str) -> Result<(), ProtocolError> {
 
 /// The error of a call that leaves every one of its destinations without a run. Whoever sent the
 /// event reads in its code and rule whether to send it again, so a reason that passes by itself
-/// goes first. That somebody may not start work there goes last: a connector tells that to nobody,
+/// goes first. That somebody may not start work there goes last: a bridge tells that to nobody,
 /// and the other reasons with it. It is the error of one destination as it is, and with
 /// `names_them` its message tells each of several.
 fn no_run_anywhere(refused: Vec<RefusedDestination>, names_them: bool) -> ProtocolError {
@@ -459,156 +455,152 @@ fn no_run_anywhere(refused: Vec<RefusedDestination>, names_them: bool) -> Protoc
     .with_data(json!({ "refused": refused }))
 }
 
-/// Every place `envelope` asks for work in, on a server with workspaces, for the grants of
-/// `person`.
+/// What a rule of a team gives an envelope: the projects it can go to there, of which it goes to one,
+/// and the workflow to run.
+struct Offer<'a> {
+    team: &'a Workspace,
+    rule: &'a AutomationRule,
+    projects: Vec<&'a str>,
+    /// `None` when neither the envelope nor the rule says one.
+    workflow: Option<&'a str>,
+}
+
+/// Every place `envelope` asks for work in, on a server with workspaces, for the grants of `person`.
 ///
-/// Each rule that holds and that `person` may run gives a destination, in whatever team, project or
-/// workflow. The project of the token or of the connector's target only narrows the rules that
-/// count, and a workflow that is said takes the place of the rule's. Whether the workflow is there
-/// is for the admission to find out, so a rule that names a missing one is told and not passed
-/// over.
+/// Each team decides with its own rules ([`Workspace::deciding_rules`]), and each rule that `person`
+/// may run gives a destination. The project of the token or of the bridge's target only narrows the
+/// rules that count, and a workflow that is said takes the place of the rule's. Whether the workflow
+/// is there is for the admission to find out, so a rule that names a missing one is told and not
+/// passed over.
 ///
-/// A command that names a project says where its work goes, so the project has to have one team or
-/// the command has to name it too: whoever wrote it can answer. Nobody can for a label, so a
-/// project that several teams share is no reason to refuse one that their rules know.
+/// A rule with a workflow says that work starts, so an item that several of them hold for gets a run
+/// in each place. A default only says where requests go, so a command that fits several is answered
+/// with the question of which one, as when it names a project that several teams share: whoever wrote
+/// it can answer. Nobody can for an event, so all the places that are clear get their run.
 ///
-/// When the envelope says how the ticket was `before`, a rule that already held gives nothing, and
-/// neither does an event of a ticket that no rule knows: a team hears of every edit in its tracker,
-/// and most are not for Yunta. For any other envelope that no rule holds for, the work goes where it
-/// says if it says all of it, and is `denied` otherwise.
+/// When an event says how the item was `before`, a rule that already held gives nothing, and neither
+/// does an item that no rule knows: a team hears of every edit in its tool, and most are not for
+/// Yunta. For any other envelope that no rule holds for, the work goes where it says if it says all
+/// of it, and is `denied` otherwise. No project is guessed for it, because it starts at once and
+/// nobody confirms it.
 fn managed_destinations(
     catalog: &Catalog,
     person: &AuthContext,
     envelope: &WorkItemEnvelope,
+    installed: impl Fn(&str, &str) -> bool,
 ) -> Result<Vec<Destination>, ProtocolError> {
-    let asked = envelope.asked.clone().unwrap_or_default();
+    let command = envelope.asked.as_ref();
+    let asked = |part: fn(&AskedWork) -> Option<&str>| trim_non_empty(command.and_then(part));
     let target = &envelope.target;
-    let said = |asked: &Option<String>, target: Option<&str>| {
-        let said = trim_non_empty(asked.as_deref()).or(trim_non_empty(target));
-        said.map(str::to_owned)
+    let asked_project = asked(|work| work.project.as_deref());
+    let project = asked_project.or(trim_non_empty(Some(&target.project_id)));
+    let workspace = asked(|work| work.workspace.as_deref());
+    let workspace = workspace.or(trim_non_empty(target.workspace.as_deref()));
+    let workflow = asked(|work| work.workflow.as_deref());
+    let workflow = workflow.or(trim_non_empty(Some(&target.workflow)));
+    let named = NamedPlace {
+        project,
+        // A command that names both says all of it, so a rule only leaves its trace on them.
+        workflow: asked_project.and(workflow),
     };
-    let workspace = said(&asked.workspace, target.workspace.as_deref());
-    let project = said(&asked.project, Some(&target.project_id));
-    let workflow = said(&asked.workflow, Some(&target.workflow));
 
-    let runs_it = |team: &Workspace| {
-        project
-            .as_ref()
-            .is_none_or(|project| permitted(team, person, project, Access::Run))
+    let words = words_of(&envelope.payload, envelope.body());
+    let item = read_by_rules(envelope, &envelope.payload, &words);
+    // What a command asks for is asked now, whatever the item was.
+    let before = envelope.before.as_ref().filter(|_| command.is_none());
+    let words_before = before.map_or_else(String::new, |was| words_of(was, &was.body_markdown));
+    let held_before = |rule: &AutomationRule| {
+        before.is_some_and(|was| rule_matches(rule, &read_by_rules(envelope, was, &words_before)))
     };
-    let teams: Vec<&Workspace> = match &workspace {
-        Some(named) => {
-            let team = catalog.get(named)?;
-            if !runs_it(team) {
-                return Err(denied());
+
+    let may_run = |team: &Workspace, project: &str| permitted(team, person, project, Access::Run);
+    let open = |team: &Workspace| project.is_none_or(|project| may_run(team, project));
+    let teams: Vec<&Workspace> = match workspace {
+        Some(id) => vec![Some(catalog.get(id)?)
+            .filter(|team| open(team))
+            .ok_or_else(denied)?],
+        None if asked_project.is_some() => {
+            let teams = catalog.workspaces_for(person, named, &item, Access::Run);
+            if teams.len() > 1 {
+                return Err(workspace_required(
+                    teams.iter().map(|team| team.id.as_str()),
+                ));
             }
-            vec![team]
+            teams
         }
-        None => catalog.items.iter().filter(|team| runs_it(team)).collect(),
-    };
-    let asked_project = trim_non_empty(asked.project.as_deref());
-    if let (Some(project), [_, _, ..]) = (asked_project, teams.as_slice()) {
-        return Err(ProtocolError::invalid(
-            "workspace_required",
-            format!("Several workspaces share project `{project}`. Add `--workspace` to say which one this is for."),
-        ));
-    }
-
-    let source = AutomationSource::from_work_item_source(envelope.source);
-    let repository = extract_github_repository(envelope);
-    let site = extract_jira_site_id(envelope);
-    let holds = |rule: &AutomationRule, payload: &WorkItemPayload, body: &str| {
-        let text = match body.trim() {
-            "" => payload.title.clone(),
-            _ => format!("{}\n{body}", payload.title),
-        };
-        source.is_some_and(|source| {
-            let ticket = RoutingInput {
-                source,
-                text: &text,
-                channel_id: None,
-                repository: repository.as_deref(),
-                issue_key: (source == AutomationSource::Jira).then_some(&envelope.external_id),
-                site_id: site.as_deref(),
-                external_id: Some(&envelope.external_id),
-                labels: &payload.labels,
-                issue_type: payload.issue_type.as_deref(),
-            };
-            rule_matches(rule, &ticket)
-        })
+        None => catalog.items.iter().filter(|team| open(team)).collect(),
     };
 
-    let mut any_holds = false;
-    let mut found: Vec<(Destination, Vec<&AutomationRule>)> = Vec::new();
+    let mut offers: Vec<Offer<'_>> = Vec::new();
     for team in &teams {
-        for rule in &team.automations {
-            let counts = match (asked_project, &workflow) {
-                // The command says all of it, so a rule only leaves its trace on what it names.
-                (Some(project), Some(workflow)) => {
-                    project == rule.project && *workflow == rule.workflow
-                }
-                _ => project
-                    .as_ref()
-                    .is_none_or(|project| *project == rule.project),
-            };
-            if !counts
-                || !permitted(team, person, &rule.project, Access::Run)
-                || !holds(rule, &envelope.payload, envelope.body())
-            {
-                continue;
-            }
-            any_holds = true;
-            let before = envelope.before.as_ref();
-            if before.is_some_and(|before| holds(rule, before, &before.body_markdown)) {
-                continue;
-            }
-            let to = Destination {
-                workspace: Some(team.id.clone()),
-                project_id: rule.project.clone(),
-                workflow: workflow.as_ref().unwrap_or(&rule.workflow).clone(),
-                workflow_chosen: false,
-                inputs: IngestionInputBindings::Literals(BTreeMap::new()),
-            };
-            match found.iter_mut().find(|(known, _)| *known == to) {
-                Some((_, rules)) => rules.push(rule),
-                None => found.push((to, vec![rule])),
+        for rule in team.deciding_rules(&item, named) {
+            let given = rule.project.as_deref().or(project);
+            let workflow = workflow.or(rule.workflow.as_deref());
+            let mut projects: Vec<&str> = team.projects.iter().map(String::as_str).collect();
+            projects.retain(|id| {
+                may_run(team, id)
+                    && match (given, workflow) {
+                        (Some(given), _) => given == *id,
+                        (None, Some(workflow)) => installed(id, workflow),
+                        (None, None) => true,
+                    }
+            });
+            // An edit asks for nothing by itself, so a default that starts to hold is no news.
+            let nothing_asked = before.is_some() && workflow.is_none();
+            if !projects.is_empty() && !nothing_asked && !held_before(rule) {
+                offers.push(Offer {
+                    team,
+                    rule,
+                    projects,
+                    workflow,
+                });
             }
         }
     }
-    if !any_holds {
-        if envelope.before.is_some() && envelope.asked.is_none() {
+
+    let clear = |offer: &Offer<'_>| offer.projects.len() == 1 && offer.workflow.is_some();
+    if command.is_some() || !offers.iter().any(clear) {
+        if let Some(question) = question_about(&offers) {
+            return Err(question);
+        }
+    }
+    let mut found: Vec<(Destination, Vec<&AutomationRule>)> = Vec::new();
+    for offer in &offers {
+        let ([project], Some(workflow)) = (offer.projects.as_slice(), offer.workflow) else {
+            continue;
+        };
+        let to = place_of(Some(&offer.team.id), project, workflow);
+        match found.iter_mut().find(|(known, _)| *known == to) {
+            Some((_, rules)) => rules.push(offer.rule),
+            None => found.push((to, vec![offer.rule])),
+        }
+    }
+    if found.is_empty() {
+        if before.is_some() {
             return Ok(Vec::new());
         }
-        let restricted = catalog.restricted(person);
-        let (Some(project_id), Some(workflow)) = (project, workflow) else {
+        let (Some(project), Some(workflow)) = (project, workflow) else {
             return Err(denied());
         };
-        if teams.is_empty() && restricted {
-            return Err(denied());
-        }
         let team = match teams.as_slice() {
-            [only] => Some(only.id.clone()),
-            _ if restricted => Some(catalog.single_workspace(person, &project_id)?),
+            [only] => Some(only.id.as_str()),
             // Somebody whose role runs the project without a team.
-            _ => None,
+            _ if !catalog.restricted(person) => None,
+            [] => return Err(denied()),
+            several => {
+                return Err(workspace_required(
+                    several.iter().map(|team| team.id.as_str()),
+                ))
+            }
         };
-        let to = Destination {
-            workspace: team,
-            project_id,
-            workflow,
-            workflow_chosen: false,
-            inputs: IngestionInputBindings::Literals(BTreeMap::new()),
-        };
-        found.push((to, Vec::new()));
+        return Ok(vec![place_of(team, project, workflow)]);
     }
     Ok(found
         .into_iter()
         .map(|(to, rules)| {
             let mut inputs = BTreeMap::new();
-            if let (Some(ids), Some(team), Some(source)) =
-                (join_rule_ids(&rules), &to.workspace, source)
-            {
-                stamp_rule_trace(&mut inputs, &ids, team, source);
+            if let (Some(ids), Some(team)) = (join_rule_ids(&rules), &to.workspace) {
+                stamp_rule_trace(&mut inputs, &ids, team, &envelope.source);
             }
             Destination {
                 inputs: IngestionInputBindings::Literals(inputs),
@@ -616,4 +608,54 @@ fn managed_destinations(
             }
         })
         .collect())
+}
+
+/// What there is to ask before `offers` can be places to go to, if anything.
+fn question_about(offers: &[Offer<'_>]) -> Option<ProtocolError> {
+    if offers.iter().any(|offer| offer.rule.is_default()) {
+        let teams = offers.iter().map(|offer| offer.team.id.as_str());
+        let teams: BTreeSet<&str> = teams.collect();
+        if teams.len() > 1 {
+            return Some(workspace_required(teams));
+        }
+        let projects = offers.iter().flat_map(|offer| &offer.projects);
+        let projects: BTreeSet<&str> = projects.copied().collect();
+        if projects.len() > 1 {
+            return Some(project_required(projects));
+        }
+    }
+    let without_workflow = offers.iter().any(|offer| offer.workflow.is_none());
+    without_workflow.then(workflow_required)
+}
+
+fn place_of(team: Option<&str>, project: &str, workflow: &str) -> Destination {
+    Destination {
+        workspace: team.map(str::to_owned),
+        project_id: project.to_owned(),
+        workflow: workflow.to_owned(),
+        workflow_chosen: false,
+        inputs: IngestionInputBindings::Literals(BTreeMap::new()),
+    }
+}
+
+/// The words of an item that rules read, where `body` can be what a person wrote in a command.
+fn words_of(payload: &WorkItemPayload, body: &str) -> String {
+    match body.trim() {
+        "" => payload.title.clone(),
+        _ => format!("{}\n{body}", payload.title),
+    }
+}
+
+/// The item of `envelope` as the rules read it, with the marks and `words` of `payload`.
+fn read_by_rules<'a>(
+    envelope: &'a WorkItemEnvelope,
+    payload: &'a WorkItemPayload,
+    words: &'a str,
+) -> RoutingInput<'a> {
+    RoutingInput {
+        source: &envelope.source,
+        text: words,
+        external_id: Some(&envelope.external_id),
+        marks: payload.marks(),
+    }
 }

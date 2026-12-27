@@ -7,6 +7,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
+use yunta_domain::event::{Actor, Surface};
+use yunta_domain::id::BridgeName;
+use yunta_domain::ingestion::WorkItemSource;
+use yunta_protocol::bridges::rule;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     Method, Role, TokenCreateParams, TokenCreatedView, TokenPurpose, TokenView,
@@ -32,7 +36,29 @@ const MAX_WEB_SESSIONS: usize = 4_096;
 /// HTTP cookie name carrying the browser session secret (`HttpOnly; SameSite=Strict` locally, `SameSite=Lax` remotely).
 pub const WEB_SESSION_COOKIE_NAME: &str = "yunta_session";
 
+/// The bridge that carries a request for a person of its tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relayed {
+    pub bridge: BridgeName,
+    /// What names the event of the tool the request comes from.
+    pub delivery: Option<String>,
+}
+
+impl Relayed {
+    /// The key the store keeps the delivery under once a request uses it up. Two bridges can name
+    /// an event of theirs the same.
+    #[must_use]
+    pub fn delivery_key(&self) -> Option<String> {
+        let delivery = self.delivery.as_ref()?;
+        Some(format!("{}:{delivery}", self.bridge))
+    }
+}
+
 /// Authenticated caller context attached to every RPC request.
+///
+/// It is always whoever the request is for. When a bridge asks for a person, it is that person with
+/// their own access and the bridge in `relayed`, so nothing that checks a caller has to know that
+/// there are bridges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthContext {
     pub actor_id: String,
@@ -46,6 +72,10 @@ pub struct AuthContext {
     /// Raw OIDC bearer JWT held only in memory for downstream RAG forwarding; never persisted to `web_sessions`.
     #[serde(skip)]
     pub oidc_token: Option<String>,
+    /// Absent for whoever calls by themselves. Never persisted: what a person starts through a
+    /// bridge goes on in their own name.
+    #[serde(skip)]
+    pub relayed: Option<Relayed>,
 }
 
 impl AuthContext {
@@ -59,6 +89,7 @@ impl AuthContext {
             remote: false,
             groups: Vec::new(),
             oidc_token: None,
+            relayed: None,
         }
     }
 
@@ -72,12 +103,47 @@ impl AuthContext {
             remote: true,
             groups: Vec::new(),
             oidc_token: None,
+            relayed: None,
         }
+    }
+
+    /// The person `subject`, for whom the bridge that holds this token asks: what they can do is
+    /// their own, and never more than the project the token is for.
+    #[must_use]
+    pub fn for_person(&self, subject: String, role: Role, relayed: Relayed) -> Self {
+        Self {
+            relayed: Some(relayed),
+            ..Self::remote_principal(subject, role, self.project.clone())
+        }
+    }
+
+    /// Whoever calls, as an event keeps them.
+    #[must_use]
+    pub fn actor(&self, surface: Surface) -> Actor {
+        Actor {
+            relayed_by: self.relayed.as_ref().map(|by| by.bridge.to_string()),
+            ..Actor::person(self.actor_id.clone(), surface)
+        }
+    }
+
+    /// Where what they ask for comes from.
+    #[must_use]
+    pub fn source(&self) -> WorkItemSource {
+        self.relayed
+            .as_ref()
+            .map_or(WorkItemSource::Workspace, |by| by.bridge.clone().into())
     }
 
     /// Checks whether this caller's role and project scope are authorized to invoke `method`.
     pub fn authorize(&self, method: Method) -> Result<(), ProtocolError> {
         if !self.role.can_invoke(method) {
+            if self.relayed.is_some() && Role::Approver.can_invoke(method) {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some(rule::TRUSTED_IDENTITY_MAPPING),
+                    "an approval through a bridge needs `trusted_identity_mapping: true` in the signed policy of the organization; without it, answer in Yunta",
+                ));
+            }
             return Err(ProtocolError::new(
                 ErrorCode::Forbidden,
                 Some("role_denied"),

@@ -158,6 +158,18 @@ fn build_published_operations_table(
     table_block(cols, rows)
 }
 
+/// What a rule asks for beside its pattern, each label and each fact.
+fn format_rule_conditions(rule: &AutomationRule) -> String {
+    let labels = rule.conditions.labels.iter();
+    let labels = labels.map(|label| format!("label {label}"));
+    let facts = rule.conditions.facts.iter();
+    let facts = facts.map(|(name, value)| format!("{name} {value}"));
+    join_or_dash(&labels.chain(facts).collect::<Vec<_>>())
+}
+
+/// What a rule leaves out comes from whoever asks.
+const AS_ASKED: &str = "as asked";
+
 fn build_automations_table(entries: &[(&str, &AutomationRule)], include_workspace: bool) -> Block {
     let rows = entries
         .iter()
@@ -167,10 +179,12 @@ fn build_automations_table(entries: &[(&str, &AutomationRule)], include_workspac
                 cells.push(cell_plain(*ws_id));
             }
             cells.push(cell_strong(&rule.id));
-            cells.push(cell_plain(rule.source.as_str()));
+            let source = rule.source.as_ref();
+            cells.push(cell_plain(source.map_or("any", |source| source.as_str())));
             cells.push(cell_plain(&rule.pattern));
-            cells.push(cell_plain(&rule.project));
-            cells.push(cell_plain(&rule.workflow));
+            cells.push(cell_plain(format_rule_conditions(rule)));
+            cells.push(cell_plain(rule.project.as_deref().unwrap_or(AS_ASKED)));
+            cells.push(cell_plain(rule.workflow.as_deref().unwrap_or(AS_ASKED)));
             let (tone, state) = if rule.enabled {
                 (Tone::Success, "enabled")
             } else {
@@ -187,6 +201,7 @@ fn build_automations_table(entries: &[(&str, &AutomationRule)], include_workspac
     cols.push(col_left("Rule"));
     cols.push(col_left("Source"));
     cols.push(col_left("Pattern"));
+    cols.push(col_left("Conditions"));
     cols.push(col_left("Project"));
     cols.push(col_left("Workflow"));
     cols.push(col_left("State"));
@@ -322,52 +337,19 @@ pub fn render_workspace(ws: &Workspace) -> Document {
     .with(kv_block(facts));
 
     if !ws.members.is_empty() {
-        let has_slack = ws.members.iter().any(|m| m.slack_user_id.is_some());
         let rows = ws
             .members
             .iter()
             .map(|m| {
-                let mut cells = vec![
+                TableRow::new(vec![
                     cell_strong(&m.subject),
                     cell_plain(&m.project),
                     cell_plain(access_label(m.access)),
-                ];
-                if has_slack {
-                    cells.push(cell_plain(m.slack_user_id.as_deref().unwrap_or("-")));
-                }
-                TableRow::new(cells)
-            })
-            .collect();
-        let mut cols = vec![col_left("Subject"), col_left("Project"), col_left("Access")];
-        if has_slack {
-            cols.push(col_left("Slack user"));
-        }
-        doc = doc.with(section("Members", vec![table_block(cols, rows)]));
-    }
-
-    if !ws.channels.is_empty() {
-        let rows = ws
-            .channels
-            .iter()
-            .map(|c| {
-                TableRow::new(vec![
-                    cell_plain(&c.team_id),
-                    cell_strong(&c.channel_id),
-                    cell_plain(c.project.as_deref().unwrap_or("-")),
                 ])
             })
             .collect();
-        doc = doc.with(section(
-            "Channels",
-            vec![table_block(
-                vec![
-                    col_left("Team"),
-                    col_left("Channel"),
-                    col_left("Default project"),
-                ],
-                rows,
-            )],
-        ));
+        let cols = vec![col_left("Subject"), col_left("Project"), col_left("Access")];
+        doc = doc.with(section("Members", vec![table_block(cols, rows)]));
     }
 
     if !ws.available_contracts.is_empty() {
@@ -783,8 +765,11 @@ fn work_item_body_blocks(item: &WorkItem) -> Vec<Block> {
         kv("status", work_status_label(item.status)),
         kv("actor", &item.actor),
     ];
-    if let Some(source) = item.source {
+    if let Some(source) = &item.source {
         facts.push(kv("source", source.as_str()));
+    }
+    if let Some(reference) = &item.external_ref {
+        facts.push(kv_code("reference", reference));
     }
     if let Some(project) = &item.project {
         facts.push(kv_code("project", project));
@@ -956,12 +941,12 @@ mod tests {
         InitiativeStageRuntime, InitiativeStageStatus, InitiativeState, InitiativeView,
     };
     use yunta_domain::routing::{
-        AutomationConditions, AutomationRule, AutomationSource, DiagnosisMode, WorkDiagnoseResult,
-        WorkDiagnosisSuggestion, WorkspaceWorkflowEntry, WorkspaceWorkflowsResult,
+        AutomationRule, DiagnosisMode, WorkDiagnoseResult, WorkDiagnosisSuggestion,
+        WorkspaceWorkflowEntry, WorkspaceWorkflowsResult,
     };
     use yunta_domain::workspaces::{
-        Access, Channel, Member, Operation, OperationContract, WorkExplanation, WorkHistoryEntry,
-        WorkItem, WorkRunSummary, WorkStatus, Workspace, WorkspaceListResult,
+        Access, Member, Operation, OperationContract, WorkExplanation, WorkHistoryEntry, WorkItem,
+        WorkRunSummary, WorkStatus, Workspace, WorkspaceListResult,
     };
     use yunta_protocol::methods::Method;
     use yunta_protocol::views::Page;
@@ -986,7 +971,6 @@ mod tests {
             members: if admin_view {
                 vec![Member {
                     subject: "alice".into(),
-                    slack_user_id: Some("U12345".into()),
                     project: "shop".into(),
                     access: Access::Approve,
                 }]
@@ -995,15 +979,6 @@ mod tests {
             },
             administrators: if admin_view {
                 vec!["team:platform".into()]
-            } else {
-                vec![]
-            },
-            channels: if admin_view {
-                vec![Channel {
-                    team_id: "T1".into(),
-                    channel_id: "C99".into(),
-                    project: Some("shop".into()),
-                }]
             } else {
                 vec![]
             },
@@ -1021,15 +996,25 @@ mod tests {
                 vec![]
             },
             automations: if admin_view {
-                vec![AutomationRule {
-                    id: "slack-checkout".into(),
-                    source: AutomationSource::Slack,
-                    pattern: "checkout*".into(),
-                    project: "shop".into(),
-                    workflow: "yunta/fix".into(),
-                    enabled: true,
-                    conditions: AutomationConditions::default(),
-                }]
+                let rule = |id: &str, workflow: Option<&str>, conditions: serde_json::Value| {
+                    AutomationRule {
+                        id: id.into(),
+                        source: Some("chat".parse().unwrap()),
+                        pattern: "checkout*".into(),
+                        project: Some("shop".into()),
+                        workflow: workflow.map(Into::into),
+                        enabled: true,
+                        conditions: serde_json::from_value(conditions).unwrap(),
+                    }
+                };
+                vec![
+                    rule(
+                        "urgent-checkout",
+                        Some("yunta/fix"),
+                        json!({"labels": ["urgent"]}),
+                    ),
+                    rule("checkout-room", None, json!({"facts": {"room": "R99"}})),
+                ]
             } else {
                 vec![]
             },
@@ -1075,8 +1060,12 @@ mod tests {
             "ledger-ref",
             "refund-audit",
             "yunta/audit",
-            "slack-checkout",
+            "urgent-checkout",
             "checkout*",
+            "label urgent",
+            "checkout-room",
+            "room R99",
+            "as asked",
         ] {
             assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
         }
@@ -1108,7 +1097,7 @@ mod tests {
         );
         assert!(!narrowed_text.contains("billing"), "{narrowed_text}");
 
-        // Workspace save renders members, channels, contracts, and grants.
+        // Workspace save renders members, rules, contracts, and grants.
         let save_doc = render_method_typed(
             Method::WorkspaceSave,
             &serde_json::to_value(sample_workspace(true)).unwrap(),
@@ -1119,8 +1108,7 @@ mod tests {
             "Workspace saved",
             "checkout",
             "alice",
-            "U12345",
-            "C99",
+            "checkout-room",
             "team:platform",
             "handbook",
             "reconcile",
@@ -1246,9 +1234,9 @@ mod tests {
                 WorkDiagnosisSuggestion {
                     project: "shop".into(),
                     workflow: "yunta/fix".into(),
-                    reason: "request mentions project `shop`; matches rule `slack-checkout`".into(),
+                    reason: "request mentions project `shop`; matches rule `urgent-checkout`".into(),
                     score: 85,
-                    matched_rule: Some("slack-checkout".into()),
+                    matched_rule: Some("urgent-checkout".into()),
                 },
                 WorkDiagnosisSuggestion {
                     project: "billing".into(),
@@ -1277,7 +1265,7 @@ mod tests {
             "shop",
             "yunta/fix",
             "85",
-            "slack-checkout",
+            "urgent-checkout",
             "request mentions project `shop`",
             "billing",
             "yunta/audit",
@@ -1288,7 +1276,7 @@ mod tests {
                 "missing `{needle}` in:\n{diag_text}"
             );
         }
-        assert!(diag_narrow.contains("slack-checkout"), "{diag_narrow}");
+        assert!(diag_narrow.contains("urgent-checkout"), "{diag_narrow}");
         assert!(diag_narrow.contains("billing"), "{diag_narrow}");
 
         let empty_diag = WorkDiagnoseResult {
@@ -1327,6 +1315,7 @@ mod tests {
             preview: None,
             initiative_id: None,
             source: Some(WorkItemSource::Workspace),
+            external_ref: None,
             workspace: "checkout".into(),
             request: "Fix shop cart totals".into(),
             workflow: "yunta/fix".into(),
@@ -1350,6 +1339,7 @@ mod tests {
             preview: None,
             initiative_id: None,
             source: Some(WorkItemSource::Workspace),
+            external_ref: None,
             workspace: "checkout".into(),
             request: "Reconcile order 42".into(),
             workflow: String::new(),
@@ -1439,6 +1429,7 @@ mod tests {
             }),
             initiative_id: None,
             source: Some(WorkItemSource::Workspace),
+            external_ref: None,
             workspace: "checkout".into(),
             request: "Fix shop cart totals".into(),
             workflow: "yunta/fix".into(),
@@ -1484,7 +1475,8 @@ mod tests {
             suggested_project: None,
             preview: None,
             initiative_id: Some("rollout-q1".into()),
-            source: Some(WorkItemSource::Slack),
+            source: Some("chat".parse().unwrap()),
+            external_ref: Some("chat:R99/18".into()),
             workspace: "checkout".into(),
             request: "Ship rollout-q1 across shop".into(),
             workflow: "yunta/fix".into(),
@@ -1499,7 +1491,7 @@ mod tests {
             outputs: BTreeMap::from([("ledger-ref".into(), "LEDGER-99".into())]),
             explanation: Some(WorkExplanation {
                 audience: "requester".into(),
-                origin: "Submitted from Slack channel in workspace `checkout`.".into(),
+                origin: "Submitted from `chat` in workspace `checkout`.".into(),
                 decision: "Resolved to project `shop` via explicit selection.".into(),
                 current_access: Some(Access::Run),
                 catalog_revision: Some(7),
@@ -1575,7 +1567,8 @@ mod tests {
             "LEDGER-99",
             "Explanation",
             "requester",
-            "Submitted from Slack channel",
+            "Submitted from `chat`",
+            "chat:R99/18",
             "Resolved to project `shop`",
             "current access",
             "granted projects",
@@ -1732,6 +1725,7 @@ mod tests {
             preview: None,
             initiative_id: Some("rollout-pay".into()),
             source: Some(WorkItemSource::Workspace),
+            external_ref: None,
             workspace: "payments".into(),
             request: "Reconcile order 42".into(),
             workflow: "check-order".into(),

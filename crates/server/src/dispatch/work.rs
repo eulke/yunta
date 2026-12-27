@@ -1,9 +1,11 @@
 //! Persist the requested destination before launching. A handoff exposes only its outcome
 //! to the requester. Each side confirms its own run under its current grants.
 
+use super::bridges::own_reference;
 use super::initiative_ops::{
     read_initiative_binding, save_initiative_binding, stage_reservation_key, DirectHandoffOutcome,
 };
+use super::routing::ResolvedWorkSubmit;
 use super::workspaces::{conflict, denied, permitted, storage_error, Catalog};
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -13,7 +15,9 @@ use yunta_domain::ingestion::{
     ContentTrust, Destination, IngestionInputBindings, WorkItemEnvelope, WorkItemPayload,
     WorkItemSource, WorkItemTarget,
 };
-use yunta_domain::initiative::{InitiativeSpec, InitiativeState, INITIAL_STAGE_ATTEMPT};
+use yunta_domain::initiative::{
+    InitiativeSpec, InitiativeState, InitiativeView, INITIAL_STAGE_ATTEMPT,
+};
 use yunta_domain::workspaces::*;
 use yunta_engine::engine::{OperationContractCheck, WorkToAdmit};
 use yunta_protocol::methods::Role;
@@ -102,7 +106,8 @@ impl NewHistoryEvent {
 
 struct LaunchOptions<'a> {
     surface: Surface,
-    external: bool,
+    /// Whether the team that runs this is not the one that asked for it.
+    for_another_team: bool,
     input_map: &'a BTreeMap<String, String>,
     attempt: Option<u32>,
 }
@@ -166,104 +171,25 @@ pub(super) struct Record {
     pub(super) related_runs: Vec<RelatedRunLink>,
 }
 
-pub(super) struct Caller {
-    pub(super) auth: AuthContext,
-    pub(super) channel: Option<Channel>,
-    pub(super) workspace: Option<String>,
-    pub(super) slack_user_id: Option<String>,
-    pub(super) slack_thread_ts: Option<String>,
+/// Whoever asks about work items, in one workspace or in all of theirs.
+#[derive(Clone, Copy)]
+pub(super) struct Caller<'a> {
+    pub(super) auth: &'a AuthContext,
+    pub(super) workspace: Option<&'a str>,
 }
 
-fn normalized_thread_ts(thread_ts: Option<&str>) -> Option<&str> {
-    thread_ts.map(str::trim).filter(|s| !s.is_empty())
-}
-
-impl Caller {
-    pub(super) fn resolve(
-        catalog: &Catalog,
-        auth: &AuthContext,
-        slack: Option<&SlackOrigin>,
-        workspace: Option<&str>,
-    ) -> Result<Self, ProtocolError> {
-        if catalog.revision == 0 {
-            return Err(ProtocolError::refused(
-                "workspace_unconfigured",
-                "No workspace catalog is configured.",
-            ));
-        }
-        if auth.role != Role::BridgeRelay {
-            if slack.is_some() {
-                return Err(denied());
-            }
-            return Ok(Self {
-                auth: auth.clone(),
-                channel: None,
-                workspace: workspace.map(str::to_owned),
-                slack_user_id: None,
-                slack_thread_ts: None,
-            });
-        }
-        let s = slack.ok_or_else(denied)?;
-        if [&s.team_id, &s.channel_id, &s.user_id, &s.trigger_id]
-            .iter()
-            .any(|x| x.trim().is_empty())
-        {
-            return Err(denied());
-        }
-        let (w, c) = catalog
-            .items
-            .iter()
-            .find_map(|w| {
-                w.channels
-                    .iter()
-                    .find(|c| c.team_id == s.team_id && c.channel_id == s.channel_id)
-                    .map(|c| (w, c))
-            })
-            .ok_or_else(denied)?;
-        if workspace.is_some_and(|id| id != w.id) {
-            return Err(denied());
-        }
-        let identity = w
-            .members
-            .iter()
-            .find(|m| m.slack_user_id.as_ref() == Some(&s.user_id))
-            .ok_or_else(denied)?;
-        let principal = AuthContext::remote_principal(
-            identity.subject.clone(),
-            Role::Runner,
-            auth.project.clone(),
-        );
-        Ok(Self {
-            auth: principal,
-            channel: Some(c.clone()),
-            workspace: Some(w.id.clone()),
-            slack_user_id: Some(s.user_id.clone()),
-            slack_thread_ts: normalized_thread_ts(s.thread_ts.as_deref()).map(str::to_owned),
-        })
-    }
-
+impl Caller<'_> {
     fn is_requester(&self, record: &Record) -> bool {
-        self.auth.actor_id == record.item.actor
-            && self
-                .workspace
-                .as_ref()
-                .is_none_or(|id| id == &record.item.workspace)
-            && self.channel.as_ref().is_none_or(|c| {
-                record
-                    .submitted
-                    .slack
-                    .as_ref()
-                    .is_some_and(|s| s.team_id == c.team_id && s.channel_id == c.channel_id)
-            })
+        let item = &record.item;
+        self.auth.actor_id == item.actor && self.workspace.is_none_or(|id| id == item.workspace)
     }
 
     pub(super) fn approves(&self, catalog: &Catalog, record: &Record) -> bool {
         let Some(h) = &record.handoff else {
             return false;
         };
-        if self.channel.is_some()
-            || self.auth.actor_id == record.item.actor
-            || self.workspace.as_ref().is_some_and(|id| id != &h.workspace)
+        if self.auth.actor_id == record.item.actor
+            || self.workspace.is_some_and(|id| id != h.workspace)
             || !matches!(self.auth.role, Role::Admin | Role::Approver)
         {
             return false;
@@ -277,7 +203,7 @@ impl Caller {
         w.id == h.workspace
             && op.project == h.project
             && op.workflow == h.workflow
-            && permitted(w, &self.auth, &h.project, Access::Approve)
+            && permitted(w, self.auth, &h.project, Access::Approve)
     }
 }
 
@@ -407,7 +333,8 @@ impl Record {
                 summary: self
                     .item
                     .source
-                    .map(|src| format!("Ingested from {}.", src.as_str())),
+                    .as_ref()
+                    .map(|src| format!("Ingested from {src}.")),
                 project: self.item.project.clone(),
                 workflow,
                 operation: None,
@@ -527,7 +454,7 @@ impl Record {
         d.append_record(&self.stream(), self.revision, self)
     }
 
-    fn view(&self, d: &Dispatcher, catalog: &Catalog, caller: &Caller) -> Option<WorkItem> {
+    fn view(&self, d: &Dispatcher, catalog: &Catalog, caller: Caller<'_>) -> Option<WorkItem> {
         let mut item = self.item.clone();
         item.operation_inputs.clear();
         item.history.clear();
@@ -542,6 +469,7 @@ impl Record {
             item.workflow = h.workflow.clone();
             item.project = Some(h.project.clone());
             item.initiative_id = None;
+            item.external_ref = None;
             item.choices.clear();
             item.run_id = h.run.clone();
             item.operation_inputs = h.inputs.clone();
@@ -562,49 +490,15 @@ impl Record {
         if let Some(admission) = &self.initiative {
             let id = item.initiative_id.as_deref()?;
             if caller.auth.actor_id != item.actor
-                || !d.initiative_visible(catalog, &caller.auth, id, Access::Read)
+                || !d.initiative_visible(catalog, caller.auth, id, Access::Read)
             {
                 return None;
             }
-            if let Some(c) = caller.channel.as_ref() {
-                let origin = self.submitted.slack.as_ref()?;
-                if self.item.source != Some(WorkItemSource::Slack)
-                    || origin.team_id != c.team_id
-                    || origin.channel_id != c.channel_id
-                    || caller.slack_user_id.as_deref() != Some(origin.user_id.as_str())
-                    || caller.workspace.as_deref() != Some(self.item.workspace.as_str())
-                {
-                    return None;
-                }
-                if let Some(req_thread) = caller.slack_thread_ts.as_deref() {
-                    if normalized_thread_ts(origin.thread_ts.as_deref()) != Some(req_thread) {
-                        return None;
-                    }
-                }
-                let w = catalog.get(&self.item.workspace).ok()?;
-                let origin_allowed = self.item.project.as_deref().map_or_else(
-                    || {
-                        w.projects
-                            .iter()
-                            .any(|p| permitted(w, &caller.auth, p, Access::Read))
-                    },
-                    |p| permitted(w, &caller.auth, p, Access::Read),
-                );
-                if !origin_allowed
-                    || !admission.workspaces.iter().all(|(proj, ws_id)| {
-                        catalog
-                            .get(ws_id)
-                            .is_ok_and(|ws| permitted(ws, &caller.auth, proj, Access::Read))
-                    })
-                {
-                    return None;
-                }
-            }
-            if let Some(w) = &caller.workspace {
+            if let Some(w) = caller.workspace {
                 if !admission.workspaces.values().any(|id| id == w) {
                     return None;
                 }
-                item.workspace = w.clone();
+                item.workspace = w.to_owned();
             }
             let view = d.engine.initiative_get(id).ok()?;
             item.status = match view.state {
@@ -615,19 +509,13 @@ impl Record {
                 InitiativeState::Defined => return None,
             };
             item.can_respond = false;
-            if caller.channel.is_some() {
-                item.choices.clear();
-                item.suggested_project = None;
-                item.preview = None;
-                item.outputs.clear();
-            }
             return Some(item);
         }
         if !caller.is_requester(self) {
             return None;
         }
         let w = catalog.get(&item.workspace).ok()?;
-        let allowed = |p: &str| permitted(w, &caller.auth, p, Access::Read);
+        let allowed = |p: &str| permitted(w, caller.auth, p, Access::Read);
         if !item
             .project
             .as_deref()
@@ -636,7 +524,7 @@ impl Record {
             return None;
         }
         item.choices
-            .retain(|p| permitted(w, &caller.auth, p, Access::Run));
+            .retain(|p| permitted(w, caller.auth, p, Access::Run));
         item.suggest();
         let is_initiative_handoff = self
             .handoff
@@ -683,7 +571,7 @@ impl Record {
                 WorkStatus::Ready => item
                     .project
                     .as_deref()
-                    .is_some_and(|p| permitted(w, &caller.auth, p, Access::Run)),
+                    .is_some_and(|p| permitted(w, caller.auth, p, Access::Run)),
                 _ => false,
             };
         Some(item)
@@ -744,6 +632,7 @@ impl Dispatcher {
             preview: None,
             initiative_id: None,
             source: Some(WorkItemSource::Workspace),
+            external_ref: None,
             id: id.clone(),
             workspace,
             project: req.project.clone(),
@@ -952,6 +841,7 @@ impl Dispatcher {
             workspace,
             initiative_id: Some(spec.id.clone()),
             source: Some(WorkItemSource::Workspace),
+            external_ref: None,
             project: None,
             request: spec.description.clone(),
             workflow: spec.id.clone(),
@@ -1058,7 +948,8 @@ impl Dispatcher {
             id: id.clone(),
             initiative_id: None,
             workspace: workspace.to_owned(),
-            source: Some(envelope.source),
+            source: Some(envelope.source.clone()),
+            external_ref: Some(envelope.fingerprint.clone()),
             project: Some(target.project_id.clone()),
             request: envelope.payload.title.clone(),
             workflow: run.workflow.clone(),
@@ -1097,7 +988,7 @@ impl Dispatcher {
         };
         record.push_event(NewHistoryEvent {
             actor: Some(actor),
-            summary: Some(format!("Ingested from {}.", envelope.source.as_str())),
+            summary: Some(format!("Ingested from {}.", envelope.source)),
             project: Some(target.project_id),
             workflow: Some(run.workflow),
             run_id: Some(run_id.clone()),
@@ -1188,9 +1079,11 @@ impl Dispatcher {
             return Ok(HandoffEntryGateAccess::NotApplicable);
         }
         let authorized = matches_handoff_target
-            && Caller::resolve(catalog, auth, None, None)
-                .ok()
-                .is_some_and(|caller| caller.approves(catalog, &record));
+            && Caller {
+                auth,
+                workspace: None,
+            }
+            .approves(catalog, &record);
         if authorized {
             Ok(HandoffEntryGateAccess::Authorized {
                 inputs: h.inputs.clone(),
@@ -1264,7 +1157,12 @@ impl Dispatcher {
                 next_cursor: None,
             });
         }
-        let caller = Caller::resolve(&catalog, auth, p.slack.as_ref(), p.workspace.as_deref())?;
+        let caller = Caller {
+            auth,
+            workspace: p.workspace.as_deref(),
+        };
+        // Whoever asks for one of their items by name is about to act on it.
+        let named = p.target.is_some() || !p.external_refs.is_empty();
         let mut items = Vec::new();
         for body in self
             .engine
@@ -1273,89 +1171,61 @@ impl Dispatcher {
             .map_err(store_err)?
         {
             let record: Record = serde_json::from_str(&body).map_err(storage_error)?;
-            if let Some(target) = &p.target {
-                let candidate = if caller.channel.is_some() && record.initiative.is_some() {
-                    &record.item.id == target
-                } else {
-                    &record.item.id == target
-                        || record
-                            .item
-                            .run_id
-                            .as_ref()
-                            .is_some_and(|id| id.as_str() == target)
-                        || (record.initiative.is_some()
-                            && record.item.initiative_id.as_deref() == Some(target.as_str()))
-                        || record
-                            .handoff
-                            .as_ref()
-                            .and_then(|h| h.run.as_ref())
-                            .is_some_and(|id| id.as_str() == target)
-                        || record
-                            .related_runs
-                            .iter()
-                            .any(|r| r.run_id.as_str() == target)
-                        || (record.initiative.is_some()
-                            && record
-                                .item
-                                .initiative_id
-                                .as_deref()
-                                .and_then(|id| self.engine.initiative_get(id).ok())
-                                .is_some_and(|view| {
-                                    view.stages
-                                        .iter()
-                                        .any(|s| s.run_id.as_deref() == Some(target.as_str()))
-                                }))
-                };
-                if !candidate {
-                    continue;
-                }
-            } else if let Some(thread) = caller.slack_thread_ts.as_deref() {
-                if normalized_thread_ts(
-                    record
-                        .submitted
-                        .slack
-                        .as_ref()
-                        .and_then(|s| s.thread_ts.as_deref()),
-                ) != Some(thread)
-                {
-                    continue;
-                }
-            } else if caller.channel.is_some() && record.initiative.is_some() {
+            let referred = |refs: &[String]| {
+                let known = record.item.external_ref.as_ref();
+                refs.is_empty() || known.is_some_and(|known| refs.contains(known))
+            };
+            if !referred(&p.external_refs)
+                || !p
+                    .target
+                    .as_ref()
+                    .is_none_or(|id| self.is_about(&record, id))
+            {
                 continue;
             }
-            if let Some(mut item) = record.view(self, &catalog, &caller) {
-                if let Some(target) = &p.target {
-                    if caller.channel.is_none() || record.initiative.is_none() {
-                        self.enrich_work_detail(&record, &catalog, &caller, &mut item);
-                    }
-                    let visible_match = if caller.channel.is_some() && record.initiative.is_some() {
-                        item.id == *target
-                    } else {
-                        item.id == *target
-                            || item.run_id.as_ref().is_some_and(|id| id.as_str() == target)
-                            || (record.initiative.is_some()
-                                && item.initiative_id.as_deref() == Some(target.as_str()))
-                            || item.runs.iter().any(|r| r.run_id.as_str() == target)
-                    };
-                    if !visible_match {
-                        continue;
-                    }
-                    if caller.channel.is_some() {
-                        self.preview_work(&mut item)?;
-                    }
+            let Some(mut item) = record.view(self, &catalog, caller) else {
+                continue;
+            };
+            if let Some(target) = &p.target {
+                self.enrich_work_detail(&record, &catalog, caller, &mut item);
+                let visible_match = item.id == *target
+                    || item.run_id.as_ref().is_some_and(|id| id.as_str() == target)
+                    || (record.initiative.is_some()
+                        && item.initiative_id.as_deref() == Some(target.as_str()))
+                    || item.runs.iter().any(|r| r.run_id.as_str() == target);
+                if !visible_match {
+                    continue;
                 }
-                items.push(item);
             }
-        }
-        if caller.channel.is_some() && p.target.is_none() {
-            if let [only] = items.as_mut_slice() {
-                self.preview_work(only)?;
+            if named {
+                if let Err(error) = self.preview_work(&mut item) {
+                    // best-effort: a project that does not open hides its preview, not the item.
+                    tracing::debug!(item = %item.id, %error, "no preview of a work item");
+                }
             }
+            items.push(item);
         }
         to_val(Page {
             items,
             next_cursor: None,
         })
+    }
+
+    /// Whether `target` is the id of the item of `record`, of a run of it or of its initiative.
+    fn is_about(&self, record: &Record, target: &str) -> bool {
+        let is = |run: Option<&RunId>| run.is_some_and(|id| id.as_str() == target);
+        record.item.id == target
+            || is(record.item.run_id.as_ref())
+            || is(record.handoff.as_ref().and_then(|h| h.run.as_ref()))
+            || record.related_runs.iter().any(|r| is(Some(&r.run_id)))
+            || (record.initiative.is_some()
+                && record.item.initiative_id.as_deref().is_some_and(|id| {
+                    let stage_of = |view: InitiativeView| {
+                        let mut stages = view.stages.iter();
+                        stages.any(|s| s.run_id.as_deref() == Some(target))
+                    };
+                    id == target || self.engine.initiative_get(id).is_ok_and(stage_of)
+                }))
     }
 
     fn preview_work(&self, item: &mut WorkItem) -> Result<(), ProtocolError> {
@@ -1385,29 +1255,36 @@ impl Dispatcher {
         p: WorkSubmitParams,
         auth: &AuthContext,
     ) -> Result<Value, ProtocolError> {
-        let catalog = self.catalog()?;
-        let caller = Caller::resolve(&catalog, auth, p.slack.as_ref(), p.workspace.as_deref())?;
-        let w = catalog.get(caller.workspace.as_deref().ok_or_else(denied)?)?;
+        let catalog = self.managed_catalog()?;
         if p.request.trim().is_empty() || p.idempotency_key.trim().is_empty() {
             return Err(ProtocolError::invalid(
                 "work_request",
                 "Provide a request and idempotency key.",
             ));
         }
-        let actor = &caller.auth.actor_id;
-        let key = serde_json::to_vec(&(actor, &w.id, &p.slack, &p.idempotency_key))
+        if let Some(external_ref) = &p.external_ref {
+            own_reference(auth.relayed.as_ref().map(|by| &by.bridge), external_ref)?;
+        }
+        let caller = Caller {
+            auth,
+            workspace: p.workspace.as_deref(),
+        };
+        let actor = &auth.actor_id;
+        // Found again before the rules say where the request goes: they can say another place by
+        // the time it is sent again, and it is still the same request.
+        let key = serde_json::to_vec(&(actor, &p.workspace, auth.source(), &p.idempotency_key))
             .map_err(storage_error)?;
         let id = Digest::of_bytes(&key).hex().to_string();
         let replay = |r: Record| {
             if r.submitted != p {
                 return Err(conflict());
             }
-            self.work_response(r.view(self, &catalog, &caller).ok_or_else(denied)?)
+            self.work_response(r.view(self, &catalog, caller).ok_or_else(denied)?)
         };
         if let Some(r) = self.record(&id)? {
             return replay(r);
         }
-        let resolved = self.resolve_work_submit_target(w, &caller, &p, p.operation.is_some())?;
+        let (w, resolved) = self.resolve_work_submit(&catalog, auth, &p)?;
         let handoff = p
             .operation
             .as_deref()
@@ -1461,20 +1338,19 @@ impl Dispatcher {
                 "Structured `inputs` are supported only when targeting a published operation.",
             ));
         }
-        let workflow = resolved.workflow;
-        let project = resolved.project;
-        let choices = resolved.choices;
-        let status = resolved.status;
-        let matched_rule = resolved.matched_rule;
+        let ResolvedWorkSubmit {
+            workflow,
+            project,
+            choices,
+            status,
+            rules,
+        } = resolved;
         let item = WorkItem {
             suggested_project: None,
             preview: None,
             initiative_id: None,
-            source: Some(if p.slack.is_some() {
-                WorkItemSource::Slack
-            } else {
-                WorkItemSource::Workspace
-            }),
+            source: Some(auth.source()),
+            external_ref: p.external_ref.clone(),
             id: id.clone(),
             workspace: w.id.clone(),
             request: p.request.clone(),
@@ -1517,12 +1393,11 @@ impl Dispatcher {
                     "Submitted request for published operation `{}`.",
                     p.operation.as_deref().unwrap_or_default()
                 ),
-                _ => match matched_rule {
-                    Some(ref rule_id) => {
-                        format!("Submitted request ready to start via automation rule `{rule_id}`.")
-                    }
-                    None => "Submitted request ready to start.".to_string(),
-                },
+                _ if rules.is_empty() => "Submitted request ready to start.".to_string(),
+                _ => format!(
+                    "Submitted request ready to start via automation rule `{}`.",
+                    rules.join(",")
+                ),
             }),
             project,
             workflow: (!workflow.is_empty()).then_some(workflow),
@@ -1571,10 +1446,13 @@ impl Dispatcher {
         auth: &AuthContext,
         surface: Surface,
     ) -> Result<Value, ProtocolError> {
-        let catalog = self.catalog()?;
-        let caller = Caller::resolve(&catalog, auth, p.slack.as_ref(), None)?;
+        let catalog = self.managed_catalog()?;
+        let caller = Caller {
+            auth,
+            workspace: None,
+        };
         let mut r = self.record(&p.id)?.ok_or_else(denied)?;
-        let view = r.view(self, &catalog, &caller).ok_or_else(denied)?;
+        let view = r.view(self, &catalog, caller).ok_or_else(denied)?;
         if r.initiative.is_some() {
             return Err(denied());
         }
@@ -1598,7 +1476,7 @@ impl Dispatcher {
                     WorkStatus::Ready
                 };
                 r.push_event_once(NewHistoryEvent {
-                    actor: Some(caller.auth.actor_id.clone()),
+                    actor: Some(auth.actor_id.clone()),
                     summary: Some(format!("Selected destination project `{project}`.")),
                     project: Some(project),
                     workflow: (!r.item.workflow.is_empty()).then(|| r.item.workflow.clone()),
@@ -1620,7 +1498,7 @@ impl Dispatcher {
                     if h.responder.is_some() {
                         return Err(conflict());
                     }
-                    h.responder = Some(caller.auth.actor_id.clone());
+                    h.responder = Some(auth.actor_id.clone());
                     (
                         h.project.clone(),
                         h.workflow.clone(),
@@ -1648,7 +1526,7 @@ impl Dispatcher {
                     )
                 });
                 r.push_event_once(NewHistoryEvent {
-                    actor: Some(caller.auth.actor_id.clone()),
+                    actor: Some(auth.actor_id.clone()),
                     summary: Some("Declined published operation request.".to_string()),
                     project: Some(owner_project),
                     workflow: Some(owner_workflow),
@@ -1714,18 +1592,17 @@ impl Dispatcher {
                 {
                     let h = r.handoff.as_mut().ok_or_else(denied)?;
                     if h.responder.is_none() {
-                        h.responder = Some(caller.auth.actor_id.clone());
+                        h.responder = Some(auth.actor_id.clone());
                         r.save(self)?;
                     }
                 }
                 let run = self
                     .launch_item(
                         &view,
-                        &caller,
                         auth,
                         LaunchOptions {
                             surface,
-                            external: true,
+                            for_another_team: true,
                             input_map: &handoff_inputs,
                             attempt: Some(attempt),
                         },
@@ -1765,7 +1642,7 @@ impl Dispatcher {
                     )
                 });
                 r.push_event_once(NewHistoryEvent {
-                    actor: Some(caller.auth.actor_id.clone()),
+                    actor: Some(auth.actor_id.clone()),
                     summary: Some(format!("Accepted and started run in `{owner_project}`.")),
                     project: Some(owner_project),
                     workflow: Some(owner_workflow),
@@ -1807,11 +1684,10 @@ impl Dispatcher {
                 let run = self
                     .launch_item(
                         &view,
-                        &caller,
                         auth,
                         LaunchOptions {
                             surface,
-                            external: r.submitted.slack.is_some(),
+                            for_another_team: false,
                             input_map: &empty_inputs,
                             attempt: None,
                         },
@@ -1897,7 +1773,7 @@ impl Dispatcher {
                         audience: HistoryAudience::Requester,
                     });
                     r.push_event_once(NewHistoryEvent {
-                        actor: Some(caller.auth.actor_id.clone()),
+                        actor: Some(auth.actor_id.clone()),
                         summary: Some(format!("Confirmed and started run in `{project}`.")),
                         project: Some(project),
                         workflow: Some(r.item.workflow.clone()),
@@ -1927,21 +1803,23 @@ impl Dispatcher {
         r.save(self)?;
         self.sync_initiative_after_handoff_response(&r, catalog.revision)
             .await?;
-        self.work_response(r.view(self, &catalog, &caller).ok_or_else(denied)?)
+        self.work_response(r.view(self, &catalog, caller).ok_or_else(denied)?)
     }
 
-    /// Starts the run of `item` for `caller` and answers with its id once it exists: the run
-    /// goes on in a task of its own.
+    /// Starts the run of `item` for whoever confirms it and answers with its id once it exists: the
+    /// run goes on in a task of its own.
+    ///
+    /// Words that came through a bridge are not to be trusted, also when the person confirms them
+    /// in Yunta.
     async fn launch_item(
         &self,
         item: &WorkItem,
-        caller: &Caller,
         auth: &AuthContext,
         opts: LaunchOptions<'_>,
     ) -> Result<RunId, ProtocolError> {
         let LaunchOptions {
             surface,
-            external,
+            for_another_team,
             input_map,
             attempt,
         } = opts;
@@ -1961,10 +1839,9 @@ impl Dispatcher {
             auth.remote,
         )
         .await?;
-        let mut actor = Actor::person(&caller.auth.actor_id, surface);
-        if caller.channel.is_some() {
-            actor.relayed_by = Some(auth.actor_id.clone());
-        }
+        let actor = auth.actor(surface);
+        let source = item.source.clone().unwrap_or(WorkItemSource::Workspace);
+        let external = for_another_team || source.bridge().is_some();
         let key = match attempt {
             Some(a) if a > INITIAL_STAGE_ATTEMPT => {
                 format!("workspace:{}:{}:attempt:{a}", item.id, item.workspace)
@@ -1972,11 +1849,7 @@ impl Dispatcher {
             _ => format!("workspace:{}:{}", item.id, item.workspace),
         };
         let envelope = WorkItemEnvelope {
-            source: if caller.channel.is_some() {
-                WorkItemSource::Slack
-            } else {
-                WorkItemSource::Workspace
-            },
+            source,
             external_id: item.id.clone(),
             fingerprint: key.clone(),
             idempotency_key: key,
@@ -1999,7 +1872,6 @@ impl Dispatcher {
             },
             asked: None,
             before: None,
-            callback: None,
         };
         let policy = target
             .active_policy()

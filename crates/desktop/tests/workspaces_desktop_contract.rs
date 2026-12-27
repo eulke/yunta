@@ -3016,6 +3016,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                 diff_files: BTreeMap::new(),
                                 findings: Vec::new(),
                                 notes: Vec::new(),
+                                opened_places: Vec::new(),
                                 previous_round: None,
                                 resolved_option: None,
                                 resolved_text: None,

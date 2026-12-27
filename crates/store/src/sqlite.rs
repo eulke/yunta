@@ -13,20 +13,22 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use yunta_domain::bridges::AccountLink;
 use yunta_domain::event::{
     Actor, DecisionKind, Event, EventBody, PublicEvent, RunOutcome, RunStatus,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
-    DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
+    BridgeName, DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp,
+    WorkflowName,
 };
 use yunta_domain::ingestion::{Cooldown, IncidentKey};
-use yunta_domain::ticket::Ticket;
 
 use crate::migrations::{
     check_and_advance_sqlite_projection_version, migrate, write_projection_version,
     PROJECTION_VERSION,
 };
+use crate::server_state::account_link;
 use crate::traits::{
     EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
     StoreError,
@@ -46,7 +48,7 @@ const DELETED_WITH_RUN: &[&str] = &[
     "decision_runs",
     "run_open_findings",
     "run_starters",
-    "run_tickets",
+    "run_external_refs",
     "incident_requests",
     "worker_leases",
     "worker_queue",
@@ -211,8 +213,8 @@ impl PreparedIngestItem {
 }
 
 /// How many compiled statements a connection keeps: more than the store has, which together take
-/// less than 2 MiB. A ticket from outside runs more than the 16 that `rusqlite` keeps, so each one
-/// would be dropped right before the next ticket asks for it, and compiled under the write lock.
+/// less than 2 MiB. Work from outside runs more than the 16 that `rusqlite` keeps, so each one would
+/// be dropped right before the next work item asks for it, and compiled under the write lock.
 const KEPT_STATEMENTS: usize = 512;
 
 /// Bit shift packing `(running: u32, waiting: u32)` into one tear-free `AtomicU64`.
@@ -394,14 +396,17 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// The runs of `ticket`, the one that changed last first.
-    pub fn runs_of_ticket(&self, ticket: &Ticket) -> Result<Vec<RunId>, StoreError> {
+    /// The runs that any of `external_refs` names, the one that changed last first.
+    pub fn runs_named(&self, external_refs: &[String]) -> Result<Vec<RunId>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT t.run_id FROM run_tickets t JOIN runs r ON r.run_id = t.run_id
-             WHERE t.ticket = ?1 ORDER BY r.updated_at_ms DESC, r.run_id DESC",
+            "SELECT run_id FROM runs WHERE run_id IN (
+                 SELECT run_id FROM run_external_refs
+                 WHERE external_ref IN (SELECT value FROM json_each(?1))
+             ) ORDER BY updated_at_ms DESC, run_id DESC",
         )?;
-        let rows = stmt.query_map([ticket.as_str()], |row| row.get::<_, String>(0))?;
+        let external_refs = serde_json::to_string(external_refs)?;
+        let rows = stmt.query_map([external_refs], |row| row.get::<_, String>(0))?;
         rows.map(|run| Ok(RunId::parse(run?)?)).collect()
     }
 
@@ -693,9 +698,9 @@ impl SqliteStore {
         items: Vec<(Actor, EventBody)>,
         enqueue_worker: Option<crate::traits::WorkerQueueRow>,
         parallel_runs: Option<u32>,
-        relay_key: Option<String>,
+        delivery_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        if items.is_empty() && relay_key.is_none() {
+        if items.is_empty() && delivery_key.is_none() {
             return Ok(Some(Vec::new()));
         }
         let mut conn = self.lock()?;
@@ -722,7 +727,7 @@ impl SqliteStore {
                 });
             }
         }
-        claim_relay_key(&tx, relay_key.as_deref(), at)?;
+        use_delivery_in(&tx, delivery_key.as_deref(), at)?;
         let mut next_seq = current_last_seq.saturating_add(1);
         let mut finalized = false;
         let mut appended = Vec::with_capacity(items.len());
@@ -957,62 +962,86 @@ impl SqliteStore {
         Ok(Some(appended))
     }
 
-    /// Registers an immutable external-account -> OIDC subject mapping in `identity_mappings`.
-    pub fn set_identity_mapping(
-        &self,
-        provider: &str,
-        external_account_id: &str,
-        oidc_subject: &str,
-    ) -> Result<(), StoreError> {
+    /// See [`crate::StoreBackend::link_account`]. The update that changes nothing is what makes
+    /// the statement answer with a row that was there.
+    pub fn link_account(&self, link: &AccountLink) -> Result<String, StoreError> {
         let conn = self.lock()?;
-        conn.prepare_cached(
-            "INSERT OR IGNORE INTO identity_mappings (provider, external_account_id, oidc_subject)
-             VALUES (?1, ?2, ?3)",
-        )?
-        .execute(params![provider, external_account_id, oidc_subject])?;
-        Ok(())
+        let subject = conn
+            .prepare_cached(
+                "INSERT INTO identity_mappings (provider, external_account_id, oidc_subject)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (provider, external_account_id)
+                 DO UPDATE SET provider = excluded.provider
+                 RETURNING oidc_subject",
+            )?
+            .query_row(
+                params![link.bridge.as_str(), link.account, link.subject],
+                |r| r.get(0),
+            )?;
+        Ok(subject)
     }
 
-    /// Resolves `(provider, external_account_id)` to its mapped `oidc_subject`.
-    pub fn resolve_identity_mapping(
+    pub fn unlink_account(&self, bridge: &BridgeName, account: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let gone = conn
+            .prepare_cached(
+                "DELETE FROM identity_mappings WHERE provider = ?1 AND external_account_id = ?2",
+            )?
+            .execute(params![bridge.as_str(), account])?;
+        Ok(gone > 0)
+    }
+
+    pub fn account_links(
         &self,
-        provider: &str,
-        external_account_id: &str,
+        bridge: Option<&BridgeName>,
+        subject: Option<&str>,
+    ) -> Result<Vec<AccountLink>, StoreError> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT provider, external_account_id, oidc_subject FROM identity_mappings
+             WHERE (?1 IS NULL OR provider = ?1) AND (?2 IS NULL OR oidc_subject = ?2)
+             ORDER BY provider, external_account_id",
+        )?;
+        let rows = statement.query_map(params![bridge.map(BridgeName::as_str), subject], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        let rows: Vec<_> = rows.collect::<Result<_, _>>()?;
+        Ok(rows.into_iter().filter_map(account_link).collect())
+    }
+
+    pub fn linked_subject(
+        &self,
+        bridge: &BridgeName,
+        account: &str,
     ) -> Result<Option<String>, StoreError> {
         let conn = self.lock()?;
-        let row: Option<String> = conn
+        let row = conn
             .prepare_cached(
                 "SELECT oidc_subject FROM identity_mappings
                  WHERE provider = ?1 AND external_account_id = ?2",
             )?
-            .query_row(params![provider, external_account_id], |r| r.get(0))
+            .query_row(params![bridge.as_str(), account], |r| r.get(0))
             .optional()?;
         Ok(row)
     }
 
-    /// Returns `true` when `webhook_event_id` has already been recorded in `delegated_approvals`.
-    pub fn has_delegated_approval(&self, webhook_event_id: &str) -> Result<bool, StoreError> {
+    pub fn delivery_used(&self, key: &str) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let found: Option<i64> = conn
             .prepare_cached("SELECT 1 FROM delegated_approvals WHERE webhook_event_id = ?1")?
-            .query_row(params![webhook_event_id], |r| r.get(0))
+            .query_row(params![key], |r| r.get(0))
             .optional()?;
         Ok(found.is_some())
     }
 
-    /// Records `webhook_event_id` in `delegated_approvals` once, returning `false` on replay.
-    pub fn record_delegated_approval_once(
-        &self,
-        webhook_event_id: &str,
-        at_ms: i64,
-    ) -> Result<bool, StoreError> {
+    pub fn use_delivery(&self, key: &str, at_ms: i64) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let changed = conn
             .prepare_cached(
                 "INSERT OR IGNORE INTO delegated_approvals (webhook_event_id, at_ms)
                  VALUES (?1, ?2)",
             )?
-            .execute(params![webhook_event_id, at_ms])?;
+            .execute(params![key, at_ms])?;
         Ok(changed > 0)
     }
 
@@ -3192,7 +3221,7 @@ impl SqliteStore {
             append_event_unchecked_in_tx(&tx, &rel_ev)?;
             next_seq = next_seq.saturating_add(1);
         }
-        claim_relay_key(&tx, fence.relay_key.as_deref(), at)?;
+        use_delivery_in(&tx, fence.delivery_key.as_deref(), at)?;
         for (actor, body) in fence.events {
             let event = Event {
                 run: run.clone(),
@@ -3946,6 +3975,14 @@ impl EventStore for SqliteStore {
         Ok(out)
     }
 
+    fn last_public_event(&self) -> Result<u64, StoreError> {
+        let conn = self.lock()?;
+        let last: Option<i64> = conn
+            .prepare_cached("SELECT MAX(position) FROM public_events")?
+            .query_row([], |row| row.get(0))?;
+        Ok(last.and_then(|at| u64::try_from(at).ok()).unwrap_or(0))
+    }
+
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(
@@ -4083,13 +4120,13 @@ impl EventStore for SqliteStore {
         Ok(out)
     }
 
-    fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError> {
+    fn get_cursor(&self, stream: &str, reader: &str) -> Result<Option<u64>, StoreError> {
         let conn = self.lock()?;
         let val: Option<i64> = conn
             .prepare_cached("SELECT cursor FROM cursors WHERE stream = ?1 AND reader = ?2")?
             .query_row(params![stream, reader], |row| row.get(0))
             .optional()?;
-        Ok(val.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
+        Ok(val.map(|v| u64::try_from(v).unwrap_or(0)))
     }
 
     fn set_cursor(&self, stream: &str, reader: &str, cursor: u64) -> Result<(), StoreError> {
@@ -4183,7 +4220,7 @@ pub struct RebuildProjectionsCounts {
 
 /// Rebuilds all run-derived SQLite tables (`runs`, `run_snapshots`, `decisions`,
 /// `decision_runs`, `run_open_findings`, `run_starters`,
-/// `run_tickets`, `active_worktrees`, and `run`-owned `object_refs`) transactionally from `events`
+/// `run_external_refs`, `active_worktrees`, and `run`-owned `object_refs`) transactionally from `events`
 /// while preserving pre-attribution `run_starters.project_id` entries and stamping
 /// `meta.projection_version = PROJECTION_VERSION`.
 pub fn rebuild_projections_on_conn(
@@ -4213,7 +4250,7 @@ pub fn rebuild_projections_on_conn(
     tx.execute("DELETE FROM decision_runs", [])?;
     tx.execute("DELETE FROM run_open_findings", [])?;
     tx.execute("DELETE FROM run_starters", [])?;
-    tx.execute("DELETE FROM run_tickets", [])?;
+    tx.execute("DELETE FROM run_external_refs", [])?;
     tx.execute("DELETE FROM active_worktrees", [])?;
     tx.execute("DELETE FROM object_refs WHERE owner_kind = 'run'", [])?;
 
@@ -4559,9 +4596,11 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
     let seq = i64::try_from(event.seq.get()).unwrap_or(i64::MAX);
     let at_ms = event.at.as_millis();
 
-    if let Some(ticket) = Ticket::named_by(&event.body) {
-        tx.prepare_cached("INSERT OR IGNORE INTO run_tickets (ticket, run_id) VALUES (?1, ?2)")?
-            .execute([ticket.as_str(), run_id])?;
+    if let Some(external_ref) = event.body.external_ref() {
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO run_external_refs (external_ref, run_id) VALUES (?1, ?2)",
+        )?
+        .execute([external_ref, run_id])?;
     }
     match &event.body {
         EventBody::RunCreated {
@@ -4991,14 +5030,14 @@ fn parse_run_outcome(s: &str) -> Option<RunOutcome> {
     }
 }
 
-fn claim_relay_key(tx: &Connection, key: Option<&str>, at: Timestamp) -> Result<(), StoreError> {
+fn use_delivery_in(tx: &Connection, key: Option<&str>, at: Timestamp) -> Result<(), StoreError> {
     if let Some(key) = key {
         if tx.execute(
             "INSERT OR IGNORE INTO delegated_approvals (webhook_event_id,at_ms) VALUES (?1,?2)",
             params![key, at.as_millis()],
         )? == 0
         {
-            return Err(StoreError::DelegatedReplay);
+            return Err(StoreError::DeliveryUsed);
         }
     }
     Ok(())
@@ -5101,7 +5140,7 @@ mod tests {
         let run = RunId::example();
         let wf_digest = Digest::of_bytes(b"workflow");
         let doc_digest = Digest::of_bytes(b"plan-doc");
-        let ing_digest = Digest::of_bytes(b"jira-attachment");
+        let ing_digest = Digest::of_bytes(b"attachment");
         let mq_digest = Digest::of_bytes(b"rejudgment-receipt");
 
         // Pre-run ingestion root and post-finish merge_queue root.
@@ -5243,10 +5282,15 @@ mod tests {
         let pubs = store.public_events_since(0, 50).unwrap();
         assert_eq!(pubs.len(), 4);
         assert_eq!(pubs[0].position, 1);
+        assert_eq!(store.last_public_event().unwrap(), pubs[3].position);
+        assert_eq!(store.get_cursor("public_events", "tracker").unwrap(), None);
         store
-            .set_cursor("public_events", "github", pubs[3].position)
+            .set_cursor("public_events", "tracker", pubs[3].position)
             .unwrap();
-        assert_eq!(store.get_cursor("public_events", "github").unwrap(), 4);
+        assert_eq!(
+            store.get_cursor("public_events", "tracker").unwrap(),
+            Some(4)
+        );
 
         let oid = store
             .enqueue_outbox("pr.opened", "{}", Timestamp::from_millis(7000))
@@ -5263,7 +5307,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(SqliteStore::open(dir.path().join("yunta.db")).unwrap());
-        store.set_cursor("public_events", "github", 7).unwrap();
+        store.set_cursor("public_events", "tracker", 7).unwrap();
         let writer = store.lock().unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         writer
@@ -5285,7 +5329,10 @@ mod tests {
         writer.execute_batch("ROLLBACK").unwrap();
 
         let copy = SqliteStore::open(copy).expect("a copy holds what was committed");
-        assert_eq!(copy.get_cursor("public_events", "github").unwrap(), 7);
+        assert_eq!(
+            copy.get_cursor("public_events", "tracker").unwrap(),
+            Some(7)
+        );
     }
 
     #[test]
@@ -5316,7 +5363,7 @@ mod tests {
         ));
     }
 
-    fn run_of_a_ticket(run: &RunId, seq: u64) -> Event {
+    fn run_of_an_item(run: &RunId, seq: u64) -> Event {
         Event {
             run: run.clone(),
             seq: Seq::new(seq).unwrap(),
@@ -5346,7 +5393,7 @@ mod tests {
         }
     }
 
-    fn question_about_a_ticket(decision: DecisionId) -> (Actor, EventBody) {
+    fn question_about_an_item(decision: DecisionId) -> (Actor, EventBody) {
         let question = EventBody::DecisionOpened {
             decision,
             decision_kind: DecisionKind::Gate,
@@ -5368,10 +5415,10 @@ mod tests {
     }
 
     /// A connection compiles each statement once, also one that sorts, joins or takes a limit. So
-    /// a ticket from outside pays for what it writes and reads, and for no compilation.
+    /// an item from outside pays for what it writes and reads, and for no compilation.
     /// Reached by: `crates/store/src/server_state.rs`
     #[test]
-    fn a_second_ticket_compiles_nothing() {
+    fn a_second_item_compiles_nothing() {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
         let dir = tempfile::tempdir().unwrap();
@@ -5400,19 +5447,19 @@ mod tests {
             compiled.lock().unwrap().clear();
             let run = RunId::from_parts(now_ms as u64, nth);
             let work = IncidentKey {
-                fingerprint: format!("github:acme/app#{nth}"),
+                fingerprint: format!("tracker:cart-{nth}"),
                 project_id: "shop".into(),
                 workspace: None,
                 workflow: Some("fix".into()),
                 words: None,
             };
-            let ticket = PreparedIngestItem::prepare(
+            let item = PreparedIngestItem::prepare(
                 work,
                 Some(format!("event-{nth}")),
                 now_ms,
                 Cooldown::AsGiven,
-                run_of_a_ticket(&run, 1),
-                &[question_about_a_ticket(DecisionId::from_parts(
+                run_of_an_item(&run, 1),
+                &[question_about_an_item(DecisionId::from_parts(
                     now_ms as u64,
                     nth,
                 ))],
@@ -5420,12 +5467,12 @@ mod tests {
             .unwrap()
             .with_audit_row((
                 now_ms,
-                "github".into(),
+                "tracker".into(),
                 "ingestion.submit".into(),
                 "{}".into(),
             ));
             let started = store
-                .ingest_incident_and_create_run_batch(vec![ticket])
+                .ingest_incident_and_create_run_batch(vec![item])
                 .unwrap();
             assert_eq!(started[0].as_ref().unwrap().0, IncidentCheck::Accepted);
             store.events_for_run_page(&run, 0, Some(10)).unwrap();
@@ -5441,7 +5488,7 @@ mod tests {
         let r2 = RunId::from_parts(1_700_000_000_000, 2);
         let r3 = RunId::from_parts(1_700_000_000_000, 3);
 
-        let follow = [question_about_a_ticket(DecisionId::from_parts(
+        let follow = [question_about_an_item(DecisionId::from_parts(
             1_700_000_000_000,
             10,
         ))];
@@ -5461,7 +5508,7 @@ mod tests {
                 None,
                 1_700_000_000_000,
                 Cooldown::AsGiven,
-                run_of_a_ticket(&r1, 1),
+                run_of_an_item(&r1, 1),
                 &follow,
             )
             .unwrap(),
@@ -5470,7 +5517,7 @@ mod tests {
                 None,
                 1_700_000_000_000,
                 Cooldown::AsGiven,
-                run_of_a_ticket(&r2, 1),
+                run_of_an_item(&r2, 1),
                 &[],
             )
             .unwrap(),
@@ -5479,7 +5526,7 @@ mod tests {
                 None,
                 1_700_000_000_000,
                 Cooldown::AsGiven,
-                run_of_a_ticket(&r3, 2),
+                run_of_an_item(&r3, 2),
                 &[],
             )
             .unwrap(),
@@ -5527,7 +5574,7 @@ mod tests {
             None,
             1_700_000_000_000,
             Cooldown::AsGiven,
-            run_of_a_ticket(&r3, 1),
+            run_of_an_item(&r3, 1),
             &[],
         )
         .unwrap();
@@ -5856,21 +5903,6 @@ mod tests {
         assert!(
             store.load_run_snapshot(&run_a).unwrap().is_some(),
             "rebuild_projections stamps snapshot_version = PROJECTION_VERSION"
-        );
-
-        // Identity mapping immutability: second mapping for same external account must NOT overwrite first.
-        store
-            .set_identity_mapping("github", "acct-1", "alice")
-            .unwrap();
-        store
-            .set_identity_mapping("github", "acct-1", "mallory")
-            .unwrap();
-        assert_eq!(
-            store
-                .resolve_identity_mapping("github", "acct-1")
-                .unwrap()
-                .as_deref(),
-            Some("alice")
         );
 
         // Backup writes restrictive 0600 permissions on Unix.

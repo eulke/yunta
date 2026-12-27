@@ -48,7 +48,6 @@ use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
     DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
-use yunta_domain::ticket::Ticket;
 
 use crate::migrations::PROJECTION_VERSION;
 use crate::postgres::migrations::{
@@ -95,7 +94,7 @@ const DELETED_WITH_RUN: &[&str] = &[
     "decisions",
     "decision_runs",
     "run_starters",
-    "run_tickets",
+    "run_external_refs",
     "incident_requests",
     "worker_leases",
     "worker_queue",
@@ -561,20 +560,21 @@ impl PostgresStore {
         })
     }
 
-    /// The runs of `ticket`, the one that changed last first.
-    pub fn runs_of_ticket(&self, ticket: &Ticket) -> Result<Vec<RunId>, StoreError> {
+    /// The runs that any of `external_refs` names, the one that changed last first.
+    pub fn runs_named(&self, external_refs: &[String]) -> Result<Vec<RunId>, StoreError> {
         let pool = self.pool.clone();
-        let ticket = ticket.clone();
+        let external_refs = external_refs.to_vec();
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "SELECT t.run_id FROM run_tickets t JOIN runs r ON r.run_id = t.run_id
-                     WHERE t.ticket = $1 ORDER BY r.updated_at_ms DESC, r.run_id DESC",
+                    "SELECT run_id FROM runs WHERE run_id IN (
+                         SELECT run_id FROM run_external_refs WHERE external_ref = ANY($1)
+                     ) ORDER BY updated_at_ms DESC, run_id DESC",
                 )
                 .await
                 .map_err(pg_err)?;
-            let rows = client.query(&stmt, &[&ticket.as_str()]).await;
+            let rows = client.query(&stmt, &[&external_refs]).await;
             let rows = rows.map_err(pg_err)?;
             rows.iter()
                 .map(|row| Ok(RunId::parse(row.get::<_, String>(0))?))
@@ -1411,7 +1411,7 @@ impl PostgresStore {
                 last_appended = Some(rel_ev);
                 next_seq = next_seq.saturating_add(1);
             }
-            claim_relay_key(&tx, fence.relay_key.as_deref(), at).await?;
+            use_delivery_in(&tx, fence.delivery_key.as_deref(), at).await?;
             for (actor, body) in fence.events {
                 let event = Event {
                     run: run_clone.clone(),
@@ -1539,9 +1539,9 @@ impl PostgresStore {
         items: Vec<(Actor, EventBody)>,
         enqueue_worker: Option<crate::traits::WorkerQueueRow>,
         parallel_runs: Option<u32>,
-        relay_key: Option<String>,
+        delivery_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        if items.is_empty() && relay_key.is_none() {
+        if items.is_empty() && delivery_key.is_none() {
             return Ok(Some(Vec::new()));
         }
         let pool = self.pool.clone();
@@ -1589,7 +1589,7 @@ impl PostgresStore {
                     });
                 }
             }
-            claim_relay_key(&tx, relay_key.as_deref(), at).await?;
+            use_delivery_in(&tx, delivery_key.as_deref(), at).await?;
             let mut next_seq = current_last_seq.saturating_add(1);
             let mut finalized = false;
             let mut appended = Vec::with_capacity(items.len());
@@ -2122,6 +2122,20 @@ impl EventStore for PostgresStore {
         })
     }
 
+    fn last_public_event(&self) -> Result<u64, StoreError> {
+        let pool = self.pool.clone();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT MAX(position) FROM public_events")
+                .await
+                .map_err(pg_err)?;
+            let row = client.query_one(&stmt, &[]).await.map_err(pg_err)?;
+            let last: Option<i64> = row.get(0);
+            Ok(last.and_then(|at| u64::try_from(at).ok()).unwrap_or(0))
+        })
+    }
+
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
         let pool = self.pool.clone();
         self.block_on(async move {
@@ -2295,7 +2309,7 @@ impl EventStore for PostgresStore {
         })
     }
 
-    fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError> {
+    fn get_cursor(&self, stream: &str, reader: &str) -> Result<Option<u64>, StoreError> {
         let pool = self.pool.clone();
         let st = stream.to_string();
         let rd = reader.to_string();
@@ -2306,9 +2320,7 @@ impl EventStore for PostgresStore {
                 .await
                 .map_err(pg_err)?;
             let row = client.query_opt(&stmt, &[&st, &rd]).await.map_err(pg_err)?;
-            Ok(row
-                .map(|r| u64::try_from(r.get::<_, i64>(0)).unwrap_or(0))
-                .unwrap_or(0))
+            Ok(row.map(|r| u64::try_from(r.get::<_, i64>(0)).unwrap_or(0)))
         })
     }
 
@@ -2460,7 +2472,7 @@ async fn rebuild_projections_on_client_tx(
     tx.execute("DELETE FROM run_starters", &[])
         .await
         .map_err(pg_err)?;
-    tx.execute("DELETE FROM run_tickets", &[])
+    tx.execute("DELETE FROM run_external_refs", &[])
         .await
         .map_err(pg_err)?;
     tx.execute("DELETE FROM active_worktrees", &[])
@@ -2998,14 +3010,15 @@ async fn apply_event_projections_in_tx(
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
     }
-    if let Some(ticket) = Ticket::named_by(&ev.body) {
+    if let Some(external_ref) = ev.body.external_ref() {
         let stmt = tx
             .prepare_cached(
-                "INSERT INTO run_tickets (ticket, run_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                "INSERT INTO run_external_refs (external_ref, run_id) VALUES ($1, $2)
+                 ON CONFLICT DO NOTHING",
             )
             .await
             .map_err(pg_err)?;
-        tx.execute(&stmt, &[&ticket.as_str(), &run_s])
+        tx.execute(&stmt, &[&external_ref, &run_s])
             .await
             .map_err(pg_err)?;
     }
@@ -3474,14 +3487,14 @@ pub(crate) fn event_kind_name(body: &EventBody) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-async fn claim_relay_key(
+async fn use_delivery_in(
     tx: &deadpool_postgres::Transaction<'_>,
     key: Option<&str>,
     at: Timestamp,
 ) -> Result<(), StoreError> {
     if let Some(key) = key {
         if tx.execute("INSERT INTO delegated_approvals (webhook_event_id, at_ms) VALUES ($1, $2) ON CONFLICT (webhook_event_id) DO NOTHING",&[&key,&at.as_millis()]).await.map_err(pg_err)?==0 {
-                return Err(StoreError::DelegatedReplay);
+                return Err(StoreError::DeliveryUsed);
             }
     }
     Ok(())

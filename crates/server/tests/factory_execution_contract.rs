@@ -1316,9 +1316,9 @@ nodes:
         )
         .unwrap();
     let envelope = WorkItemEnvelope {
-        source: WorkItemSource::Github,
+        source: "tracker".parse().unwrap(),
         external_id: "acme/app#42".into(),
-        fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 42),
+        fingerprint: "tracker:acme/app#42".into(),
         idempotency_key: "route-42".into(),
         target: WorkItemTarget {
             workspace: None,
@@ -1335,14 +1335,12 @@ nodes:
         payload: WorkItemPayload {
             title: "Fix login".into(),
             body_markdown: "details".into(),
-            issue_type: Some("Bug".into()),
             labels: vec!["bug".into()],
-            acceptance_criteria: Vec::new(),
+            facts: Default::default(),
             artifacts: Vec::new(),
         },
         asked: None,
         before: None,
-        callback: None,
     };
     let routes = &engine.load_config().run.ingestion_routes;
     let destination = plain_destinations(routes, &envelope, false).remove(0);
@@ -1838,9 +1836,9 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
 
     // 6. Untrusted ingestion records `untrusted-entry` gate and increments `harness_health.untrusted_gated_runs == 1`.
     let envelope = WorkItemEnvelope {
-        source: WorkItemSource::Github,
+        source: "tracker".parse().unwrap(),
         external_id: "acme/app#999".into(),
-        fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 999),
+        fingerprint: "tracker:acme/app#999".into(),
         idempotency_key: "untrusted-999".into(),
         target: WorkItemTarget {
             workspace: None,
@@ -1857,14 +1855,12 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
         payload: WorkItemPayload {
             title: "External PR".into(),
             body_markdown: "untrusted body".into(),
-            issue_type: None,
             labels: Vec::new(),
-            acceptance_criteria: Vec::new(),
+            facts: Default::default(),
             artifacts: Vec::new(),
         },
         asked: None,
         before: None,
-        callback: None,
     };
     let destination = Destination::of_target(&envelope.target);
     let untrusted_ing = engine

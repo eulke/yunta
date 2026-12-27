@@ -11,6 +11,7 @@
 //! - `id`: Validated domain identifiers, sequence numbers, timestamps, durations, and byte sizes.
 //! - `document`: Typed workflow documents (`tasks`, `spec`, `findings`, `questions`, `recommendation`, `text`), `Part`, `Passage`, `split_lines`, pack manifests, lock files, and receipts.
 //! - `yaml`: Span-preserving YAML loader over `saphyr-parser` with strict unknown-key rejection.
+//! - `bridges`: What a bridge says of itself (`BridgeDescription`), the only thing Yunta knows of one.
 //! - `cluster`: Active-Passive leader lease, Weighted Fair Queuing, worker fencing, checkpoints, K8s environments, and deployment status.
 //! - `initiative`: Multi-repository initiative DAG model, static checking, transitive skip propagation, and abort compensation.
 //! - `expr`: Closed typed expression lexer, parser, static type checker, evaluator, and three-valued `fits`.
@@ -36,7 +37,6 @@
 //! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
 //! - `routing`: Declarative workspace automation rules, pure routing matchers, workflow catalog views, and read-only diagnosis.
 //! - `shell`: POSIX/bash shell AST analyzer (`brush-parser`) and precompiled command policy matcher (`globset::GlobSet`).
-//! - `ticket`: The ticket of any source a run answers to, said in one way, and the GitHub issue or pull request one is, read from a fingerprint or from a web address.
 //! - `workspaces`: Project grants, channel bindings and work request resolution.
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
@@ -47,6 +47,7 @@
 //! - `resolution`: What the answer to a decision applied to its run, read back from the run's log (`applied`).
 //! - `scheduler`: Pure deterministic `next` scheduler and in-memory `run_pure_driver`.
 
+pub mod bridges;
 pub mod check;
 #[cfg(feature = "full")]
 pub mod cluster;
@@ -86,7 +87,6 @@ pub mod session_model;
 pub mod settings;
 #[cfg(feature = "full")]
 pub mod shell;
-pub mod ticket;
 pub mod workflow;
 pub mod workspaces;
 pub mod yaml;

@@ -1864,20 +1864,12 @@ fn build_fallback_next_path(clean_path: &str, raw_query: Option<&str>) -> Option
 #[derive(Debug, Deserialize)]
 struct OpenedPlacesQuery {
     decision_id: String,
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    external_user_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OpenedPlacesPostBody {
     decision_id: String,
     place: String,
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    external_user_id: Option<String>,
 }
 
 async fn authenticate_opened_places_actor(
@@ -1915,35 +1907,6 @@ async fn authenticate_opened_places_actor(
         StatusCode::UNAUTHORIZED,
         b"{\"error\":\"authentication required\"}",
     ))
-}
-
-fn resolve_opened_places_target<'a>(
-    auth: &AuthContext,
-    provider: Option<&'a str>,
-    external_user_id: Option<&'a str>,
-) -> Result<Option<(&'a str, &'a str)>, Response> {
-    let prov = provider.map(str::trim).filter(|s| !s.is_empty());
-    let ext = external_user_id.map(str::trim).filter(|s| !s.is_empty());
-    let has_external = prov.is_some() || ext.is_some();
-    match auth.role {
-        yunta_protocol::methods::Role::BridgeRelay => match (prov, ext) {
-            (Some(p), Some(e)) => Ok(Some((p, e))),
-            _ => Err(json_bytes_response(
-                StatusCode::BAD_REQUEST,
-                b"{\"error\":\"bridge relay must specify both provider and external_user_id\"}",
-            )),
-        },
-        _ => {
-            if has_external {
-                Err(json_bytes_response(
-                    StatusCode::FORBIDDEN,
-                    b"{\"error\":\"delegated opened-places access requires bridge_relay role\"}",
-                ))
-            } else {
-                Ok(None)
-            }
-        }
-    }
 }
 
 fn with_no_store(mut resp: Response) -> Response {
@@ -1984,14 +1947,6 @@ async fn handle_opened_places_get_inner(
             b"{\"error\":\"missing or invalid opened places query\"}",
         );
     };
-    let target_ext = match resolve_opened_places_target(
-        &auth,
-        q.provider.as_deref(),
-        q.external_user_id.as_deref(),
-    ) {
-        Ok(t) => t,
-        Err(resp) => return resp,
-    };
     let Ok(dec_id) = DecisionId::parse(q.decision_id.trim()) else {
         return json_bytes_response(
             StatusCode::BAD_REQUEST,
@@ -2010,12 +1965,8 @@ async fn handle_opened_places_get_inner(
             serde_json::to_vec(&err).unwrap_or_default(),
         );
     }
-    let places = match disp.opened_places_for_actor(
-        &disp.canonical_actor_key(&auth),
-        target_ext,
-        &dec_id,
-        None,
-    ) {
+    let reader = disp.canonical_actor_key(&auth);
+    let places = match disp.opened_places_for_actor(&reader, &dec_id, None) {
         Ok(places) => places,
         Err(err) => {
             return json_vec_response(
@@ -2073,14 +2024,6 @@ async fn handle_opened_places_post_inner(
             b"{\"error\":\"invalid opened places payload\"}",
         );
     };
-    let target_ext = match resolve_opened_places_target(
-        &auth,
-        req.provider.as_deref(),
-        req.external_user_id.as_deref(),
-    ) {
-        Ok(t) => t,
-        Err(resp) => return resp,
-    };
     let Ok(dec_id) = DecisionId::parse(req.decision_id.trim()) else {
         return json_bytes_response(
             StatusCode::BAD_REQUEST,
@@ -2103,12 +2046,8 @@ async fn handle_opened_places_post_inner(
     if place.is_empty() {
         return json_bytes_response(StatusCode::BAD_REQUEST, b"{\"error\":\"empty place\"}");
     }
-    let places = match disp.opened_places_for_actor(
-        &disp.canonical_actor_key(&auth),
-        target_ext,
-        &dec_id,
-        Some(place),
-    ) {
+    let reader = disp.canonical_actor_key(&auth);
+    let places = match disp.opened_places_for_actor(&reader, &dec_id, Some(place)) {
         Ok(places) => places,
         Err(err) => {
             return json_vec_response(

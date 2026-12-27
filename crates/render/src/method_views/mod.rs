@@ -1,6 +1,7 @@
 //! Surco [`Document`] builders for protocol method responses across core workflow,
 //! operational, and platform domains.
 
+mod bridges;
 mod core;
 mod labels;
 mod ops;
@@ -14,6 +15,7 @@ mod workspaces;
 use serde_json::Value;
 use surco_core::{Document, IconKind};
 use surco_tokens::Tone;
+use yunta_domain::bridges::AccountLink;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::Event;
 use yunta_domain::initiative::InitiativeView;
@@ -24,6 +26,7 @@ use yunta_domain::naming::ResolvedWorkspaceNames;
 use yunta_domain::organizations::{Organization, OrganizationListResult, Team, TeamListResult};
 use yunta_domain::routing::{WorkDiagnoseResult, WorkspaceWorkflowsResult};
 use yunta_domain::workspaces::{WorkItem, Workspace, WorkspaceListResult};
+use yunta_protocol::bridges::{BridgeListResult, IdentityListResult};
 use yunta_protocol::methods::{
     AckResult, AdoptionStatusView, AuditExportPage, BoxRunResult, DecisionResolveResult,
     DeploymentStatusResult, DiagnoseBundle, EventsSincePage, IngestionSubmitResult,
@@ -53,6 +56,7 @@ use crate::views::{
     render_workflow_list, render_workflow_show,
 };
 
+pub use self::bridges::{render_account_link, render_account_links, render_bridge_list};
 pub use self::core::{
     format_utc_timestamp_ms, render_config_value, render_decision_list, render_decision_resolve,
     render_doctor_maintenance_report, render_doctor_report, render_document_shape, render_project,
@@ -112,7 +116,8 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::Initialize
         | Method::Subscribe
         | Method::Unsubscribe
-        | Method::DelegationClaim
+        | Method::DeliveryClaim
+        | Method::BridgeRegister
         | Method::WorkerRegister
         | Method::WorkerClaim
         | Method::WorkerHeartbeat
@@ -248,6 +253,8 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         | Method::ScheduleRemove
         | Method::EventsAck
         | Method::WebhookRemove
+        | Method::BridgeRemove
+        | Method::IdentityUnlink
         | Method::LearningPurgeRun
         | Method::LearningPurgeActor => serde_json::from_value::<AckResult>(val.clone())
             .ok()
@@ -313,6 +320,15 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::WebhookSet => serde_json::from_value::<WebhookEntry>(val.clone())
             .ok()
             .map(|e| render_webhook_entry(&e)),
+        Method::BridgeList => serde_json::from_value::<BridgeListResult>(val.clone())
+            .ok()
+            .map(|known| render_bridge_list(&known.items)),
+        Method::IdentityLink => serde_json::from_value::<AccountLink>(val.clone())
+            .ok()
+            .map(|link| render_account_link(&link)),
+        Method::IdentityList => serde_json::from_value::<IdentityListResult>(val.clone())
+            .ok()
+            .map(|links| render_account_links(&links.items)),
         Method::PolicyStatus | Method::PolicySave => {
             serde_json::from_value::<PolicyStatusView>(val.clone())
                 .ok()
@@ -454,6 +470,8 @@ fn ack_heading(method: Method) -> &'static str {
         Method::ScheduleRemove => "Schedule removed",
         Method::EventsAck => "Cursor acknowledged",
         Method::WebhookRemove => "Webhook removed",
+        Method::BridgeRemove => "Bridge forgotten",
+        Method::IdentityUnlink => "Account unlinked",
         Method::LearningPurgeRun => "Run signals purged",
         Method::LearningPurgeActor => "Actor signals purged",
         _ => "Done",

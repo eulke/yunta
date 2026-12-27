@@ -186,7 +186,6 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
                 part: Part::Plan,
                 passage: None,
                 text: "Tighter scope.".into(),
-                delegated_actor: None,
             },
         )
         .await
@@ -377,7 +376,6 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
                 cap: yunta_domain::event::CapKind::Visits,
                 amount: "5".into(),
                 node: None,
-                delegated_actor: None,
             },
         )
         .await
@@ -1707,7 +1705,6 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
                 part: Part::Plan,
                 passage: None,
                 text: "Advance review revision before confirm".into(),
-                delegated_actor: None,
             },
             yunta_domain::event::Actor::person("bob", Surface::Web),
         )
@@ -2403,7 +2400,6 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
                 part: Part::Plan,
                 passage: None,
                 text: "Looks sharp from Slack.".into(),
-                delegated_actor: None,
             },
         )
         .await
@@ -2420,7 +2416,6 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
                 model: None,
                 expected_revision: None,
                 notes: Vec::new(),
-                delegated_actor: None,
             },
         )
         .await

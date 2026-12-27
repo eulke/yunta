@@ -265,7 +265,6 @@ async fn answer(
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
-        delegated_actor: None,
         expected_revision: None,
     };
     engine.resolve_decision(&params, alice()).await
@@ -287,7 +286,6 @@ async fn answer_the_questions(engine: &Engine, run: &RunView) -> RunView {
             ("q-text".to_owned(), "none".into()),
         ]),
         model: None,
-        delegated_actor: None,
         expected_revision: None,
     };
     engine.resolve_decision(&params, alice()).await.unwrap()
@@ -306,7 +304,6 @@ async fn passes_its_gate(engine: &Engine, run: &RunView) -> RunView {
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: None,
-        delegated_actor: None,
         expected_revision: None,
     };
     engine.resolve_decision(&go, alice()).await.unwrap()
@@ -318,7 +315,6 @@ fn to_resume(run: &RunView, runner: Option<&str>, model: Option<&str>) -> RunRes
         runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
         model: model.map(|text| text.parse().unwrap()),
         grant_tokens: None,
-        delegated_actor: None,
     }
 }
 
@@ -2404,7 +2400,6 @@ async fn an_answer_sent_again_with_another_model_is_another_answer() {
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
-        delegated_actor: None,
         expected_revision: None,
     };
     let run = engine.resolve_decision(&send(Some("opus")), alice()).await;
@@ -4165,7 +4160,6 @@ async fn what_the_person_said_goes_to_the_next_one_once_and_in_order() {
                 session_id: Some(session_id.clone()),
                 message: Some(message.to_owned()),
                 idempotency_key: None,
-                delegated_actor: None,
             };
             for message in messages {
                 engine

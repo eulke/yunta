@@ -285,6 +285,7 @@ fn verifies_total() {
                 passage_status: None,
             },
         ],
+        opened_places: Vec::new(),
         previous_round: None,
         resolved_option: None,
         resolved_text: None,

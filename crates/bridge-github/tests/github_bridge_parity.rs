@@ -219,7 +219,6 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
                 part: Part::Plan,
                 passage: None,
                 text: "Tighter scope.".into(),
-                delegated_actor: None,
             },
         )
         .await
@@ -604,7 +603,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     use yunta_domain::policy::OrgPolicy;
     use yunta_forge::github::{GitHubForge, GitHubForgeConfig};
     use yunta_protocol::error::ErrorCode;
-    use yunta_protocol::methods::{DecisionResolveParams, RunActionParams};
+    use yunta_protocol::methods::{DecisionResolveParams, RunIdParams};
 
     let (tmp, forge, disp) = setup_repo();
     let now_ms = std::time::SystemTime::now()
@@ -671,9 +670,8 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     let self_stop_err = raw_relay
         .call::<_, RunView>(
             "run.stop",
-            &RunActionParams {
+            &RunIdParams {
                 run_id: yunta_domain::id::RunId::example(),
-                delegated_actor: None,
             },
         )
         .await
@@ -694,7 +692,6 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
         )
@@ -1311,7 +1308,6 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
                 model: None,
                 expected_revision: None,
                 notes: Vec::new(),
-                delegated_actor: None,
             },
             yunta_domain::event::Actor::person("octocat", Surface::Cli),
         )
@@ -1445,7 +1441,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
 
 #[tokio::test]
 async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_byte() {
-    use yunta_protocol::methods::{DecisionResolveParams, DecisionResolveResult, RunActionParams};
+    use yunta_protocol::methods::{DecisionResolveParams, DecisionResolveResult, RunIdParams};
     use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
 
     let (_tmp_a, forge_a, disp_a) = setup_repo();
@@ -1525,7 +1521,6 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
                 part: Part::Plan,
                 passage: None,
                 text: "Tighter scope.".into(),
-                delegated_actor: None,
             },
         )
         .await
@@ -1542,7 +1537,6 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
                 model: None,
                 expected_revision: None,
                 notes: Vec::new(),
-                delegated_actor: None,
             },
         )
         .await
@@ -1551,9 +1545,8 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
     let _: RunView = cli_a
         .call(
             "run.sync",
-            &RunActionParams {
+            &RunIdParams {
                 run_id: run_a.id.clone(),
-                delegated_actor: None,
             },
         )
         .await

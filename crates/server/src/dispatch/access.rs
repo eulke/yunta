@@ -2,9 +2,10 @@
 //! Aggregate reads filter rows. A single-project request reuses the existing scoped
 //! dispatcher so downstream code sees the same boundary as a project-bound token.
 
+use super::routing::workspace_required;
 use super::workspaces::{denied, manager, permitted, Catalog};
 use super::*;
-use yunta_domain::workspaces::Access;
+use yunta_domain::workspaces::{Access, Workspace};
 use yunta_engine::engine::Engine;
 use yunta_engine::side_chat::{Person, Reader};
 use yunta_engine::thread::RunReader;
@@ -147,18 +148,13 @@ impl Catalog {
         auth: &AuthContext,
         project: &str,
     ) -> Result<String, ProtocolError> {
-        let mut eligible = self
-            .items
-            .iter()
-            .filter(|w| permitted(w, auth, project, Access::Run));
-        let target = eligible.next().ok_or_else(denied)?;
-        if eligible.next().is_some() {
-            return Err(ProtocolError::invalid(
-                "workspace_required",
-                "Select a workspace for this shared project.",
-            ));
+        let runs_it = |w: &&Workspace| permitted(w, auth, project, Access::Run);
+        let eligible: Vec<&Workspace> = self.items.iter().filter(runs_it).collect();
+        match eligible.as_slice() {
+            [] => Err(denied()),
+            [only] => Ok(only.id.clone()),
+            several => Err(workspace_required(several.iter().map(|w| w.id.as_str()))),
         }
-        Ok(target.id.clone())
     }
 
     pub fn source_visible(&self, auth: &AuthContext, source: &str) -> bool {
@@ -239,17 +235,27 @@ impl Dispatcher {
             let nothing_drafted = yunta_engine::notes::AnswerDraft::default();
             view = eng.get_decision_for_reader(&view.run, &view.id, &nothing_drafted, true)?;
         }
-        self.mark_own_notes(auth, &mut view);
+        self.show_what_is_theirs(auth, &mut view)?;
         Ok(view)
     }
 
-    pub(super) fn mark_own_notes(&self, auth: &AuthContext, decision: &mut DecisionView) {
+    /// Fills in what of a decision is about whoever reads it: the notes they wrote, and the places
+    /// of its evidence they opened.
+    pub(super) fn show_what_is_theirs(
+        &self,
+        auth: &AuthContext,
+        decision: &mut DecisionView,
+    ) -> Result<(), ProtocolError> {
+        let reader = self.canonical_actor_key(auth);
+        let opened = self.opened_places_for_actor(&reader, &decision.id, None)?;
+        decision.opened_places = opened.into_iter().collect();
         let names = self.names_of(auth);
         let before = decision.previous_round.iter_mut();
         let before = before.flat_map(|round| &mut round.notes);
         for note in decision.notes.iter_mut().chain(before) {
             note.mine = names.contains(&note.author);
         }
+        Ok(())
     }
 
     /// Every name the log may hold what whoever calls did under.

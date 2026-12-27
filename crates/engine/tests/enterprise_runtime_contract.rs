@@ -1990,7 +1990,6 @@ async fn pass_gate(
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             yunta_domain::event::Actor::person("alice", yunta_domain::event::Surface::Cli),
@@ -2004,7 +2003,6 @@ fn resume_params(run_id: &RunId) -> yunta_protocol::methods::RunResumeParams {
         runner_override: None,
         model: None,
         grant_tokens: None,
-        delegated_actor: None,
     }
 }
 
@@ -2129,7 +2127,6 @@ async fn retry(
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             yunta_domain::event::Actor::person("alice", yunta_domain::event::Surface::Cli),
@@ -2556,7 +2553,6 @@ async fn a_refused_launch_opens_the_failure_decision_and_retries(
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -2904,7 +2900,6 @@ async fn the_stops_of_a_run_move_as_it_goes() {
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             yunta_domain::event::Actor::person("alice", yunta_domain::event::Surface::Cli),
@@ -3356,7 +3351,6 @@ async fn a_refused_launch_fails_its_step_and_retries(
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),

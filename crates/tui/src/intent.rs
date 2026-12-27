@@ -387,7 +387,6 @@ impl Effect {
                     grant_tokens: None,
                     runner_override: None,
                     model: None,
-                    delegated_actor: None,
                 },
                 return_after_commit: true,
             }),
@@ -400,7 +399,6 @@ impl Effect {
                 cap: *cap,
                 amount: amount.clone(),
                 node: None,
-                delegated_actor: None,
             }),
             Self::DeleteRun { run_id, force } => to_json(RunDeleteParams {
                 run_id: run_id.clone(),

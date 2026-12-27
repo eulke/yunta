@@ -14,12 +14,9 @@ https = [
     "dep:axum",
     "dep:backon",
     "dep:base64",
-    "dep:clap",
-    "dep:const-hex",
     "dep:directories",
     "dep:futures-util",
     "dep:getrandom",
-    "dep:hmac",
     "dep:http",
     "dep:jiff",
     "dep:reqwest",
@@ -34,7 +31,6 @@ https = [
     "dep:tokio",
     "dep:tokio-tungstenite",
     "dep:url",
-    "dep:yunta-domain",
     "dep:zeroize",
 ]
 
@@ -43,12 +39,9 @@ yunta-protocol.workspace = true
 axum = { workspace = true, optional = true }
 backon = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
-clap = { workspace = true, optional = true }
-const-hex = { workspace = true, optional = true }
 directories = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
-hmac = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
@@ -64,7 +57,6 @@ tokio = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
-yunta-domain = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [lints]

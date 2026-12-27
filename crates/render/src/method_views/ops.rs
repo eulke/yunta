@@ -420,8 +420,9 @@ pub fn render_policy_status(view: &PolicyStatusView) -> Document {
     titled_doc("Organization policy").with(kv_block(rows))
 }
 
-/// Renders protocol audit records (`yunta audit export`). A record of a ticket says which work it is
-/// about, because one ticket leaves a record for each place it asks for work in.
+/// Renders protocol audit records (`yunta audit export`). A record says which work it is about,
+/// because one item leaves a record for each place it asks for work in, and through which bridge the
+/// person asked.
 #[must_use]
 pub fn render_audit_export(page: &AuditExportPage) -> Document {
     let doc =
@@ -438,11 +439,15 @@ pub fn render_audit_export(page: &AuditExportPage) -> Document {
             } else {
                 ("denied", Tone::Danger)
             };
+            let actor = r.relayed_by.as_ref().map_or_else(
+                || r.actor_id.clone(),
+                |bridge| format!("{} via {bridge}", r.actor_id),
+            );
             let project = r.project.as_deref();
             let project = project.map(|project| place(project, r.workspace.as_deref()));
             TableRow::new(vec![
                 cell_plain(r.seq.to_string()),
-                cell_plain(&r.actor_id),
+                cell_plain(actor),
                 cell_plain(role_label(r.role)),
                 cell_strong(&r.method),
                 cell_plain(project.as_deref().unwrap_or("-")),
@@ -477,12 +482,13 @@ mod tests {
 
     /// Reached by: `crates/protocol/src/methods.rs`
     #[test]
-    fn the_records_of_one_ticket_say_which_work_each_is_about() {
+    fn the_records_of_one_item_say_which_work_each_is_about() {
         let record = |seq: u64, project: &str, workspace: Option<&str>| {
             json!({
-                "seq": seq, "timestamp_ms": 0, "actor_id": "relay", "role": "bridge_relay",
-                "surface": "bridge", "method": "ingestion.submit", "allowed": true,
-                "workspace": workspace, "project": project, "workflow": "yunta/fix",
+                "seq": seq, "timestamp_ms": 0, "actor_id": "alice", "role": "runner",
+                "relayed_by": "tracker", "surface": "bridge", "method": "ingestion.submit",
+                "allowed": true, "workspace": workspace, "project": project,
+                "workflow": "yunta/fix",
             })
         };
         let page = json!({
@@ -492,7 +498,7 @@ mod tests {
         let page = render_audit_export(&serde_json::from_value(page).unwrap());
         let (theme, plain) = (Theme::dark(), ColorDepth::Plain);
         let page = Terminal::new(120, theme, plain, GlyphSet::Unicode, false).draw(&page);
-        for words in ["shop", "mobile (apps)", "yunta/fix"] {
+        for words in ["alice via tracker", "shop", "mobile (apps)", "yunta/fix"] {
             assert!(page.contains(words), "`{words}` is missing in:\n{page}");
         }
     }

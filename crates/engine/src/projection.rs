@@ -3018,6 +3018,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             diff_files,
             findings: findings.listed(),
             notes,
+            opened_places: Vec::new(),
             previous_round,
             resolved_option,
             resolved_text,

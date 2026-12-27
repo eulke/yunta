@@ -3519,6 +3519,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
             diff_files: BTreeMap::new(),
             findings: vec![],
             notes: vec![],
+            opened_places: Vec::new(),
             previous_round: None,
             resolved_option: None,
             resolved_text: None,

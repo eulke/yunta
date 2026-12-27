@@ -529,7 +529,6 @@ impl World {
             answers: Default::default(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: Some(self.run.revision),
         }
     }
@@ -569,7 +568,6 @@ impl World {
             grant_tokens: None,
             runner_override: None,
             model: None,
-            delegated_actor: None,
         };
         self.driver.resume_run(&resume, alice()).await.unwrap();
     }

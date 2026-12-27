@@ -115,6 +115,7 @@ pub(crate) fn question() -> DecisionView {
         diff_files: BTreeMap::new(),
         findings: Vec::new(),
         notes: Vec::new(),
+        opened_places: Vec::new(),
         previous_round: None,
         resolved_option: None,
         resolved_text: None,

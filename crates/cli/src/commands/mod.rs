@@ -425,7 +425,8 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::Initialize
         | Method::Subscribe
         | Method::Unsubscribe
-        | Method::DelegationClaim
+        | Method::DeliveryClaim
+        | Method::BridgeRegister
         | Method::WorkerRegister
         | Method::WorkerClaim
         | Method::WorkerHeartbeat
@@ -515,6 +516,11 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::WebhookList => Some("webhook list"),
         Method::WebhookSet => Some("webhook set"),
         Method::WebhookRemove => Some("webhook remove"),
+        Method::BridgeList => Some("bridge list"),
+        Method::BridgeRemove => Some("bridge remove"),
+        Method::IdentityList => Some("identity list"),
+        Method::IdentityLink => Some("identity link"),
+        Method::IdentityUnlink => Some("identity unlink"),
         Method::PolicyStatus => Some("policy status"),
         Method::PolicySave => Some("policy save"),
         Method::AuditExport => Some("audit export"),
@@ -629,7 +635,7 @@ pub fn render_clap_error_output(err: &clap::Error, json_mode: bool) -> CliOutput
 
 /// Parses a `--note` address such as `task:global-flag` or
 /// `4-6@task:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`.
-pub use yunta_client::bridge::parse_note_address;
+pub use yunta_protocol::methods::parse_note_address;
 
 /// Parses `raw_args` (without `argv[0]`) through `clap` and executes the command
 /// against `transport` using detected process TTY state.

@@ -30,8 +30,8 @@ const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 pub const SCHEMA_VERSION: u32 = 14;
 
 /// Current derived-projection format version stored in `meta.projection_version`. Four, because
-/// the runs of a ticket are found in `run_tickets`, and only a rebuild from the logs puts there the
-/// runs a store already has.
+/// a run is found by its names outside Yunta in `run_external_refs`, and only a rebuild from the
+/// logs puts there the runs a store already has.
 pub const PROJECTION_VERSION: u32 = 4;
 
 /// Maximum event rows automatically rebuilt on local SQLite startup before deferring to maintenance mode.
@@ -605,7 +605,7 @@ CREATE TABLE IF NOT EXISTS side_chat_spending (
 CREATE INDEX IF NOT EXISTS idx_side_chat_spending_day
     ON side_chat_spending(person, at);";
 
-/// Keeps a ticket by the work it asks for, where a row said only its project. Each row takes the
+/// Keeps a work item by the work it asks for, where a row said only its project. Each row takes the
 /// team and the workflow of its run. The key says `default` for a run whose starter names no
 /// project. A row that names no run, or another project than its run's, says nothing about any work
 /// and is left behind.
@@ -680,16 +680,16 @@ pub(crate) const INCIDENT_REQUESTS_SQL: &str = "CREATE TABLE IF NOT EXISTS incid
 CREATE INDEX IF NOT EXISTS idx_incident_requests_run_id
     ON incident_requests(run_id);";
 
-/// Keeps each ticket with each of its runs, so that finding them reads no log. The index is for a
-/// run that is deleted.
-pub(crate) const RUN_TICKETS_SQL: &str = "CREATE TABLE IF NOT EXISTS run_tickets (
-    ticket TEXT NOT NULL,
+/// Keeps each run under the names it has outside Yunta, so that finding it by one reads no log. The
+/// index is for a run that is deleted.
+pub(crate) const RUN_EXTERNAL_REFS_SQL: &str = "CREATE TABLE IF NOT EXISTS run_external_refs (
+    external_ref TEXT NOT NULL,
     run_id TEXT NOT NULL,
-    PRIMARY KEY (ticket, run_id)
+    PRIMARY KEY (external_ref, run_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_run_tickets_run_id
-    ON run_tickets(run_id);";
+CREATE INDEX IF NOT EXISTS idx_run_external_refs_run_id
+    ON run_external_refs(run_id);";
 
 /// Drops a table nobody reads: the log of a run says its branch.
 pub(crate) const DROP_ACTIVE_BRANCHES_SQL: &str = "DROP TABLE IF EXISTS active_branches;";
@@ -729,7 +729,7 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         "\n",
         INCIDENT_REQUESTS_SQL,
         "\n",
-        RUN_TICKETS_SQL,
+        RUN_EXTERNAL_REFS_SQL,
         "\n",
         DROP_ACTIVE_BRANCHES_SQL,
     ],
@@ -755,7 +755,7 @@ pub fn sqlite_migrations() -> Migrations<'static> {
         M::up(WORKSPACE_EVENTS_SQL),
         M::up(RUN_VOICE_SQL),
         M::up(SIDE_CHAT_SQL),
-        M::up_with_hook("", find_work_by_ticket),
+        M::up_with_hook("", keep_incidents_by_work),
     ])
 }
 
@@ -771,13 +771,13 @@ fn add_gateway_reservation_column(
 }
 
 // An older schema marker can come back over the tables of today, whose rows stay as they are.
-fn find_work_by_ticket(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
+fn keep_incidents_by_work(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
     if !table_has_column(tx, "incidents", "workflow")? {
         tx.execute_batch(UNREADABLE_INCIDENTS_SQL)?;
         tx.execute_batch(INCIDENTS_BY_WORK_SQL)?;
     }
     tx.execute_batch(INCIDENT_REQUESTS_SQL)?;
-    tx.execute_batch(RUN_TICKETS_SQL)?;
+    tx.execute_batch(RUN_EXTERNAL_REFS_SQL)?;
     tx.execute_batch(DROP_ACTIVE_BRANCHES_SQL)?;
     Ok(())
 }
@@ -2169,7 +2169,7 @@ mod tests {
             "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
             "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
             "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
-            "024bd950d0f30cdac5ed1905cfd5b1e6b746378a1c9d744e85e022bdaa18d7dd",
+            "e4f25e50bb1d52cf6e527236ea80da127773ad27483052602b7a4fb5ca112019",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

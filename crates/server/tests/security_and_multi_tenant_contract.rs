@@ -1704,7 +1704,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     .unwrap();
     engine.set_active_policy(Some(sig_pol));
     let envelope = WorkItemEnvelope {
-        source: WorkItemSource::Github,
+        source: "tracker".parse().unwrap(),
         external_id: "issue-1".into(),
         fingerprint: "fp-1".into(),
         idempotency_key: "idem-1".into(),
@@ -1723,14 +1723,12 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
         payload: WorkItemPayload {
             title: "Test".into(),
             body_markdown: "Body".into(),
-            issue_type: None,
             labels: Vec::new(),
-            acceptance_criteria: Vec::new(),
+            facts: Default::default(),
             artifacts: Vec::new(),
         },
         asked: None,
         before: None,
-        callback: None,
     };
     let destination = Destination::of_target(&envelope.target);
     let ingest_err = engine

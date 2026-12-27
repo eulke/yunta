@@ -1016,34 +1016,23 @@ async fn a_run_goes_on_when_the_page_that_waits_for_it_hangs_up() {
     assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
 }
 
-/// The organization knows whom Slack calls `U_ALICE`.
-fn knows_alice_in_slack(fx: &Fixture) {
-    let trusts = yunta_domain::policy::OrgPolicy {
-        trusted_identity_mapping: true,
-        ..Default::default()
+/// Alice is linked to the account `A-42` of the tracker.
+fn knows_alice_in_the_tracker(fx: &Fixture) {
+    let link = yunta_domain::bridges::AccountLink {
+        bridge: "tracker".parse().unwrap(),
+        account: "A-42".into(),
+        subject: "alice".into(),
     };
-    // The server signs a policy with the real clock, and refuses the ones that expired by it.
-    let signed_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
-    let signed_at = i64::try_from(signed_at).unwrap();
-    let policy = fx.disp.policy();
-    policy.save_policy(trusts, signed_at, None, false).unwrap();
-    fx.engine.set_active_policy(policy.active_policy());
-    fx.engine
-        .set_identity_mapping("slack", "U_ALICE", "alice")
-        .unwrap();
+    assert_eq!(fx.engine.link_account(&link).unwrap(), "alice");
 }
 
-/// Relays the resume of `run` that alice asked for in Slack: the same delivery each time.
+/// Relays the resume of `run` that alice asked for in the tracker: the same delivery each time.
 async fn relays_a_resume(fx: &Fixture, run: &RunId) -> Result<Value, ProtocolError> {
-    let relay = AuthContext::remote_principal("relay".into(), Role::BridgeRelay, None);
+    let relay = AuthContext::remote_principal("tracker".into(), Role::BridgeRelay, None);
     let resume = json!({
         "run_id": run,
         "return_after_commit": true,
-        "delegated_actor": {
-            "provider": "slack",
-            "external_account_id": "U_ALICE",
-            "webhook_event_id": "slack:Ev-1",
-        },
+        "on_behalf_of": { "account": "A-42", "delivery": "event-1" },
     });
     rpc_of(&relay, &fx.disp, "run.resume", resume).await
 }
@@ -1058,14 +1047,14 @@ async fn a_relayed_resume_of_a_run_at_work_spends_its_delivery() {
     let asked = json!({"workflow": "held", "request": "notes", "return_after_commit": true});
     let run = start(&fx.disp, asked).await.unwrap().id;
     opened(&fx.hold).await;
-    knows_alice_in_slack(&fx);
+    knows_alice_in_the_tracker(&fx);
 
     let before = fx.engine.events_for_run(&run).unwrap();
     let goes_on = relays_a_resume(&fx, &run).await.unwrap();
     assert_eq!(goes_on["run"]["status"], "running", "{goes_on:#}");
     let again = relays_a_resume(&fx, &run).await;
     let again = again.expect_err("the delivery is spent");
-    assert_eq!(again.rule.as_deref(), Some("delegated_approval_replay"));
+    assert_eq!(again.rule.as_deref(), Some("delivery_seen"));
     assert_eq!(fx.engine.events_for_run(&run).unwrap(), before);
 
     let mut told = fx.disp.subscribe_notifications();
@@ -1082,7 +1071,7 @@ async fn a_relayed_resume_of_a_run_at_work_spends_its_delivery() {
 #[tokio::test]
 async fn a_relayed_resume_with_no_room_to_run_spends_no_delivery() {
     let (fx, stopped) = stopped_on_its_first_session().await;
-    knows_alice_in_slack(&fx);
+    knows_alice_in_the_tracker(&fx);
 
     let mut told = fx.disp.subscribe_notifications();
     let held = json!({"workflow": "held", "request": "the notes", "return_after_commit": true});
@@ -1099,7 +1088,7 @@ async fn a_relayed_resume_with_no_room_to_run_spends_no_delivery() {
     assert_eq!(resumed["run"]["status"], "running", "{resumed:#}");
     let again = relays_a_resume(&fx, &stopped).await;
     let again = again.expect_err("the delivery is spent");
-    assert_eq!(again.rule.as_deref(), Some("delegated_approval_replay"));
+    assert_eq!(again.rule.as_deref(), Some("delivery_seen"));
 }
 
 /// Releases the agent `run` waits for, and sees the daemon drive the run to its end.
@@ -1291,7 +1280,6 @@ async fn an_approval_counts_while_something_else_is_written() {
         cap: CapKind::Tokens,
         amount: "500".into(),
         node: None,
-        delegated_actor: None,
     };
     let engine = Arc::clone(&fx.engine);
     let grants = move || drop(engine.grant_run(&grant, Actor::engine()).unwrap());

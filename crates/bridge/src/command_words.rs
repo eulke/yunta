@@ -1,7 +1,7 @@
-//! The words of a `/yunta` command, read the same by every connector.
+//! The words of a `/yunta` command, read the same by every bridge.
 //!
 //! They follow the quotes and backslashes of a shell. `#` does not start a comment as it does
-//! there: it is how people name a ticket, and the rest of what they wrote would be lost in silence.
+//! there: it is how people name an item, and the rest of what they wrote would be lost in silence.
 //!
 //! A person writes the flags of a command anywhere among their own words, and here is where one is
 //! told from the other, before any parser sees the line. A parser that decides by itself takes a
@@ -31,7 +31,7 @@ struct Grammar {
 }
 
 impl Grammar {
-    /// `None` for a command of one connector alone, whose parser reads it as it is.
+    /// `None` for a command of one bridge alone, whose parser reads it as it is.
     fn of(verb: &str) -> Option<Self> {
         let (anywhere, leading, fixed): (&[_], &[_], _) = match verb {
             "run" => (&["--project", "--workspace"], &["--prompt", RUN_FLAG], 1),
@@ -119,7 +119,7 @@ struct Command {
 /// What `line` says in the order a parser takes it: the flag that names a run, the command, its other
 /// flags, and its words after a `--`. `None` when a quote is not closed.
 ///
-/// `more_run_flags` are flags of `run` that only the connector that calls takes.
+/// `more_run_flags` are flags of `run` that only the bridge that calls takes.
 #[must_use]
 pub fn arguments(line: &str, more_run_flags: &[&str]) -> Option<Vec<String>> {
     let Command {

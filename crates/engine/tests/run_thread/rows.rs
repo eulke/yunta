@@ -990,7 +990,6 @@ async fn a_message_sent_again_is_written_once() {
         session_id: None,
         message: Some("Say it in one line.".to_owned()),
         idempotency_key: Some("window-1".to_owned()),
-        delegated_actor: None,
     };
     let ben = Actor::person("ben", Surface::Web);
     for sender in [ana(), ana(), ben] {
@@ -1067,7 +1066,6 @@ async fn a_stopped_run_takes_the_answer_it_waited_for() {
         grant_tokens: None,
         runner_override: None,
         model: None,
-        delegated_actor: None,
     };
     at.engine.resume_run(&resume, ana()).await.unwrap();
     assert_eq!(at.view(&run).status, RunStatus::Finished);
@@ -1100,7 +1098,6 @@ async fn a_run_that_stops_and_goes_on_says_who_did_it() {
         grant_tokens: None,
         runner_override: None,
         model: None,
-        delegated_actor: None,
     };
     at.engine.resume_run(&resume, ana()).await.unwrap();
     let told = lines(&at.thread(&run));
@@ -1258,7 +1255,6 @@ async fn a_run_resumed_after_its_worker_was_lost_goes_to_another_worker() {
         grant_tokens: None,
         runner_override: None,
         model: None,
-        delegated_actor: None,
     };
     at.engine.resume_run(&resume, ana()).await.unwrap();
     assert_eq!(at.view(&run).worker_recovery, None);

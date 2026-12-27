@@ -47,6 +47,10 @@
       ],
       "type": "string"
     },
+    "BridgeName": {
+      "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+      "type": "string"
+    },
     "ByteSize": {
       "description": "Parsed byte size (`512KiB`, `4MiB`, `2GiB`, or plain integer bytes).",
       "format": "uint64",
@@ -3954,14 +3958,14 @@
       ]
     },
     "IngestionRouteMatch": {
-      "description": "Match predicate inside `server.ingestion.routing`.",
+      "description": "Match predicate inside `server.ingestion.routing`. What a rule leaves out holds for any item.",
       "properties": {
-        "issue_type": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+        "facts": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
         },
         "labels": {
           "default": [],
@@ -3970,9 +3974,9 @@
           },
           "type": "array"
         },
-        "repo_or_project": {
+        "project": {
           "default": null,
-          "description": "The project the envelope is for, or how its external id starts, such as `acme/shop`.",
+          "description": "The project the item is for before any rule: what the person asked for, or the bridge's\ntarget.",
           "type": [
             "string",
             "null"
@@ -3981,13 +3985,14 @@
         "source": {
           "anyOf": [
             {
-              "$ref": "#/$defs/WorkItemSource"
+              "$ref": "#/$defs/BridgeName"
             },
             {
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "description": "The bridge that brings the item."
         }
       },
       "type": "object"
@@ -6962,21 +6967,6 @@
         "high",
         "normal",
         "low"
-      ],
-      "type": "string"
-    },
-    "WorkItemSource": {
-      "description": "Origin system of an ingested work item.",
-      "enum": [
-        "github",
-        "jira",
-        "sentry",
-        "datadog",
-        "snyk",
-        "zendesk",
-        "slack",
-        "workspace",
-        "schedule"
       ],
       "type": "string"
     },

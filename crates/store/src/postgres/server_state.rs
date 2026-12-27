@@ -1,14 +1,15 @@
 //! Core PostgreSQL Control Plane persistence for run snapshots, worktree/branch
-//! tracking, knowledge indexing, identity mappings, adoption state, projects,
+//! tracking, knowledge indexing, linked accounts, adoption state, projects,
 //! run starters, signed policy bundles, spend totals, and transactional public events.
 
+use yunta_domain::bridges::AccountLink;
 use yunta_domain::cluster::{DeploymentOutcome, DeploymentStatusRecord};
 use yunta_domain::event::{Event, EventBody};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{RunId, Seq, Timestamp};
+use yunta_domain::id::{BridgeName, RunId, Seq, Timestamp};
 
 use crate::postgres::{get_client, pg_err, PostgresStore};
-use crate::server_state::{APPEND_WORKSPACE_EVENT, WORKSPACE_HEAD, WORKSPACE_ITEMS};
+use crate::server_state::{account_link, APPEND_WORKSPACE_EVENT, WORKSPACE_HEAD, WORKSPACE_ITEMS};
 use crate::sqlite::deserialize_event_body;
 use crate::traits::StoreError;
 
@@ -342,47 +343,92 @@ impl PostgresStore {
     }
 
     // -------------------------------------------------------------------------
-    // Identity mappings, delegated approvals, adoption, deployment
+    // Linked accounts, used deliveries, adoption, deployment
     // -------------------------------------------------------------------------
 
-    /// Registers an immutable external-account -> OIDC subject mapping in `identity_mappings`.
-    pub fn set_identity_mapping(
-        &self,
-        provider: &str,
-        external_account_id: &str,
-        oidc_subject: &str,
-    ) -> Result<(), StoreError> {
+    /// See [`crate::StoreBackend::link_account`]. The update that changes nothing is what makes
+    /// the statement answer with a row that was there.
+    pub fn link_account(&self, link: &AccountLink) -> Result<String, StoreError> {
         let pool = self.pool();
-        let p = provider.to_string();
-        let ext = external_account_id.to_string();
-        let sub = oidc_subject.to_string();
+        let link = link.clone();
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
                     "INSERT INTO identity_mappings (provider, external_account_id, oidc_subject)
                      VALUES ($1, $2, $3)
-                     ON CONFLICT (provider, external_account_id) DO NOTHING",
+                     ON CONFLICT (provider, external_account_id)
+                     DO UPDATE SET provider = excluded.provider
+                     RETURNING oidc_subject",
                 )
                 .await
                 .map_err(pg_err)?;
-            client
-                .execute(&stmt, &[&p, &ext, &sub])
+            let row = client
+                .query_one(
+                    &stmt,
+                    &[&link.bridge.as_str(), &link.account, &link.subject],
+                )
                 .await
                 .map_err(pg_err)?;
-            Ok(())
+            Ok(row.get(0))
         })
     }
 
-    /// Resolves `external_account_id` for `provider` from `identity_mappings`.
-    pub fn resolve_identity_mapping(
+    pub fn unlink_account(&self, bridge: &BridgeName, account: &str) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let (bridge, account) = (bridge.clone(), account.to_owned());
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "DELETE FROM identity_mappings
+                     WHERE provider = $1 AND external_account_id = $2",
+                )
+                .await
+                .map_err(pg_err)?;
+            let gone = client
+                .execute(&stmt, &[&bridge.as_str(), &account])
+                .await
+                .map_err(pg_err)?;
+            Ok(gone > 0)
+        })
+    }
+
+    pub fn account_links(
         &self,
-        provider: &str,
-        external_account_id: &str,
+        bridge: Option<&BridgeName>,
+        subject: Option<&str>,
+    ) -> Result<Vec<AccountLink>, StoreError> {
+        let pool = self.pool();
+        let bridge = bridge.map(|name| name.as_str().to_owned());
+        let subject = subject.map(str::to_owned);
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT provider, external_account_id, oidc_subject FROM identity_mappings
+                     WHERE ($1::text IS NULL OR provider = $1)
+                       AND ($2::text IS NULL OR oidc_subject = $2)
+                     ORDER BY provider, external_account_id",
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client
+                .query(&stmt, &[&bridge, &subject])
+                .await
+                .map_err(pg_err)?;
+            let rows = rows.iter().map(|row| (row.get(0), row.get(1), row.get(2)));
+            Ok(rows.filter_map(account_link).collect())
+        })
+    }
+
+    pub fn linked_subject(
+        &self,
+        bridge: &BridgeName,
+        account: &str,
     ) -> Result<Option<String>, StoreError> {
         let pool = self.pool();
-        let p = provider.to_string();
-        let ext = external_account_id.to_string();
+        let (bridge, account) = (bridge.clone(), account.to_owned());
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
@@ -392,34 +438,31 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
-            let row = client.query_opt(&stmt, &[&p, &ext]).await.map_err(pg_err)?;
+            let row = client
+                .query_opt(&stmt, &[&bridge.as_str(), &account])
+                .await
+                .map_err(pg_err)?;
             Ok(row.map(|r| r.get(0)))
         })
     }
 
-    /// Returns `true` when `webhook_event_id` has already been recorded in `delegated_approvals`.
-    pub fn has_delegated_approval(&self, webhook_event_id: &str) -> Result<bool, StoreError> {
+    pub fn delivery_used(&self, key: &str) -> Result<bool, StoreError> {
         let pool = self.pool();
-        let eid = webhook_event_id.to_string();
+        let key = key.to_owned();
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached("SELECT 1 FROM delegated_approvals WHERE webhook_event_id = $1")
                 .await
                 .map_err(pg_err)?;
-            let row = client.query_opt(&stmt, &[&eid]).await.map_err(pg_err)?;
+            let row = client.query_opt(&stmt, &[&key]).await.map_err(pg_err)?;
             Ok(row.is_some())
         })
     }
 
-    /// Records `webhook_event_id` in `delegated_approvals`; returns `false` on replay.
-    pub fn record_delegated_approval_once(
-        &self,
-        webhook_event_id: &str,
-        at_ms: i64,
-    ) -> Result<bool, StoreError> {
+    pub fn use_delivery(&self, key: &str, at_ms: i64) -> Result<bool, StoreError> {
         let pool = self.pool();
-        let eid = webhook_event_id.to_string();
+        let key = key.to_owned();
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
@@ -431,7 +474,7 @@ impl PostgresStore {
                 .await
                 .map_err(pg_err)?;
             let inserted = client
-                .execute(&stmt, &[&eid, &at_ms])
+                .execute(&stmt, &[&key, &at_ms])
                 .await
                 .map_err(pg_err)?;
             Ok(inserted > 0)

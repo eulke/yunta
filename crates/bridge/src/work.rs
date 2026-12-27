@@ -1,175 +1,191 @@
-//! The work of a ticket that an event brings to the daemon, and what the person who asked for it is
-//! told of the part that has no new run.
+//! Work a bridge brings to Yunta, and what the person who asked for it is told of the part that has
+//! no new run.
 //!
-//! A run that starts speaks for itself: it writes to where it was asked for. Work that did not start
-//! says nothing, so the person who sent the command waits for something that does not come. It has two
-//! reasons: a run already has that work, or its place refused it while another place took its own. A
-//! command that every place refused is an error, like the refusal of any other command:
-//! [`refusal_to_tell`](crate::bridge::refusal_to_tell) says whether it is told, and
-//! [`refusal_in_words`] says it.
+//! A run that starts speaks for itself: its bridge writes to where it was asked for. Work that did
+//! not start says nothing, so the person who sent the command waits for something that does not
+//! come. It has two reasons: a run already has that work, or its place refused it while another
+//! place took its own. A command that every place refused is an error, like the refusal of any other
+//! command: [`Commander::refusal_to_tell`] says whether it is told, and [`refusal_in_words`] says it.
 //!
-//! Only somebody who can act on a run is told, or somebody the connector vouches for, because a
-//! ticket can be public and its runs belong to projects a stranger does not know.
+//! Only somebody who can act on a run is told, or somebody the bridge vouches for, because an item
+//! can be public and its runs belong to projects a stranger does not know.
+//!
+//! [`refusal_in_words`]: crate::refusal::refusal_in_words
 
+use std::fmt;
 use std::future::Future;
 
-use yunta_domain::ingestion::WorkItemEnvelope;
+use yunta_domain::ingestion::{
+    ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemTarget, WorkItemTriggerActor,
+};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{IngestionSubmitParams, IngestionSubmitResult, RefusedDestination};
+use yunta_protocol::methods::{IngestionSubmitParams, IngestionSubmitResult};
 use yunta_protocol::views::RunView;
 
-use crate::bridge::{
-    has_workspaces, is_about_the_command, or_unavailable, parse_written_command, runs_of_ticket,
-    BridgeCommand, Commander,
-};
-use crate::command_words::quoted;
-use crate::http::HttpClient;
+use crate::connection::Bridge;
+use crate::refusal::{in_each_place, or_unavailable, Commander};
 use crate::written_command::{code, run_name};
 
-/// Submits what an event of a ticket brings when nobody waits for an answer, as when a label is
-/// added.
+/// What runs on a server without workspaces when nobody says a workflow. It finds a failure before
+/// it mends anything, so it does the least harm when it is not what somebody meant.
+const DEFAULT_WORKFLOW: &str = "yunta/bugfix-repro";
+
+/// Where the work of a bridge goes when neither a person nor a rule of the server says.
 ///
-/// The error is the one a webhook answers with. A place that refused its work for a reason that
-/// passes makes it `unavailable`, also when another place started: whoever sent the event sends it
-/// again, and the daemon knows what it started for it.
-pub async fn submit_event(
-    client: &HttpClient,
-    envelope: WorkItemEnvelope,
-) -> Result<IngestionSubmitResult, ProtocolError> {
-    let answer = submit(client, envelope).await.map_err(or_unavailable)?;
-    match to_send_again(&answer, false) {
-        Some(error) => Err(error),
-        None => Ok(answer),
+/// On a server with workspaces the rules say it, so there it is for a bridge that serves one place
+/// alone: only the rules of this project count, and their workflow does not.
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct DefaultPlace {
+    /// Project that work goes to when nobody names one.
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Option<String>,
+    /// Workflow that runs when nobody names one.
+    #[arg(long, value_name = "WORKFLOW")]
+    pub workflow: Option<String>,
+}
+
+impl Bridge {
+    /// `thing`, an item as this bridge names it, as work for the server: `payload` is the item as
+    /// it is now, and `event` names what brings it, so the same event brings it once. An event
+    /// without a name is another one each time.
+    ///
+    /// Nobody brings it and nobody vouches for its words until the bridge says so in the envelope,
+    /// beside what a command asked for and how the item was before an edit.
+    #[must_use]
+    pub fn work_item(
+        &self,
+        thing: impl fmt::Display,
+        event: Option<&str>,
+        place: &DefaultPlace,
+        payload: WorkItemPayload,
+    ) -> WorkItemEnvelope {
+        let fingerprint = self.reference(&thing);
+        WorkItemEnvelope {
+            source: self.source(),
+            external_id: thing.to_string(),
+            idempotency_key: event
+                .map(|event| format!("{fingerprint}:{event}"))
+                .unwrap_or_default(),
+            fingerprint,
+            target: WorkItemTarget {
+                project_id: place.project.clone().unwrap_or_default(),
+                workflow: place.workflow.clone().unwrap_or_default(),
+                ..WorkItemTarget::default()
+            },
+            trigger_actor: WorkItemTriggerActor::default(),
+            content_trust: ContentTrust::ExternalUntrusted,
+            payload,
+            asked: None,
+            before: None,
+        }
+    }
+
+    /// Asks the server for the runs of `envelope`. The error is that no place has one.
+    pub async fn submit(
+        &self,
+        mut envelope: WorkItemEnvelope,
+    ) -> Result<IngestionSubmitResult, ProtocolError> {
+        let workflow = &mut envelope.target.workflow;
+        if workflow.trim().is_empty() && !self.has_workspaces().await? {
+            workflow.replace_range(.., DEFAULT_WORKFLOW);
+        }
+        let submission = IngestionSubmitParams {
+            envelope,
+            cooldown_ms: None,
+        };
+        self.call("ingestion.submit", &submission).await
+    }
+
+    /// Submits what an event of an item brings when nobody waits for an answer, as when a label is
+    /// added.
+    ///
+    /// The error is the one the tool is answered with. A place that refused its work for a reason
+    /// that passes makes it `unavailable`, also when another place started: the tool sends the event
+    /// again, and the server knows what it started for it.
+    pub async fn submit_event(
+        &self,
+        envelope: WorkItemEnvelope,
+    ) -> Result<IngestionSubmitResult, ProtocolError> {
+        let answer = self.submit(envelope).await.map_err(or_unavailable)?;
+        match to_send_again(&answer, false) {
+            Some(error) => Err(error),
+            None => Ok(answer),
+        }
     }
 }
 
-/// Submits the `/yunta run` that `commander` wrote on a ticket. `post` puts on the ticket what they
-/// are told of the work that has no new run, with a place that refused it in the words of `refused`,
-/// which writes a command and why it is refused.
-///
-/// The error is the one of [`submit_event`], or the refusal of all of the work, which is still to be
-/// told.
-pub async fn submit_command<Posted>(
-    client: &HttpClient,
-    envelope: WorkItemEnvelope,
-    commander: &Commander,
-    refused: impl Fn(&str, &ProtocolError) -> String,
-    post: impl FnOnce(String) -> Posted,
-) -> Result<IngestionSubmitResult, ProtocolError>
-where
-    Posted: Future<Output = Result<(), ProtocolError>>,
-{
-    let ticket = envelope.fingerprint.clone();
-    let words = envelope
-        .asked
-        .as_ref()
-        .and_then(|asked| asked.words.clone());
-    let answer = submit(client, envelope).await?;
-    let words = words.as_deref();
-    let note = note(client, commander, &ticket, words, &answer, refused).await;
-    let is_told = matches!(note, Ok(Some(_)));
-    let posted = match note {
-        Ok(Some(note)) => post(note).await,
-        Ok(None) => Ok(()),
-        Err(error) => Err(error),
-    };
-    if let Some(error) = to_send_again(&answer, is_told) {
-        return Err(error);
+impl Commander {
+    /// Submits the `/yunta run` that they wrote on an item. `post` puts on the item what they are
+    /// told of the work that has no new run, with a place that refused it in the words of `refused`,
+    /// which writes a command and why it is refused.
+    ///
+    /// The error is the one of [`Bridge::submit_event`], or the refusal of all of the work, which is
+    /// still to be told.
+    pub async fn submit<Posted>(
+        &self,
+        envelope: WorkItemEnvelope,
+        refused: impl Fn(&str, &ProtocolError) -> String,
+        post: impl FnOnce(String) -> Posted,
+    ) -> Result<IngestionSubmitResult, ProtocolError>
+    where
+        Posted: Future<Output = Result<(), ProtocolError>>,
+    {
+        let item = envelope.fingerprint.clone();
+        let asked = envelope.asked.as_ref();
+        let words = asked.and_then(|asked| asked.words.clone());
+        let answer = self.person.bridge().submit(envelope).await?;
+        let rest = self.rest_of(&item, words.as_deref(), &answer, refused);
+        let rest = rest.await;
+        let is_told = matches!(rest, Ok(Some(_)));
+        let posted = match rest {
+            Ok(Some(rest)) => post(rest).await,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Some(error) = to_send_again(&answer, is_told) {
+            return Err(error);
+        }
+        // Whatever kept the words from the item, it is no refusal of the command.
+        posted.map(|()| answer).map_err(|error| ProtocolError {
+            code: ErrorCode::Unavailable,
+            ..error
+        })
     }
-    // Whatever kept the note from the ticket, it is no refusal of the command.
-    posted.map(|()| answer).map_err(|error| ProtocolError {
-        code: ErrorCode::Unavailable,
-        ..error
-    })
-}
 
-/// Asks the daemon for the runs of `envelope`. The error is that no place has one.
-pub async fn submit(
-    client: &HttpClient,
-    envelope: WorkItemEnvelope,
-) -> Result<IngestionSubmitResult, ProtocolError> {
-    let submission = IngestionSubmitParams {
-        envelope,
-        cooldown_ms: None,
-    };
-    client.call("ingestion.submit", &submission).await
-}
-
-/// What `commander` is told of the work of `ticket`, a fingerprint, that `answer` leaves without a
-/// new run, in Markdown and in the words of `refused` for each place that refused it. `asked` is what
-/// they wrote for the run to work from. `None` when all of it started, when they are not somebody to
-/// tell, or when the server has workspaces, whose runs belong to teams.
-pub async fn note(
-    client: &HttpClient,
-    commander: &Commander,
-    ticket: &str,
-    asked: Option<&str>,
-    answer: &IngestionSubmitResult,
-    refused: impl Fn(&str, &ProtocolError) -> String,
-) -> Result<Option<String>, ProtocolError> {
-    let all_started = answer.refused.is_empty() && answer.runs.iter().all(|run| run.started);
-    if all_started || has_workspaces(client).await? {
-        return Ok(None);
-    }
-    let person = Some(commander.person.clone());
-    let (runs, can_act) = match runs_of_ticket(client, ticket.to_owned(), person).await {
-        Ok(runs) => (runs, true),
-        Err(unknown) if unknown.code == ErrorCode::Forbidden => {
-            if !commander.vouched {
-                return Ok(None);
+    /// What they are told of the work of `item`, a reference, that `answer` leaves without a new
+    /// run, in Markdown and in the words of `refused` for each place that refused it. `asked` is
+    /// what they wrote for the run to work from. `None` when all of it started, when they are not
+    /// somebody to tell, or when the server has workspaces, whose runs belong to teams.
+    pub async fn rest_of(
+        &self,
+        item: &str,
+        asked: Option<&str>,
+        answer: &IngestionSubmitResult,
+        refused: impl Fn(&str, &ProtocolError) -> String,
+    ) -> Result<Option<String>, ProtocolError> {
+        let bridge = self.person.bridge();
+        let all_started = answer.refused.is_empty() && answer.runs.iter().all(|run| run.started);
+        if all_started || bridge.has_workspaces().await? {
+            return Ok(None);
+        }
+        let item = || [item.to_owned()];
+        let (runs, can_act) = match self.person.runs_of(item()).await {
+            Ok(runs) => (runs, true),
+            Err(unknown) if unknown.code == ErrorCode::Forbidden => {
+                if !self.vouched {
+                    return Ok(None);
+                }
+                (bridge.runs_of(item()).await?, false)
             }
-            let runs = runs_of_ticket(client, ticket.to_owned(), None).await?;
-            (runs, false)
-        }
-        Err(error) => return Err(error),
-    };
-    Ok(Some(rest_of(answer, &runs, can_act, asked, refused)).filter(|note| !note.is_empty()))
-}
-
-/// What the person who wrote `command` reads of its `refusal`, in the words of `refused`, which
-/// writes a command and why it is refused. A `/yunta run` that several places refused has a reason in
-/// each.
-#[must_use]
-pub fn refusal_in_words(
-    command: &str,
-    refusal: &ProtocolError,
-    refused: impl Fn(&str, &ProtocolError) -> String,
-) -> String {
-    let places = RefusedDestination::of_refusal(refusal);
-    if places.is_empty() {
-        return refused(command, refusal);
+            Err(error) => return Err(error),
+        };
+        let rest = without_a_new_run(answer, &runs, can_act, asked, refused);
+        Ok(Some(rest).filter(|rest| !rest.is_empty()))
     }
-    let asked = match parse_written_command(command) {
-        Ok(BridgeCommand::Run(asked)) => asked.words,
-        _ => None,
-    };
-    in_each_place(&places, asked.as_deref(), refused)
-}
-
-/// Why each of `places` refused its work, one after the other in the words of `refused`, with the
-/// command that asks for the same work there and nowhere else.
-fn in_each_place(
-    places: &[RefusedDestination],
-    asked: Option<&str>,
-    refused: impl Fn(&str, &ProtocolError) -> String,
-) -> String {
-    let of_place = |place: &RefusedDestination| {
-        let (workflow, project) = (quoted(&place.workflow), quoted(&place.project));
-        let mut command = format!("/yunta run {workflow} --project {project}");
-        if let Some(asked) = asked {
-            command.push(' ');
-            command.push_str(&quoted(asked));
-        }
-        refused(&command, &for_a_person(&place.error))
-    };
-    let mut told: Vec<_> = places.iter().map(of_place).collect();
-    // Places read the same when the command and the reason are kept from who reads.
-    told.dedup();
-    told.join("\n")
 }
 
 /// A paragraph for each of the `runs` that had the work already, and then the places that refused it.
-fn rest_of(
+fn without_a_new_run(
     answer: &IngestionSubmitResult,
     runs: &[RunView],
     can_act: bool,
@@ -186,19 +202,6 @@ fn rest_of(
     let refused = Some(refused).filter(|refused| !refused.is_empty());
     let paragraphs: Vec<_> = joined.chain(refused).collect();
     paragraphs.join("\n\n")
-}
-
-/// `refused` as a person reads it beside what became of the work in other places. What is not about
-/// the command has a sentence of its own, because its message is for whoever runs Yunta.
-fn for_a_person(refused: &ProtocolError) -> ProtocolError {
-    if is_about_the_command(refused) {
-        return refused.clone();
-    }
-    let why = match refused.code {
-        ErrorCode::Forbidden => "You or this connector cannot start work there.",
-        _ => "Yunta cannot take it now. If nothing starts in a few minutes, send this command.",
-    };
-    ProtocolError::new(refused.code, refused.rule.as_deref(), why)
 }
 
 /// The error that has an event sent again, when a place that `answer` leaves without a run could not
@@ -221,7 +224,7 @@ fn to_send_again(answer: &IngestionSubmitResult, told: bool) -> Option<ProtocolE
 fn already_there(run: &RunView, can_act: bool) -> String {
     let (name, state) = (run_name(run), run.status.as_str());
     if run.status.is_final() {
-        // It ended after the daemon gave it the command.
+        // It ended after the server gave it the command.
         return format!("Run {name} had this work and is {state} by now, so nothing new started. Send your command again to start a new run.");
     }
     let again = if can_act {
@@ -237,6 +240,7 @@ fn already_there(run: &RunView, can_act: bool) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::refusal::refusal_in_words;
     use crate::written_command::tests::runs;
     use serde_json::json;
     use yunta_domain::event::RunStatus;
@@ -261,17 +265,17 @@ mod tests {
 
     /// Each place that has no new run is told apart: a run that had its work with what to do about
     /// it, and a place that refused it with the command for that place alone, which asks for the same
-    /// work. What a daemon says of itself stays with it. A refusal of all the places says the same of
+    /// work. What a server says of itself stays with it. A refusal of all the places says the same of
     /// each, and one that hides them says it once.
     /// Reached by: `crates/server/src/dispatch/ingestion.rs`
     #[test]
     fn every_place_without_a_new_run_is_told_with_its_reason() {
-        let of_ticket = runs(&[
+        let of_item = runs(&[
             ("shop", RunStatus::Running, &[]),
             ("api", RunStatus::Running, &[]),
             ("web", RunStatus::Running, &[]),
         ]);
-        let [shop, api, _] = of_ticket.as_slice() else {
+        let [shop, api, _] = of_item.as_slice() else {
             panic!("three runs");
         };
         let unavailable = ProtocolError::new(
@@ -298,7 +302,7 @@ mod tests {
              /yunta run yunta/fix --project 'My site' 'It'\\''s #42': draining Yunta cannot take it \
              now. If nothing starts in a few minutes, send this command.";
         assert_eq!(
-            rest_of(&answer, &of_ticket, true, Some("It's #42"), refused),
+            without_a_new_run(&answer, &of_item, true, Some("It's #42"), refused),
             format!(
                 "Run `QA0001` (`api`, `yunta/fix`) already has this work and is running, so nothing \
                  new started. To start again, close that run with `/yunta --run QA0001 close` and \

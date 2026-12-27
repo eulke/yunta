@@ -1,26 +1,37 @@
-//! Declarative workspace automation rules, pure routing matchers, workflow
-//! catalog views, deterministic read-only diagnosis, and untrusted model
-//! suggestion validation (`wasm32`-ready).
+//! Where a request goes inside a workspace: its rules, what they decide, and the read-only
+//! diagnosis that ranks the places it could go (`wasm32`-ready).
+//!
+//! An [`AutomationRule`] says as much of the destination as it knows. With a workflow it is work
+//! that starts by itself when an item it holds for arrives. Without one it is a default: it gives a
+//! project, or only the workspace, to a request that says its workflow in another way. A default
+//! counts only where no rule with a workflow holds ([`Workspace::deciding_rules`]).
+//!
+//! A default is how a room of a chat, a repository or a board gets its project. Each is a fact its
+//! bridge says of the request, so all of them are one rule and a tool nobody connected yet needs
+//! nothing new here. The rejected alternative was a list of bindings in the workspace for each
+//! kind of place, which only the bridges with such places could use.
+//!
+//! [`Workspace::destination`] is the one answer to where a request goes, for a screen of Yunta and
+//! for a bridge. To let a request say more of itself, add it to [`RoutingInput`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::ingestion::{WorkItemEnvelope, WorkItemSource};
+use crate::ingestion::{Facts, Marks, WorkItemSource};
 use crate::organizations::{is_valid_label, is_valid_slug};
-use crate::ticket::GitHubTicket;
-use crate::workspaces::{Access, SlackOrigin, Workspace};
+use crate::workspaces::{Access, Workspace};
 
-/// Maximum UTF-8 byte length permitted on an automation rule `pattern` to keep
-/// matching linear and predictable across bridges.
+/// Maximum UTF-8 byte length permitted on an automation rule `pattern`, and on what a rule
+/// asks of a fact, to keep matching linear and predictable.
 pub const MAX_AUTOMATION_PATTERN_LEN: usize = 256;
 
 /// Maximum UTF-8 byte length permitted on a workflow reference inside a rule.
 const MAX_AUTOMATION_WORKFLOW_LEN: usize = 128;
 
 /// Maximum suggestions returned by `work.diagnose` so replies stay compact on
-/// CLI and private Slack surfaces.
+/// a terminal and in a chat.
 pub const MAX_DIAGNOSIS_SUGGESTIONS: usize = 5;
 
 /// Maximum characters preserved in a model-authored suggestion reason after sanitization.
@@ -44,8 +55,9 @@ const SCORE_KEYWORD_HIT: u8 = 7;
 /// Upper bound on cumulative keyword overlap score so keyword stuffing cannot dominate exact matches.
 const MAX_KEYWORD_SCORE: u8 = 35;
 
-/// Score weight when the candidate project is the bound Slack channel default.
-const SCORE_CHANNEL_DEFAULT: u8 = 10;
+/// Score weight when a default of the workspace gives the request the candidate project. A rule or
+/// the words of the request say more, so it only breaks a tie among them.
+const SCORE_DEFAULT_PROJECT: u8 = 10;
 
 /// Base score assigned to authorized fallback candidates when no signal matches explicitly.
 const SCORE_BASELINE_CANDIDATE: u8 = 5;
@@ -60,108 +72,70 @@ fn default_automation_enabled() -> bool {
     true
 }
 
-/// Origin system accepted by workspace automation and routing rules.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum AutomationSource {
-    Slack,
-    Github,
-    Jira,
-}
-
-impl AutomationSource {
-    /// Canonical lowercase label matching wire serialization.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Slack => "slack",
-            Self::Github => "github",
-            Self::Jira => "jira",
-        }
-    }
-
-    /// Maps an ingestion [`WorkItemSource`] to its corresponding [`AutomationSource`].
-    #[must_use]
-    pub const fn from_work_item_source(source: WorkItemSource) -> Option<Self> {
-        match source {
-            WorkItemSource::Slack => Some(Self::Slack),
-            WorkItemSource::Github => Some(Self::Github),
-            WorkItemSource::Jira => Some(Self::Jira),
-            _ => None,
-        }
-    }
-}
-
-/// Explicit source-validated conditions narrowing when an [`AutomationRule`] matches.
+/// What a rule asks for beside its pattern. All of it has to hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AutomationConditions {
-    /// Bound Slack channel identifier (valid only for `source == slack`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel_id: Option<String>,
-    /// GitHub `owner/repo` slug (valid only for `source == github`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repository: Option<String>,
-    /// Jira issue key prefix such as `PAY-` or `PAY` (valid only for `source == jira`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issue_key_prefix: Option<String>,
-    /// Jira site identifier matching `jira:<site_id>:` fingerprints (valid only for `source == jira`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub site_id: Option<String>,
-    /// Required issue labels; every listed label must match case-insensitively (`github` or `jira`).
+    /// Labels the item has, in any case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
-    /// Required issue type such as `Bug` or `Issue` (`github` or `jira`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issue_type: Option<String>,
+    /// Facts the bridge says of the item, in any case. `*` stands for any text and `?` for any
+    /// character.
+    #[serde(default, skip_serializing_if = "Facts::is_empty")]
+    pub facts: Facts,
 }
 
 impl AutomationConditions {
-    /// Returns `true` when no explicit condition fields are populated.
+    /// Returns `true` when the rule asks for nothing beside its pattern.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.channel_id.is_none()
-            && self.repository.is_none()
-            && self.issue_key_prefix.is_none()
-            && self.site_id.is_none()
-            && self.labels.is_empty()
-            && self.issue_type.is_none()
-    }
-
-    /// Returns `true` when at least one explicit scoping condition constrains this rule.
-    #[must_use]
-    pub fn has_explicit_scope(&self) -> bool {
-        !self.is_empty()
+        self.labels.is_empty() && self.facts.is_empty()
     }
 }
 
-/// Declarative workspace routing and automation rule connecting an origin trigger
-/// and explicit conditions to a workspace project and installed workflow.
+/// Which requests are for a workspace, and as much of where they go as the rule knows.
+///
+/// With a workflow, the work starts by itself when a bridge brings an item the rule holds for.
+/// Without one the rule is a default. See [`Workspace::deciding_rules`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AutomationRule {
     pub id: String,
-    pub source: AutomationSource,
+    /// Where the request comes from: `workspace` for what people write in Yunta, or the name of a
+    /// bridge. Absent for a rule that holds wherever the request comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<WorkItemSource>,
+    /// Words of the request, its labels or how people name the item. `*` alone holds for any.
     pub pattern: String,
-    pub project: String,
-    pub workflow: String,
+    /// Absent for a default that only says which workspace a request is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Absent for a default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
     #[serde(default = "default_automation_enabled")]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "AutomationConditions::is_empty")]
     pub conditions: AutomationConditions,
 }
 
+impl AutomationRule {
+    /// Whether this only gives a project or a workspace to requests that name their workflow.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        self.workflow.is_none()
+    }
+}
+
 /// Parameters for `workspace.workflows`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkspaceWorkflowsParams {
-    /// Target workspace identifier; optional for signed Slack relay calls bound to one channel.
+    /// Can be left out when the rules or the grants of the caller lead to one workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-    /// Optional signed Slack origin when invoked by a `bridge_relay` service token.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slack: Option<SlackOrigin>,
+    /// What a bridge knows of where it was asked, for the rules that lead to a workspace.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: Facts,
 }
 
 /// One authorized workflow entry returned by `workspace.workflows`.
@@ -186,7 +160,7 @@ pub struct WorkspaceWorkflowsResult {
 /// Parameters for read-only `work.diagnose`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkDiagnoseParams {
-    /// Target workspace identifier; optional for signed Slack relay calls bound to one channel.
+    /// Can be left out when the rules or the grants of the caller lead to one workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     pub request: String,
@@ -194,8 +168,10 @@ pub struct WorkDiagnoseParams {
     pub workflow: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slack: Option<SlackOrigin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: Facts,
 }
 
 /// Execution mode used to rank read-only `work.diagnose` suggestions.
@@ -233,18 +209,44 @@ pub struct WorkDiagnoseResult {
     pub summary: Option<String>,
 }
 
-/// Normalized inbound context supplied to [`rule_matches`].
+/// All a rule can know of a request.
 #[derive(Debug, Clone, Copy)]
 pub struct RoutingInput<'a> {
-    pub source: AutomationSource,
+    pub source: &'a WorkItemSource,
     pub text: &'a str,
-    pub channel_id: Option<&'a str>,
-    pub repository: Option<&'a str>,
-    pub issue_key: Option<&'a str>,
-    pub site_id: Option<&'a str>,
+    /// The item as people of its tool name it.
     pub external_id: Option<&'a str>,
-    pub labels: &'a [String],
-    pub issue_type: Option<&'a str>,
+    pub marks: Marks<'a>,
+}
+
+/// As much of its destination as a request names itself. It wins over any rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NamedPlace<'a> {
+    pub project: Option<&'a str>,
+    pub workflow: Option<&'a str>,
+}
+
+/// Where a request goes inside a workspace, for one person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestDestination {
+    /// There is no place for it that this person may start work in.
+    Denied,
+    /// Neither the request nor a rule says what to do in the project.
+    WorkflowRequired,
+    /// Rules that hold say different workflows, and none of them is the right one.
+    Ambiguous,
+    /// One workflow and several projects, for whoever asked to choose from.
+    Choice {
+        workflow: String,
+        projects: Vec<String>,
+    },
+    Place {
+        project: String,
+        workflow: String,
+        /// The rules that led here, in order and without repeats. Empty when the request named the
+        /// place, or it is the only one there is.
+        rules: Vec<String>,
+    },
 }
 
 /// Authorized candidate context prepared server-side before read-only diagnosis.
@@ -255,7 +257,8 @@ pub struct DiagnosisCandidate {
     pub description: String,
     pub metadata: String,
     pub matched_rule: Option<String>,
-    pub is_channel_default: bool,
+    /// Whether a default of the workspace gives this project to the request.
+    pub is_default_project: bool,
 }
 
 /// Raw untrusted suggestion parsed from a model response before strict validation.
@@ -274,91 +277,43 @@ pub fn validate_automations(workspace: &Workspace) -> Result<(), &'static str> {
         if !is_valid_slug(&rule.id) || !ids.insert(rule.id.as_str()) {
             return Err("assign each automation rule a unique lowercase slug");
         }
-        if !workspace.projects.iter().any(|p| p == &rule.project) {
-            return Err("target a project registered in the workspace for each automation rule");
-        }
-        if !is_valid_label(&rule.workflow) || rule.workflow.len() > MAX_AUTOMATION_WORKFLOW_LEN {
-            return Err("choose a valid workflow name for each automation rule");
+        if let Some(project) = &rule.project {
+            if !workspace.projects.contains(project) {
+                return Err(
+                    "target a project registered in the workspace for each automation rule",
+                );
+            }
         }
         if !is_valid_label(&rule.pattern) || rule.pattern.len() > MAX_AUTOMATION_PATTERN_LEN {
             return Err("provide a non-empty automation pattern without control characters");
         }
-        if is_vacuous_wildcard(&rule.pattern) && !rule.conditions.has_explicit_scope() {
-            return Err("wildcard-only automation patterns require explicit source conditions");
+        if let Some(workflow) = &rule.workflow {
+            if !is_valid_label(workflow) || workflow.len() > MAX_AUTOMATION_WORKFLOW_LEN {
+                return Err("choose a valid workflow name for each automation rule");
+            }
+            // It starts by itself, so there is nobody to ask for a project.
+            if rule.project.is_none() {
+                return Err("give an automation rule with a workflow the project it starts in");
+            }
+            if is_vacuous_wildcard(&rule.pattern) && rule.conditions.is_empty() {
+                return Err("a rule that starts work asks for a word, a label or a fact");
+            }
         }
-        validate_rule_conditions(workspace, rule)?;
+        validate_rule_conditions(&rule.conditions)?;
     }
     Ok(())
 }
 
-fn validate_rule_conditions(
-    workspace: &Workspace,
-    rule: &AutomationRule,
-) -> Result<(), &'static str> {
-    let cond = &rule.conditions;
-    if let Some(channel_id) = &cond.channel_id {
-        if rule.source != AutomationSource::Slack {
-            return Err("channel_id condition is only valid on slack automation rules");
-        }
-        if !is_valid_label(channel_id)
-            || !workspace
-                .channels
-                .iter()
-                .any(|c| c.channel_id == *channel_id)
-        {
-            return Err(
-                "slack automation channel_id must reference a channel bound to the workspace",
-            );
+fn validate_rule_conditions(cond: &AutomationConditions) -> Result<(), &'static str> {
+    let mut seen = BTreeSet::new();
+    for label in &cond.labels {
+        if !is_valid_label(label) || !seen.insert(label.to_ascii_lowercase()) {
+            return Err("provide distinct non-empty labels on automation conditions");
         }
     }
-    if let Some(repo) = &cond.repository {
-        if rule.source != AutomationSource::Github {
-            return Err("repository condition is only valid on github automation rules");
-        }
-        if !is_valid_repository_slug(repo) {
-            return Err("github repository condition must use owner/repo format");
-        }
-    }
-    if let Some(prefix) = &cond.issue_key_prefix {
-        if rule.source != AutomationSource::Jira {
-            return Err("issue_key_prefix condition is only valid on jira automation rules");
-        }
-        if !is_valid_issue_key_prefix(prefix) {
-            return Err("jira issue_key_prefix must use alphanumeric characters and hyphens");
-        }
-    }
-    if let Some(site_id) = &cond.site_id {
-        if rule.source != AutomationSource::Jira {
-            return Err("site_id condition is only valid on jira automation rules");
-        }
-        if !is_valid_label(site_id) {
-            return Err("jira site_id condition must be non-empty without control characters");
-        }
-    }
-    if !cond.labels.is_empty() {
-        if !matches!(
-            rule.source,
-            AutomationSource::Github | AutomationSource::Jira
-        ) {
-            return Err("labels condition is only valid on github or jira automation rules");
-        }
-        let mut seen = BTreeSet::new();
-        for label in &cond.labels {
-            if !is_valid_label(label) || !seen.insert(label.to_ascii_lowercase()) {
-                return Err("provide distinct non-empty labels on automation conditions");
-            }
-        }
-    }
-    if let Some(issue_type) = &cond.issue_type {
-        if !matches!(
-            rule.source,
-            AutomationSource::Github | AutomationSource::Jira
-        ) {
-            return Err("issue_type condition is only valid on github or jira automation rules");
-        }
-        if !is_valid_label(issue_type) {
-            return Err("issue_type condition must be non-empty without control characters");
-        }
+    let wanted = |fact: &String| is_valid_label(fact) && fact.len() <= MAX_AUTOMATION_PATTERN_LEN;
+    if !cond.facts.values().all(wanted) {
+        return Err("ask for each fact of an automation rule with a short text, not an empty one");
     }
     Ok(())
 }
@@ -369,113 +324,131 @@ fn is_vacuous_wildcard(pattern: &str) -> bool {
         .all(|c| matches!(c, '*' | '?') || c.is_whitespace())
 }
 
-fn is_valid_repository_slug(repo: &str) -> bool {
-    if !is_valid_label(repo) || repo.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let Some((owner, name)) = repo.split_once('/') else {
-        return false;
-    };
-    !owner.is_empty() && !name.is_empty() && !name.contains('/')
-}
-
-fn is_valid_issue_key_prefix(prefix: &str) -> bool {
-    !prefix.is_empty()
-        && prefix.len() <= 32
-        && prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
 /// Evaluates whether an enabled [`AutomationRule`] matches `input`.
 #[must_use]
 pub fn rule_matches(rule: &AutomationRule, input: &RoutingInput<'_>) -> bool {
-    if !rule.enabled || rule.source != input.source {
-        return false;
-    }
     let cond = &rule.conditions;
-    if let Some(want_channel) = &cond.channel_id {
-        if input.channel_id != Some(want_channel.as_str()) {
-            return false;
-        }
-    }
-    if let Some(want_repo) = &cond.repository {
-        let Some(got_repo) = input.repository else {
-            return false;
-        };
-        if !got_repo.eq_ignore_ascii_case(want_repo) {
-            return false;
-        }
-    }
-    if let Some(want_prefix) = &cond.issue_key_prefix {
-        let Some(got_key) = input.issue_key else {
-            return false;
-        };
-        let want_lower = want_prefix.to_ascii_lowercase();
-        let got_lower = got_key.to_ascii_lowercase();
-        let matches_prefix = if want_lower.ends_with('-') {
-            got_lower.starts_with(&want_lower)
-        } else {
-            got_lower == want_lower || got_lower.starts_with(&format!("{want_lower}-"))
-        };
-        if !matches_prefix {
-            return false;
-        }
-    }
-    if let Some(want_site) = &cond.site_id {
-        let Some(got_site) = input.site_id else {
-            return false;
-        };
-        if !got_site.eq_ignore_ascii_case(want_site) {
-            return false;
-        }
-    }
-    if let Some(want_type) = &cond.issue_type {
-        let Some(got_type) = input.issue_type else {
-            return false;
-        };
-        if !got_type.eq_ignore_ascii_case(want_type) {
-            return false;
-        }
-    }
-    if !cond.labels.iter().all(|want| {
-        input
-            .labels
-            .iter()
-            .any(|got| got.eq_ignore_ascii_case(want))
-    }) {
-        return false;
-    }
-    pattern_matches_input(&rule.pattern, input)
+    let wanted = Marks {
+        labels: &cond.labels,
+        facts: &cond.facts,
+    };
+    rule.enabled
+        && rule.source.as_ref().is_none_or(|from| from == input.source)
+        && input.marks.include(wanted)
+        && pattern_matches_input(&rule.pattern, input)
 }
 
+impl Workspace {
+    /// The rules of this workspace that decide about a request: the ones with a workflow that hold
+    /// for it, and its defaults only where there is none of those. A rule for another project or
+    /// another workflow than the `named` ones says nothing of the request.
+    #[must_use]
+    pub fn deciding_rules(
+        &self,
+        input: &RoutingInput<'_>,
+        named: NamedPlace<'_>,
+    ) -> Vec<&AutomationRule> {
+        let agrees = |rule: Option<&String>, named: Option<&str>| match (rule, named) {
+            (Some(rule), Some(named)) => rule == named,
+            _ => true,
+        };
+        let (starting, defaults): (Vec<_>, Vec<_>) = self
+            .automations
+            .iter()
+            .filter(|rule| {
+                agrees(rule.project.as_ref(), named.project)
+                    && agrees(rule.workflow.as_ref(), named.workflow)
+                    && rule_matches(rule, input)
+            })
+            .partition(|rule| !rule.is_default());
+        if starting.is_empty() {
+            defaults
+        } else {
+            starting
+        }
+    }
+
+    /// Where a request goes for a person who may start work in the projects `may_run` holds for,
+    /// each with the workflows it has `installed`.
+    ///
+    /// What the request names wins, then the rules that decide, and what nobody says is any project
+    /// where the workflow can run. A rule that leads where the person may not go leaves the request
+    /// without a place. It is never taken to another one, because nobody would know why.
+    #[must_use]
+    pub fn destination(
+        &self,
+        input: &RoutingInput<'_>,
+        named: NamedPlace<'_>,
+        may_run: impl Fn(&str) -> bool,
+        installed: impl Fn(&str, &str) -> bool,
+    ) -> RequestDestination {
+        let deciding = if named.project.is_some() && named.workflow.is_some() {
+            Vec::new()
+        } else {
+            self.deciding_rules(input, named)
+        };
+        // Each of them as it is, or nothing at all when there is no rule.
+        let said = deciding.iter().map(|rule| Some(*rule));
+        let said = said.chain(deciding.is_empty().then_some(None));
+
+        let mut without_workflow = false;
+        // Each workflow with the projects it can run in, and each of those with its rules.
+        let mut places: BTreeMap<&str, BTreeMap<&str, BTreeSet<&str>>> = BTreeMap::new();
+        for rule in said {
+            let project = rule.and_then(|rule| rule.project.as_deref());
+            let project = named.project.or(project);
+            let workflow = rule.and_then(|rule| rule.workflow.as_deref());
+            let workflow = named.workflow.or(workflow);
+            let projects = self.projects.iter().map(String::as_str);
+            for project in projects.filter(|id| project.is_none_or(|p| p == *id) && may_run(id)) {
+                match workflow {
+                    None => without_workflow = true,
+                    Some(workflow) if installed(project, workflow) => {
+                        let rules = places.entry(workflow).or_default().entry(project);
+                        rules.or_default().extend(rule.map(|rule| rule.id.as_str()));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        let mut places = places.into_iter();
+        let (workflow, projects) = match (places.next(), places.next()) {
+            (Some(only), None) => only,
+            (Some(_), Some(_)) => return RequestDestination::Ambiguous,
+            (None, _) if without_workflow => return RequestDestination::WorkflowRequired,
+            (None, _) => return RequestDestination::Denied,
+        };
+        let workflow = workflow.to_owned();
+        let projects: Vec<_> = projects.into_iter().collect();
+        if let [(project, rules)] = projects.as_slice() {
+            return RequestDestination::Place {
+                project: (*project).to_owned(),
+                workflow,
+                rules: rules.iter().map(|id| (*id).to_owned()).collect(),
+            };
+        }
+        let projects = projects.into_iter().map(|(project, _)| project.to_owned());
+        RequestDestination::Choice {
+            workflow,
+            projects: projects.collect(),
+        }
+    }
+}
+
+/// The pattern is about the words: the request, how people name the item, and its labels. A rule
+/// asks for a fact by its name.
 fn pattern_matches_input(pattern: &str, input: &RoutingInput<'_>) -> bool {
-    let haystacks = [
-        Some(input.text),
-        input.external_id,
-        input.repository,
-        input.issue_key,
-    ];
-    let has_wildcard = pattern.contains('*') || pattern.contains('?');
-    for candidate in haystacks.into_iter().flatten() {
-        if has_wildcard {
-            if glob_match_ci(pattern, candidate) {
-                return true;
-            }
-        } else if contains_phrase_ci(candidate, pattern) {
-            return true;
-        }
+    let labels = input.marks.labels.iter().map(String::as_str);
+    let mut words = [Some(input.text), input.external_id]
+        .into_iter()
+        .flatten()
+        .chain(labels);
+    if pattern.contains(['*', '?']) {
+        words.any(|text| glob_match_ci(pattern, text))
+    } else {
+        words.any(|text| contains_phrase_ci(text, pattern))
     }
-    for label in input.labels {
-        if has_wildcard {
-            if glob_match_ci(pattern, label) {
-                return true;
-            }
-        } else if contains_phrase_ci(label, pattern) {
-            return true;
-        }
-    }
-    false
 }
 
 /// Linear-time case-insensitive glob matcher supporting `*` and `?`.
@@ -561,29 +534,6 @@ pub fn contains_phrase_ci(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// Extracts a GitHub `owner/repo` slug from an ingestion envelope's fingerprint or external id.
-#[must_use]
-pub fn extract_github_repository(envelope: &WorkItemEnvelope) -> Option<String> {
-    GitHubTicket::from_fingerprint(&envelope.fingerprint)
-        .or_else(|| match envelope.source {
-            WorkItemSource::Github => GitHubTicket::from_reference(&envelope.external_id),
-            _ => None,
-        })
-        .map(|ticket| ticket.repository().to_owned())
-}
-
-/// Extracts a Jira `site_id` from a canonical `jira:<site_id>:<issue_key>` fingerprint.
-#[must_use]
-pub fn extract_jira_site_id(envelope: &WorkItemEnvelope) -> Option<String> {
-    let rest = envelope.fingerprint.trim().strip_prefix("jira:")?;
-    let (site, issue) = rest.split_once(':')?;
-    let site = site.trim();
-    if site.is_empty() || issue.trim().is_empty() {
-        return None;
-    }
-    Some(site.to_string())
-}
-
 /// Builds a deterministic, read-only ranking over pre-authorized `candidates`.
 #[must_use]
 pub fn diagnose_deterministic(
@@ -640,9 +590,9 @@ pub fn diagnose_deterministic(
                     shown.join(", ")
                 ));
             }
-            if cand.is_channel_default {
-                score = score.saturating_add(SCORE_CHANNEL_DEFAULT);
-                reasons.push("bound Slack channel default project".to_string());
+            if cand.is_default_project {
+                score = score.saturating_add(SCORE_DEFAULT_PROJECT);
+                reasons.push("default project for this request".to_string());
             }
             if reasons.is_empty() {
                 score = SCORE_BASELINE_CANDIDATE;
@@ -840,159 +790,226 @@ fn is_stop_word(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspaces::Channel;
+    use crate::id::{BridgeName, FactName};
 
-    fn sample_workspace() -> Workspace {
+    fn from(bridge: &str) -> WorkItemSource {
+        BridgeName::parse(bridge).unwrap().into()
+    }
+
+    fn facts(facts: &[(&str, &str)]) -> Facts {
+        let named = |(name, fact): &(&str, &str)| (FactName::parse(name).unwrap(), (*fact).into());
+        facts.iter().map(named).collect()
+    }
+
+    /// A rule that asks for nothing but the word `settlement`, from anywhere.
+    fn rule() -> AutomationRule {
+        AutomationRule {
+            id: "settlements".into(),
+            source: None,
+            pattern: "settlement".into(),
+            project: Some("shop".into()),
+            workflow: Some("yunta/fix".into()),
+            enabled: true,
+            conditions: AutomationConditions::default(),
+        }
+    }
+
+    /// The bridges and the facts here are ones nothing in Yunta knows. Any name does, and a rule is
+    /// refused only where it could never hold or would start work nobody described.
+    #[test]
+    fn a_rule_is_written_for_any_bridge() {
+        let checked = |change: fn(&mut AutomationRule)| {
+            let mut rule = rule();
+            change(&mut rule);
+            validate_automations(&Workspace {
+                id: "checkout".into(),
+                name: "Checkout".into(),
+                projects: vec!["shop".into(), "mobile".into()],
+                automations: vec![rule],
+                ..Default::default()
+            })
+        };
+        let taken: [fn(&mut AutomationRule); 5] = [
+            |_| (),
+            |rule| {
+                rule.source = Some(from("tracker"));
+                rule.pattern = "*".into();
+                rule.conditions.facts = facts(&[("team", "check*")]);
+            },
+            |rule| rule.conditions.labels = vec!["urgent".into()],
+            |rule| rule.workflow = None,
+            |rule| {
+                rule.pattern = "*".into();
+                (rule.project, rule.workflow) = (None, None);
+            },
+        ];
+        for change in taken {
+            assert_eq!(checked(change), Ok(()));
+        }
+        let refused: [fn(&mut AutomationRule); 6] = [
+            |rule| rule.pattern = "* ?".into(),
+            |rule| rule.project = None,
+            |rule| rule.project = Some("vault".into()),
+            |rule| rule.workflow = Some(" ".into()),
+            |rule| rule.conditions.facts = facts(&[("team", " ")]),
+            |rule| rule.conditions.labels = vec!["urgent".into(), "Urgent".into()],
+        ];
+        for change in refused {
+            assert!(checked(change).is_err());
+        }
+    }
+
+    #[test]
+    fn a_rule_holds_when_all_it_asks_for_is_there() {
+        let tracker = from("tracker");
+        let labels = ["Urgent".to_string(), "backend".to_string()];
+        let of_the_item = facts(&[("team", "Checkout"), ("kind", "Bug")]);
+        let item = RoutingInput {
+            source: &tracker,
+            text: "Daily settlement job stalls on retry",
+            external_id: Some("PAY-42"),
+            marks: Marks {
+                labels: &labels,
+                facts: &of_the_item,
+            },
+        };
+        let holds = |change: fn(&mut AutomationRule)| {
+            let mut rule = rule();
+            change(&mut rule);
+            rule_matches(&rule, &item)
+        };
+        let held: [fn(&mut AutomationRule); 6] = [
+            |_| (),
+            |rule| rule.source = Some(from("tracker")),
+            |rule| rule.conditions.labels = vec!["urgent".into()],
+            |rule| rule.conditions.facts = facts(&[("team", "check*"), ("kind", "bug")]),
+            |rule| rule.pattern = "pay-42".into(),
+            |rule| rule.pattern = "back*".into(),
+        ];
+        for change in held {
+            assert!(holds(change));
+        }
+        let missed: [fn(&mut AutomationRule); 7] = [
+            |rule| rule.enabled = false,
+            |rule| rule.source = Some(from("chat")),
+            |rule| rule.source = Some(WorkItemSource::Workspace),
+            |rule| rule.conditions.labels = vec!["frontend".into()],
+            |rule| rule.conditions.facts = facts(&[("team", "check")]),
+            |rule| rule.conditions.facts = facts(&[("site", "*")]),
+            |rule| rule.pattern = "checkout".into(),
+        ];
+        for change in missed {
+            assert!(!holds(change));
+        }
+    }
+
+    /// A workspace with a rule for a word, one default for each of two rooms of a chat, and a rule
+    /// that leads to a project nobody here may use.
+    fn checkout() -> Workspace {
+        let default = |id: &str, room: &str, project: Option<&str>| AutomationRule {
+            id: id.into(),
+            source: Some(from("chat")),
+            pattern: "*".into(),
+            project: project.map(Into::into),
+            workflow: None,
+            conditions: AutomationConditions {
+                facts: facts(&[("room", room)]),
+                ..AutomationConditions::default()
+            },
+            ..rule()
+        };
+        let starts = |id: &str, word: &str, project: &str, workflow: &str| AutomationRule {
+            id: id.into(),
+            pattern: word.into(),
+            project: Some(project.into()),
+            workflow: Some(workflow.into()),
+            ..rule()
+        };
         Workspace {
             id: "checkout".into(),
             name: "Checkout".into(),
-            projects: vec!["shop".into(), "mobile".into()],
-            channels: vec![Channel {
-                team_id: "T1".into(),
-                channel_id: "C1".into(),
-                project: None,
-            }],
-            ..Default::default()
+            projects: vec!["shop".into(), "mobile".into(), "vault".into()],
+            automations: vec![
+                default("shop-room", "42", Some("shop")),
+                default("open-room", "7", None),
+                starts("crashes", "crash", "mobile", "triage"),
+                starts("stalls", "stall", "shop", "fix"),
+                starts("ledgers", "ledger", "vault", "review"),
+            ],
+            ..Workspace::default()
+        }
+    }
+
+    /// Where `text` goes from `room`, for somebody who may run in every project but `vault`. Each
+    /// project has `review`, and `triage` and `fix` are only where their rules send work.
+    fn goes(text: &str, room: &str, project: Option<&str>, workflow: Option<&str>) -> String {
+        let chat = from("chat");
+        let input = RoutingInput {
+            source: &chat,
+            text,
+            external_id: None,
+            marks: Marks {
+                labels: &[],
+                facts: &facts(&[("room", room)]),
+            },
+        };
+        let installed = |project: &str, workflow: &str| {
+            workflow == "review"
+                || matches!((project, workflow), ("mobile", "triage") | ("shop", "fix"))
+        };
+        let workspace = checkout();
+        assert_eq!(workspace.validate(&[]), Ok(()));
+        let named = NamedPlace { project, workflow };
+        match workspace.destination(&input, named, |id| id != "vault", installed) {
+            RequestDestination::Denied => "denied".into(),
+            RequestDestination::WorkflowRequired => "which workflow".into(),
+            RequestDestination::Ambiguous => "which rule".into(),
+            RequestDestination::Choice { workflow, projects } => {
+                format!("{workflow} in {}", projects.join(" or "))
+            }
+            RequestDestination::Place {
+                project,
+                workflow,
+                rules,
+            } => format!("{workflow} in {project} by [{}]", rules.join(" ")),
         }
     }
 
     #[test]
-    fn validates_automation_rules_and_rejects_mismatched_source_conditions() {
-        let mut ws = sample_workspace();
-        ws.automations = vec![
-            AutomationRule {
-                id: "gh-shop-bugs".into(),
-                source: AutomationSource::Github,
-                pattern: "*timeout*".into(),
-                project: "shop".into(),
-                workflow: "yunta/fix".into(),
-                enabled: true,
-                conditions: AutomationConditions {
-                    repository: Some("acme/shop".into()),
-                    labels: vec!["bug".into()],
-                    ..Default::default()
-                },
-            },
-            AutomationRule {
-                id: "slack-mobile".into(),
-                source: AutomationSource::Slack,
-                pattern: "ios crash".into(),
-                project: "mobile".into(),
-                workflow: "review".into(),
-                enabled: true,
-                conditions: AutomationConditions {
-                    channel_id: Some("C1".into()),
-                    ..Default::default()
-                },
-            },
-        ];
-        assert!(validate_automations(&ws).is_ok());
-
-        // Vacuous wildcard without explicit scoping condition is rejected.
-        ws.automations.push(AutomationRule {
-            id: "too-broad".into(),
-            source: AutomationSource::Slack,
-            pattern: "*".into(),
-            project: "shop".into(),
-            workflow: "review".into(),
-            enabled: true,
-            conditions: AutomationConditions::default(),
-        });
-        assert!(validate_automations(&ws).is_err());
-
-        // Cross-source condition (repository on Slack rule) is rejected.
-        ws.automations.pop();
-        ws.automations.push(AutomationRule {
-            id: "bad-cond".into(),
-            source: AutomationSource::Slack,
-            pattern: "checkout".into(),
-            project: "shop".into(),
-            workflow: "review".into(),
-            enabled: true,
-            conditions: AutomationConditions {
-                repository: Some("acme/shop".into()),
-                ..Default::default()
-            },
-        });
-        assert!(validate_automations(&ws).is_err());
+    fn a_default_gives_what_the_request_leaves_out_where_no_other_rule_holds() {
+        let review = Some("review");
+        assert_eq!(goes("Hi", "42", None, None), "which workflow");
+        assert_eq!(
+            goes("Hi", "42", None, review),
+            "review in shop by [shop-room]"
+        );
+        assert_eq!(goes("Hi", "7", None, review), "review in mobile or shop");
+        assert_eq!(goes("Hi", "1", None, review), "review in mobile or shop");
+        assert_eq!(
+            goes("A crash", "42", None, None),
+            "triage in mobile by [crashes]"
+        );
+        assert_eq!(
+            goes("A crash", "42", None, review),
+            "review in shop by [shop-room]",
+            "a rule for another workflow says nothing of this one"
+        );
     }
 
     #[test]
-    fn matches_patterns_and_source_conditions_deterministically() {
-        let rule = AutomationRule {
-            id: "jira-pay".into(),
-            source: AutomationSource::Jira,
-            pattern: "*settlement*".into(),
-            project: "shop".into(),
-            workflow: "yunta/fix".into(),
-            enabled: true,
-            conditions: AutomationConditions {
-                issue_key_prefix: Some("PAY-".into()),
-                labels: vec!["urgent".into()],
-                issue_type: Some("Bug".into()),
-                ..Default::default()
-            },
-        };
-        let labels = vec!["Urgent".to_string(), "backend".to_string()];
-        let good = RoutingInput {
-            source: AutomationSource::Jira,
-            text: "Daily settlement job stalls on retry",
-            channel_id: None,
-            repository: None,
-            issue_key: Some("PAY-42"),
-            site_id: Some("acme"),
-            external_id: Some("PAY-42"),
-            labels: &labels,
-            issue_type: Some("bug"),
-        };
-        assert!(rule_matches(&rule, &good));
-
-        let wrong_prefix = RoutingInput {
-            issue_key: Some("OPS-42"),
-            ..good
-        };
-        assert!(!rule_matches(&rule, &wrong_prefix));
-
-        let mut disabled = rule.clone();
-        disabled.enabled = false;
-        assert!(!rule_matches(&disabled, &good));
-    }
-
-    /// A rule for a repository holds for its tickets in any case. The external id says the repository
-    /// when the fingerprint is not GitHub's own, and only for an envelope that comes from GitHub.
-    /// Reached by: `crates/domain/src/ticket.rs`
-    #[test]
-    fn a_github_ticket_says_its_repository_in_any_case() {
-        let repository = |source: &str, external_id: &str, fingerprint: &str| {
-            let envelope = serde_json::from_value(serde_json::json!({
-                "source": source,
-                "external_id": external_id,
-                "fingerprint": fingerprint,
-                "idempotency_key": "7",
-                "target": {"project_id": "shop", "workflow": "yunta/fix"},
-                "payload": {"title": "The cart is empty"},
-            }));
-            extract_github_repository(&envelope.unwrap())
-        };
-        for (source, external_id, fingerprint) in [
-            ("github", "issue-7", "github:Acme/App#7"),
-            ("github", "issue-7", " GitHub:acme/app#7 "),
-            ("github", "Acme/App#7", "cart-7"),
-            ("workspace", "issue-7", "github:acme/app#7"),
-        ] {
-            assert_eq!(
-                repository(source, external_id, fingerprint).as_deref(),
-                Some("acme/app"),
-                "{fingerprint}"
-            );
-        }
-        for (source, external_id, fingerprint) in [
-            ("github", "issue-7", "cart-7"),
-            ("jira", "acme/app#7", "jira:acme:PAY-7"),
-            ("github", "acme/app/more#7", "cart-7"),
-        ] {
-            assert_eq!(repository(source, external_id, fingerprint), None);
-        }
+    fn what_a_request_names_wins_and_a_place_the_person_may_not_use_is_never_changed() {
+        let review = Some("review");
+        assert_eq!(
+            goes("A crash", "42", Some("mobile"), review),
+            "review in mobile by []"
+        );
+        assert_eq!(goes("A crash", "42", Some("shop"), None), "which workflow");
+        assert_eq!(goes("A crash and a stall", "42", None, None), "which rule");
+        assert_eq!(goes("A ledger", "42", None, None), "denied");
+        assert_eq!(goes("A ledger", "42", None, review), "denied");
+        assert_eq!(goes("Hi", "42", Some("vault"), review), "denied");
+        assert_eq!(goes("Hi", "42", Some("bank"), review), "denied");
+        assert_eq!(goes("Hi", "42", None, Some("ship")), "denied");
     }
 
     #[test]
@@ -1004,8 +1021,8 @@ mod tests {
                 workflow: "yunta/fix".into(),
                 description: "Fix webhook retries and checkout timeouts".into(),
                 metadata: "inputs: request".into(),
-                matched_rule: Some("slack-checkout".into()),
-                is_channel_default: false,
+                matched_rule: Some("checkout-help".into()),
+                is_default_project: false,
             },
             DiagnosisCandidate {
                 project: "mobile".into(),
@@ -1013,14 +1030,14 @@ mod tests {
                 description: "Review mobile layout changes".into(),
                 metadata: "inputs: review".into(),
                 matched_rule: None,
-                is_channel_default: false,
+                is_default_project: false,
             },
         ];
         let det = diagnose_deterministic("Fix checkout retry timeout in shop", &candidates);
         assert_eq!(det.len(), 2);
         assert_eq!(det[0].project, "shop");
         assert_eq!(det[0].workflow, "yunta/fix");
-        assert_eq!(det[0].matched_rule.as_deref(), Some("slack-checkout"));
+        assert_eq!(det[0].matched_rule.as_deref(), Some("checkout-help"));
 
         // Model tries to inject an unauthorized private project `vault` and duplicates `shop`.
         let parsed = parse_untrusted_model_json(
@@ -1037,6 +1054,6 @@ mod tests {
         assert_eq!(sanitized[0].project, "shop");
         assert_eq!(sanitized[0].workflow, "yunta/fix");
         assert_eq!(sanitized[0].reason, "Matches checkout timeout in shop");
-        assert_eq!(sanitized[0].matched_rule.as_deref(), Some("slack-checkout"));
+        assert_eq!(sanitized[0].matched_rule.as_deref(), Some("checkout-help"));
     }
 }

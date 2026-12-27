@@ -131,97 +131,17 @@ impl AuditLog {
         ))
     }
 
-    /// Records `record` and waits until the control store holds it. Failed rows stay queued.
-    pub async fn record_entry(&self, record: AuditRecord) {
-        // best-effort: durable failure is logged and failed rows stay queued for retry.
-        let _ = self.enqueue(record, true).await;
-    }
-
-    /// Records one protocol command execution or rejection asynchronously and awaits
-    /// durable control-store group-commit confirmation before returning.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn record_async(
-        &self,
-        timestamp_ms: i64,
-        actor_id: &str,
-        role: Role,
-        surface: Surface,
-        method: &str,
-        allowed: bool,
-        error_code: Option<ErrorCode>,
-        rule: Option<String>,
-    ) {
-        // best-effort: durable failure is logged and failed rows stay queued for retry.
-        let _ = self
-            .record_async_checked(
-                timestamp_ms,
-                actor_id,
-                role,
-                surface,
-                method,
-                allowed,
-                error_code,
-                rule,
-            )
-            .await;
-    }
-
-    /// Records one protocol command execution or rejection asynchronously and returns
-    /// `true` when the batch was durably committed or `false` when retained for retry after
-    /// a store failure.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn record_async_checked(
-        &self,
-        timestamp_ms: i64,
-        actor_id: &str,
-        role: Role,
-        surface: Surface,
-        method: &str,
-        allowed: bool,
-        error_code: Option<ErrorCode>,
-        rule: Option<String>,
-    ) -> bool {
-        let record = entry(
-            timestamp_ms,
-            actor_id,
-            role,
-            surface,
-            method,
-            allowed,
-            error_code,
-            rule,
-        );
+    /// Records `record` and waits until the control store holds it. `false` when the store could not
+    /// take it, and then the row stays queued for the next flush.
+    pub async fn record(&self, record: AuditRecord) -> bool {
         self.enqueue(record, true).await
     }
 
-    /// Enqueues one read-only allowed protocol audit record into the durable control-store
-    /// group-commit flusher without blocking the RPC response on the background thread
-    /// wake-up unless queued entries reach the bounded buffer ceiling.
+    /// Records `record` without making its caller wait for the store, unless the buffer is full.
     ///
     /// [`Self::export`], [`Self::flush`], [`Self::flush_async`], and [`Drop`] all drain
     /// pending rows to the control store so exported logs, backups, and restarts remain linearizable.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn record_async_buffered(
-        &self,
-        timestamp_ms: i64,
-        actor_id: &str,
-        role: Role,
-        surface: Surface,
-        method: &str,
-        allowed: bool,
-        error_code: Option<ErrorCode>,
-        rule: Option<String>,
-    ) {
-        let record = entry(
-            timestamp_ms,
-            actor_id,
-            role,
-            surface,
-            method,
-            allowed,
-            error_code,
-            rule,
-        );
+    pub async fn record_buffered(&self, record: AuditRecord) {
         // best-effort: buffered read-only audit records flush in the background.
         let _ = self.enqueue(record, false).await;
     }
@@ -319,35 +239,6 @@ impl AuditLog {
         rx.await.unwrap_or(false)
     }
 
-    /// Records one protocol command execution or rejection.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record(
-        &self,
-        timestamp_ms: i64,
-        actor_id: &str,
-        role: Role,
-        surface: Surface,
-        method: &str,
-        allowed: bool,
-        error_code: Option<ErrorCode>,
-        rule: Option<String>,
-    ) {
-        let record = entry(
-            timestamp_ms,
-            actor_id,
-            role,
-            surface,
-            method,
-            allowed,
-            error_code,
-            rule,
-        );
-        if let Some(row) = Self::store_row(&record) {
-            // best-effort: append protocol audit record to durable store.
-            let _ = self.store.append_audit_batch(&[row]);
-        }
-    }
-
     /// Exports a page of audit records after `since_seq` alongside a JSON Lines string.
     pub fn export(&self, params: &AuditExportParams) -> Result<AuditExportPage, ProtocolError> {
         self.flush();
@@ -397,6 +288,7 @@ impl AuditLog {
                         seq: row.seq,
                         timestamp_ms: row.at_ms,
                         actor_id: row.actor_id,
+                        relayed_by: None,
                         role: Role::Viewer,
                         surface: Surface::Cli,
                         method: row.method,
@@ -428,34 +320,6 @@ impl AuditLog {
             jsonl,
             next_seq,
         })
-    }
-}
-
-/// A record of a command that sends no work anywhere.
-#[allow(clippy::too_many_arguments)]
-fn entry(
-    timestamp_ms: i64,
-    actor_id: &str,
-    role: Role,
-    surface: Surface,
-    method: &str,
-    allowed: bool,
-    error_code: Option<ErrorCode>,
-    rule: Option<String>,
-) -> AuditRecord {
-    AuditRecord {
-        seq: 0,
-        timestamp_ms,
-        actor_id: actor_id.to_string(),
-        role,
-        surface,
-        method: method.to_string(),
-        allowed,
-        error_code,
-        rule,
-        workspace: None,
-        project: None,
-        workflow: None,
     }
 }
 
@@ -491,7 +355,7 @@ fn requeue_failed_audit_rows_and_collect_waiters(
         combined.push(PendingAuditItem { row, done: None });
     }
     for mut item in existing {
-        // Wake concurrent callers parked on `record_async` so they never deadlock when
+        // Wake concurrent callers parked on `record` so they never deadlock when
         // the flusher exits after a store error, while retaining their rows for retry.
         if let Some(done) = item.done.take() {
             waiters_to_fail.push(done);
@@ -566,7 +430,7 @@ fn spawn_flusher_task_on(
                 ready
             } else {
                 // Retain failed rows at the front of `pending`, wake all flush waiters and
-                // concurrently-arrived `record_async` waiters with `false` so nothing deadlocks,
+                // concurrently-arrived `record` waiters with `false` so nothing deadlocks,
                 // and terminate this flusher pass without advancing `committed_seq`.
                 let waiters_to_fail =
                     requeue_failed_audit_rows_and_collect_waiters(&mut q, failed_rows);
@@ -666,7 +530,7 @@ fn flush_non_blocking(
             .or_else(|| next_q.runtime_handle.clone())
         {
             // Keep `flushing = true` and hand off newly arrived async rows to the flusher
-            // task so concurrent `record_async` / `flush_async` callers are never stranded.
+            // task so concurrent `record` / `flush_async` callers are never stranded.
             (ready, true, Some(handle))
         } else {
             next_q.flushing = false;
@@ -791,8 +655,27 @@ fn flush_store(db: &Arc<ControlStore>, queue: &Arc<Mutex<AuditGroupQueue>>, cv: 
 mod tests {
     use super::*;
 
+    /// The record of a call that was let through.
+    fn called(timestamp_ms: i64, actor_id: &str, role: Role, method: &str) -> AuditRecord {
+        AuditRecord {
+            seq: 0,
+            timestamp_ms,
+            actor_id: actor_id.to_owned(),
+            relayed_by: None,
+            role,
+            surface: Surface::Cli,
+            method: method.to_owned(),
+            allowed: true,
+            error_code: None,
+            rule: None,
+            workspace: None,
+            project: None,
+            workflow: None,
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn record_async_group_commit_persists_all_concurrent_entries_durably() {
+    async fn record_group_commit_persists_all_concurrent_entries_durably() {
         let store = Arc::new(ControlStore::open_in_memory().unwrap());
         let audit = Arc::new(AuditLog::with_store(Arc::clone(&store)));
         let barrier = Arc::new(tokio::sync::Barrier::new(32));
@@ -802,16 +685,12 @@ mod tests {
             let b = Arc::clone(&barrier);
             handles.push(tokio::spawn(async move {
                 b.wait().await;
-                a.record_async(
+                a.record(called(
                     1_700_000_000_000 + i,
                     &format!("actor-{i}"),
                     Role::Admin,
-                    Surface::Bridge,
                     "ingestion.submit",
-                    true,
-                    None,
-                    None,
-                )
+                ))
                 .await;
             }));
         }
@@ -836,16 +715,12 @@ mod tests {
             let audit = AuditLog::with_store(Arc::clone(&store));
             for i in 0..16i64 {
                 audit
-                    .record_async_buffered(
+                    .record_buffered(called(
                         1_700_000_000_000 + i,
                         "viewer",
                         Role::Viewer,
-                        Surface::Cli,
                         "daemon.status",
-                        true,
-                        None,
-                        None,
-                    )
+                    ))
                     .await;
             }
             let page = audit
@@ -859,16 +734,12 @@ mod tests {
             // Enqueue more buffered rows and rely strictly on `Drop` to flush before reopen.
             for i in 16..24i64 {
                 audit
-                    .record_async_buffered(
+                    .record_buffered(called(
                         1_700_000_000_000 + i,
                         "viewer",
                         Role::Viewer,
-                        Surface::Cli,
                         "initialize",
-                        true,
-                        None,
-                        None,
-                    )
+                    ))
                     .await;
             }
         }
@@ -903,16 +774,12 @@ mod tests {
             let mut n = 0i64;
             for _ in 0..prefix_rows {
                 writer_audit
-                    .record_async_buffered(
+                    .record_buffered(called(
                         1_700_000_000_000 + n,
                         "viewer",
                         Role::Viewer,
-                        Surface::Cli,
                         "daemon.status",
-                        true,
-                        None,
-                        None,
-                    )
+                    ))
                     .await;
                 n += 1;
                 tokio::task::yield_now().await;
@@ -923,16 +790,12 @@ mod tests {
             }
             while !writer_stop.load(Ordering::Relaxed) {
                 writer_audit
-                    .record_async_buffered(
+                    .record_buffered(called(
                         1_700_000_000_000 + n,
                         "viewer",
                         Role::Viewer,
-                        Surface::Cli,
                         "daemon.status",
-                        true,
-                        None,
-                        None,
-                    )
+                    ))
                     .await;
                 n += 1;
                 writer_progress.notify_waiters();
@@ -944,16 +807,12 @@ mod tests {
         let total_written = tokio::time::timeout(Duration::from_secs(5), async {
             prefix_done_rx.await.unwrap();
             audit
-                .record_async_buffered(
+                .record_buffered(called(
                     1_700_000_999_999,
                     "marker",
                     Role::Viewer,
-                    Surface::Cli,
                     "daemon.status",
-                    true,
-                    None,
-                    None,
-                )
+                ))
                 .await;
             resume_tx.send(()).unwrap();
             // Confirm background buffered traffic is active before flushing.
@@ -988,16 +847,12 @@ mod tests {
         {
             let audit = AuditLog::with_store(Arc::clone(&store));
             audit
-                .record_async_buffered(
+                .record_buffered(called(
                     1_700_000_000_001,
                     "viewer-1",
                     Role::Viewer,
-                    Surface::Cli,
                     "daemon.status",
-                    true,
-                    None,
-                    None,
-                )
+                ))
                 .await;
             // Dropping inside a `current_thread` Tokio runtime must not block or panic.
             drop(audit);
@@ -1016,20 +871,12 @@ mod tests {
                     1_700_000_000_003,
                     "ok-actor".to_string(),
                     "daemon.status".to_string(),
-                    serde_json::to_string(&AuditRecord {
-                        seq: 0,
-                        timestamp_ms: 1_700_000_000_003,
-                        actor_id: "ok-actor".to_string(),
-                        role: Role::Viewer,
-                        surface: Surface::Cli,
-                        method: "daemon.status".to_string(),
-                        allowed: true,
-                        error_code: None,
-                        rule: None,
-                        workspace: None,
-                        project: None,
-                        workflow: None,
-                    })
+                    serde_json::to_string(&called(
+                        1_700_000_000_003,
+                        "ok-actor",
+                        Role::Viewer,
+                        "daemon.status",
+                    ))
                     .unwrap(),
                 ),
             ])
@@ -1078,16 +925,12 @@ mod tests {
             let b = Arc::clone(&barrier);
             handles.push(tokio::spawn(async move {
                 b.wait().await;
-                log.record_async_checked(
+                log.record(called(
                     1_700_000_000_100 + i,
                     &format!("actor-{i}"),
                     Role::Admin,
-                    Surface::Cli,
                     "policy.save",
-                    true,
-                    None,
-                    None,
-                )
+                ))
                 .await
             }));
         }
@@ -1129,13 +972,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn sync_flush_racing_record_async_never_deadlocks_and_clamps_export_limit() {
+    async fn sync_flush_racing_record_never_deadlocks_and_clamps_export_limit() {
         let store = Arc::new(ControlStore::open_in_memory().unwrap());
         let audit = Arc::new(AuditLog::with_store(Arc::clone(&store)));
         let iterations = 64usize;
 
         // Race synchronous `flush()` on a dedicated non-Tokio OS thread against concurrent
-        // `record_async()` and `flush_async()` tasks to verify handoff never strands waiters.
+        // `record()` and `flush_async()` tasks to verify handoff never strands waiters.
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             for round in 0..iterations {
                 let a_sync = Arc::clone(&audit);
@@ -1149,16 +992,12 @@ mod tests {
                     tasks.push(tokio::spawn(async move {
                         assert!(
                             a_async
-                                .record_async_checked(
+                                .record(called(
                                     1_700_000_000_000 + seq,
                                     "actor-race",
                                     Role::Admin,
-                                    Surface::Cli,
-                                    "run.start",
-                                    true,
-                                    None,
-                                    None,
-                                )
+                                    "run.start"
+                                ))
                                 .await
                         );
                     }));
@@ -1175,7 +1014,7 @@ mod tests {
             }
         })
         .await;
-        result.expect("sync flush racing record_async must never deadlock");
+        result.expect("sync flush racing record must never deadlock");
 
         let exported = audit
             .export_async(&AuditExportParams {

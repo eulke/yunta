@@ -348,7 +348,6 @@ struct PendingMcpConfirm {
     answers: BTreeMap<String, Value>,
     notes: Vec<PartNote>,
     model: Option<ModelPick>,
-    delegated_actor: Option<Value>,
     review_rev: u64,
     note_count: usize,
 }
@@ -1082,14 +1081,7 @@ async fn prepare_single_decision_note_args<T: McpTransport>(
     reject_unknown_keys(
         "decision_note",
         args,
-        &[
-            "run_id",
-            "decision_id",
-            "part",
-            "passage",
-            "text",
-            "delegated_actor",
-        ],
+        &["run_id", "decision_id", "part", "passage", "text"],
     )?;
     if !args.get("part").is_some_and(Value::is_object) {
         return Err(McpError::invalid_params(
@@ -1262,10 +1254,6 @@ async fn handle_decision_resolve_call<T: McpTransport>(
                 Some(json!({ "tool": "decision_resolve" })),
             )
         })?;
-    let bound_delegated = params
-        .delegated_actor
-        .as_ref()
-        .and_then(|d| serde_json::to_value(d).ok());
 
     // Fetch live run & decision state for 2-step consequence disclosure and reviewRev binding.
     let run_val = transport
@@ -1503,7 +1491,6 @@ async fn handle_decision_resolve_call<T: McpTransport>(
                 answers: params.answers.clone(),
                 notes: params.notes.clone(),
                 model: params.model.clone(),
-                delegated_actor: bound_delegated.clone(),
                 review_rev: run.revision,
                 note_count: dec.notes.len(),
             },
@@ -1560,7 +1547,6 @@ async fn handle_decision_resolve_call<T: McpTransport>(
             || pending.answers != params.answers
             || pending.notes != params.notes
             || pending.model != params.model
-            || pending.delegated_actor != bound_delegated
         {
             let remedy =
                 "Request a new preview without confirmation_token for the changed choice or input.";

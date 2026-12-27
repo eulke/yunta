@@ -1072,6 +1072,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         diff_files: BTreeMap::new(),
         findings: Vec::new(),
         notes: Vec::new(),
+        opened_places: Vec::new(),
         previous_round: None,
         resolved_option: None,
         resolved_text: None,
@@ -1438,7 +1439,6 @@ nodes:
                 part: Part::Plan,
                 passage: None,
                 text: "Looks good from Jira.".into(),
-                delegated_actor: None,
             },
         )
         .await
@@ -1455,7 +1455,6 @@ nodes:
                 model: None,
                 expected_revision: None,
                 notes: Vec::new(),
-                delegated_actor: None,
             },
         )
         .await

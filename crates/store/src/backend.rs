@@ -6,17 +6,17 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
+use yunta_domain::bridges::AccountLink;
 use yunta_domain::cluster::{DeploymentStatusRecord, WorkerLeaseRecord, WorkerNodeRecord};
 use yunta_domain::event::{Actor, Event, EventBody, PublicEvent};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{DecisionId, Digest, RunId, RunRef, Seq, Timestamp};
+use yunta_domain::id::{BridgeName, DecisionId, Digest, RunId, RunRef, Seq, Timestamp};
 use yunta_domain::initiative::{InitiativeSpec, InitiativeView};
 use yunta_domain::learning::{LearningProposal, LearningSignal};
 use yunta_domain::merge_queue::{
     MergeQueueEventKind, MergeQueueEventRecord, MergeQueueItem, TrackedPrRecord,
 };
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
-use yunta_domain::ticket::Ticket;
 
 use crate::blobs::LocalBlobStore;
 use crate::postgres::{PgDumpExecutor, PostgresConfig, PostgresStore};
@@ -184,10 +184,10 @@ impl ControlStore {
         dispatch_store!(self, find_run_ids_by_suffix(run_ref))
     }
 
-    /// The runs of `ticket`, the one that changed last first: those it started and those whose pull
-    /// request it is.
-    pub fn runs_of_ticket(&self, ticket: &Ticket) -> Result<Vec<RunId>, StoreError> {
-        dispatch_store!(self, runs_of_ticket(ticket))
+    /// The runs that any of `external_refs` names, the one that changed last first. Each is a text
+    /// some event of the run gave as its [`external_ref`](yunta_domain::event::EventBody::external_ref).
+    pub fn runs_named(&self, external_refs: &[String]) -> Result<Vec<RunId>, StoreError> {
+        dispatch_store!(self, runs_named(external_refs))
     }
 
     pub fn list_run_object_refs(&self, run: &RunId) -> Result<Vec<Digest>, StoreError> {
@@ -265,7 +265,7 @@ impl ControlStore {
     /// Serializes admission with starts, resumes and each accepted incident, on the revision the
     /// caller looked at, which is `0` for a run that is created. A batch takes a place when it
     /// sets its run going, so not for a run that goes on already or that goes back to a question.
-    /// A failed resume leaves its optional token grant unapplied and the delivery of `relay_key`
+    /// A failed resume leaves its optional token grant unapplied and the delivery of `delivery_key`
     /// unspent. One that records nothing, of a run that goes on as it is, spends it.
     pub fn append_admitted_batch(
         &self,
@@ -274,7 +274,7 @@ impl ControlStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
         parallel_runs: u32,
-        relay_key: Option<String>,
+        delivery_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         let expected = Some(expected_last_seq);
         dispatch_store!(
@@ -286,7 +286,7 @@ impl ControlStore {
                 items,
                 None,
                 Some(parallel_runs),
-                relay_key
+                delivery_key
             )
         )
     }
@@ -324,7 +324,7 @@ impl ControlStore {
         items: Vec<(Actor, EventBody)>,
         enqueue: Option<WorkerQueueRow>,
         parallel_runs: u32,
-        relay_key: Option<String>,
+        delivery_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         dispatch_store!(
             self,
@@ -335,7 +335,7 @@ impl ControlStore {
                 items,
                 enqueue,
                 Some(parallel_runs),
-                relay_key
+                delivery_key
             )
         )
     }
@@ -461,42 +461,44 @@ impl ControlStore {
         )
     }
 
-    pub fn set_identity_mapping(
-        &self,
-        provider: &str,
-        external_account_id: &str,
-        oidc_subject: &str,
-    ) -> Result<(), StoreError> {
-        dispatch_store!(
-            self,
-            set_identity_mapping(provider, external_account_id, oidc_subject)
-        )
+    /// Links an account in the tool of a bridge to a person, and answers with the person who has
+    /// it: another one when the account was linked before, and then nothing changes.
+    pub fn link_account(&self, link: &AccountLink) -> Result<String, StoreError> {
+        dispatch_store!(self, link_account(link))
     }
 
-    pub fn resolve_identity_mapping(
+    /// Whether there was a link to take away.
+    pub fn unlink_account(&self, bridge: &BridgeName, account: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, unlink_account(bridge, account))
+    }
+
+    /// The links of `bridge` and of `subject`, by bridge and account. What is `None` leaves none
+    /// out.
+    pub fn account_links(
         &self,
-        provider: &str,
-        external_account_id: &str,
+        bridge: Option<&BridgeName>,
+        subject: Option<&str>,
+    ) -> Result<Vec<AccountLink>, StoreError> {
+        dispatch_store!(self, account_links(bridge, subject))
+    }
+
+    /// The person an account in the tool of a bridge is linked to.
+    pub fn linked_subject(
+        &self,
+        bridge: &BridgeName,
+        account: &str,
     ) -> Result<Option<String>, StoreError> {
-        dispatch_store!(
-            self,
-            resolve_identity_mapping(provider, external_account_id)
-        )
+        dispatch_store!(self, linked_subject(bridge, account))
     }
 
-    pub fn has_delegated_approval(&self, webhook_event_id: &str) -> Result<bool, StoreError> {
-        dispatch_store!(self, has_delegated_approval(webhook_event_id))
+    /// Whether an earlier request used up the delivery of a bridge that `key` names.
+    pub fn delivery_used(&self, key: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, delivery_used(key))
     }
 
-    pub fn record_delegated_approval_once(
-        &self,
-        webhook_event_id: &str,
-        at_ms: i64,
-    ) -> Result<bool, StoreError> {
-        dispatch_store!(
-            self,
-            record_delegated_approval_once(webhook_event_id, at_ms)
-        )
+    /// Uses up a delivery of a bridge. `false` when an earlier request did.
+    pub fn use_delivery(&self, key: &str, at_ms: i64) -> Result<bool, StoreError> {
+        dispatch_store!(self, use_delivery(key, at_ms))
     }
 
     pub fn get_adoption_level(&self, project_id: &str, pack_ref: &str) -> Result<u8, StoreError> {
@@ -1695,6 +1697,10 @@ impl EventStore for ControlStore {
         dispatch_store!(self, public_events_since(since_position, limit))
     }
 
+    fn last_public_event(&self) -> Result<u64, StoreError> {
+        dispatch_store!(self, last_public_event())
+    }
+
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
         dispatch_store!(self, list_runs())
     }
@@ -1724,7 +1730,7 @@ impl EventStore for ControlStore {
         dispatch_store!(self, referenced_objects())
     }
 
-    fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError> {
+    fn get_cursor(&self, stream: &str, reader: &str) -> Result<Option<u64>, StoreError> {
         dispatch_store!(self, get_cursor(stream, reader))
     }
 

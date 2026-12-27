@@ -21,6 +21,7 @@ use crate::id::{
     DecisionId, Digest, GateId, InputName, NodeId, NodePath, OptionId, OutputName, RunId, Seq,
     StepId, StepKind, Timestamp,
 };
+use crate::ingestion::facts_in;
 use crate::workflow::{FailureRoute, InputType, NodeKind, OutputType, ReadKind, WorkflowInput};
 
 /// Closed set of pure steps returned by [`next`] for the engine to execute.
@@ -1324,14 +1325,6 @@ fn known_values(state: &RunState, plan: &CheckedWorkflow, paths: &BTreeSet<Strin
             .map_or(ExprValue::Absent, ExprValue::Text),
     );
     env.values.insert(
-        "work_item.issue_type".to_string(),
-        state
-            .inputs
-            .get("issue_type")
-            .cloned()
-            .map_or(ExprValue::Absent, ExprValue::Text),
-    );
-    env.values.insert(
         "work_item.labels".to_string(),
         state
             .inputs
@@ -1339,6 +1332,10 @@ fn known_values(state: &RunState, plan: &CheckedWorkflow, paths: &BTreeSet<Strin
             .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
             .map_or(ExprValue::Absent, ExprValue::ListText),
     );
+    for (name, fact) in facts_in(&state.inputs) {
+        env.values
+            .insert(format!("work_item.facts.{name}"), ExprValue::Text(fact));
+    }
     for (k, v) in &state.config.workspace.vars {
         env.values
             .insert(format!("vars.{k}"), ExprValue::Text(v.clone()));

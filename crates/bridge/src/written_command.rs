@@ -1,35 +1,84 @@
 //! A `/yunta` command as a person wrote it, and the run it goes to.
 //!
-//! A ticket and a Slack channel can have a run in each of several projects. A command that names no
-//! run goes by what the runs are doing: `stop` means one that works or waits, `resume` one that
-//! stopped, `decide` the one that waits for the answer. When several fit, nothing is sent: the
-//! person gets a question with their own command once per run. Taking the newest run instead would
-//! send an answer or a message to work the person did not mean, and nobody would see it.
+//! An item of a tool, or a channel of a chat, can have a run in each of several projects. A command
+//! that names no run goes by what the runs are doing: `stop` means one that works or waits, `resume`
+//! one that stopped, `decide` the one that waits for the answer. When several fit, nothing is sent:
+//! the person gets a question with their own command once per run. Taking the newest run instead
+//! would send an answer or a message to work the person did not mean, and nobody would see it.
 //!
-//! Every connector uses it. It reaches neither the daemon nor the person: the connector reads the
-//! runs of the ticket or the channel, sends the command and gives the question.
+//! [`Person::choose_run`] asks the server for the runs of an item and chooses. A bridge that knows
+//! the runs some other way gives them to [`WrittenCommand::choose_run`]. Either way it is the bridge
+//! that sends the command and gives the question.
 
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{RunId, RunRef, RunRefMatch};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::RunView;
 
-use crate::bridge::{after_yunta, parse_bridge_command_args_with_run, BridgeCommand, LINE_BREAKS};
+use crate::command::{parse, BridgeCommand};
 use crate::command_words;
+use crate::connection::Person;
+use crate::refusal::or_unavailable;
+
+/// Where Markdown ends a line, also at a carriage return by itself.
+pub(crate) const LINE_BREAKS: [char; 2] = ['\n', '\r'];
 
 /// The flag that names the run of a command.
 const RUN_FLAG: &str = "--run";
 
-/// Bytes of a question that repeats the command for each run. Jira takes 32,768 characters in a
-/// comment, and a connector adds its own mark after the question.
+/// Bytes of a question that repeats the command for each run. The tools that take the least take
+/// some 32,000 characters in a comment, and a bridge adds its own mark after the question.
 const LONGEST_QUESTION: usize = 30_000;
+
+/// The command `body` gives, as the person wrote it: the first line outside a code fence that is
+/// `/yunta` or starts with it. `None` when there is none. Not whether anybody can read it, which
+/// [`WrittenCommand::read`] says.
+///
+/// A line ends where Markdown ends it: an answer repeats the command inside inline code, and what
+/// comes after a line break would be the bridge's own words.
+#[must_use]
+pub fn written_command(body: &str) -> Option<&str> {
+    let mut in_fence = false;
+    body.split(LINE_BREAKS).map(str::trim).find(|line| {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_fence = !in_fence;
+            return false;
+        }
+        let rest = line.strip_prefix("/yunta");
+        !in_fence && rest.is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+    })
+}
+
+/// What follows `/yunta` in a line that [`written_command`] found, or `written` itself when a tool
+/// gives the command without its name.
+pub(crate) fn after_yunta(written: &str) -> &str {
+    written.strip_prefix("/yunta").unwrap_or(written)
+}
+
+/// Whether `written`, a command with its `/yunta` or without it, asks for a new run, also when the
+/// rest of it cannot be read.
+#[must_use]
+pub fn asks_for_a_run(written: &str) -> bool {
+    after_yunta(written).split_whitespace().next() == Some("run")
+}
+
+/// `lines` as a Markdown list of code, for a comment. Code keeps a name in them from calling a
+/// person or opening a link.
+#[must_use]
+pub fn code_items(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("- `{}`\n", line.replace('`', "'")))
+        .collect()
+}
 
 /// A command as a person wrote it, with the run they named, if any.
 /// Not [`BridgeCommand`], which says what to do and not to which run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrittenCommand {
     pub command: BridgeCommand,
-    /// The id of a run or its last characters.
+    /// The id of a run or its last characters. A place that belongs to one run, as a thread of a
+    /// chat can, refuses a command that has it: it would reach another run unseen.
     pub run: Option<String>,
     /// What follows `/yunta`, without the flag that names a run, for a question to repeat. `None`
     /// when a question cannot: a line break ends inline code, and more people can read the question
@@ -37,7 +86,7 @@ pub struct WrittenCommand {
     line: Option<String>,
 }
 
-/// Where a command goes among the runs of its ticket or its channel.
+/// Where a command goes among the runs of its item or its channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunChoice {
     Run(RunId),
@@ -55,15 +104,11 @@ pub struct RunQuestion {
 }
 
 impl WrittenCommand {
-    /// Reads `written`, the line that [`bridge::written_command`](crate::bridge::written_command)
-    /// found in a comment.
+    /// Reads `written`, the line that [`written_command`] found, or a command that a tool gives
+    /// without its `/yunta`.
     pub fn read(written: &str) -> Result<Self, ProtocolError> {
-        Self::from_line(after_yunta(written))
-    }
-
-    /// Reads `line`, what follows `/yunta`.
-    pub fn from_line(line: &str) -> Result<Self, ProtocolError> {
-        let (run, command) = parse_bridge_command_args_with_run(line)?;
+        let line = after_yunta(written);
+        let (run, command) = parse(line)?;
         if run.is_some() && matches!(command, BridgeCommand::Run(_)) {
             return Err(ProtocolError::invalid(
                 "unsupported_run_flag",
@@ -83,10 +128,10 @@ impl WrittenCommand {
         Self { line: None, ..self }
     }
 
-    /// Chooses among `runs`, those of the ticket or the channel in any order. `None` when there is
+    /// Chooses among `runs`, those of the item or the channel in any order. `None` when there is
     /// none.
     ///
-    /// With no run the command fits, it goes to the newest one and the daemon says why that run
+    /// With no run the command fits, it goes to the newest one and the server says why that run
     /// cannot take it.
     #[must_use]
     pub fn choose_run(&self, runs: &[RunView]) -> Option<RunChoice> {
@@ -144,38 +189,81 @@ impl WrittenCommand {
         }
     }
 
-    /// One line per run. Each command stands inside its line and not at the start of one, where a
-    /// connector that reads its own comment back would take it for a person's.
     fn question(&self, opening: &str, runs: &[&RunView]) -> String {
-        let list = |ask: &str, command: &dyn Fn(&str) -> String| {
-            let mut text = format!("{opening} {ask}\n");
-            for run in runs {
-                text.push_str(&format!(
-                    "\n- {} is {}: {}",
-                    run_name(run),
-                    run.status.as_str(),
-                    code(&command(run.id.short_id()))
-                ));
-            }
-            text
-        };
-        let whole = self.line.as_ref().map(|line| {
-            list("Send it again for the run you mean:", &|run| {
-                format!("/yunta {RUN_FLAG} {run} {line}")
+        let offered: Vec<_> = runs
+            .iter()
+            .map(|run| Offered {
+                name: format!("{} is {}", run_name(run), run.status.as_str()),
+                flag: format!("{RUN_FLAG} {}", run.id.short_id()),
             })
-        });
-        if let Some(whole) = whole.filter(|whole| whole.len() <= LONGEST_QUESTION) {
-            return whole;
-        }
-        list(
-            "Send it again with the flag of the run you mean, right after `/yunta`:",
-            &|run| format!("{RUN_FLAG} {run}"),
-        )
+            .collect();
+        once_for_each(opening, "run", "/yunta", self.line.as_deref(), &offered)
     }
 }
 
-/// How a comment on a ticket names a run: its short id, its project and its workflow, because the
-/// ticket can have a run in another project.
+/// One of the things a command can mean.
+pub(crate) struct Offered {
+    /// How the person tells it from the others.
+    pub(crate) name: String,
+    /// The flag that says it is this one.
+    pub(crate) flag: String,
+}
+
+/// `opening`, and for each thing `offered` the command that means it: `start`, its flag and `rest`.
+/// Without a `rest`, or when it is too long to repeat, each has its flag alone. `what` is the word
+/// for one of the things.
+///
+/// Each command stands inside its line and not at the start of one, where a bridge that reads its
+/// own comment back would take it for a person's.
+pub(crate) fn once_for_each(
+    opening: &str,
+    what: &str,
+    start: &str,
+    rest: Option<&str>,
+    offered: &[Offered],
+) -> String {
+    let list = |ask: &str, command: &dyn Fn(&str) -> String| {
+        let mut text = format!("{opening} {ask}\n");
+        for Offered { name, flag } in offered {
+            text.push_str(&format!("\n- {name}: {}", code(&command(flag))));
+        }
+        text
+    };
+    let whole = rest.map(|rest| {
+        let ask = format!("Send it again for the {what} you mean:");
+        list(&ask, &|flag| {
+            format!("{start} {flag} {rest}").trim_end().to_owned()
+        })
+    });
+    let whole = whole.filter(|whole| whole.len() <= LONGEST_QUESTION);
+    whole.unwrap_or_else(|| {
+        let ask =
+            format!("Send it again with the flag of the {what} you mean, right after `{start}`:");
+        list(&ask, &str::to_owned)
+    })
+}
+
+impl Person {
+    /// Where `command` of theirs goes among the runs of the items any of `references` names, of
+    /// which they see those they may. `None` when there is none.
+    ///
+    /// A question is the last word about its command, so it uses up the delivery. Sent again when
+    /// fewer runs are left, the command would fit one of them, which its writer did not choose.
+    pub async fn choose_run(
+        &self,
+        command: &WrittenCommand,
+        references: impl IntoIterator<Item = String>,
+    ) -> Result<Option<RunChoice>, ProtocolError> {
+        let choice = command.choose_run(&self.runs_of(references).await?);
+        if matches!(choice, Some(RunChoice::Ask(_))) {
+            self.claim_delivery().await.map_err(or_unavailable)?;
+        }
+        Ok(choice)
+    }
+}
+
+/// How a comment on an item names a run: its short id, its project and its workflow, because the
+/// item can have a run in another project.
 #[must_use]
 pub fn run_name(run: &RunView) -> String {
     let project = run.project.as_ref().map(|project| format!("`{project}`, "));
@@ -202,15 +290,14 @@ pub(crate) fn code(text: &str) -> String {
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
     use super::*;
-    use crate::bridge::written_command;
     use serde_json::json;
     use yunta_domain::document::TokenTotals;
     use yunta_domain::id::DecisionId;
 
-    /// A run of a ticket: its project, its status and its decisions, each with whether it is open.
+    /// A run of an item: its project, its status and its decisions, each with whether it is open.
     pub(crate) type Of<'a> = (&'a str, RunStatus, &'a [(&'a DecisionId, bool)]);
 
-    /// The runs of a ticket, oldest first.
+    /// The runs of an item, oldest first.
     pub(crate) fn runs(of: &[Of]) -> Vec<RunView> {
         let run = |(place, (project, status, decisions)): (usize, &Of)| {
             let decision = |(id, open): &(&DecisionId, bool)| json!({"id": id, "kind": "gate", "node": "approve", "open": open, "note_count": 0});
@@ -257,11 +344,35 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Without `--run`, a command goes to the one run of the ticket whose state it acts on, asks when
-    /// several fit and goes to the newest when none does.
-    /// Reached by: `crates/bridge-github/src/server.rs`, `crates/bridge-jira/src/lib.rs`
     #[test]
-    fn a_command_goes_by_what_the_runs_of_the_ticket_are_doing() {
+    fn a_command_is_a_line_of_its_own_outside_a_code_fence() {
+        for (comment, expected) in [
+            ("Looks good to me!", None),
+            ("Hi\n/yunta stop\nThanks", Some("/yunta stop")),
+            ("  /yunta\tstop ", Some("/yunta\tstop")),
+            ("/yunta", Some("/yunta")),
+            ("Send /yunta stop", None),
+            ("/yuntas stop", None),
+            ("Example:\n```\n/yunta stop\n```\nNormal words.", None),
+            ("~~~\n/yunta stop\n~~~\n/yunta close", Some("/yunta close")),
+        ] {
+            assert_eq!(written_command(comment), expected, "{comment:?}");
+        }
+        for (written, asks) in [
+            ("/yunta run", true),
+            ("run fix 'unclosed", true),
+            ("/yunta running", false),
+            ("/yunta say run", false),
+            ("/yunta", false),
+        ] {
+            assert_eq!(asks_for_a_run(written), asks, "{written}");
+        }
+    }
+
+    /// Without `--run`, a command goes to the one run of the item whose state it acts on, asks when
+    /// several fit and goes to the newest when none does.
+    #[test]
+    fn a_command_goes_by_what_the_runs_of_the_item_are_doing() {
         use RunStatus::{Closed, Finished, Running, Stopped, Waiting};
         let (first, second) = (
             DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap(),
@@ -318,25 +429,24 @@ pub(crate) mod tests {
         assert_eq!(read("/yunta stop").choose_run(&[]), None);
     }
 
-    /// `--run` finds a run of the ticket by its id or its last characters, whatever its state, and
+    /// `--run` finds a run of the item by its id or its last characters, whatever its state, and
     /// asks when it finds none.
-    /// Reached by: `crates/bridge-github/src/server.rs`, `crates/bridge-jira/src/lib.rs`
     #[test]
-    fn a_named_run_is_one_of_the_ticket_or_a_question() {
-        let of_ticket = runs(&[
+    fn a_named_run_is_one_of_the_item_or_a_question() {
+        let of_item = runs(&[
             ("shop", RunStatus::Finished, &[]),
             ("mobile", RunStatus::Running, &[]),
             ("api", RunStatus::Waiting, &[]),
         ]);
         for named in [id(0).as_str(), id(0).short_id(), "qa0000", "0000"] {
             assert_eq!(
-                read(&format!("/yunta stop --run {named}")).choose_run(&of_ticket),
+                read(&format!("/yunta stop --run {named}")).choose_run(&of_item),
                 goes_to(&id(0)),
                 "{named}"
             );
         }
         for named in ["VWXY01", "not-a-run", "A000"] {
-            let choice = read(&format!("/yunta --run {named} stop")).choose_run(&of_ticket);
+            let choice = read(&format!("/yunta --run {named} stop")).choose_run(&of_item);
             assert_eq!(
                 offered(&choice, "unknown_run"),
                 ["/yunta --run QA0002 stop", "/yunta --run QA0001 stop"],
@@ -364,22 +474,20 @@ pub(crate) mod tests {
             );
         }
         // With no run the command fits, the question shows the runs there are.
-        let choice = read("/yunta resume --run VWXY01").choose_run(&of_ticket);
+        let choice = read("/yunta resume --run VWXY01").choose_run(&of_item);
         assert_eq!(offered(&choice, "unknown_run").len(), 3);
         assert_eq!(read("/yunta stop --run VWXY01").choose_run(&[]), None);
     }
 
     /// The question says of each run what a person needs to tell it from the others, and holds no
-    /// line a connector takes for a command.
-    /// Reached by: `crates/bridge-github/src/server.rs`, `crates/bridge-jira/src/lib.rs`
+    /// line a bridge takes for a command.
     #[test]
     fn a_question_names_each_run_with_its_command() {
-        let mut of_ticket = runs(&[
+        let mut of_item = runs(&[
             ("shop", RunStatus::Running, &[]),
             ("mobile", RunStatus::Waiting, &[]),
         ]);
-        let Some(RunChoice::Ask(question)) = read("Wait.\n/yunta stop").choose_run(&of_ticket)
-        else {
+        let Some(RunChoice::Ask(question)) = read("Wait.\n/yunta stop").choose_run(&of_item) else {
             panic!("two runs are at work");
         };
         assert_eq!(
@@ -393,30 +501,29 @@ pub(crate) mod tests {
 
         // A command too long to repeat is asked for with its flag alone.
         let long = format!("/yunta say {}", "word ".repeat(LONGEST_QUESTION / 5));
-        let choice = read(&long).choose_run(&of_ticket);
+        let choice = read(&long).choose_run(&of_item);
         assert_eq!(
             offered(&choice, "several_runs"),
             ["--run QA0001", "--run QA0000"]
         );
 
-        let run = of_ticket.first_mut().unwrap();
+        let run = of_item.first_mut().unwrap();
         run.project = None;
         assert_eq!(run_name(run), "`QA0000` (`yunta/fix`)");
     }
 
-    /// A comment cannot make the connector say what follows its command: the question repeats the
+    /// A comment cannot make the bridge say what follows its command: the question repeats the
     /// command alone, whatever ends its line.
-    /// Reached by: `crates/client/src/bridge.rs`
     #[test]
     fn a_question_repeats_nothing_after_the_line_of_the_command() {
-        let of_ticket = runs(&[
+        let of_item = runs(&[
             ("shop", RunStatus::Running, &[]),
             ("mobile", RunStatus::Running, &[]),
         ]);
         for end in ["\n", "\r\n", "\r"] {
             let command = format!("/yunta say hi{end}{end}@org/team [a](https://a.test)");
             for comment in [command.clone(), format!("Look:{end}{command}")] {
-                let choice = read(&comment).choose_run(&of_ticket);
+                let choice = read(&comment).choose_run(&of_item);
                 assert_eq!(
                     offered(&choice, "several_runs"),
                     ["/yunta --run QA0001 say hi", "/yunta --run QA0000 say hi"],
@@ -425,9 +532,9 @@ pub(crate) mod tests {
             }
             // A slash command is one command whole, and a line break in it would end the code too.
             let slash = format!("say hi{end}[a](https://a.test)");
-            let choice = WrittenCommand::from_line(&slash).unwrap();
+            let choice = WrittenCommand::read(&slash).unwrap();
             assert_eq!(
-                offered(&choice.choose_run(&of_ticket), "several_runs"),
+                offered(&choice.choose_run(&of_item), "several_runs"),
                 ["--run QA0001", "--run QA0000"],
                 "{end:?}"
             );
@@ -436,10 +543,10 @@ pub(crate) mod tests {
 
     /// Whatever the words of a command, the line a question offers reads back as that command for
     /// that run.
-    /// Reached by: `crates/client/src/bridge.rs`
+    /// Reached by: `crates/bridge/src/command.rs`, `crates/bridge/src/command_words.rs`
     #[test]
     fn an_offered_command_reads_back_as_the_same_command() {
-        let of_ticket = runs(&[
+        let of_item = runs(&[
             ("shop", RunStatus::Running, &[]),
             ("mobile", RunStatus::Running, &[]),
         ]);
@@ -464,7 +571,7 @@ pub(crate) mod tests {
                 format!("/yunta --run=VWXY01 {written}"),
             ] {
                 let command = read(&line);
-                let Some(RunChoice::Ask(question)) = command.choose_run(&of_ticket) else {
+                let Some(RunChoice::Ask(question)) = command.choose_run(&of_item) else {
                     panic!("two runs are at work: {line}");
                 };
                 for (run, offered) in ["QA0001", "QA0000"]
@@ -481,7 +588,7 @@ pub(crate) mod tests {
     }
 
     /// `--run` is a flag wherever it stands. Quotes, or a `--` before it, make it a word.
-    /// Reached by: `crates/client/src/command_words.rs`, `crates/client/src/bridge.rs`
+    /// Reached by: `crates/bridge/src/command.rs`, `crates/bridge/src/command_words.rs`
     #[test]
     fn a_run_is_named_wherever_the_flag_stands() {
         let said = |line: &str| {

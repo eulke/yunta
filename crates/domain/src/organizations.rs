@@ -369,7 +369,6 @@ mod tests {
             projects: vec!["shop".into()],
             members: vec![Member {
                 subject: "team:checkout".into(),
-                slack_user_id: None,
                 project: "shop".into(),
                 access: Access::Run,
             }],

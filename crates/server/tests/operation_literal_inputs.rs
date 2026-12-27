@@ -325,9 +325,9 @@ nodes:
     let admin = user("admin", Role::Admin);
     let params = IngestionSubmitParams {
         envelope: WorkItemEnvelope {
-            source: WorkItemSource::Github,
+            source: "tracker".parse().unwrap(),
             external_id: "acme/shop#77".into(),
-            fingerprint: WorkItemEnvelope::github_fingerprint("acme", "shop", 77),
+            fingerprint: "tracker:acme/shop#77".into(),
             idempotency_key: "route-expr-77".into(),
             target: WorkItemTarget {
                 workspace: None,
@@ -344,14 +344,12 @@ nodes:
             payload: WorkItemPayload {
                 title: "Fix checkout totals".into(),
                 body_markdown: "Totals drift by one cent".into(),
-                issue_type: Some("Bug".into()),
                 labels: vec!["billing".into()],
-                acceptance_criteria: Vec::new(),
+                facts: Default::default(),
                 artifacts: Vec::new(),
             },
             asked: None,
             before: None,
-            callback: None,
         },
         cooldown_ms: None,
     };
@@ -459,14 +457,12 @@ nodes:
             payload: WorkItemPayload {
                 title: "Check this order".into(),
                 body_markdown: "Order body".into(),
-                issue_type: Some("Order".into()),
                 labels: Vec::new(),
-                acceptance_criteria: Vec::new(),
+                facts: Default::default(),
                 artifacts: Vec::new(),
             },
             asked: None,
             before: None,
-            callback: None,
         };
         let destination = Destination {
             inputs,

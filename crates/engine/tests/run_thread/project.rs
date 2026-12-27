@@ -302,7 +302,6 @@ impl Project {
             answers: Default::default(),
             notes: Vec::<PartNote>::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         };
         and(&mut answer);
@@ -318,7 +317,6 @@ impl Project {
             session_id: None,
             message: Some(text.to_owned()),
             idempotency_key: None,
-            delegated_actor: None,
         };
         self.engine
             .steer_session(&said, interrupts, ana())

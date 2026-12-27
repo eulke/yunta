@@ -1758,7 +1758,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             "ingestion.submit",
             &yunta_protocol::methods::IngestionSubmitParams {
                 envelope: yunta_domain::ingestion::WorkItemEnvelope {
-                    source: yunta_domain::ingestion::WorkItemSource::Github,
+                    source: "tracker".parse().unwrap(),
                     external_id: "probe-person-1".into(),
                     fingerprint: "probe:person:1".into(),
                     idempotency_key: "probe-person-idem-1".into(),
@@ -1781,7 +1781,6 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                     },
                     asked: None,
                     before: None,
-                    callback: None,
                 },
                 cooldown_ms: None,
             },

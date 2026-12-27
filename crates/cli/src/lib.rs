@@ -107,26 +107,7 @@ pub fn default_socket_path() -> PathBuf {
     }
 }
 
-/// Default person configuration/workflow layer directory (`$YUNTA_HOME` or `~/.yunta`).
-#[must_use]
-pub fn default_person_dir() -> PathBuf {
-    if let Ok(yunta_home) = std::env::var("YUNTA_HOME") {
-        let trimmed = yunta_home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Some(dirs) = directories::BaseDirs::new() {
-        return dirs.home_dir().join(".yunta");
-    }
-    std::env::temp_dir().join("yunta-person")
-}
-
-/// Default local daemon data directory (`$YUNTA_HOME/data` or `~/.yunta/data`).
-#[must_use]
-pub fn default_data_dir() -> PathBuf {
-    default_person_dir().join("data")
-}
+pub use yunta_client::home::{default_data_dir, default_person_dir};
 
 /// Cross-platform HTTP + authenticated WSS JSON-RPC 2.0 transport connecting CLI,
 /// MCP, or TUI to a remote Yunta server on macOS, Linux, and Windows.

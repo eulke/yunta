@@ -1,4 +1,4 @@
-//! Several runs of one ticket, in projects that name the folder and the branch of a run after it.
+//! Several runs of one work item, in projects that name the folder and the branch of a run after it.
 //!
 //! The first visit of `fix` leaves a draft it did not commit and fails, so its run waits for an
 //! answer with that draft in its folder. The next visit finishes only over a draft.
@@ -95,15 +95,15 @@ fn alice() -> Actor {
     Actor::person("alice", Surface::Cli)
 }
 
-/// Starts a run of the ticket, which waits for an answer with a draft of its own in its folder.
+/// Starts a run of the item, which waits for an answer with a draft of its own in its folder.
 async fn draft(project: &Engine) -> Result<Drafted, ProtocolError> {
-    let ticket = [
+    let item = [
         ("work_item_id", "PAY-42"),
         ("work_item_title", "Fix the cart"),
     ];
     let request = RunRequest {
         workflow: "fix".into(),
-        inputs: ticket
+        inputs: item
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .into(),
         ..RunRequest::default()
@@ -154,7 +154,6 @@ impl Drafted {
             notes: Vec::new(),
             model: None,
             answers: BTreeMap::new(),
-            delegated_actor: None,
             expected_revision: Some(run.revision),
         };
         project.resolve_decision(&again, alice()).await.unwrap()
@@ -185,16 +184,16 @@ fn place(project: &Engine, run: &RunId) -> (PathBuf, String) {
     (folder.unwrap(), branch.unwrap())
 }
 
-const FOLDER: &str = "tickets/${work_item.key}";
+const FOLDER: &str = "items/${work_item.key}";
 const BRANCH: &str = "${work_item.key}";
 
 #[tokio::test]
-async fn two_runs_of_a_ticket_in_a_project_work_apart() {
+async fn two_runs_of_an_item_in_a_project_work_apart() {
     let daemon = Daemon::open(FOLDER, BRANCH);
     let shop = &daemon.shop;
 
     let first = draft(shop).await.unwrap();
-    assert!(first.folder.ends_with("tickets/PAY-42"));
+    assert!(first.folder.ends_with("items/PAY-42"));
     assert_eq!(first.branch, "PAY-42");
 
     let second = draft(shop).await;
@@ -208,7 +207,7 @@ async fn two_runs_of_a_ticket_in_a_project_work_apart() {
 }
 
 #[tokio::test]
-async fn runs_of_a_ticket_in_two_projects_work_apart() {
+async fn runs_of_an_item_in_two_projects_work_apart() {
     let daemon = Daemon::open(FOLDER, BRANCH);
     let shop = &daemon.shop;
     let mobile = daemon.project("mobile", FOLDER, BRANCH);

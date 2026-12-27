@@ -317,6 +317,9 @@ pub struct DecisionView {
     pub findings: Vec<FindingView>,
     #[serde(default)]
     pub notes: Vec<NoteView>,
+    /// The places of the evidence that whoever reads this has opened, on any screen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opened_places: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_round: Option<RoundComparisonView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

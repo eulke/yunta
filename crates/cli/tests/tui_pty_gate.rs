@@ -786,7 +786,6 @@ nodes:
                         part,
                         passage,
                         text: text.to_string(),
-                        delegated_actor: None,
                     },
                     Actor::person("alice", Surface::Cli),
                 )
@@ -1655,7 +1654,6 @@ fi
                         cap: yunta_domain::event::CapKind::Tokens,
                         amount: "10000".into(),
                         node: None,
-                        delegated_actor: None,
                     },
                     Actor::person("alice", Surface::Cli),
                 )
@@ -1669,7 +1667,6 @@ fi
                         session_id: None,
                         message: Some("Finish plan now".to_string()),
                         idempotency_key: None,
-                        delegated_actor: None,
                     },
                     false,
                     Actor::person("alice", Surface::Cli),
@@ -1682,7 +1679,6 @@ fi
                         session_id: None,
                         message: None,
                         idempotency_key: None,
-                        delegated_actor: None,
                     },
                     true,
                     Actor::person("alice", Surface::Cli),

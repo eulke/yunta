@@ -765,11 +765,11 @@ mod tests {
 
     use super::*;
 
-    /// The answer says each place the work of a ticket went to: the runs, and what has none.
+    /// The answer says each place the work of an item went to: the runs, and what has none.
     ///
     /// Reached by: `crates/protocol/src/methods.rs`
     #[test]
-    fn a_ticket_reads_as_the_runs_it_has_and_the_places_without_one() {
+    fn an_item_reads_as_the_runs_it_has_and_the_places_without_one() {
         let run = |project: &str, workspace: Option<&str>, started: bool, gated: bool| {
             json!({
                 "run_id": "01J00000000000000000000009", "project": project, "workspace": workspace,

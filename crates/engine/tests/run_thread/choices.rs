@@ -263,7 +263,7 @@ async fn the_step_an_answer_starts_is_the_one_foreseen() {
 async fn an_answer_that_runs_nothing_names_no_step() {
     let at = project();
     let envelope: WorkItemEnvelope = serde_json::from_value(json!({
-        "source": "github", "external_id": "acme/payments-api#7", "fingerprint": "github:acme/payments-api#7",
+        "source": "tracker", "external_id": "PAY-7", "fingerprint": "tracker:PAY-7",
         "idempotency_key": "7", "target": { "project_id": "default", "workflow": "window" },
         "trigger_actor": { "external_account_id": "somebody" }, "content_trust": "external_untrusted",
         "payload": { "title": "Release it", "body_markdown": "Now." },

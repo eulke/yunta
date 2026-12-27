@@ -4,33 +4,24 @@
 //! Its map:
 //!
 //! - `core`: Transport-free handshake, request builder, and revision-gap tracker (`wasm32`-ready).
-//! - `bridge`: Optional shared bridge command parser, fail-closed HMAC verifier, gate link minter, and `events.since`/`events.ack` polling loop (enabled by `https`).
-//! - `command_words`: Optional reader of the words of a `/yunta` command, shared by every connector (enabled by `https`).
-//! - `not_started`: Optional submission of the work of a ticket, with what its person is told of the part that has no new run (enabled by `https`).
+//! - `home`: The folder of the person and the data folder of this computer (enabled by `https`).
 //! - `credentials`: Optional per-server short-lived OIDC credential store (`~/.yunta/credentials.json`, enabled by `https`).
 //! - `socket`: Optional Unix domain socket JSON-RPC 2.0 client (enabled by the `socket` feature).
 //! - `http`: Optional cross-platform HTTP/HTTPS (TLS 1.3) JSON-RPC 2.0 client with bearer auth (enabled by the `https` feature).
 //! - `oidc`: Optional cross-platform OIDC PKCE and Device Authorization Grant client flow (enabled by `https`).
-//! - `written_command`: Optional choice of the run a `/yunta` command goes to on a ticket or in a channel, and the question when several fit (enabled by `https`).
 //! - `ws`: Optional authenticated remote WebSocket (`wss://` / `ws://`) push subscription client with TLS 1.3, mTLS, jittered reconnect, and revision-gap resync (enabled by `https`).
 
-#[cfg(feature = "https")]
-pub mod bridge;
-#[cfg(feature = "https")]
-pub mod command_words;
 pub mod core;
 #[cfg(feature = "https")]
 pub mod credentials;
 #[cfg(feature = "https")]
-pub mod http;
+pub mod home;
 #[cfg(feature = "https")]
-pub mod not_started;
+pub mod http;
 #[cfg(feature = "https")]
 pub mod oidc;
 #[cfg(feature = "socket")]
 pub mod socket;
-#[cfg(feature = "https")]
-pub mod written_command;
 #[cfg(feature = "https")]
 pub mod ws;
 

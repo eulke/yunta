@@ -1,7 +1,7 @@
 //! The folder and the branch each run works in, which no other run has.
 //!
 //! The projects of a daemon keep their folders under one root, and a project can name them after the
-//! ticket, so several runs can ask for one name. [`WorktreeManager::claim_run_tree`] gives a run
+//! work item, so several runs can ask for one name. [`WorktreeManager::claim_run_tree`] gives a run
 //! the first names of its chain that it is the first to make: `mkdir` makes the folder and
 //! `git branch` the branch, and both fail over what is already there. Not a list of the names in
 //! use: two runs that start together read it before either of them is on it.
@@ -285,7 +285,7 @@ pub(crate) mod tests {
         name.to_string_lossy().into_owned()
     }
 
-    /// Two projects of one daemon, with as many runs of one ticket each.
+    /// Two projects of one daemon, with as many runs of one work item each.
     #[test]
     fn runs_that_ask_for_one_name_together_all_get_their_own() {
         let (daemon, shop) = init_temp_repo();
@@ -302,7 +302,7 @@ pub(crate) mod tests {
                     at_once.push(scope.spawn(move || {
                         start.wait();
                         let id = format!("project{project}run{run:04}");
-                        (project, claim(wm, &id, "tickets/PAY-42", "PAY-42"))
+                        (project, claim(wm, &id, "items/PAY-42", "PAY-42"))
                     }));
                 }
             }
@@ -339,7 +339,7 @@ pub(crate) mod tests {
             let make = || {
                 let mut made = Vec::new();
                 for round in 0..200 {
-                    let path = wm.worktrees_root().join(format!("tickets-{round}/PAY-42"));
+                    let path = wm.worktrees_root().join(format!("items-{round}/PAY-42"));
                     start.wait();
                     if wm.make_folder(&path).unwrap().is_some() {
                         made.push(round);
@@ -449,9 +449,9 @@ pub(crate) mod tests {
         let (_elsewhere, mobile) = init_temp_repo();
         let shop = manager(&daemon, shop);
         let mobile = shop.for_repo(mobile);
-        let gone = claim(&shop, "run00001", "tickets/PAY-42", "PAY-42");
+        let gone = claim(&shop, "run00001", "items/PAY-42", "PAY-42");
         std::fs::remove_dir_all(&gone.path).unwrap();
-        let inside = claim(&mobile, "run00002", "tickets/PAY-42/mobile", "PAY-42");
+        let inside = claim(&mobile, "run00002", "items/PAY-42/mobile", "PAY-42");
         std::fs::write(inside.path.join("draft.txt"), "wip").unwrap();
 
         let run = "run00001";
@@ -658,8 +658,8 @@ exit $code
         let (_elsewhere, mobile) = init_temp_repo();
         let shop = manager(&daemon, shop);
         let mobile = shop.for_repo(mobile);
-        let live = claim(&mobile, "run00001", "tickets/PAY-42", "PAY-42");
-        let over = claim(&shop, "run00002", "tickets/PAY-43", "PAY-43");
+        let live = claim(&mobile, "run00001", "items/PAY-42", "PAY-42");
+        let over = claim(&shop, "run00002", "items/PAY-43", "PAY-43");
 
         let keep = BTreeSet::from(["run00001".to_string()]);
         assert_eq!(collect(&shop, &keep, false), [over.path]);
@@ -667,7 +667,7 @@ exit $code
 
         // Once the run is over another one makes that folder again, which is not the first one's.
         assert_eq!(collect(&shop, &BTreeSet::new(), false), [&*live.path]);
-        let later = claim(&mobile, "run00003", "tickets/PAY-42", "PAY-42-again");
+        let later = claim(&mobile, "run00003", "items/PAY-42", "PAY-42-again");
         assert_eq!(later.path, live.path);
         assert!(!mobile.is_tree_of(&later.path, "run00001"));
         assert!(mobile.is_tree_of(&later.path, "run00003"));

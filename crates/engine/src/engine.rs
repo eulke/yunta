@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use yunta_domain::bridges::AccountLink;
 use yunta_domain::check::{check_recorded_workflow, check_workflow, CheckProfile, CheckedWorkflow};
 use yunta_domain::config::{
     parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, HostConfig, KnownCli,
@@ -23,8 +24,8 @@ use yunta_domain::event::{
 use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
 use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{
-    DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName, ProviderId, RunId,
-    RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
+    BridgeName, DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName,
+    ProviderId, RunId, RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{
     effective_adoption_level, AdoptionLevel, ContentTrust, Cooldown, Destination, IncidentKey,
@@ -44,9 +45,9 @@ use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
-use yunta_domain::ticket::Ticket;
 use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
 use yunta_exec::command::run_confined_command;
+use yunta_forge::kind::ForgeKind;
 use yunta_forge::port::{ForgeFactory, ForgePort, StaticForgeFactory};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -823,7 +824,7 @@ pub struct WorkToAdmit {
     pub destination: Destination,
     /// Whether whoever received the envelope knows the person who sent it. Only then do their
     /// words and the workflow they choose ask for work of their own, and only then does their
-    /// command start work that was just done. For a ticket and a project, somebody from outside
+    /// command start work that was just done. For an item and a project, somebody from outside
     /// opens the configured runs and one more, whatever they write.
     pub known_person: bool,
     /// See [`Cooldown::Named`].
@@ -3085,7 +3086,7 @@ impl Engine {
     }
 
     /// Builds host-filtered remote Git credentials from trusted Machine/Person config
-    /// (`forge.token`) or daemon `GITHUB_TOKEN`/`GH_TOKEN`, plus ambient
+    /// (`forge.token`) or the token the forge finds in the daemon's environment, plus ambient
     /// `SSH_AUTH_SOCK`/`GIT_SSH_COMMAND`.
     ///
     /// Never reads `forge.kind`, `forge.token`, or trusted token hosts from untrusted
@@ -3095,6 +3096,7 @@ impl Engine {
             Path::new("/etc/yunta/config.yaml"),
             &self.person_root,
         );
+        let kind = ForgeKind::parse(&trusted_cfg.run.forge.kind);
 
         let token = trusted_cfg
             .run
@@ -3103,28 +3105,9 @@ impl Engine {
             .as_ref()
             .and_then(|src| yunta_sandbox::env::resolve_secret_source(src, &self.host_paths).ok())
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("GITHUB_TOKEN")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
-            .or_else(|| {
-                std::env::var("GH_TOKEN")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            });
+            .or_else(|| kind?.ambient_token());
 
-        let mut hosts = Vec::new();
-        if trusted_cfg.run.forge.kind.eq_ignore_ascii_case("github") {
-            hosts.push("github.com".to_string());
-            if let Ok(api_url) = std::env::var("YUNTA_GITHUB_API_URL") {
-                if let Ok(parsed) = url::Url::parse(api_url.trim()) {
-                    if let Some(host) = parsed.host_str() {
-                        hosts.push(host.to_ascii_lowercase());
-                    }
-                }
-            }
-        }
+        let mut hosts = kind.map(ForgeKind::token_hosts).unwrap_or_default();
         if let Some(ref trusted_repo) = trusted_cfg.run.forge.repo {
             if let Ok(parsed) = url::Url::parse(trusted_repo.trim()) {
                 if let Some(host) = parsed.host_str() {
@@ -4246,49 +4229,58 @@ impl Engine {
             })
     }
 
-    /// Registers an immutable `(provider, external_account_id) -> oidc_subject` mapping.
-    pub fn set_identity_mapping(
-        &self,
-        provider: &str,
-        external_account_id: &str,
-        oidc_subject: &str,
-    ) -> Result<(), ProtocolError> {
-        let store = &*self.store;
-        store
-            .set_identity_mapping(provider, external_account_id, oidc_subject)
-            .map_err(store_err)
+    /// Links an account in the tool of a bridge to a person, and answers with the person who has
+    /// it: another one when the account was linked before, and then nothing changes.
+    pub fn link_account(&self, link: &AccountLink) -> Result<String, ProtocolError> {
+        self.store.link_account(link).map_err(store_err)
     }
 
-    /// Resolves `(provider, external_account_id)` to its verified `oidc_subject`.
-    pub fn resolve_identity_mapping(
+    /// Whether there was a link to take away.
+    pub fn unlink_account(
         &self,
-        provider: &str,
-        external_account_id: &str,
-    ) -> Result<Option<String>, ProtocolError> {
-        let store = &*self.store;
-        store
-            .resolve_identity_mapping(provider, external_account_id)
-            .map_err(store_err)
-    }
-
-    /// Returns `true` when `webhook_event_id` has already been recorded in `delegated_approvals`.
-    pub fn has_delegated_approval(&self, webhook_event_id: &str) -> Result<bool, ProtocolError> {
-        let store = &*self.store;
-        store
-            .has_delegated_approval(webhook_event_id)
-            .map_err(store_err)
-    }
-
-    /// Records a delegated bridge webhook event ID once, returning `false` on replay.
-    pub fn record_delegated_approval_once(
-        &self,
-        webhook_event_id: &str,
-        at_ms: i64,
+        bridge: &BridgeName,
+        account: &str,
     ) -> Result<bool, ProtocolError> {
-        let store = &*self.store;
-        store
-            .record_delegated_approval_once(webhook_event_id, at_ms)
+        self.store
+            .unlink_account(bridge, account)
             .map_err(store_err)
+    }
+
+    /// The links of `bridge` and of `subject`, or of all of them where one is left out.
+    pub fn account_links(
+        &self,
+        bridge: Option<&BridgeName>,
+        subject: Option<&str>,
+    ) -> Result<Vec<AccountLink>, ProtocolError> {
+        self.store.account_links(bridge, subject).map_err(store_err)
+    }
+
+    /// The person an account in the tool of a bridge is linked to.
+    pub fn linked_subject(
+        &self,
+        bridge: &BridgeName,
+        account: &str,
+    ) -> Result<Option<String>, ProtocolError> {
+        self.store
+            .linked_subject(bridge, account)
+            .map_err(store_err)
+    }
+
+    /// Refuses a delivery of a bridge that an earlier request used up.
+    pub fn check_delivery(&self, key: &str) -> Result<(), ProtocolError> {
+        if self.store.delivery_used(key).map_err(store_err)? {
+            return Err(delivery_seen());
+        }
+        Ok(())
+    }
+
+    /// Uses up a delivery of a bridge, once. What records something in the store does it in its own
+    /// transaction instead.
+    pub fn use_delivery(&self, key: &str, at_ms: i64) -> Result<(), ProtocolError> {
+        if !self.store.use_delivery(key, at_ms).map_err(store_err)? {
+            return Err(delivery_seen());
+        }
+        Ok(())
     }
 
     /// Reads current and effective adoption level for `(project_id, pack_ref)`.
@@ -9251,7 +9243,7 @@ impl Engine {
         request: &DecisionSubmission,
         actor: Actor,
         actor_groups: &[String],
-        relay_key: Option<String>,
+        delivery_key: Option<String>,
         remote: bool,
     ) -> Result<bool, ProtocolError> {
         let params = &request.answer;
@@ -9577,7 +9569,7 @@ impl Engine {
                 reason,
                 &events,
                 batch,
-                relay_key,
+                delivery_key,
             )? {
                 self.release_all_leases_for_run(&params.run_id);
             } else if !self.already_resolved(
@@ -9663,7 +9655,7 @@ impl Engine {
                 batch,
                 enqueue,
                 self.load_config().run.limits.parallel_runs,
-                relay_key,
+                delivery_key,
             );
             match appended {
                 Ok(Some(_)) => self.emit_run_event(&params.run_id),
@@ -10281,9 +10273,9 @@ impl Engine {
             let recorded = match admission {
                 Some(RunAdmission {
                     parallel_runs,
-                    relay_key,
+                    delivery_key,
                 }) => {
-                    let (limit, key) = (*parallel_runs, relay_key.clone());
+                    let (limit, key) = (*parallel_runs, delivery_key.clone());
                     (self.store).append_admitted_batch(run_id, seq, now, batch, limit, key)
                 }
                 None => self.store.append_checked_batch(run_id, seq, now, batch),
@@ -11330,7 +11322,7 @@ impl Engine {
         reason: StopReason,
         events: &[Event],
         mut batch: Vec<(Actor, EventBody)>,
-        relay_key: Option<String>,
+        delivery_key: Option<String>,
     ) -> Result<bool, ProtocolError> {
         use yunta_store::traits::{AtomicLeaseTransition, WorkerStopFence};
         let lease = self
@@ -11350,7 +11342,7 @@ impl Engine {
             }
         }
         let fence = WorkerStopFence {
-            relay_key,
+            delivery_key,
             lease_epoch: lease.map(|l| l.lease_epoch),
             last_seq: events.last().map_or(0, |ev| ev.seq.get()),
             events: batch,
@@ -11488,18 +11480,18 @@ impl Engine {
     /// gives it for its next sessions. Records nothing for a run that goes on already, nor for the
     /// same resume sent again before the run did anything. The caller drives it.
     ///
-    /// `relay_key` is the delivery of a bridge that brought it, spent with what it records, also
+    /// `delivery_key` is the delivery of a bridge that brought it, spent with what it records, also
     /// when that is nothing: a resume that is refused, by the limit of active runs too, spends
     /// nothing.
     pub fn commit_resume(
         &self,
         params: &RunResumeParams,
         actor: Actor,
-        relay_key: Option<String>,
+        delivery_key: Option<String>,
     ) -> Result<RunResumeResult, ProtocolError> {
         let admission = RunAdmission {
             parallel_runs: self.load_config().run.limits.parallel_runs,
-            relay_key,
+            delivery_key,
         };
         let recorded = self.record_checked(&params.run_id, Some(&admission), |events, state| {
             if let Some(first) = self.repeated_resume(params, events) {
@@ -12491,15 +12483,12 @@ impl Engine {
         Ok(out)
     }
 
-    /// Lists the runs of `ticket`, named by its fingerprint in any case, the one that changed last
-    /// first: those it started and, for a GitHub number, those whose pull request it is. Reads the
-    /// logs of those runs and of no other, and fails when it cannot read one of them.
-    pub fn runs_of_ticket(&self, ticket: &str) -> Result<Vec<RunView>, ProtocolError> {
-        let Some(ticket) = Ticket::from_fingerprint(ticket) else {
-            return Ok(Vec::new());
-        };
+    /// Lists the runs that any of `external_refs` names, the one that changed last first: those the
+    /// work item started, and the one that opened the pull request. Reads the logs of those runs
+    /// and of no other, and fails when it cannot read one of them.
+    pub fn runs_named(&self, external_refs: &[String]) -> Result<Vec<RunView>, ProtocolError> {
         let mut views = Vec::new();
-        for run in self.store.runs_of_ticket(&ticket).map_err(store_err)? {
+        for run in self.store.runs_named(external_refs).map_err(store_err)? {
             match self.get_run(&run) {
                 Ok(view) => views.push(view),
                 // Deleted since the store named it.
@@ -19385,7 +19374,7 @@ pub struct QueueTickNews {
 #[derive(Debug)]
 struct RunAdmission {
     parallel_runs: u32,
-    relay_key: Option<String>,
+    delivery_key: Option<String>,
 }
 
 /// What admitting a start did: the run exists either way, and the variant says who drives it.
@@ -20656,7 +20645,7 @@ pub fn store_error_to_protocol(err: yunta_store::traits::StoreError) -> Protocol
             Some("run_finalized"),
             format!("cannot append event to finalized run `{run}`"),
         ),
-        StoreError::DelegatedReplay=>ProtocolError::conflict("delegated_approval_replay",serde_json::json!({}),"delegated bridge webhook event already processed"),
+        StoreError::DeliveryUsed => delivery_seen(),
         StoreError::WorkerTurnUnsupported=>ProtocolError::refused("worker_turn_unsupported","Workers cannot authorize provider turns or replace a recorded usage receipt"),
         StoreError::RetryAuthorizationConsumed(detail) => {
             ProtocolError::refused("retry_authorization_consumed", detail)
@@ -20698,6 +20687,15 @@ pub fn store_error_to_protocol(err: yunta_store::traits::StoreError) -> Protocol
 
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
     store_error_to_protocol(err)
+}
+
+/// The refusal of an event of a bridge that a request was applied for already.
+fn delivery_seen() -> ProtocolError {
+    ProtocolError::conflict(
+        yunta_protocol::bridges::rule::DELIVERY_SEEN,
+        serde_json::json!({}),
+        "this event of the bridge was already used by an earlier request",
+    )
 }
 
 fn ws_err(err: WorkspaceError) -> ProtocolError {
@@ -21030,7 +21028,6 @@ nodes:
                     part: Part::Plan,
                     passage: None,
                     text: "Check edge case".into(),
-                    delegated_actor: None,
                 },
                 actor.clone(),
             )
@@ -21048,7 +21045,6 @@ nodes:
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
                     model: None,
-                    delegated_actor: None,
                     expected_revision: None,
                 },
                 actor.clone(),
@@ -21077,7 +21073,6 @@ nodes:
                     part: Part::Plan,
                     passage: None,
                     text: "should fail".into(),
-                    delegated_actor: None,
                 },
                 actor.clone(),
             )
@@ -21239,9 +21234,7 @@ nodes:
     /// Reached by: `crates/domain/src/config.rs`, `crates/engine/src/target.rs`, `crates/engine/src/projection.rs`
     #[tokio::test]
     async fn run_target_matches_preflight_ingestion_and_replay_after_a_remote_change() {
-        use yunta_domain::ingestion::{
-            WorkItemPayload, WorkItemPriority, WorkItemSource, WorkItemTarget,
-        };
+        use yunta_domain::ingestion::{WorkItemPayload, WorkItemPriority, WorkItemTarget};
         let (_temp, engine, _) = open_test_engine();
         let engine = Arc::new(engine);
         let git = engine.workspace().git();
@@ -21305,10 +21298,10 @@ nodes:
         )
         .unwrap();
         let envelope = WorkItemEnvelope {
-            source: WorkItemSource::Slack,
+            source: BridgeName::parse("chat").unwrap().into(),
             external_id: "thread-42".into(),
-            fingerprint: "slack:thread-42".into(),
-            idempotency_key: "slack-42".into(),
+            fingerprint: "chat:thread-42".into(),
+            idempotency_key: "chat-42".into(),
             target: WorkItemTarget {
                 project_id: "default".into(),
                 workflow: request.workflow.clone(),
@@ -21324,7 +21317,6 @@ nodes:
             },
             asked: None,
             before: None,
-            callback: None,
         };
         let destination = Destination::of_target(&envelope.target);
         let work = WorkToAdmit::new(envelope, destination);
@@ -21719,7 +21711,6 @@ nodes:
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
                     model: None,
-                    delegated_actor: None,
                     expected_revision: Some(run.revision),
                 },
                 Actor::person("alice", Surface::Cli),
@@ -22438,7 +22429,6 @@ nodes:
                         answers: BTreeMap::new(),
                         notes: Vec::new(),
                         model: None,
-                        delegated_actor: None,
                         expected_revision: Some(run.revision),
                     },
                     actor.clone(),
@@ -22542,7 +22532,6 @@ nodes:
                         answers: BTreeMap::new(),
                         notes: Vec::new(),
                         model: None,
-                        delegated_actor: None,
                         expected_revision: None,
                     },
                     actor,
@@ -22642,7 +22631,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: Some(run.revision),
         };
         assert!(engine
@@ -22926,7 +22914,7 @@ nodes:
     #[tokio::test]
     async fn checked_wf_cache_invalidates_on_workflow_config_policy_and_gc() {
         use yunta_domain::ingestion::{
-            WorkItemPayload, WorkItemPriority, WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
+            WorkItemPayload, WorkItemPriority, WorkItemTarget, WorkItemTriggerActor,
         };
 
         let (_dir, engine, _forge) = open_test_engine();
@@ -22947,8 +22935,8 @@ nodes:
 
         let work = |key: &str| {
             let envelope = WorkItemEnvelope {
-                source: WorkItemSource::Github,
-                external_id: format!("acme/app#{key}"),
+                source: BridgeName::parse("tracker").unwrap().into(),
+                external_id: key.to_string(),
                 fingerprint: format!("fp-{key}"),
                 idempotency_key: key.to_string(),
                 target: WorkItemTarget {
@@ -22966,14 +22954,10 @@ nodes:
                 payload: WorkItemPayload {
                     title: key.to_string(),
                     body_markdown: "body".into(),
-                    issue_type: None,
-                    labels: Vec::new(),
-                    acceptance_criteria: Vec::new(),
-                    artifacts: Vec::new(),
+                    ..Default::default()
                 },
                 asked: None,
                 before: None,
-                callback: None,
             };
             let destination = Destination::of_target(&envelope.target);
             WorkToAdmit::new(envelope, destination)

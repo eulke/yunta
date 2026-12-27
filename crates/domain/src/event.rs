@@ -1600,6 +1600,24 @@ impl EventBody {
         }
     }
 
+    /// How somebody outside Yunta names the run from this event on: by the fingerprint of the work
+    /// item that started it, or by the web address of the pull request it opened. The store keeps
+    /// each with its run and compares it as it is written.
+    ///
+    /// Not a [`RunRef`](crate::id::RunRef), which is how people name a run in Yunta.
+    #[must_use]
+    pub fn external_ref(&self) -> Option<&str> {
+        let external_ref = match self {
+            Self::RunCreated {
+                work_item_fingerprint,
+                ..
+            } => work_item_fingerprint.as_deref()?,
+            Self::PullRequestOpened { url, .. } => url,
+            _ => return None,
+        };
+        Some(external_ref.trim()).filter(|named| !named.is_empty())
+    }
+
     /// Maps an internal event to one of the 12 coarse [`PublicEvent`] transitions if externalizable.
     pub fn to_public_event(&self) -> Option<PublicEvent> {
         match self {

@@ -27,8 +27,28 @@ const SHORT_RUN_ID_LEN: usize = 6;
 /// Exact hex length of a SHA-256 digest payload (64 lowercase hex digits).
 const SHA256_HEX_LEN: usize = 64;
 
-/// Reserved workflow node identifiers derived by the engine (`start` and `end`).
-const RESERVED_IDS: &[&str] = &["start", "end"];
+/// Words that follow the grammar of an identifier and still cannot be one, and why.
+struct Reserved {
+    words: &'static [&'static str],
+    reason: &'static str,
+}
+
+const NOTHING_RESERVED: Reserved = Reserved {
+    words: &[],
+    reason: "",
+};
+
+/// The two nodes the engine derives for every workflow.
+const GRAPH_ENDS: Reserved = Reserved {
+    words: &["start", "end"],
+    reason: "`start` and `end` are reserved",
+};
+
+/// The one source of work that is not a bridge.
+const YUNTA_ITSELF: Reserved = Reserved {
+    words: &["workspace"],
+    reason: "`workspace` is what people write in Yunta, not a bridge",
+};
 
 /// Error returned when parsing or validating a domain identifier or scalar.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -54,7 +74,7 @@ pub enum IdError {
     },
 }
 
-fn validate_kebab_id(kind: &'static str, raw: &str, allow_reserved: bool) -> Result<(), IdError> {
+fn validate_kebab_id(kind: &'static str, raw: &str, reserved: &Reserved) -> Result<(), IdError> {
     if raw.is_empty() {
         return Err(IdError::Invalid {
             kind,
@@ -69,11 +89,11 @@ fn validate_kebab_id(kind: &'static str, raw: &str, allow_reserved: bool) -> Res
             reason: "must be at most 48 characters",
         });
     }
-    if !allow_reserved && RESERVED_IDS.contains(&raw) {
+    if reserved.words.contains(&raw) {
         return Err(IdError::Invalid {
             kind,
             value: raw.to_string(),
-            reason: "`start` and `end` are reserved",
+            reason: reserved.reason,
         });
     }
     let bytes = raw.as_bytes();
@@ -119,11 +139,11 @@ fn validate_option_id(raw: &str) -> Result<(), IdError> {
             reason: "must be at most 48 characters",
         });
     }
-    if RESERVED_IDS.contains(&raw) {
+    if GRAPH_ENDS.words.contains(&raw) {
         return Err(IdError::Invalid {
             kind: "OptionId",
             value: raw.to_string(),
-            reason: "`start` and `end` are reserved",
+            reason: GRAPH_ENDS.reason,
         });
     }
     let bytes = raw.as_bytes();
@@ -269,7 +289,7 @@ macro_rules! define_ulid_id {
 }
 
 macro_rules! define_kebab_id {
-    ($name:ident, $doc:expr, $allow_reserved:expr, $example:expr) => {
+    ($name:ident, $doc:expr, $reserved:expr, $example:expr) => {
         #[doc = $doc]
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema)]
         #[schemars(transparent)]
@@ -279,7 +299,7 @@ macro_rules! define_kebab_id {
             /// Parses and validates a kebab-case identifier (`[a-z][a-z0-9-]*`, max 48 chars).
             pub fn parse(raw: impl AsRef<str>) -> Result<Self, IdError> {
                 let s = raw.as_ref();
-                validate_kebab_id(stringify!($name), s, $allow_reserved)?;
+                validate_kebab_id(stringify!($name), s, &$reserved)?;
                 Ok(Self(s.to_string()))
             }
 
@@ -498,10 +518,10 @@ impl<'de> Deserialize<'de> for RunRef {
 define_kebab_id!(
     NodeId,
     "Identifier of a node inside a single workflow file.",
-    false,
+    GRAPH_ENDS,
     "plan"
 );
-define_kebab_id!(GateId, "Identifier of a gate node.", false, "depth");
+define_kebab_id!(GateId, "Identifier of a gate node.", GRAPH_ENDS, "depth");
 
 /// Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema)]
@@ -556,67 +576,79 @@ impl<'de> Deserialize<'de> for OptionId {
 define_kebab_id!(
     TaskId,
     "Identifier of a task inside a tasks document or choice inside a plan.",
-    false,
+    GRAPH_ENDS,
     "add-parser"
 );
 define_kebab_id!(
     OutputName,
     "Identifier of a typed node output.",
-    true,
+    NOTHING_RESERVED,
     "tasks"
 );
 define_kebab_id!(
     InputName,
     "Identifier of a workflow input.",
-    true,
+    NOTHING_RESERVED,
     "request"
 );
 define_kebab_id!(
     RunnerName,
     "Identifier of a configured runner.",
-    true,
+    NOTHING_RESERVED,
     "builder"
 );
 define_kebab_id!(
     CommandName,
     "Identifier of a configured project command.",
-    true,
+    NOTHING_RESERVED,
     "test"
 );
 define_kebab_id!(
     ProviderId,
     "Identifier of a configured provider.",
-    true,
+    NOTHING_RESERVED,
     "claude"
 );
 define_kebab_id!(
     McpServerName,
     "Identifier of a configured MCP server.",
-    true,
+    NOTHING_RESERVED,
     "docs"
 );
 define_kebab_id!(
     SourceId,
     "Identifier of a federated knowledge source.",
-    true,
+    NOTHING_RESERVED,
     "org-standards"
 );
 define_kebab_id!(
     EnvName,
     "Identifier of an ephemeral environment stack.",
-    true,
+    NOTHING_RESERVED,
     "integration"
 );
 define_kebab_id!(
     RouteId,
     "Identifier of a routing rule.",
-    true,
+    NOTHING_RESERVED,
     "default-route"
+);
+define_kebab_id!(
+    BridgeName,
+    "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+    YUNTA_ITSELF,
+    "tracker"
+);
+define_kebab_id!(
+    FactName,
+    "Name of a fact a bridge says of a work item, such as the `repository` it is in.",
+    NOTHING_RESERVED,
+    "repository"
 );
 define_kebab_id!(
     StageId,
     "Identifier of a stage in a multi-repository initiative.",
-    true,
+    NOTHING_RESERVED,
     "backend"
 );
 
@@ -637,7 +669,7 @@ impl NodePath {
             });
         }
         for segment in s.split('/') {
-            validate_kebab_id("NodePath", segment, false)?;
+            validate_kebab_id("NodePath", segment, &GRAPH_ENDS)?;
         }
         Ok(Self(s.to_string()))
     }
@@ -750,8 +782,8 @@ impl PackRef {
                 reason: "must have exactly two `/` segments",
             });
         }
-        validate_kebab_id("PackRef", publisher, false)?;
-        validate_kebab_id("PackRef", name, false)?;
+        validate_kebab_id("PackRef", publisher, &GRAPH_ENDS)?;
+        validate_kebab_id("PackRef", name, &GRAPH_ENDS)?;
         Ok(Self(s.to_string()))
     }
 
@@ -809,10 +841,10 @@ macro_rules! define_qualified_name {
                             reason: "qualified name must have at most two parts",
                         });
                     }
-                    validate_kebab_id(stringify!($name), publisher, false)?;
-                    validate_kebab_id(stringify!($name), item, false)?;
+                    validate_kebab_id(stringify!($name), publisher, &GRAPH_ENDS)?;
+                    validate_kebab_id(stringify!($name), item, &GRAPH_ENDS)?;
                 } else {
-                    validate_kebab_id(stringify!($name), s, false)?;
+                    validate_kebab_id(stringify!($name), s, &GRAPH_ENDS)?;
                 }
                 Ok(Self(s.to_string()))
             }
@@ -1457,6 +1489,13 @@ mod tests {
         assert!(NodeId::parse("end").is_err());
         assert!(NodeId::parse("BadCase").is_err());
         assert!(NodeId::parse("a".repeat(49)).is_err());
+
+        assert!(BridgeName::parse("tracker").is_ok());
+        assert!(BridgeName::parse("Tracker").is_err());
+        assert!(
+            BridgeName::parse("workspace").is_err(),
+            "that word on a work item says that somebody wrote it in Yunta"
+        );
 
         assert!(OptionId::parse("approve").is_ok());
         assert!(OptionId::parse("changes_requested").is_ok());

@@ -145,9 +145,9 @@ nodes:
     .unwrap();
     let mut work = WorkToAdmit::new(
         WorkItemEnvelope {
-            source: WorkItemSource::Github,
+            source: "tracker".parse().unwrap(),
             external_id: "acme/app#1".into(),
-            fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 1),
+            fingerprint: "tracker:acme/app#1".into(),
             idempotency_key: "review-1".into(),
             target: WorkItemTarget {
                 workspace: None,
@@ -164,14 +164,12 @@ nodes:
             payload: WorkItemPayload {
                 title: "invalid".into(),
                 body_markdown: String::new(),
-                issue_type: None,
                 labels: Vec::new(),
-                acceptance_criteria: Vec::new(),
+                facts: Default::default(),
                 artifacts: Vec::new(),
             },
             asked: None,
             before: None,
-            callback: None,
         },
         Destination {
             workspace: None,
@@ -212,9 +210,9 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                 .await
                 .expect("connect");
             let env = WorkItemEnvelope {
-                source: WorkItemSource::Github,
+                source: "tracker".parse().unwrap(),
                 external_id: format!("acme/app#{idx}"),
-                fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", idx as u64),
+                fingerprint: format!("tracker:acme/app#{idx}"),
                 idempotency_key: format!("gh-evt-{idx}"),
                 target: WorkItemTarget {
                     workspace: None,
@@ -231,14 +229,12 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                 payload: WorkItemPayload {
                     title: format!("Issue #{idx}"),
                     body_markdown: "Reproduce bug".into(),
-                    issue_type: Some("Bug".into()),
                     labels: vec!["ai-ready".into()],
-                    acceptance_criteria: Vec::new(),
+                    facts: Default::default(),
                     artifacts: Vec::new(),
                 },
                 asked: None,
                 before: None,
-                callback: None,
             };
             bar.wait().await;
             let t0 = Instant::now();
@@ -325,9 +321,9 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                 .await
                 .expect("connect dup");
             let env = WorkItemEnvelope {
-                source: WorkItemSource::Github,
+                source: "tracker".parse().unwrap(),
                 external_id: "acme/app#9999".into(),
-                fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 9999),
+                fingerprint: "tracker:acme/app#9999".into(),
                 idempotency_key: format!("gh-dup-{i}"),
                 target: WorkItemTarget {
                     workspace: None,
@@ -344,14 +340,12 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                 payload: WorkItemPayload {
                     title: "Duplicate burst issue".into(),
                     body_markdown: "Concurrent webhook redelivery".into(),
-                    issue_type: Some("Bug".into()),
                     labels: vec!["ai-ready".into()],
-                    acceptance_criteria: Vec::new(),
+                    facts: Default::default(),
                     artifacts: Vec::new(),
                 },
                 asked: None,
                 before: None,
-                callback: None,
             };
             bar.wait().await;
             client
@@ -660,9 +654,9 @@ async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceili
 
     // Ingest a work item -> `run_created.effective_level` freezes Level 1!
     let env = WorkItemEnvelope {
-        source: WorkItemSource::Github,
+        source: "tracker".parse().unwrap(),
         external_id: "acme/app#999".into(),
-        fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 999),
+        fingerprint: "tracker:acme/app#999".into(),
         idempotency_key: "gh-999".into(),
         target: WorkItemTarget {
             workspace: None,
@@ -679,14 +673,12 @@ async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceili
         payload: WorkItemPayload {
             title: "Freeze adoption level".into(),
             body_markdown: "Verify effective_level in run_created".into(),
-            issue_type: Some("Bug".into()),
             labels: vec!["ai-ready".into()],
-            acceptance_criteria: Vec::new(),
+            facts: Default::default(),
             artifacts: Vec::new(),
         },
         asked: None,
         before: None,
-        callback: None,
     };
     let ing: IngestionSubmitResult = client
         .call(
@@ -743,9 +735,9 @@ async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceili
         .await
         .unwrap();
     let payments_env = WorkItemEnvelope {
-        source: WorkItemSource::Github,
+        source: "tracker".parse().unwrap(),
         external_id: "acme/app#1000".into(),
-        fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 1000),
+        fingerprint: "tracker:acme/app#1000".into(),
         idempotency_key: "gh-1000".into(),
         target: WorkItemTarget {
             workspace: None,
@@ -762,14 +754,12 @@ async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceili
         payload: WorkItemPayload {
             title: "Non-default project spend attribution".into(),
             body_markdown: "Verify non-default spend_project in PreparedIngestItem".into(),
-            issue_type: Some("Bug".into()),
             labels: vec!["ai-ready".into()],
-            acceptance_criteria: Vec::new(),
+            facts: Default::default(),
             artifacts: Vec::new(),
         },
         asked: None,
         before: None,
-        callback: None,
     };
     let ing_pay: IngestionSubmitResult = client
         .call(

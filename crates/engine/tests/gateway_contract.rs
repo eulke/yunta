@@ -325,7 +325,6 @@ runners:
                 grant_tokens: None,
                 runner_override: Some(RunnerName::parse("totally-unknown").unwrap()),
                 model: None,
-                delegated_actor: None,
             },
             yunta_domain::event::Actor::engine(),
         )
@@ -341,7 +340,6 @@ runners:
                 grant_tokens: None,
                 runner_override: Some(RunnerName::parse("claude").unwrap()),
                 model: None,
-                delegated_actor: None,
             },
             yunta_domain::event::Actor::engine(),
         )
@@ -645,7 +643,6 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
                 grant_tokens: None,
                 runner_override: None,
                 model: None,
-                delegated_actor: None,
             },
             yunta_domain::event::Actor::engine(),
         )

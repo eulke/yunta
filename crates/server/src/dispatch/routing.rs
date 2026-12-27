@@ -1,9 +1,15 @@
-//! Server-side workspace workflow catalog, declarative automation routing of the work
-//! people send from Slack, and read-only diagnosis. The tickets of GitHub and Jira meet
-//! their rules in [`super::ingestion`]. Diagnosis runs deterministically
-//! by default over strictly authorized metadata; model-assisted ranking requires
-//! explicit operator opt-in (`YUNTA_DIAGNOSIS_MODEL`), enforces signed organization
-//! policy, bounds outbound and inbound payloads, and rechecks live grants before
+//! Where what people ask for goes on a server with workspaces: which workspace, then which project
+//! and workflow of it, under the live grants of whoever asks. It is one answer for every screen of
+//! Yunta and for every bridge. A bridge only adds facts, which the rules of the workspaces read.
+//! What an event of a tool starts by itself meets the same rules in [`super::ingestion`].
+//!
+//! [`Catalog::workspaces_for`] says whose a request is and [`Workspace::destination`] where it goes
+//! inside. Nobody is taken to a place they did not name when several fit: they are asked, with the
+//! ones they can choose as data of the error.
+//!
+//! The read-only diagnosis is deterministic by default over strictly authorized metadata.
+//! Model-assisted ranking requires explicit operator opt-in (`YUNTA_DIAGNOSIS_MODEL`), enforces
+//! signed organization policy, bounds outbound and inbound payloads, and rechecks live grants before
 //! returning suggestions.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,20 +20,19 @@ use std::time::Duration;
 use http::header::{HeaderName, HeaderValue};
 use serde_json::{json, Value};
 use yunta_domain::config::KnownCli;
+use yunta_domain::ingestion::{Facts, Marks, WorkItemSource};
 use yunta_domain::policy::NetworkCeiling;
 use yunta_domain::routing::{
-    diagnose_deterministic, glob_match_ci, parse_untrusted_model_json, rule_matches,
-    sanitize_model_suggestions, AutomationRule, AutomationSource, DiagnosisCandidate,
-    DiagnosisMode, RoutingInput, WorkDiagnoseParams, WorkDiagnoseResult, WorkDiagnosisSuggestion,
+    diagnose_deterministic, glob_match_ci, parse_untrusted_model_json, sanitize_model_suggestions,
+    AutomationRule, DiagnosisCandidate, DiagnosisMode, NamedPlace, RequestDestination,
+    RoutingInput, WorkDiagnoseParams, WorkDiagnoseResult, WorkDiagnosisSuggestion,
     WorkspaceWorkflowEntry, WorkspaceWorkflowsParams, WorkspaceWorkflowsResult,
 };
-use yunta_domain::workspaces::{
-    resolve_target, Access, Resolution, WorkStatus, WorkSubmitParams, Workspace,
-};
+use yunta_domain::workspaces::{Access, WorkStatus, WorkSubmitParams, Workspace};
+use yunta_protocol::bridges::rule;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 
-use super::work::Caller;
-use super::workspaces::{denied, effective_access, role_access_cap};
+use super::workspaces::{denied, effective_access, permitted, role_access_cap, Catalog};
 use super::{now_epoch_ms, to_val, AuthContext, Dispatcher};
 
 /// Maximum characters preserved from a project's `README.md` heading as read-only diagnosis metadata.
@@ -69,14 +74,14 @@ const DIAGNOSIS_MODEL_MAX_TOKENS: u32 = 512;
 /// Default Anthropic Messages API version header used when invoking `/messages` upstreams.
 const ANTHROPIC_VERSION_HEADER: &str = "2023-06-01";
 
-/// Resolution produced for `work.submit` after applying explicit target priority,
-/// workspace automation rules, and channel defaults under the caller's live grants.
+/// Where the item of a `work.submit` goes inside its workspace, and the state it starts in.
 pub(super) struct ResolvedWorkSubmit {
     pub workflow: String,
     pub project: Option<String>,
     pub choices: Vec<String>,
     pub status: WorkStatus,
-    pub matched_rule: Option<String>,
+    /// The rules that led there, for the history of the item.
+    pub rules: Vec<String>,
 }
 
 enum DiagnosisProtocol {
@@ -98,12 +103,121 @@ pub(super) fn ambiguous_routing_rule() -> ProtocolError {
     )
 }
 
+/// Asks whose of `workspaces` a request is.
+pub(super) fn workspace_required<'a>(
+    workspaces: impl IntoIterator<Item = &'a str>,
+) -> ProtocolError {
+    which_one(rule::WORKSPACE_REQUIRED, "workspaces", workspaces)
+}
+
+/// Asks which of `projects` a request is for.
+pub(super) fn project_required<'a>(projects: impl IntoIterator<Item = &'a str>) -> ProtocolError {
+    which_one(rule::PROJECT_REQUIRED, "projects", projects)
+}
+
+/// Refuses under `rule` because each of `ids` fits. Whoever tells the person has them as data too,
+/// under the name of what they are.
+fn which_one<'a>(rule: &str, kind: &str, ids: impl IntoIterator<Item = &'a str>) -> ProtocolError {
+    let ids: BTreeSet<&str> = ids.into_iter().collect();
+    let named: Vec<String> = ids.iter().map(|id| format!("`{id}`")).collect();
+    let named = named.join(", ");
+    let fix = format!("Several {kind} fit this request: {named}. Say which one it is for.");
+    let mut data = serde_json::Map::new();
+    data.insert(kind.to_owned(), json!(ids));
+    ProtocolError::invalid(rule, fix).with_data(Value::Object(data))
+}
+
+/// `error` for whoever can repeat it where anybody reads. The teams and the projects that a question
+/// offers are in its data and no longer in its words.
+pub(super) fn in_public(error: ProtocolError) -> ProtocolError {
+    let kind = match error.rule.as_deref() {
+        Some(rule::WORKSPACE_REQUIRED) => "workspaces",
+        Some(rule::PROJECT_REQUIRED) => "projects",
+        _ => return error,
+    };
+    ProtocolError {
+        fix: format!("Several {kind} fit this request. Say which one it is for."),
+        ..error
+    }
+}
+
+pub(super) fn workflow_required() -> ProtocolError {
+    ProtocolError::invalid(
+        rule::WORKFLOW_REQUIRED,
+        "Nothing says which workflow to run. Name one in the request, or in a rule of the workspace.",
+    )
+}
+
 pub(super) fn trim_non_empty(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn can_run_project(w: &Workspace, auth: &AuthContext, project: &str) -> bool {
-    effective_access(w, auth, project).is_some_and(|access| access >= Access::Run)
+/// What the rules can know of a request that somebody writes.
+fn asked_by<'a>(
+    source: &'a WorkItemSource,
+    text: &'a str,
+    labels: &'a [String],
+    facts: &'a Facts,
+) -> RoutingInput<'a> {
+    RoutingInput {
+        source,
+        text,
+        external_id: None,
+        marks: Marks { labels, facts },
+    }
+}
+
+impl Catalog {
+    /// Whose a request can be, of the workspaces where whoever asks has access of `level` to the
+    /// project it names, or to any: the ones that know the request by a rule, or all of them when
+    /// none does.
+    ///
+    /// What the other workspaces say of it does not count. Their rules are about their own people,
+    /// and nobody outside can tell that they have any.
+    pub(super) fn workspaces_for(
+        &self,
+        auth: &AuthContext,
+        named: NamedPlace<'_>,
+        request: &RoutingInput<'_>,
+        level: Access,
+    ) -> Vec<&Workspace> {
+        let open = |team: &&Workspace| match named.project {
+            Some(project) => permitted(team, auth, project, level),
+            None => {
+                let mut projects = team.projects.iter();
+                projects.any(|project| permitted(team, auth, project, level))
+            }
+        };
+        let open: Vec<&Workspace> = self.items.iter().filter(open).collect();
+        let knows_it = |team: &&Workspace| !team.deciding_rules(request, named).is_empty();
+        let known: Vec<&Workspace> = open.iter().copied().filter(knows_it).collect();
+        if known.is_empty() {
+            open
+        } else {
+            known
+        }
+    }
+
+    /// The workspace a request is for: the one it names, or the only one it can be for.
+    fn workspace_for(
+        &self,
+        auth: &AuthContext,
+        workspace: Option<&str>,
+        named: NamedPlace<'_>,
+        request: &RoutingInput<'_>,
+        level: Access,
+    ) -> Result<&Workspace, ProtocolError> {
+        if let Some(id) = trim_non_empty(workspace) {
+            return self.get(id);
+        }
+        match self.workspaces_for(auth, named, request, level).as_slice() {
+            [only] => Ok(only),
+            [] => Err(denied()),
+            several => Err(workspace_required(
+                several.iter().map(|team| team.id.as_str()),
+            )),
+        }
+    }
 }
 
 impl Dispatcher {
@@ -114,17 +228,19 @@ impl Dispatcher {
         p: WorkspaceWorkflowsParams,
         auth: &AuthContext,
     ) -> Result<Value, ProtocolError> {
-        let catalog = self.catalog()?;
-        let workspace = trim_non_empty(p.workspace.as_deref());
-        let caller = Caller::resolve(&catalog, auth, p.slack.as_ref(), workspace)?;
-        let ws_id = caller.workspace.as_deref().ok_or_else(denied)?;
-        let w = catalog.get(ws_id)?;
+        let catalog = self.managed_catalog()?;
+        // Nobody has asked for anything yet, so the rules only have where the question comes from.
+        let source = auth.source();
+        let request = asked_by(&source, "", &[], &p.facts);
+        let workspace = p.workspace.as_deref();
+        let nowhere = NamedPlace::default();
+        let w = catalog.workspace_for(auth, workspace, nowhere, &request, Access::Read)?;
 
         let mut projects: Vec<(&str, Access)> = w
             .projects
             .iter()
             .filter_map(|project| {
-                effective_access(w, &caller.auth, project).map(|access| (project.as_str(), access))
+                effective_access(w, auth, project).map(|access| (project.as_str(), access))
             })
             .collect();
         projects.sort_unstable_by_key(|(project, _)| *project);
@@ -174,30 +290,27 @@ impl Dispatcher {
                 "Provide a request to diagnose.",
             ));
         }
-        let catalog = self.catalog()?;
-        let workspace = trim_non_empty(p.workspace.as_deref());
-        let caller = Caller::resolve(&catalog, auth, p.slack.as_ref(), workspace)?;
-        let ws_id = caller.workspace.as_deref().ok_or_else(denied)?;
-        let w = catalog.get(ws_id)?;
-
-        let required_level = role_access_cap(caller.auth.role)
+        let catalog = self.managed_catalog()?;
+        let named = NamedPlace {
+            project: trim_non_empty(p.project.as_deref()),
+            workflow: trim_non_empty(p.workflow.as_deref()),
+        };
+        let source = auth.source();
+        let request = asked_by(&source, &p.request, &p.labels, &p.facts);
+        let level = role_access_cap(auth.role)
             .ok_or_else(denied)?
             .min(Access::Run);
-        let explicit_project = trim_non_empty(p.project.as_deref());
-        if let Some(proj) = explicit_project {
-            if !effective_access(w, &caller.auth, proj).is_some_and(|a| a >= required_level) {
-                return Err(denied());
-            }
-        }
-        let workflow_filter = trim_non_empty(p.workflow.as_deref());
+        let open_in = |team: &Workspace, project: &str| {
+            named.project.is_none_or(|named| named == project)
+                && effective_access(team, auth, project).is_some_and(|access| access >= level)
+        };
 
+        let workspace = p.workspace.as_deref();
+        let w = catalog.workspace_for(auth, workspace, named, &request, level)?;
         let mut authorized_projects: Vec<String> = w
             .projects
             .iter()
-            .filter(|proj| {
-                explicit_project.is_none_or(|exp| exp == proj.as_str())
-                    && effective_access(w, &caller.auth, proj).is_some_and(|a| a >= required_level)
-            })
+            .filter(|project| open_in(w, project))
             .cloned()
             .collect();
         authorized_projects.sort();
@@ -205,19 +318,7 @@ impl Dispatcher {
             return Err(denied());
         }
 
-        let channel_id = caller.channel.as_ref().map(|c| c.channel_id.as_str());
-        let channel_default = caller.channel.as_ref().and_then(|c| c.project.as_deref());
-        let routing_input = RoutingInput {
-            source: AutomationSource::Slack,
-            text: &p.request,
-            channel_id,
-            repository: None,
-            issue_key: None,
-            site_id: None,
-            external_id: None,
-            labels: &[],
-            issue_type: None,
-        };
+        let deciding = w.deciding_rules(&request, named);
         let denied_paths = self
             .policy
             .active_policy()
@@ -236,18 +337,15 @@ impl Dispatcher {
                 readme_summaries.insert(project.clone(), summary);
             }
             for wf in workflows {
-                if workflow_filter.is_some_and(|want| want != wf.name) {
+                if named.workflow.is_some_and(|want| want != wf.name) {
                     continue;
                 }
-                let matched_rule = w
-                    .automations
+                let mut leads_here = deciding
                     .iter()
-                    .find(|rule| {
-                        rule.project == *project
-                            && rule.workflow == wf.name
-                            && (p.slack.is_some() || rule.conditions.channel_id.is_none())
-                            && rule_matches(rule, &routing_input)
-                    })
+                    .filter(|rule| rule.project.as_ref() == Some(project));
+                let is_default_project = leads_here.clone().any(|rule| rule.is_default());
+                let matched_rule = leads_here
+                    .find(|rule| rule.workflow.as_ref() == Some(&wf.name))
                     .map(|rule| rule.id.clone());
                 candidates.push(DiagnosisCandidate {
                     project: project.clone(),
@@ -255,7 +353,7 @@ impl Dispatcher {
                     description: wf.description,
                     metadata: project_meta.clone(),
                     matched_rule,
-                    is_channel_default: channel_default == Some(project.as_str()),
+                    is_default_project,
                 });
             }
         }
@@ -284,36 +382,21 @@ impl Dispatcher {
                 diagnose_deterministic(&p.request, &candidates),
             ),
             DiagnosisAttempt::Attempted(maybe_model) => {
-                // Recheck caller membership, project grants, and installed workflows after the
+                // Recheck the workspace, project grants, and installed workflows after the
                 // async model call so grants revoked mid-flight cannot leak into the reply.
-                let live_catalog = self.catalog()?;
-                let live_caller =
-                    Caller::resolve(&live_catalog, auth, p.slack.as_ref(), workspace)?;
-                let live_ws_id = live_caller.workspace.as_deref().ok_or_else(denied)?;
-                let live_w = live_catalog.get(live_ws_id)?;
-                let live_required = role_access_cap(live_caller.auth.role)
-                    .ok_or_else(denied)?
-                    .min(Access::Run);
-                if let Some(proj) = explicit_project {
-                    if !effective_access(live_w, &live_caller.auth, proj)
-                        .is_some_and(|a| a >= live_required)
-                    {
-                        return Err(denied());
-                    }
-                }
-                let has_live_project = live_w.projects.iter().any(|proj| {
-                    explicit_project.is_none_or(|exp| exp == proj.as_str())
-                        && effective_access(live_w, &live_caller.auth, proj)
-                            .is_some_and(|a| a >= live_required)
-                });
-                if !has_live_project {
+                let live_catalog = self.managed_catalog()?;
+                let live_w = live_catalog.workspace_for(auth, workspace, named, &request, level)?;
+                if !live_w
+                    .projects
+                    .iter()
+                    .any(|project| open_in(live_w, project))
+                {
                     return Err(denied());
                 }
                 let is_live_allowed = |proj: &str, wf: &str| {
-                    explicit_project.is_none_or(|exp| exp == proj)
-                        && workflow_filter.is_none_or(|want| want == wf)
-                        && effective_access(live_w, &live_caller.auth, proj)
-                            .is_some_and(|a| a >= live_required)
+                    named.workflow.is_none_or(|want| want == wf)
+                        && live_w.projects.iter().any(|project| project == proj)
+                        && open_in(live_w, proj)
                         && self.workflow_available(proj, wf).unwrap_or(false)
                 };
                 let live_model: Vec<WorkDiagnosisSuggestion> = maybe_model
@@ -362,196 +445,72 @@ impl Dispatcher {
         })
     }
 
-    /// Resolves candidate projects and workflow for `work.submit` under the caller's live grants,
-    /// enforcing explicit destination priority, never redirecting a denied target, and never
-    /// choosing arbitrarily among conflicting matching automation rules.
-    pub(super) fn resolve_work_submit_target(
+    /// The workspace a `work.submit` is for, and where its item goes there under the live grants of
+    /// whoever asks.
+    pub(super) fn resolve_work_submit<'c>(
         &self,
-        w: &Workspace,
-        caller: &Caller,
+        catalog: &'c Catalog,
+        auth: &AuthContext,
         p: &WorkSubmitParams,
-        has_handoff: bool,
-    ) -> Result<ResolvedWorkSubmit, ProtocolError> {
-        let standalone = p.operation.is_some() && p.workflow.is_empty() && p.project.is_none();
-        if standalone {
-            let has_run_grant = w
-                .projects
-                .iter()
-                .any(|project| can_run_project(w, &caller.auth, project));
-            if !has_run_grant {
+    ) -> Result<(&'c Workspace, ResolvedWorkSubmit), ProtocolError> {
+        let named = NamedPlace {
+            project: trim_non_empty(p.project.as_deref()),
+            workflow: trim_non_empty(Some(&p.workflow)),
+        };
+        let source = auth.source();
+        let request = asked_by(&source, &p.request, &p.labels, &p.facts);
+        let workspace = p.workspace.as_deref();
+        let team = catalog.workspace_for(auth, workspace, named, &request, Access::Run)?;
+
+        let may_run = |project: &str| {
+            effective_access(team, auth, project).is_some_and(|access| access >= Access::Run)
+        };
+        let settled = if p.operation.is_some() {
+            WorkStatus::Requested
+        } else {
+            WorkStatus::Ready
+        };
+        if p.operation.is_some() && named == NamedPlace::default() {
+            // The operation is all of the request, and whoever publishes it says where it runs.
+            if !team.projects.iter().any(|project| may_run(project)) {
                 return Err(denied());
             }
-            return Ok(ResolvedWorkSubmit {
+            let operation_alone = ResolvedWorkSubmit {
                 workflow: String::new(),
                 project: None,
                 choices: Vec::new(),
-                status: WorkStatus::Requested,
-                matched_rule: None,
-            });
-        }
-
-        let explicit_project = trim_non_empty(p.project.as_deref());
-        let explicit_workflow = trim_non_empty(Some(p.workflow.as_str()));
-        let channel_id = caller.channel.as_ref().map(|c| c.channel_id.as_str());
-        let channel_default = caller.channel.as_ref().and_then(|c| c.project.as_deref());
-        let slack_input = RoutingInput {
-            source: AutomationSource::Slack,
-            text: &p.request,
-            channel_id,
-            repository: None,
-            issue_key: None,
-            site_id: None,
-            external_id: None,
-            labels: &[],
-            issue_type: None,
-        };
-
-        if let Some(proj) = explicit_project {
-            if !can_run_project(w, &caller.auth, proj) {
-                return Err(denied());
-            }
-            let (workflow, matched_rule) = if let Some(wf) = explicit_workflow {
-                if !self.workflow_available(proj, wf).unwrap_or(false) {
-                    return Err(denied());
-                }
-                (wf.to_string(), None)
-            } else {
-                let matches: Vec<&AutomationRule> = w
-                    .automations
-                    .iter()
-                    .filter(|rule| {
-                        rule.project == proj
-                            && (p.slack.is_some() || rule.conditions.channel_id.is_none())
-                            && rule_matches(rule, &slack_input)
-                            && self
-                                .workflow_available(proj, &rule.workflow)
-                                .unwrap_or(false)
-                    })
-                    .collect();
-                let unique_wfs: BTreeSet<&str> =
-                    matches.iter().map(|r| r.workflow.as_str()).collect();
-                match unique_wfs.len() {
-                    0 => return Err(denied()),
-                    1 => {
-                        let wf = unique_wfs.iter().next().copied().unwrap_or_default();
-                        let rule_ids = join_rule_ids(&matches);
-                        (wf.to_string(), rule_ids)
-                    }
-                    _ => return Err(ambiguous_routing_rule()),
-                }
+                status: settled,
+                rules: Vec::new(),
             };
-            return Ok(ResolvedWorkSubmit {
-                workflow,
-                project: Some(proj.to_string()),
-                choices: Vec::new(),
-                status: if has_handoff {
-                    WorkStatus::Requested
-                } else {
-                    WorkStatus::Ready
-                },
-                matched_rule,
-            });
+            return Ok((team, operation_alone));
         }
-
-        if p.slack.is_some() || explicit_workflow.is_none() {
-            let matched: Vec<&AutomationRule> = w
-                .automations
-                .iter()
-                .filter(|rule| {
-                    (p.slack.is_some() || rule.conditions.channel_id.is_none())
-                        && rule_matches(rule, &slack_input)
-                        && explicit_workflow.is_none_or(|wf| wf == rule.workflow)
-                })
-                .collect();
-            if !matched.is_empty() {
-                let permitted_matches: Vec<&AutomationRule> = matched
-                    .iter()
-                    .copied()
-                    .filter(|rule| {
-                        can_run_project(w, &caller.auth, &rule.project)
-                            && self
-                                .workflow_available(&rule.project, &rule.workflow)
-                                .unwrap_or(false)
-                    })
-                    .collect();
-                if permitted_matches.is_empty() {
-                    // Never redirect a denied rule match to the channel default or another project.
-                    return Err(denied());
-                }
-                let unique_targets: BTreeSet<(&str, &str)> = permitted_matches
-                    .iter()
-                    .map(|r| (r.project.as_str(), r.workflow.as_str()))
-                    .collect();
-                if unique_targets.len() == 1 {
-                    if let Some(&(proj, wf)) = unique_targets.iter().next() {
-                        return Ok(ResolvedWorkSubmit {
-                            workflow: wf.to_string(),
-                            project: Some(proj.to_string()),
-                            choices: Vec::new(),
-                            status: if has_handoff {
-                                WorkStatus::Requested
-                            } else {
-                                WorkStatus::Ready
-                            },
-                            matched_rule: join_rule_ids(&permitted_matches),
-                        });
-                    }
-                }
-                let unique_workflows: BTreeSet<&str> =
-                    unique_targets.iter().map(|(_, wf)| *wf).collect();
-                if unique_workflows.len() == 1 {
-                    let wf = unique_workflows.iter().next().copied().unwrap_or_default();
-                    let choices: Vec<String> = unique_targets
-                        .iter()
-                        .map(|(proj, _)| (*proj).to_string())
-                        .collect();
-                    return Ok(ResolvedWorkSubmit {
-                        workflow: wf.to_string(),
-                        project: None,
-                        choices,
-                        status: WorkStatus::NeedsSelection,
-                        matched_rule: None,
-                    });
-                }
-                return Err(ambiguous_routing_rule());
-            }
-        }
-
-        let Some(wf) = explicit_workflow else {
-            return Err(denied());
+        let installed = |project: &str, workflow: &str| {
+            self.workflow_available(project, workflow).unwrap_or(false)
         };
-        let mut eligible = Vec::new();
-        for project in &w.projects {
-            if can_run_project(w, &caller.auth, project)
-                && self.workflow_available(project, wf).unwrap_or(false)
-            {
-                eligible.push(project.clone());
-            }
-        }
-        if eligible.is_empty() {
-            return Err(denied());
-        }
-        match resolve_target(eligible, None, channel_default) {
-            Resolution::Unavailable => Err(denied()),
-            Resolution::NeedsSelection { projects } => Ok(ResolvedWorkSubmit {
-                workflow: wf.to_string(),
+        let resolved = match team.destination(&request, named, may_run, installed) {
+            RequestDestination::Denied => return Err(denied()),
+            RequestDestination::WorkflowRequired => return Err(workflow_required()),
+            RequestDestination::Ambiguous => return Err(ambiguous_routing_rule()),
+            RequestDestination::Choice { workflow, projects } => ResolvedWorkSubmit {
+                workflow,
                 project: None,
                 choices: projects,
                 status: WorkStatus::NeedsSelection,
-                matched_rule: None,
-            }),
-            Resolution::Ready { project } => Ok(ResolvedWorkSubmit {
-                workflow: wf.to_string(),
+                rules: Vec::new(),
+            },
+            RequestDestination::Place {
+                project,
+                workflow,
+                rules,
+            } => ResolvedWorkSubmit {
+                workflow,
                 project: Some(project),
                 choices: Vec::new(),
-                status: if has_handoff {
-                    WorkStatus::Requested
-                } else {
-                    WorkStatus::Ready
-                },
-                matched_rule: None,
-            }),
-        }
+                status: settled,
+                rules,
+            },
+        };
+        Ok((team, resolved))
     }
 
     async fn try_model_assisted_diagnosis(
@@ -646,7 +605,7 @@ impl Dispatcher {
                         MAX_CANDIDATE_DESCRIPTION_CHARS,
                     ))),
                 );
-                entry.insert("channel_default".to_string(), json!(c.is_channel_default));
+                entry.insert("default_project".to_string(), json!(c.is_default_project));
                 if let Some(summary) = readme_summaries.get(&c.project) {
                     entry.insert("summary".to_string(), json!(redactor.redact(summary)));
                 }
@@ -784,7 +743,7 @@ pub(super) fn stamp_rule_trace(
     input_map: &mut BTreeMap<String, String>,
     rule_ids: &str,
     workspace_id: &str,
-    source: AutomationSource,
+    source: &WorkItemSource,
 ) {
     input_map.insert("automation_rule".to_string(), rule_ids.to_string());
     input_map.insert("automation_workspace".to_string(), workspace_id.to_string());

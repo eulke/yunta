@@ -599,6 +599,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             answers: Vec::new(),
             passage_status: Some(PartDiffState::Stands),
         }],
+        opened_places: Vec::new(),
         previous_round: Some(RoundComparisonView {
             option_taken: opt_adjust,
             answer_text: Some("Ensure duplicate Stripe webhooks deduplicate cleanly.".to_string()),
