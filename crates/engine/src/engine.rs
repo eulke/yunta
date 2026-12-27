@@ -12463,16 +12463,21 @@ impl Engine {
 
     /// Lists the runs of `ticket`, named by its fingerprint in any case, the one that changed last
     /// first: those it started and, for a GitHub number, those whose pull request it is. Reads the
-    /// logs of those runs and of no other.
+    /// logs of those runs and of no other, and fails when it cannot read one of them.
     pub fn runs_of_ticket(&self, ticket: &str) -> Result<Vec<RunView>, ProtocolError> {
         let Some(ticket) = Ticket::from_fingerprint(ticket) else {
             return Ok(Vec::new());
         };
-        let runs = self.store.runs_of_ticket(&ticket).map_err(store_err)?;
-        Ok(runs
-            .iter()
-            .filter_map(|run| self.get_run(run).ok())
-            .collect())
+        let mut views = Vec::new();
+        for run in self.store.runs_of_ticket(&ticket).map_err(store_err)? {
+            match self.get_run(&run) {
+                Ok(view) => views.push(view),
+                // Deleted since the store named it.
+                Err(error) if error.code == ErrorCode::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(views)
     }
 
     /// Returns all raw events for `run_id`.

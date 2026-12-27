@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1598,6 +1599,17 @@ async fn run_for_ticket(d: &Dispatcher, fingerprint: &str, project: &str) -> Run
     new.id
 }
 
+/// The runs `run.list` answers for `ticket`.
+async fn runs_of(d: &Dispatcher, ticket: &str) -> Result<BTreeSet<RunId>, ErrorCode> {
+    let admin = user("admin", Role::Admin);
+    let page = rpc(d, &admin, "run.list", json!({"ticket": ticket})).await?;
+    let runs = page["items"].as_array().unwrap();
+    Ok(runs
+        .iter()
+        .map(|run| RunId::parse(run["id"].as_str().unwrap()).unwrap())
+        .collect())
+}
+
 /// `run.list` with a ticket answers the runs that ticket started, whatever the case of its
 /// fingerprint, and the run whose pull request has its number. It answers no run of another ticket,
 /// and what limits the list without a ticket limits it with one.
@@ -1750,11 +1762,28 @@ async fn the_runs_of_a_ticket_are_found_without_reading_any_other_log() {
         assert!(store.events_for_run(other).is_err());
     }
 
-    let page = admin(&d, "run.list", json!({"ticket": "github:acme/app#7"})).await;
-    let runs = page["items"].as_array().unwrap();
-    let mut found: Vec<_> = runs.iter().map(|run| run["id"].as_str().unwrap()).collect();
-    found.sort_unstable();
-    let mut of_the_ticket = [started.as_str(), opened.as_str()];
-    of_the_ticket.sort_unstable();
-    assert_eq!(found, of_the_ticket);
+    assert_eq!(
+        runs_of(&d, "github:acme/app#7").await,
+        Ok(BTreeSet::from([started, opened]))
+    );
+}
+
+/// A run of the ticket whose log cannot be read is an error and not a shorter list, because a
+/// ticket that misses a run can look done. Only a run deleted while the list is made is left out.
+/// Reached by: `crates/engine/src/engine.rs`.
+#[tokio::test]
+async fn a_run_of_a_ticket_is_left_out_only_when_it_is_gone() {
+    let (tmp, d) = registered_repos().await;
+    let ticket = "github:acme/app#7";
+    let in_shop = run_for_ticket(&d, ticket, "shop").await;
+    let in_mobile = run_for_ticket(&d, ticket, "mobile").await;
+    let store = rusqlite::Connection::open(tmp.path().join("data/yunta.db")).unwrap();
+
+    let unreadable = "UPDATE events SET body_json = '{' WHERE run_id = ?1";
+    store.execute(unreadable, [in_shop.as_str()]).unwrap();
+    assert_eq!(runs_of(&d, ticket).await, Err(ErrorCode::Internal));
+
+    let gone = "DELETE FROM events WHERE run_id = ?1";
+    store.execute(gone, [in_shop.as_str()]).unwrap();
+    assert_eq!(runs_of(&d, ticket).await, Ok(BTreeSet::from([in_mobile])));
 }
