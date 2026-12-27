@@ -1,0 +1,695 @@
+//! One ticket can need work in several apps: each gets its own run, and none refuses, holds or
+//! hides another. Every test sends what a connector sends through `ingestion.submit`, on a server
+//! without workspaces and on one with them.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use yunta_domain::event::Surface;
+use yunta_domain::id::Timestamp;
+use yunta_engine::engine::Engine;
+use yunta_forge::port::InMemoryForge;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::Role;
+use yunta_protocol::rpc::{RpcId, RpcRequest};
+use yunta_server::auth::AuthContext;
+use yunta_server::dispatch::Dispatcher;
+
+/// A step that waits for a person, so a run stays live until a test closes it.
+const WAITS: &str = "version: 1
+description: Waits for a person
+nodes:
+  look:
+    kind: gate
+    ask: always
+    options: [{id: done, label: Done}]
+";
+
+/// `shop` leaves `mobile` its turn, and nothing comes after `mobile`.
+const BOTH_APPS: &str = "version: 1
+server:
+  ingestion:
+    routing:
+      - {match: {labels: [shop]}, project_id: shop, workflow: fix, continue: true}
+      - {match: {labels: [mobile]}, project_id: mobile, workflow: fix}
+";
+
+/// A server with the projects `default`, `shop` and `mobile`, each with the workflows `fix` and
+/// `review`.
+struct Server {
+    tmp: TempDir,
+    dispatcher: Dispatcher,
+    now: Arc<AtomicI64>,
+}
+
+fn makes_a_repo(root: &Path, config: &str) {
+    std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
+    std::fs::write(root.join(".yunta/config.yaml"), config).unwrap();
+    for workflow in ["fix", "review"] {
+        std::fs::write(
+            root.join(format!(".yunta/workflows/{workflow}.yaml")),
+            WAITS,
+        )
+        .unwrap();
+    }
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.email=t@example.test",
+            "-c",
+            "user.name=T",
+            "commit",
+            "-m",
+            "init",
+        ],
+    ] {
+        let git = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output();
+        assert!(git.unwrap().status.success(), "git {args:?}");
+    }
+}
+
+impl Server {
+    /// Without workspaces, with `config` as the one of the default project.
+    async fn plain(config: &str) -> Self {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("person")).unwrap();
+        makes_a_repo(&tmp.path().join("base"), config);
+        let now = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let clock = Arc::clone(&now);
+        let data = tmp.path().join("data");
+        let engine = Engine::open(
+            tmp.path().join("base"),
+            tmp.path().join("person"),
+            data.clone(),
+            Arc::new(InMemoryForge::new()),
+            Arc::new(move || Timestamp::from_millis(clock.load(Ordering::SeqCst))),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap();
+        let socket = data.join("daemon.sock");
+        let dispatcher = Dispatcher::new(Arc::new(engine), socket, "admin".into()).unwrap();
+        let server = Self {
+            tmp,
+            dispatcher,
+            now,
+        };
+        for app in ["shop", "mobile"] {
+            let root = server.tmp.path().join(app);
+            makes_a_repo(&root, "version: 1\n");
+            server
+                .admin("project.add", json!({ "name": app, "path": root }))
+                .await;
+        }
+        server
+    }
+
+    /// With the teams of `workspaces`, where ana may run everything and the connector knows her.
+    async fn managed(workspaces: &[(&str, &[&str], Value)]) -> Self {
+        let server = Self::plain("version: 1\n").await;
+        for (id, projects, automations) in workspaces {
+            let members: Vec<Value> = projects
+                .iter()
+                .map(|app| json!({ "subject": "ana", "project": app, "access": "run" }))
+                .collect();
+            let workspace = json!({
+                "id": id, "name": id, "projects": projects, "members": members, "automations": automations,
+            });
+            server
+                .admin("workspace.save", json!({ "workspace": workspace }))
+                .await;
+        }
+        let engine = server.dispatcher.engine();
+        engine
+            .set_identity_mapping("github", "ana-gh", "ana")
+            .unwrap();
+        server
+    }
+
+    /// With two teams that share `shop`, each with a rule of its own for the label `bug`.
+    async fn with_two_teams_in_shop() -> Self {
+        let rule = |id: &str| json!([automation(id, "bug", "shop", "fix")]);
+        Self::managed(&[
+            ("checkout", &["shop"], rule("ours")),
+            ("growth", &["shop"], rule("theirs")),
+        ])
+        .await
+    }
+
+    async fn call(
+        &self,
+        auth: &AuthContext,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ProtocolError> {
+        let request = RpcRequest::new(RpcId::Number(1), method, params);
+        let answer = self
+            .dispatcher
+            .handle_with_auth(request, Surface::Bridge, auth)
+            .await;
+        match answer.error {
+            Some(error) => Err(error.data),
+            None => Ok(answer.result.unwrap()),
+        }
+    }
+
+    async fn admin(&self, method: &str, params: Value) -> Value {
+        let admin = AuthContext::remote_principal("admin".into(), Role::Admin, None);
+        self.call(&admin, method, params).await.unwrap()
+    }
+
+    /// What the connector is answered for `envelope`.
+    async fn sends(&self, envelope: &Value) -> Result<Value, ProtocolError> {
+        self.sends_as(&connector(None), envelope).await
+    }
+
+    async fn sends_as(&self, auth: &AuthContext, envelope: &Value) -> Result<Value, ProtocolError> {
+        self.call(auth, "ingestion.submit", json!({ "envelope": envelope }))
+            .await
+    }
+
+    /// Where `envelope` went, as [`places`] tells it.
+    async fn goes(&self, envelope: &Value) -> Vec<String> {
+        places(&self.sends(envelope).await.unwrap())
+    }
+
+    async fn closes(&self, answer: &Value) {
+        for run in answer["runs"].as_array().unwrap() {
+            self.admin("run.close", json!({ "run_id": run["run_id"] }))
+                .await;
+        }
+    }
+
+    async fn runs(&self) -> usize {
+        self.dispatcher.engine().list_runs().unwrap().len()
+    }
+
+    /// The records `ingestion.submit` left, each as `allowed` or its rule, and the place it names.
+    async fn audited(&self) -> Vec<String> {
+        let page = self.admin("audit.export", json!({ "limit": 1000 })).await;
+        let records = page["records"].as_array().unwrap().iter();
+        let mut told: Vec<String> = records
+            .filter(|record| record["method"] == "ingestion.submit")
+            .map(|record| {
+                let outcome = match record["allowed"].as_bool().unwrap() {
+                    true => "allowed",
+                    false => record["rule"].as_str().unwrap(),
+                };
+                let of = |key: &str| record[key].as_str().unwrap_or("-").to_owned();
+                format!(
+                    "{outcome}: {} {} {}",
+                    of("workspace"),
+                    of("project"),
+                    of("workflow")
+                )
+            })
+            .collect();
+        told.sort();
+        told
+    }
+
+    /// The inputs the run in `place` of `answer` was started with.
+    async fn inputs(&self, answer: &Value, place: usize) -> Value {
+        let run = json!({ "run_id": answer["runs"][place]["run_id"] });
+        let events = self.admin("run.events", run).await;
+        let events = events["items"].as_array().unwrap();
+        let created = events.iter().find(|e| e["body"]["kind"] == "run_created");
+        created.unwrap()["body"]["inputs"].clone()
+    }
+}
+
+fn connector(project: Option<&str>) -> AuthContext {
+    AuthContext::remote_principal(
+        "connector".into(),
+        Role::BridgeRelay,
+        project.map(Into::into),
+    )
+}
+
+/// `project workflow outcome` for each run of `answer`, then for each destination without one.
+fn places(answer: &Value) -> Vec<String> {
+    let of = |place: &Value, outcome: &str| {
+        let (project, workflow) = (&place["project"], &place["workflow"]);
+        format!(
+            "{} {} {outcome}",
+            project.as_str().unwrap(),
+            workflow.as_str().unwrap()
+        )
+    };
+    let runs = answer["runs"].as_array().unwrap().iter().map(|run| {
+        let started = run["started"].as_bool().unwrap();
+        of(run, if started { "started" } else { "joined" })
+    });
+    let refused = answer["refused"].as_array().unwrap().iter();
+    runs.chain(refused.map(|one| of(one, one["error"]["rule"].as_str().unwrap())))
+        .collect()
+}
+
+/// Issue 7 with `labels`, for the connector's own `fix` in the default project.
+fn ticket(labels: &[&str]) -> Value {
+    json!({
+        "source": "github",
+        "external_id": "acme/app#7",
+        "fingerprint": "github:acme/app#7",
+        "idempotency_key": "7",
+        "target": { "project_id": "default", "workflow": "fix" },
+        "trigger_actor": { "external_account_id": "ana-gh" },
+        "content_trust": "internal",
+        "payload": payload(labels),
+    })
+}
+
+fn payload(labels: &[&str]) -> Value {
+    json!({ "title": "The cart is empty", "body_markdown": "It was not.", "labels": labels })
+}
+
+/// `ticket` after an event that changed the labels it had `before`.
+fn changed(mut ticket: Value, before: &[&str]) -> Value {
+    ticket["before"] = payload(before);
+    ticket
+}
+
+/// `ticket` with a command on it, by somebody the connector knows or not.
+fn commanded(mut ticket: Value, asked: Value, trusted: bool) -> Value {
+    ticket["asked"] = asked;
+    ticket["trigger_actor"]["trusted"] = json!(trusted);
+    ticket
+}
+
+/// `ticket` for the rules of the teams, which a target of the connector's own would win over.
+fn for_the_teams(mut ticket: Value) -> Value {
+    ticket["target"] = json!({ "project_id": "", "workflow": "" });
+    ticket
+}
+
+/// A rule of a team that sends the tickets with `label` to `workflow` in `project`.
+fn automation(id: &str, label: &str, project: &str, workflow: &str) -> Value {
+    json!({
+        "id": id, "source": "github", "pattern": "*", "project": project, "workflow": workflow,
+        "conditions": { "labels": [label] },
+    })
+}
+
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/domain/src/ingestion.rs`,
+/// `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_ticket_with_work_in_two_apps_gets_a_run_in_each() {
+    let server = Server::plain(BOTH_APPS).await;
+    let both = ticket(&["shop", "mobile"]);
+    let first = server.sends(&both).await.unwrap();
+    assert_eq!(places(&first), ["shop fix started", "mobile fix started"]);
+    for (run, app) in first["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["shop", "mobile"])
+    {
+        let run = server
+            .admin("run.get", json!({ "run_id": run["run_id"] }))
+            .await;
+        assert_eq!(run["target"]["project_id"], app);
+    }
+
+    let again = server.sends(&both).await.unwrap();
+    assert_eq!(places(&again), ["shop fix joined", "mobile fix joined"]);
+    for place in 0..2 {
+        assert_eq!(
+            again["runs"][place]["run_id"],
+            first["runs"][place]["run_id"]
+        );
+        assert_eq!(again["runs"][place]["occurrence_count"], 2);
+    }
+    assert_eq!(
+        server.audited().await,
+        [
+            "allowed: - mobile fix",
+            "allowed: - mobile fix",
+            "allowed: - shop fix",
+            "allowed: - shop fix"
+        ],
+        "each place leaves its own record"
+    );
+
+    let first_only = Server::plain(&BOTH_APPS.replace(", continue: true", "")).await;
+    assert_eq!(first_only.goes(&both).await, ["shop fix started"]);
+}
+
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/domain/src/ingestion.rs`
+#[tokio::test]
+async fn a_command_wins_over_the_rules_and_its_words_over_the_ticket() {
+    let server = Server::plain(BOTH_APPS).await;
+    let labelled = ticket(&["shop"]);
+    let review = commanded(labelled.clone(), json!({ "workflow": "review" }), true);
+    assert_eq!(server.goes(&review).await, ["shop review started"]);
+
+    let asked = json!({ "project": "mobile", "workflow": "review", "words": "Only on the phone" });
+    let answer = server
+        .sends(&commanded(labelled.clone(), asked, true))
+        .await
+        .unwrap();
+    assert_eq!(places(&answer), ["mobile review started"]);
+    let inputs = server.inputs(&answer, 0).await;
+    assert_eq!(inputs["request"], "The cart is empty\n\nOnly on the phone");
+
+    let asked = json!({ "project": "mobile" });
+    let elsewhere = server.goes(&commanded(labelled, asked, true)).await;
+    assert_eq!(
+        elsewhere,
+        ["mobile fix started"],
+        "the rule of another project has no say"
+    );
+}
+
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn only_somebody_known_names_a_project_and_only_inside_the_scope_of_the_token() {
+    let server = Server::plain(BOTH_APPS).await;
+    let to_mobile = |trusted| commanded(ticket(&[]), json!({ "project": "mobile" }), trusted);
+    let outside = server.sends(&to_mobile(false)).await.unwrap_err();
+    assert_eq!(outside.code, ErrorCode::Forbidden);
+    assert_eq!(outside.rule.as_deref(), Some("untrusted_destination"));
+    let team = commanded(ticket(&[]), json!({ "workspace": "checkout" }), false);
+    let team = server.sends(&team).await.unwrap_err();
+    assert_eq!(team.rule.as_deref(), Some("untrusted_destination"));
+    assert_eq!(server.runs().await, 0);
+    let without_place = commanded(ticket(&[]), json!({ "words": "Now" }), false);
+    assert_eq!(server.goes(&without_place).await, ["default fix started"]);
+    assert_eq!(server.goes(&to_mobile(true)).await, ["mobile fix started"]);
+
+    let shop = connector(Some("shop"));
+    let elsewhere = server.sends_as(&shop, &to_mobile(true)).await.unwrap_err();
+    assert_eq!(elsewhere.code, ErrorCode::Forbidden);
+    assert_eq!(elsewhere.rule.as_deref(), Some("project_scope_denied"));
+}
+
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_rule_that_leaves_the_scope_of_the_token_is_refused_beside_the_run_inside_it() {
+    // The rules of a scoped token are those of its project.
+    let server = Server::plain("version: 1\n").await;
+    let config = server.tmp.path().join("shop/.yunta/config.yaml");
+    std::fs::write(config, BOTH_APPS).unwrap();
+    let both = ticket(&["shop", "mobile"]);
+    let answer = server
+        .sends_as(&connector(Some("shop")), &both)
+        .await
+        .unwrap();
+    assert_eq!(
+        places(&answer),
+        ["shop fix started", "mobile fix project_scope_denied"]
+    );
+    assert_eq!(
+        server.audited().await,
+        ["allowed: - shop fix", "project_scope_denied: - mobile fix"]
+    );
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/sqlite.rs`
+#[tokio::test]
+async fn other_words_ask_for_other_work_when_the_person_is_known() {
+    let server = Server::plain("version: 1\n").await;
+    let says = |words: &str, trusted| commanded(ticket(&[]), json!({ "words": words }), trusted);
+    let cart = server.sends(&says("Fix the cart", true)).await.unwrap();
+    assert_eq!(places(&cart), ["default fix started"]);
+    let same = server.sends(&says(" Fix  the\ncart ", true)).await.unwrap();
+    assert_eq!(places(&same), ["default fix joined"]);
+    assert_eq!(same["runs"][0]["run_id"], cart["runs"][0]["run_id"]);
+    assert_eq!(
+        server.goes(&says("Fix the menu", true)).await,
+        ["default fix started"]
+    );
+
+    assert_eq!(
+        server.goes(&says("Let me in", false)).await,
+        ["default fix started"]
+    );
+    for words in ["Let me in now", "And now?"] {
+        assert_eq!(
+            server.goes(&says(words, false)).await,
+            ["default fix joined"],
+            "somebody from outside opens one run, whatever they write"
+        );
+    }
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/sqlite.rs`,
+/// `crates/domain/src/ingestion.rs`
+#[tokio::test]
+async fn work_that_was_just_done_starts_again_when_somebody_known_asks() {
+    let server = Server::plain("version: 1\n").await;
+    let label = ticket(&["yunta"]);
+    server.closes(&server.sends(&label).await.unwrap()).await;
+    server.now.fetch_add(60_000, Ordering::SeqCst);
+    let by = |trusted| commanded(label.clone(), json!({ "workflow": "fix" }), trusted);
+
+    assert_eq!(server.goes(&label).await, ["default fix joined"]);
+    assert_eq!(server.goes(&by(false)).await, ["default fix joined"]);
+    let asked = server.sends(&by(true)).await.unwrap();
+    assert_eq!(places(&asked), ["default fix started"]);
+    server.closes(&asked).await;
+    server.now.fetch_add(60_000, Ordering::SeqCst);
+
+    let within = |envelope: Value, minutes: i64| json!({ "envelope": envelope, "cooldown_ms": minutes * 60_000 });
+    let sends = |params| async {
+        server
+            .call(&connector(None), "ingestion.submit", params)
+            .await
+    };
+    let held = sends(within(by(true), 5)).await.unwrap();
+    assert_eq!(
+        places(&held),
+        ["default fix joined"],
+        "what the request names wins"
+    );
+    let free = sends(within(label.clone(), 0)).await.unwrap();
+    assert_eq!(places(&free), ["default fix started"]);
+}
+
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/domain/src/ingestion.rs`
+#[tokio::test]
+async fn a_label_added_later_starts_only_the_work_it_brings() {
+    let plain = Server::plain(BOTH_APPS).await;
+    let managed = Server::managed(&[(
+        "checkout",
+        &["shop", "mobile"],
+        json!([
+            automation("web", "shop", "shop", "fix"),
+            automation("app", "mobile", "mobile", "fix")
+        ]),
+    )])
+    .await;
+    for (server, sent) in [
+        (&plain, (|ticket| ticket) as fn(Value) -> Value),
+        (&managed, for_the_teams),
+    ] {
+        let shop = server.sends(&sent(ticket(&["shop"]))).await.unwrap();
+        assert_eq!(places(&shop), ["shop fix started"]);
+        server.closes(&shop).await;
+        server.now.fetch_add(24 * 3_600_000, Ordering::SeqCst);
+
+        let later = changed(sent(ticket(&["shop", "mobile"])), &["shop"]);
+        assert_eq!(server.goes(&later).await, ["mobile fix started"]);
+        let no_news = changed(sent(ticket(&["shop", "mobile"])), &["shop", "mobile"]);
+        let nothing = server.sends(&no_news).await.unwrap();
+        assert_eq!(nothing, json!({ "runs": [], "refused": [] }));
+        assert_eq!(server.runs().await, 2);
+        assert!(server
+            .audited()
+            .await
+            .contains(&"allowed: - - -".to_owned()));
+    }
+
+    let unknown = changed(for_the_teams(ticket(&["docs"])), &[]);
+    let denied = managed.sends(&unknown).await.unwrap_err();
+    assert_eq!(denied.rule.as_deref(), Some("workspace_access"));
+    let target_only = changed(ticket(&["docs"]), &[]);
+    assert!(plain.goes(&target_only).await.is_empty());
+}
+
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn an_app_that_cannot_start_neither_holds_nor_hides_the_other() {
+    let server = Server::plain(BOTH_APPS).await;
+    let config = |app: &str| server.tmp.path().join(app).join(".yunta/config.yaml");
+    let both = ticket(&["shop", "mobile"]);
+    std::fs::write(config("mobile"), "version: 1\nnonsense: true\n").unwrap();
+    std::fs::write(config("shop"), "version: 1\nnonsense: true\n").unwrap();
+    let neither = server.sends(&both).await.unwrap_err();
+    assert_eq!(neither.code, ErrorCode::Refused);
+    assert_eq!(neither.rule.as_deref(), Some("config_invalid"));
+    assert!(neither.fix.contains("`fix` in `shop`"), "{}", neither.fix);
+    assert!(neither.fix.contains("`fix` in `mobile`"), "{}", neither.fix);
+    let alone = server.sends(&ticket(&["mobile"])).await.unwrap_err();
+    assert_eq!(alone.rule.as_deref(), Some("config_invalid"));
+    assert!(!alone.fix.contains("No run started"), "{}", alone.fix);
+
+    std::fs::write(config("shop"), "version: 1\n").unwrap();
+    let one = server.sends(&both).await.unwrap();
+    assert_eq!(
+        places(&one),
+        ["shop fix started", "mobile fix config_invalid"]
+    );
+    let mut audited = server.audited().await;
+    audited.dedup();
+    assert_eq!(
+        audited,
+        [
+            "allowed: - shop fix",
+            "config_invalid: - mobile fix",
+            "config_invalid: - shop fix"
+        ]
+    );
+
+    std::fs::write(config("mobile"), "version: 1\n").unwrap();
+    let rest = server.sends(&both).await.unwrap();
+    assert_eq!(places(&rest), ["shop fix joined", "mobile fix started"]);
+    assert_eq!(rest["runs"][0]["run_id"], one["runs"][0]["run_id"]);
+}
+
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/work.rs`
+#[tokio::test]
+async fn two_teams_that_share_an_app_each_get_their_run_of_a_ticket() {
+    let server = Server::with_two_teams_in_shop().await;
+    let sent = for_the_teams(ticket(&["bug"]));
+    let answer = server.sends(&sent).await.unwrap();
+    assert_eq!(places(&answer), ["shop fix started", "shop fix started"]);
+
+    let ana = AuthContext::remote_principal("ana".into(), Role::Runner, None);
+    let list = server.call(&ana, "work.list", json!({})).await.unwrap();
+    let items = list["items"].as_array().unwrap();
+    for (run, (team, rule)) in answer["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([("checkout", "ours"), ("growth", "theirs")])
+    {
+        assert_eq!(run["workspace"], team);
+        let item = items.iter().find(|item| item["workspace"] == team).unwrap();
+        assert_eq!(item["run_id"], run["run_id"]);
+        let place = if team == "checkout" { 0 } else { 1 };
+        let inputs = server.inputs(&answer, place).await;
+        assert_eq!(inputs["automation_rule"], rule);
+        assert_eq!(inputs["automation_workspace"], team);
+    }
+    assert_eq!(
+        server.audited().await,
+        ["allowed: checkout shop fix", "allowed: growth shop fix"]
+    );
+    assert_eq!(
+        server.goes(&sent).await,
+        ["shop fix joined", "shop fix joined"]
+    );
+
+    let to_shop = |asked| commanded(for_the_teams(ticket(&["bug"])), asked, true);
+    let which = server
+        .sends(&to_shop(json!({ "project": "shop", "workflow": "review" })))
+        .await;
+    let which = which.unwrap_err();
+    assert_eq!(which.rule.as_deref(), Some("workspace_required"));
+    assert!(which.fix.contains("--workspace"), "{}", which.fix);
+    let said = json!({ "project": "shop", "workflow": "review", "workspace": "growth" });
+    let said = server.sends(&to_shop(said)).await.unwrap();
+    assert_eq!(said["runs"][0]["workspace"], "growth");
+}
+
+/// Nobody can say `--workspace` for a label, so a shared app that the token or the connector names
+/// is no reason to refuse it.
+///
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_label_reaches_every_team_of_the_app_its_connector_is_for() {
+    let server = Server::with_two_teams_in_shop().await;
+    let issue = |number: u8, labels: &[&str], workflow: &str| {
+        let mut ticket = ticket(labels);
+        ticket["fingerprint"] = json!(format!("github:acme/app#{number}"));
+        ticket["target"] = json!({ "project_id": "shop", "workflow": workflow });
+        ticket
+    };
+    let any = connector(None);
+    let of_shop = connector(Some("shop"));
+    let nothing = json!({ "runs": [], "refused": [] });
+    for (auth, sent) in [
+        (&of_shop, for_the_teams(issue(1, &["bug"], ""))),
+        (&any, issue(2, &["bug"], "")),
+        (&any, issue(3, &["bug"], "fix")),
+    ] {
+        let answer = server.sends_as(auth, &sent).await.unwrap();
+        assert_eq!(places(&answer), ["shop fix started", "shop fix started"]);
+        let teams = [0, 1].map(|run| answer["runs"][run]["workspace"].clone());
+        assert_eq!(teams, ["checkout", "growth"]);
+        let no_news = changed(sent, &["bug"]);
+        assert_eq!(server.sends_as(auth, &no_news).await.unwrap(), nothing);
+    }
+
+    let mut command = commanded(
+        issue(4, &["bug"], ""),
+        json!({ "workflow": "review" }),
+        true,
+    );
+    let review = server.sends_as(&of_shop, &command).await.unwrap();
+    assert_eq!(
+        places(&review),
+        ["shop review started", "shop review started"],
+        "it names no app, so its teams are those of the rules"
+    );
+    command["asked"]["project"] = json!("shop");
+    let which = server.sends_as(&of_shop, &command).await.unwrap_err();
+    assert_eq!(which.rule.as_deref(), Some("workspace_required"));
+
+    let no_rule = issue(5, &["docs"], "fix");
+    let which = server.sends(&no_rule).await.unwrap_err();
+    assert_eq!(which.rule.as_deref(), Some("workspace_required"));
+    let changed = server.sends(&changed(no_rule, &[])).await.unwrap();
+    assert_eq!(changed, nothing, "the target of the connector is no news");
+    let nowhere = server.sends(&issue(6, &["docs"], "")).await.unwrap_err();
+    assert_eq!(nowhere.rule.as_deref(), Some("workspace_access"));
+}
+
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn every_workflow_the_rules_of_an_app_name_gets_a_run_or_a_reason() {
+    let rules = json!([
+        automation("mends", "bug", "shop", "fix"),
+        automation("mends-too", "bug", "shop", "fix"),
+        automation("reads", "bug", "shop", "review"),
+    ]);
+    let server = Server::managed(&[("checkout", &["shop"], rules)]).await;
+    let answer = server
+        .sends(&for_the_teams(ticket(&["bug"])))
+        .await
+        .unwrap();
+    assert_eq!(places(&answer), ["shop fix started", "shop review started"]);
+    let inputs = server.inputs(&answer, 0).await;
+    assert_eq!(inputs["automation_rule"], "mends,mends-too");
+    let inputs = server.inputs(&answer, 1).await;
+    assert_eq!(inputs["automation_rule"], "reads");
+    server.closes(&answer).await;
+
+    let in_shop = json!({ "project": "shop" });
+    let in_shop = commanded(for_the_teams(ticket(&["bug"])), in_shop, true);
+    let answer = server.sends(&in_shop).await.unwrap();
+    assert_eq!(places(&answer), ["shop fix started", "shop review started"]);
+    server.closes(&answer).await;
+
+    std::fs::remove_file(server.tmp.path().join("shop/.yunta/workflows/review.yaml")).unwrap();
+    let answer = server.sends(&in_shop).await.unwrap();
+    assert_eq!(
+        places(&answer),
+        ["shop fix started", "shop review not_found"]
+    );
+    let audited = server.audited().await;
+    assert!(
+        audited.contains(&"not_found: checkout shop review".to_owned()),
+        "{audited:?}"
+    );
+}

@@ -20,6 +20,7 @@
 //! directory has been removed.
 
 mod access;
+mod ingestion;
 mod initiative_ops;
 mod organizations;
 mod routing;
@@ -36,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use futures_util::future::join_all;
+use futures_util::future::{join_all, BoxFuture};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -45,8 +46,7 @@ use yunta_domain::check::CheckProfile;
 use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, Digest, RunId, RunRef};
-use yunta_domain::ingestion::{plain_destinations, Destination, IngestionInputBindings};
-use yunta_engine::engine::{Admission, PreloadedStartConfig, WorkToAdmit};
+use yunta_engine::engine::Admission;
 use yunta_engine::follow::FollowedRun;
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -56,23 +56,22 @@ use yunta_protocol::methods::{
     ConfigCheckParams, ConfigGetParams, ConfigSaveParams, DaemonStopParams, DecisionGetParams,
     DecisionListParams, DecisionMarkOpenedParams, DecisionNoteRequest, DelegatedActor,
     DeploymentStatusParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams,
-    EventsSinceParams, GcParams, IngestionSubmitParams, IngestionSubmitResult, InitializeParams,
-    InitializeResult, InitiativeDefineParams, InitiativeIdParams, KnowledgeGetParams,
-    KnowledgeResolveParams, KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams,
-    LearningDismissParams, LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams,
-    LearningTriggerParams, MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams,
-    MergeQueueStatusParams, MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode,
-    ProjectInitParams, ProjectParams, ResumeSubmission, RunActionParams, RunChangesParams,
-    RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams, RunListParams, RunPlanParams,
-    RunPreflightParams, RunPruneParams, RunRequest, RunStartParams, RunStatsParams, RunSyncParams,
-    RunVoiceParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
-    ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SideChatAskParams,
-    SideChatGetParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
-    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
-    WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
-    WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
-    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
-    PROTOCOL_VERSION,
+    EventsSinceParams, GcParams, InitializeParams, InitializeResult, InitiativeDefineParams,
+    InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams, KnowledgeSearchParams,
+    KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams, LearningPurgeActorParams,
+    LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, MergeQueueEnqueueParams,
+    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams, MetricsSummaryParams,
+    PackParams, PolicySaveParams, PreflightMode, ProjectInitParams, ProjectParams,
+    ResumeSubmission, RunActionParams, RunChangesParams, RunDeleteParams, RunEventsParams,
+    RunGrantParams, RunIdParams, RunListParams, RunPlanParams, RunPreflightParams, RunPruneParams,
+    RunRequest, RunStartParams, RunStatsParams, RunSyncParams, RunVoiceParams, ScheduleCatchup,
+    ScheduleFireParams, ScheduleFireResult, ScheduleListParams, ScheduleNameParams,
+    ScheduleSetParams, SessionMessageParams, SideChatAskParams, SideChatGetParams, SubscribeParams,
+    SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
+    WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
+    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
+    WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -1836,52 +1835,12 @@ impl Dispatcher {
             }
         }
         if req.method == "ingestion.submit" {
-            let audit_row = self.audit.prepare_allowed_store_row(
-                now_ms,
-                &auth.actor_id,
-                auth.role,
-                surface,
-                &req.method,
-            );
-            let prepared = audit_row.is_some();
-            match Box::pin(
-                self.dispatch_ingestion_submit(req.params, surface, auth, local_ctx, audit_row),
-            )
-            .await
-            {
-                Ok(val) => {
-                    // An event that brings nothing new writes no run to carry the record.
-                    let audited = prepared && val.pointer("/runs/0").is_some();
-                    if !audited {
-                        self.record_audit(
-                            now_ms,
-                            &auth.actor_id,
-                            auth.role,
-                            surface,
-                            &req.method,
-                            true,
-                            None,
-                            None,
-                        )
-                        .await;
-                    }
-                    return RpcResponse::ok(id, val);
-                }
-                Err(err) => {
-                    self.record_audit(
-                        now_ms,
-                        &auth.actor_id,
-                        auth.role,
-                        surface,
-                        &req.method,
-                        false,
-                        Some(err.code),
-                        err.rule.clone(),
-                    )
-                    .await;
-                    return RpcResponse::err(id, err);
-                }
-            }
+            // It leaves a record in the audit for each place it sends work to.
+            let answered = self.submit_ingestion(req.params, surface, auth, local_ctx);
+            return match Box::pin(answered).await {
+                Ok(val) => RpcResponse::ok(id, val),
+                Err(err) => RpcResponse::err(id, err),
+            };
         }
         match Box::pin(self.dispatch(
             &req.method,
@@ -5590,8 +5549,7 @@ impl Dispatcher {
                 to_val(target_engine.sync_knowledge(&p)?)
             }
             "ingestion.submit" => {
-                Box::pin(self.dispatch_ingestion_submit(params, surface, auth, local_ctx, None))
-                    .await
+                Box::pin(self.submit_ingestion(params, surface, auth, local_ctx)).await
             }
             "adoption.status" => {
                 let mut p: AdoptionStatusParams = parse_params(params)?;
@@ -6815,229 +6773,6 @@ impl Dispatcher {
             ));
         }
         Ok(rev)
-    }
-
-    /// Handles `ingestion.submit`, folding the allowed audit record into the atomic ingestion
-    /// transaction to avoid a second serial SQLite/PostgreSQL commit round-trip. It answers once
-    /// the run exists: whoever sends a work item, such as a webhook, does not wait for an agent.
-    async fn dispatch_ingestion_submit(
-        &self,
-        params: serde_json::Value,
-        surface: Surface,
-        auth: &AuthContext,
-        local_ctx: Option<&LocalProjectContext>,
-        audit_row: Option<(i64, String, String, String)>,
-    ) -> Result<serde_json::Value, ProtocolError> {
-        let mut p: IngestionSubmitParams = parse_params(params)?;
-        let actor = Actor::person(&auth.actor_id, surface);
-        let active_policy = self.policy.active_policy();
-        let ingest_actor = self.resolve_ingestion_actor(auth, actor, &p.envelope)?;
-        let catalog = self.catalog()?;
-        if p.envelope.target.work_item.is_some()
-            || p.envelope.fingerprint.starts_with("workspace:")
-            || p.envelope.source == yunta_domain::ingestion::WorkItemSource::Workspace
-            || (p.envelope.source == yunta_domain::ingestion::WorkItemSource::Slack
-                && (catalog.revision > 0
-                    || auth.role != yunta_protocol::methods::Role::BridgeRelay))
-        {
-            return Err(workspaces::denied());
-        }
-        let target_proj_trimmed = p.envelope.target.project_id.trim().to_string();
-        p.envelope.target.project_id = target_proj_trimmed.clone();
-        let scoped_project = auth.project.as_deref();
-        if let Some(scoped) = scoped_project {
-            if !target_proj_trimmed.is_empty()
-                && target_proj_trimmed != "default"
-                && target_proj_trimmed != scoped
-            {
-                return Err(ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some("project_scope_denied"),
-                    format!(
-                        "token is scoped to project `{scoped}`; cannot submit ingestion for `{target_proj_trimmed}`"
-                    ),
-                ));
-            }
-            if target_proj_trimmed.is_empty() || target_proj_trimmed == "default" {
-                p.envelope.target.project_id = scoped.to_string();
-            }
-        }
-        let effective_target = p.envelope.target.project_id.trim();
-        let local_routed = !auth.remote
-            && scoped_project.is_none()
-            && local_ctx.is_some()
-            && (effective_target.is_empty() || effective_target == "default");
-        let explicit_non_default = !effective_target.is_empty() && effective_target != "default";
-        let needs_routing_or_policy = catalog.revision > 0
-            || p.envelope.target.workspace.is_some()
-            || active_policy.is_some()
-            || self.has_non_default_projects.load(Ordering::Acquire)
-            || scoped_project.is_some()
-            || explicit_non_default
-            || local_routed;
-        let (engine, admitted) = if !needs_routing_or_policy {
-            let engine = self.active_default_engine();
-            let config = self.config_for_start(&engine, auth.remote).await?;
-            let rules = &config.config.run.ingestion_routes;
-            let mut destinations = plain_destinations(rules, &p.envelope).into_iter();
-            let Some(destination) = destinations.next() else {
-                return to_val(IngestionSubmitResult::default());
-            };
-            if destination.project_id != "default" {
-                self.engine_for_project(&destination.project_id)?;
-            }
-            let work = WorkToAdmit {
-                cooldown_ms: p.cooldown_ms,
-                ..WorkToAdmit::new(p.envelope.clone(), destination)
-            };
-            let config = Some(config);
-            let admitted = engine
-                .admit_work_item(&work, None, &ingest_actor, config, audit_row, !auth.remote)
-                .await?;
-            (engine, admitted)
-        } else {
-            let (base_project_id, root_engine) = if let Some(scoped) = scoped_project {
-                (scoped.to_string(), self.engine_for_project(scoped)?)
-            } else if local_routed {
-                self.resolve_request_project_engine(auth, local_ctx, true)?
-            } else {
-                ("default".to_string(), self.active_default_engine())
-            };
-            if local_routed && base_project_id != "default" {
-                p.envelope.target.project_id = base_project_id;
-            }
-            let allow_person = !auth.remote;
-            let destination = if catalog.revision > 0 {
-                let mut principal = auth.clone();
-                if auth.role == yunta_protocol::methods::Role::BridgeRelay {
-                    if !matches!(
-                        p.envelope.source,
-                        yunta_domain::ingestion::WorkItemSource::Github
-                            | yunta_domain::ingestion::WorkItemSource::Jira
-                    ) || ingest_actor.relayed_by.is_none()
-                    {
-                        return Err(workspaces::denied());
-                    }
-                    principal.actor_id = ingest_actor.id.clone();
-                    principal.groups.clear();
-                    p.envelope.content_trust =
-                        yunta_domain::ingestion::ContentTrust::ExternalUntrusted;
-                }
-                let routed = self.resolve_workspace_ingestion(
-                    &catalog,
-                    &principal,
-                    scoped_project,
-                    &p.envelope,
-                    BTreeMap::new(),
-                )?;
-                Destination {
-                    workspace: routed.workspace,
-                    project_id: routed.project_id,
-                    workflow: routed.workflow,
-                    inputs: IngestionInputBindings::Literals(routed.input_map),
-                }
-            } else {
-                let env_for_route = p.envelope.clone();
-                let route_engine = Arc::clone(&root_engine);
-                let mut destinations = tokio::task::spawn_blocking(move || {
-                    let report = route_engine.load_config_report_scoped(allow_person);
-                    let rules = &report.effective.run.ingestion_routes;
-                    plain_destinations(rules, &env_for_route).into_iter()
-                })
-                .await
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
-                })?;
-                let Some(destination) = destinations.next() else {
-                    return to_val(IngestionSubmitResult::default());
-                };
-                if let Some(scoped) = scoped_project {
-                    if destination.project_id != scoped {
-                        return Err(ProtocolError::new(
-                                ErrorCode::Forbidden,
-                                Some("project_scope_denied"),
-                                format!(
-                                    "token is scoped to project `{scoped}`; ingestion route resolved to `{}`",
-                                    destination.project_id
-                                ),
-                            ));
-                    }
-                }
-                if p.envelope.target.workspace.is_some() {
-                    return Err(workspaces::denied());
-                }
-                destination
-            };
-            let target_engine = self.engine_for_project(&destination.project_id)?;
-            let target_validated = self.config_for_start(&target_engine, auth.remote).await?;
-            let live_policy = target_engine
-                .active_policy()
-                .or_else(|| self.policy.active_policy());
-            let ingested = RunRequest {
-                workflow: destination.workflow.clone(),
-                ..RunRequest::default()
-            };
-            self.check_unattended_start(
-                &destination.project_id,
-                &target_engine,
-                &target_validated.config,
-                &ingested,
-                !auth.remote,
-                auth.remote,
-            )
-            .await?;
-            let preloaded = Some(target_validated);
-            let work = WorkToAdmit {
-                cooldown_ms: p.cooldown_ms,
-                ..WorkToAdmit::new(p.envelope.clone(), destination)
-            };
-            let admitted = target_engine
-                .admit_work_item(
-                    &work,
-                    live_policy.as_ref(),
-                    &ingest_actor,
-                    preloaded,
-                    audit_row,
-                    !auth.remote,
-                )
-                .await?;
-            (target_engine, admitted)
-        };
-        if let Some(run_id) = &admitted.to_drive {
-            self.drive_on(&engine, run_id, ingest_actor, auth.remote, true)
-                .await?;
-        }
-        let run = admitted.run;
-        if let Some(workspace) = &run.workspace {
-            self.link_ingestion(&catalog, &p.envelope, workspace, &run.run_id)?;
-        }
-        if run.started {
-            self.outbox.notify_deliveries();
-        }
-        to_val(IngestionSubmitResult {
-            runs: vec![run],
-            refused: Vec::new(),
-        })
-    }
-
-    /// The configuration of `engine`, checked for a start and read once for the whole of it.
-    async fn config_for_start(
-        &self,
-        engine: &Arc<yunta_engine::engine::Engine>,
-        remote: bool,
-    ) -> Result<PreloadedStartConfig, ProtocolError> {
-        let engine = Arc::clone(engine);
-        let loaded =
-            tokio::task::spawn_blocking(move || engine.validate_config_for_start(!remote, remote))
-                .await
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
-                })??;
-        Ok(PreloadedStartConfig {
-            config: loaded.effective,
-            revision: loaded.revision,
-            project_raw_bytes: loaded.project_raw_bytes,
-        })
     }
 
     /// Resolves the initiating [`Actor`] for `ingestion.submit` when submitted by a
@@ -9298,7 +9033,10 @@ self.engine.person_root(),
             );
             return engine.get_run(run_id);
         }
-        engine.drive_run(run_id, actor).await?;
+        // Its type stays out of the callers' own: a drive awaits so many things inside each other
+        // that the compiler stops short of proving that a caller can move to another thread.
+        let drive: BoxFuture<'_, _> = Box::pin(engine.drive_run(run_id, actor));
+        drive.await?;
         let run = engine.get_run(run_id)?;
         self.tell_after_a_drive(&run, remote);
         Ok(run)

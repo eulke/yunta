@@ -2556,7 +2556,8 @@ pub struct PolicySaveParams {
     pub ttl_ms: Option<i64>,
 }
 
-/// One protocol command audit record stored separately from per-run event logs.
+/// One protocol command audit record stored separately from per-run event logs. A command that
+/// sends work to several places leaves one for each, which names the place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AuditRecord {
     pub seq: u64,
@@ -2570,6 +2571,12 @@ pub struct AuditRecord {
     pub error_code: Option<ErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
 }
 
 /// Parameters for `audit.export`.

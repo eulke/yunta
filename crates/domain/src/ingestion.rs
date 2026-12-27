@@ -318,6 +318,51 @@ impl IncidentKey {
     }
 }
 
+/// How long a run that is over goes on holding the events of its work, as the event that arrives
+/// counts it. A run that is not over holds them always.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cooldown {
+    /// The time the run was given when it started: a label, or somebody who is not known, asks
+    /// again for work that was just done.
+    AsGiven,
+    /// None at all: somebody known asks for the work now.
+    Skipped,
+    /// The milliseconds the event itself names, counted from the start of the run.
+    Named(i64),
+}
+
+impl Cooldown {
+    /// `named_ms` wins when the event has it.
+    #[must_use]
+    pub fn of(named_ms: Option<i64>, known_person_asks: bool) -> Self {
+        match named_ms {
+            Some(ms) => Self::Named(ms),
+            None if known_person_asks => Self::Skipped,
+            None => Self::AsGiven,
+        }
+    }
+
+    /// The milliseconds a run is given when it starts at this event.
+    #[must_use]
+    pub const fn given_ms(self) -> i64 {
+        match self {
+            Self::Named(ms) => ms,
+            Self::AsGiven | Self::Skipped => DEFAULT_INCIDENT_COOLDOWN_MS,
+        }
+    }
+
+    /// The moment after which a run has to have started to hold this event at `now_ms`. `None`
+    /// when the time the run was given decides.
+    #[must_use]
+    pub const fn held_if_started_after_ms(self, now_ms: i64) -> Option<i64> {
+        match self {
+            Self::AsGiven => None,
+            Self::Skipped => Some(now_ms),
+            Self::Named(ms) => Some(now_ms.saturating_sub(ms)),
+        }
+    }
+}
+
 /// Workflow input bindings overlaid onto a [`WorkItemEnvelope`]'s implicit metadata
 /// (`request`, `work_item_id`, `work_item_source`, `work_item_title`, `issue_type`,
 /// `work_item_labels`, and `artifact_*`).

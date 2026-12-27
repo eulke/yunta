@@ -48,7 +48,7 @@ use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
     DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
-use yunta_domain::ingestion::IncidentKey;
+use yunta_domain::ingestion::{Cooldown, IncidentKey};
 
 use crate::migrations::PROJECTION_VERSION;
 use crate::postgres::migrations::{
@@ -3183,14 +3183,9 @@ async fn apply_prepared_ingest_pg(
     tx: &deadpool_postgres::Transaction<'_>,
     item: PreparedIngestItem,
 ) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
-    let check = check_or_record_incident_pg(
-        tx,
-        &item.key,
-        &item.created.run,
-        item.now_ms,
-        item.cooldown_ms,
-    )
-    .await?;
+    let check =
+        check_or_record_incident_pg(tx, &item.key, &item.created.run, item.now_ms, item.cooldown)
+            .await?;
     let audit_row = item.audit_row;
     if matches!(check, IncidentCheck::Deduplicated { .. }) {
         if let Some((at_ms, actor_id, method, detail_json)) = audit_row {
@@ -3263,7 +3258,7 @@ async fn check_or_record_incident_pg(
     key: &IncidentKey,
     candidate_run_id: &RunId,
     now_ms: i64,
-    cooldown_ms: i64,
+    cooldown: Cooldown,
 ) -> Result<IncidentCheck, StoreError> {
     let [fingerprint, project, workspace, workflow, words] = incident_columns(key);
     let joined = tx
@@ -3274,7 +3269,8 @@ async fn check_or_record_incident_pg(
                AND EXISTS (
                    SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
                      AND (r.status IN ('running', 'waiting', 'stopped')
-                          OR incidents.cooldown_until_ms > $6))
+                          OR CASE WHEN $7::bigint IS NULL THEN incidents.cooldown_until_ms > $6
+                                  ELSE r.created_at_ms > $7 END))
              RETURNING active_run_id, occurrence_count",
             &[
                 &fingerprint,
@@ -3283,6 +3279,7 @@ async fn check_or_record_incident_pg(
                 &workflow,
                 &words,
                 &now_ms,
+                &cooldown.held_if_started_after_ms(now_ms),
             ],
         )
         .await
@@ -3309,7 +3306,7 @@ async fn check_or_record_incident_pg(
             &workflow,
             &words,
             &candidate_run_id.as_str(),
-            &now_ms.saturating_add(cooldown_ms),
+            &now_ms.saturating_add(cooldown.given_ms()),
         ],
     )
     .await

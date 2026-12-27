@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::Digest;
 use yunta_domain::ingestion::{
-    ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemSource, WorkItemTarget,
+    ContentTrust, Destination, IngestionInputBindings, WorkItemEnvelope, WorkItemPayload,
+    WorkItemSource, WorkItemTarget,
 };
 use yunta_domain::initiative::{InitiativeSpec, InitiativeState, INITIAL_STAGE_ATTEMPT};
 use yunta_domain::workspaces::*;
-use yunta_engine::engine::OperationContractCheck;
+use yunta_engine::engine::{OperationContractCheck, WorkToAdmit};
 use yunta_protocol::methods::Role;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -118,36 +118,23 @@ impl AuditLog {
         }
     }
 
-    /// Prepares a serialized allowed protocol audit row `(at_ms, actor_id, method, detail_json)`
-    /// so callers can fold it into an existing atomic database transaction without an extra
-    /// SQLite/PostgreSQL commit round-trip.
+    /// `record` as a row of the control store `(at_ms, actor_id, method, detail_json)`, for a
+    /// caller that writes it in a transaction of its own instead of a second commit.
     #[must_use]
-    pub fn prepare_allowed_store_row(
-        &self,
-        timestamp_ms: i64,
-        actor_id: &str,
-        role: Role,
-        surface: Surface,
-        method: &str,
-    ) -> Option<(i64, String, String, String)> {
-        let rec = AuditRecord {
-            seq: 0,
-            timestamp_ms,
-            actor_id: actor_id.to_string(),
-            role,
-            surface,
-            method: method.to_string(),
-            allowed: true,
-            error_code: None,
-            rule: None,
-        };
-        let detail_json = serde_json::to_string(&rec).ok()?;
+    pub fn store_row(record: &AuditRecord) -> Option<(i64, String, String, String)> {
+        let detail_json = serde_json::to_string(record).ok()?;
         Some((
-            timestamp_ms,
-            actor_id.to_string(),
-            method.to_string(),
+            record.timestamp_ms,
+            record.actor_id.clone(),
+            record.method.clone(),
             detail_json,
         ))
+    }
+
+    /// Records `record` and waits until the control store holds it. Failed rows stay queued.
+    pub async fn record_entry(&self, record: AuditRecord) {
+        // best-effort: durable failure is logged and failed rows stay queued for retry.
+        let _ = self.enqueue(record, true).await;
     }
 
     /// Records one protocol command execution or rejection asynchronously and awaits
@@ -194,7 +181,7 @@ impl AuditLog {
         error_code: Option<ErrorCode>,
         rule: Option<String>,
     ) -> bool {
-        self.record_async_inner(
+        let record = entry(
             timestamp_ms,
             actor_id,
             role,
@@ -203,9 +190,8 @@ impl AuditLog {
             allowed,
             error_code,
             rule,
-            true,
-        )
-        .await
+        );
+        self.enqueue(record, true).await
     }
 
     /// Enqueues one read-only allowed protocol audit record into the durable control-store
@@ -226,48 +212,23 @@ impl AuditLog {
         error_code: Option<ErrorCode>,
         rule: Option<String>,
     ) {
-        // best-effort: buffered read-only audit records flush in the background.
-        let _ = self
-            .record_async_inner(
-                timestamp_ms,
-                actor_id,
-                role,
-                surface,
-                method,
-                allowed,
-                error_code,
-                rule,
-                false,
-            )
-            .await;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn record_async_inner(
-        &self,
-        timestamp_ms: i64,
-        actor_id: &str,
-        role: Role,
-        surface: Surface,
-        method: &str,
-        allowed: bool,
-        error_code: Option<ErrorCode>,
-        rule: Option<String>,
-        wait_durable: bool,
-    ) -> bool {
-        let db = &self.store;
-        let rec = AuditRecord {
-            seq: 0,
+        let record = entry(
             timestamp_ms,
-            actor_id: actor_id.to_string(),
+            actor_id,
             role,
             surface,
-            method: method.to_string(),
+            method,
             allowed,
             error_code,
             rule,
-        };
-        let Ok(detail_json) = serde_json::to_string(&rec) else {
+        );
+        // best-effort: buffered read-only audit records flush in the background.
+        let _ = self.enqueue(record, false).await;
+    }
+
+    async fn enqueue(&self, record: AuditRecord, wait_durable: bool) -> bool {
+        let db = &self.store;
+        let Some(row) = Self::store_row(&record) else {
             return false;
         };
         let (rx, spawn_flusher) = {
@@ -285,15 +246,7 @@ impl AuditLog {
                 (None, None)
             };
             q.enqueued_seq = q.enqueued_seq.saturating_add(1);
-            q.pending.push(PendingAuditItem {
-                row: (
-                    timestamp_ms,
-                    actor_id.to_string(),
-                    method.to_string(),
-                    detail_json,
-                ),
-                done: tx,
-            });
+            q.pending.push(PendingAuditItem { row, done: tx });
             let spawn = if q.flushing {
                 false
             } else {
@@ -379,26 +332,19 @@ impl AuditLog {
         error_code: Option<ErrorCode>,
         rule: Option<String>,
     ) {
-        let rec = AuditRecord {
-            seq: 0,
+        let record = entry(
             timestamp_ms,
-            actor_id: actor_id.to_string(),
+            actor_id,
             role,
             surface,
-            method: method.to_string(),
+            method,
             allowed,
             error_code,
             rule,
-        };
-        if let Ok(detail_json) = serde_json::to_string(&rec) {
-            let rows = [(
-                timestamp_ms,
-                actor_id.to_string(),
-                method.to_string(),
-                detail_json,
-            )];
+        );
+        if let Some(row) = Self::store_row(&record) {
             // best-effort: append protocol audit record to durable store.
-            let _ = self.store.append_audit_batch(&rows);
+            let _ = self.store.append_audit_batch(&[row]);
         }
     }
 
@@ -457,6 +403,9 @@ impl AuditLog {
                         allowed: false,
                         error_code: Some(ErrorCode::Internal),
                         rule: Some("audit_row_corrupt".to_string()),
+                        workspace: None,
+                        project: None,
+                        workflow: None,
                     });
                 }
             }
@@ -479,6 +428,34 @@ impl AuditLog {
             jsonl,
             next_seq,
         })
+    }
+}
+
+/// A record of a command that sends no work anywhere.
+#[allow(clippy::too_many_arguments)]
+fn entry(
+    timestamp_ms: i64,
+    actor_id: &str,
+    role: Role,
+    surface: Surface,
+    method: &str,
+    allowed: bool,
+    error_code: Option<ErrorCode>,
+    rule: Option<String>,
+) -> AuditRecord {
+    AuditRecord {
+        seq: 0,
+        timestamp_ms,
+        actor_id: actor_id.to_string(),
+        role,
+        surface,
+        method: method.to_string(),
+        allowed,
+        error_code,
+        rule,
+        workspace: None,
+        project: None,
+        workflow: None,
     }
 }
 
@@ -1049,6 +1026,9 @@ mod tests {
                         allowed: true,
                         error_code: None,
                         rule: None,
+                        workspace: None,
+                        project: None,
+                        workflow: None,
                     })
                     .unwrap(),
                 ),

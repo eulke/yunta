@@ -1,5 +1,6 @@
-//! Server-side workspace workflow catalog, declarative automation routing across
-//! Slack, GitHub, and Jira, and read-only diagnosis. Diagnosis runs deterministically
+//! Server-side workspace workflow catalog, declarative automation routing of the work
+//! people send from Slack, and read-only diagnosis. The tickets of GitHub and Jira meet
+//! their rules in [`super::ingestion`]. Diagnosis runs deterministically
 //! by default over strictly authorized metadata; model-assisted ranking requires
 //! explicit operator opt-in (`YUNTA_DIAGNOSIS_MODEL`), enforces signed organization
 //! policy, bounds outbound and inbound payloads, and rechecks live grants before
@@ -13,14 +14,12 @@ use std::time::Duration;
 use http::header::{HeaderName, HeaderValue};
 use serde_json::{json, Value};
 use yunta_domain::config::KnownCli;
-use yunta_domain::ingestion::WorkItemEnvelope;
 use yunta_domain::policy::NetworkCeiling;
 use yunta_domain::routing::{
-    diagnose_deterministic, extract_github_repository, extract_jira_site_id, glob_match_ci,
-    parse_untrusted_model_json, rule_matches, sanitize_model_suggestions, AutomationRule,
-    AutomationSource, DiagnosisCandidate, DiagnosisMode, RoutingInput, WorkDiagnoseParams,
-    WorkDiagnoseResult, WorkDiagnosisSuggestion, WorkspaceWorkflowEntry, WorkspaceWorkflowsParams,
-    WorkspaceWorkflowsResult,
+    diagnose_deterministic, glob_match_ci, parse_untrusted_model_json, rule_matches,
+    sanitize_model_suggestions, AutomationRule, AutomationSource, DiagnosisCandidate,
+    DiagnosisMode, RoutingInput, WorkDiagnoseParams, WorkDiagnoseResult, WorkDiagnosisSuggestion,
+    WorkspaceWorkflowEntry, WorkspaceWorkflowsParams, WorkspaceWorkflowsResult,
 };
 use yunta_domain::workspaces::{
     resolve_target, Access, Resolution, WorkStatus, WorkSubmitParams, Workspace,
@@ -28,7 +27,7 @@ use yunta_domain::workspaces::{
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 
 use super::work::Caller;
-use super::workspaces::{denied, effective_access, permitted, role_access_cap, Catalog};
+use super::workspaces::{denied, effective_access, role_access_cap};
 use super::{now_epoch_ms, to_val, AuthContext, Dispatcher};
 
 /// Maximum characters preserved from a project's `README.md` heading as read-only diagnosis metadata.
@@ -80,14 +79,6 @@ pub(super) struct ResolvedWorkSubmit {
     pub matched_rule: Option<String>,
 }
 
-/// Resolution produced for `ingestion.submit` when managed workspaces are active.
-pub(super) struct WorkspaceIngestionResolution {
-    pub workspace: Option<String>,
-    pub project_id: String,
-    pub workflow: String,
-    pub input_map: BTreeMap<String, String>,
-}
-
 enum DiagnosisProtocol {
     AnthropicMessages,
     OpenAiResponses,
@@ -107,7 +98,7 @@ pub(super) fn ambiguous_routing_rule() -> ProtocolError {
     )
 }
 
-fn trim_non_empty(raw: Option<&str>) -> Option<&str> {
+pub(super) fn trim_non_empty(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
@@ -563,182 +554,6 @@ impl Dispatcher {
         }
     }
 
-    /// Resolves `(workspace, project_id, workflow, input_map)` for `ingestion.submit` when a
-    /// workspace catalog is active, giving priority to explicit permitted destinations, never
-    /// redirecting denied destinations, failing closed on ambiguous matches, and attaching
-    /// rule traceability into workflow inputs.
-    pub(super) fn resolve_workspace_ingestion(
-        &self,
-        catalog: &Catalog,
-        principal: &AuthContext,
-        scoped_project: Option<&str>,
-        envelope: &WorkItemEnvelope,
-        mut base_input_map: BTreeMap<String, String>,
-    ) -> Result<WorkspaceIngestionResolution, ProtocolError> {
-        let explicit_project = trim_non_empty(Some(envelope.target.project_id.as_str()));
-        let explicit_workflow = trim_non_empty(Some(envelope.target.workflow.as_str()));
-        let auto_source = AutomationSource::from_work_item_source(envelope.source);
-        let combined_text = if envelope.payload.body_markdown.trim().is_empty() {
-            envelope.payload.title.clone()
-        } else {
-            format!(
-                "{}\n{}",
-                envelope.payload.title, envelope.payload.body_markdown
-            )
-        };
-        let github_repo = extract_github_repository(envelope);
-        let jira_site = extract_jira_site_id(envelope);
-        let jira_key =
-            (auto_source == Some(AutomationSource::Jira)).then_some(envelope.external_id.as_str());
-
-        let routing_input = auto_source.map(|source| RoutingInput {
-            source,
-            text: &combined_text,
-            channel_id: None,
-            repository: github_repo.as_deref(),
-            issue_key: jira_key,
-            site_id: jira_site.as_deref(),
-            external_id: Some(envelope.external_id.as_str()),
-            labels: &envelope.payload.labels,
-            issue_type: envelope.payload.issue_type.as_deref(),
-        });
-
-        if let Some(proj) = explicit_project {
-            if let Some(scoped) = scoped_project {
-                if proj != scoped {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Forbidden,
-                        Some("project_scope_denied"),
-                        format!(
-                            "token is scoped to project `{scoped}`; cannot submit ingestion for `{proj}`"
-                        ),
-                    ));
-                }
-            }
-            let workspace_id = if let Some(ref ws_id) = envelope.target.workspace {
-                if !permitted(catalog.get(ws_id)?, principal, proj, Access::Run) {
-                    return Err(denied());
-                }
-                Some(ws_id.clone())
-            } else if catalog.restricted(principal) {
-                Some(catalog.single_workspace(principal, proj)?)
-            } else {
-                catalog.single_workspace(principal, proj).ok()
-            };
-
-            if let Some(wf) = explicit_workflow {
-                if let (Some(ref ws_id), Some(ref input)) = (&workspace_id, &routing_input) {
-                    if let Ok(w) = catalog.get(ws_id) {
-                        let matching: Vec<&AutomationRule> = w
-                            .automations
-                            .iter()
-                            .filter(|r| {
-                                r.project == proj && r.workflow == wf && rule_matches(r, input)
-                            })
-                            .collect();
-                        if let Some(rule_ids) = join_rule_ids(&matching) {
-                            stamp_rule_trace(&mut base_input_map, &rule_ids, ws_id, input.source);
-                        }
-                    }
-                }
-                return Ok(WorkspaceIngestionResolution {
-                    workspace: workspace_id,
-                    project_id: proj.to_string(),
-                    workflow: wf.to_string(),
-                    input_map: base_input_map,
-                });
-            }
-
-            let (Some(ws_id), Some(ref input)) = (workspace_id, &routing_input) else {
-                return Err(denied());
-            };
-            let w = catalog.get(&ws_id)?;
-            let matched: Vec<&AutomationRule> = w
-                .automations
-                .iter()
-                .filter(|r| {
-                    r.project == proj
-                        && rule_matches(r, input)
-                        && self.workflow_available(proj, &r.workflow).unwrap_or(false)
-                })
-                .collect();
-            let unique_wfs: BTreeSet<&str> = matched.iter().map(|r| r.workflow.as_str()).collect();
-            return match unique_wfs.len() {
-                0 => Err(denied()),
-                1 => {
-                    let wf = unique_wfs.iter().next().copied().unwrap_or_default();
-                    if let Some(rule_ids) = join_rule_ids(&matched) {
-                        stamp_rule_trace(&mut base_input_map, &rule_ids, &ws_id, input.source);
-                    }
-                    Ok(WorkspaceIngestionResolution {
-                        workspace: Some(ws_id),
-                        project_id: proj.to_string(),
-                        workflow: wf.to_string(),
-                        input_map: base_input_map,
-                    })
-                }
-                _ => Err(ambiguous_routing_rule()),
-            };
-        }
-
-        let Some(ref input) = routing_input else {
-            return Err(denied());
-        };
-        let workspaces: Vec<&Workspace> = if let Some(ref ws_id) = envelope.target.workspace {
-            vec![catalog.get(ws_id)?]
-        } else {
-            catalog.items.iter().collect()
-        };
-
-        let mut permitted_matches: Vec<(&Workspace, &AutomationRule, String)> = Vec::new();
-        for w in workspaces {
-            for rule in &w.automations {
-                if !rule_matches(rule, input) {
-                    continue;
-                }
-                if scoped_project.is_some_and(|scoped| scoped != rule.project) {
-                    continue;
-                }
-                if !permitted(w, principal, &rule.project, Access::Run) {
-                    continue;
-                }
-                let effective_wf = explicit_workflow.unwrap_or(rule.workflow.as_str());
-                if !self
-                    .workflow_available(&rule.project, effective_wf)
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                permitted_matches.push((w, rule, effective_wf.to_string()));
-            }
-        }
-
-        if permitted_matches.is_empty() {
-            return Err(denied());
-        }
-        let unique_destinations: BTreeSet<(&str, &str, &str)> = permitted_matches
-            .iter()
-            .map(|(w, rule, wf)| (w.id.as_str(), rule.project.as_str(), wf.as_str()))
-            .collect();
-        if unique_destinations.len() > 1 {
-            return Err(ambiguous_routing_rule());
-        }
-        let Some(&(ws_id, proj, wf)) = unique_destinations.iter().next() else {
-            return Err(denied());
-        };
-        let matched_rules: Vec<&AutomationRule> =
-            permitted_matches.iter().map(|(_, r, _)| *r).collect();
-        if let Some(rule_ids) = join_rule_ids(&matched_rules) {
-            stamp_rule_trace(&mut base_input_map, &rule_ids, ws_id, input.source);
-        }
-        Ok(WorkspaceIngestionResolution {
-            workspace: Some(ws_id.to_string()),
-            project_id: proj.to_string(),
-            workflow: wf.to_string(),
-            input_map: base_input_map,
-        })
-    }
-
     async fn try_model_assisted_diagnosis(
         &self,
         request: &str,
@@ -965,7 +780,7 @@ fn select_bounded_candidates(
     selected
 }
 
-fn stamp_rule_trace(
+pub(super) fn stamp_rule_trace(
     input_map: &mut BTreeMap<String, String>,
     rule_ids: &str,
     workspace_id: &str,
@@ -976,7 +791,7 @@ fn stamp_rule_trace(
     input_map.insert("automation_source".to_string(), source.as_str().to_string());
 }
 
-fn join_rule_ids(rules: &[&AutomationRule]) -> Option<String> {
+pub(super) fn join_rule_ids(rules: &[&AutomationRule]) -> Option<String> {
     let ids: BTreeSet<&str> = rules.iter().map(|r| r.id.as_str()).collect();
     if ids.is_empty() {
         None

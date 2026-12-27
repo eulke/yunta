@@ -19,7 +19,7 @@ use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
     DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
-use yunta_domain::ingestion::IncidentKey;
+use yunta_domain::ingestion::{Cooldown, IncidentKey};
 
 use crate::migrations::{
     check_and_advance_sqlite_projection_version, migrate, write_projection_version,
@@ -115,7 +115,7 @@ pub(crate) fn incident_columns(key: &IncidentKey) -> [&str; 5] {
 pub struct PreparedIngestItem {
     pub(crate) key: IncidentKey,
     pub(crate) now_ms: i64,
-    pub(crate) cooldown_ms: i64,
+    pub(crate) cooldown: Cooldown,
     pub(crate) created: Event,
     pub(crate) created_ser: SerializedEvent,
     pub(crate) follow_events: Vec<Event>,
@@ -129,7 +129,7 @@ impl PreparedIngestItem {
     pub fn prepare(
         key: IncidentKey,
         now_ms: i64,
-        cooldown_ms: i64,
+        cooldown: Cooldown,
         mut created: Event,
         follow_up: &[(Actor, EventBody)],
     ) -> Result<Self, StoreError> {
@@ -168,7 +168,7 @@ impl PreparedIngestItem {
         Ok(Self {
             key,
             now_ms,
-            cooldown_ms,
+            cooldown,
             created,
             created_ser,
             follow_events,
@@ -4278,7 +4278,7 @@ fn apply_prepared_ingest_in_tx(
         &item.key,
         &item.created.run,
         item.now_ms,
-        item.cooldown_ms,
+        item.cooldown,
     )?;
     if res == IncidentCheck::Accepted {
         append_preserialized_checked_in_tx(tx, &item.created, &item.created_ser)?;
@@ -4313,7 +4313,7 @@ fn check_or_record_incident_in_tx(
     key: &IncidentKey,
     candidate_run_id: &RunId,
     now_ms: i64,
-    cooldown_ms: i64,
+    cooldown: Cooldown,
 ) -> Result<IncidentCheck, StoreError> {
     let [fingerprint, project, workspace, workflow, words] = incident_columns(key);
     let joined: Option<(String, i64)> = tx
@@ -4324,11 +4324,20 @@ fn check_or_record_incident_in_tx(
                AND EXISTS (
                    SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
                      AND (r.status IN ('running', 'waiting', 'stopped')
-                          OR incidents.cooldown_until_ms > ?6))
+                          OR CASE WHEN ?7 IS NULL THEN incidents.cooldown_until_ms > ?6
+                                  ELSE r.created_at_ms > ?7 END))
              RETURNING active_run_id, occurrence_count",
         )?
         .query_row(
-            params![fingerprint, project, workspace, workflow, words, now_ms],
+            params![
+                fingerprint,
+                project,
+                workspace,
+                workflow,
+                words,
+                now_ms,
+                cooldown.held_if_started_after_ms(now_ms)
+            ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -4354,7 +4363,7 @@ fn check_or_record_incident_in_tx(
         workflow,
         words,
         candidate_run_id.as_str(),
-        now_ms.saturating_add(cooldown_ms),
+        now_ms.saturating_add(cooldown.given_ms()),
     ])?;
     Ok(IncidentCheck::Accepted)
 }
@@ -5342,7 +5351,7 @@ mod tests {
             PreparedIngestItem::prepare(
                 work("fp-shared"),
                 1_700_000_000_000,
-                60_000,
+                Cooldown::AsGiven,
                 make_created(&r1, 1),
                 &follow,
             )
@@ -5350,7 +5359,7 @@ mod tests {
             PreparedIngestItem::prepare(
                 work("fp-shared"),
                 1_700_000_000_000,
-                60_000,
+                Cooldown::AsGiven,
                 make_created(&r2, 1),
                 &[],
             )
@@ -5358,7 +5367,7 @@ mod tests {
             PreparedIngestItem::prepare(
                 work("fp-bad-seq"),
                 1_700_000_000_000,
-                60_000,
+                Cooldown::AsGiven,
                 make_created(&r3, 2),
                 &[],
             )
@@ -5404,7 +5413,7 @@ mod tests {
         let again = PreparedIngestItem::prepare(
             work("fp-bad-seq"),
             1_700_000_000_000,
-            60_000,
+            Cooldown::AsGiven,
             make_created(&r3, 1),
             &[],
         )

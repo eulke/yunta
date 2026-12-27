@@ -165,11 +165,14 @@ export type AuditRecord = {
   allowed: boolean;
   error_code?: ErrorCode | null | undefined;
   method: string;
+  project?: string | null | undefined;
   role: Role;
   rule?: string | null | undefined;
   seq: number;
   surface: Surface;
   timestamp_ms: number;
+  workflow?: string | null | undefined;
+  workspace?: string | null | undefined;
 };
 
 export type AutomationConditions = {

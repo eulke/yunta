@@ -26,8 +26,8 @@ use yunta_domain::id::{
     RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{
-    effective_adoption_level, AdoptionLevel, ContentTrust, Destination, IncidentKey, UntrustedMode,
-    WorkItemEnvelope, DEFAULT_INCIDENT_COOLDOWN_MS,
+    effective_adoption_level, AdoptionLevel, ContentTrust, Cooldown, Destination, IncidentKey,
+    UntrustedMode, WorkItemEnvelope,
 };
 use yunta_domain::launch::{
     InvalidConfigLayer, LaunchIssue, ProviderIssue, SanitizedConfigLayerError, SecretIssue,
@@ -814,17 +814,22 @@ pub struct WorkToAdmit {
     /// Resolved by whoever received the envelope, so the rules are read once and none of the
     /// inputs they bind are lost.
     pub destination: Destination,
-    /// How long after it starts the run keeps later events of the same work from starting another.
+    /// Whether whoever received the envelope knows the person who sent it. Only then do their
+    /// words ask for work of their own, and only then does their command start work that was just
+    /// done: somebody from outside opens one run for a ticket, whatever they write.
+    pub known_person: bool,
+    /// See [`Cooldown::Named`].
     pub cooldown_ms: Option<i64>,
 }
 
 impl WorkToAdmit {
-    /// Work of `envelope` for `destination`, held for the usual time after it starts.
+    /// Work of `envelope` for `destination`, sent by nobody in particular.
     #[must_use]
     pub fn new(envelope: WorkItemEnvelope, destination: Destination) -> Self {
         Self {
             envelope,
             destination,
+            known_person: false,
             cooldown_ms: None,
         }
     }
@@ -5409,7 +5414,9 @@ impl Engine {
         }
         let now = (self.clock)();
         let now_ms = now.as_millis();
-        let cooldown = work.cooldown_ms.unwrap_or(DEFAULT_INCIDENT_COOLDOWN_MS);
+        let asked = env.asked.as_ref().filter(|_| work.known_person);
+        let cooldown = Cooldown::of(work.cooldown_ms, asked.is_some());
+        let words = asked.and_then(|asked| IncidentKey::digest_of(asked.words.as_deref()?));
         let (workflow_pack, workflow_pack_digest) = self.classify_workflow_pack_origin(&wf_path);
         let created = Event {
             run: candidate_run_id.clone(),
@@ -5517,7 +5524,7 @@ impl Engine {
             project_id: project_id.clone(),
             workspace: workspace.clone(),
             workflow: wf_name_raw.to_owned(),
-            words: None,
+            words,
         };
         let prepared = PreparedIngestItem::prepare(key, now_ms, cooldown, created, &follow_up)
             .map_err(store_err)?;

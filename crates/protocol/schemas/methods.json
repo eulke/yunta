@@ -43177,7 +43177,7 @@
       "result_schema": {
         "$defs": {
           "AuditRecord": {
-            "description": "One protocol command audit record stored separately from per-run event logs.",
+            "description": "One protocol command audit record stored separately from per-run event logs. A command that\nsends work to several places leaves one for each, which names the place.",
             "properties": {
               "actor_id": {
                 "type": "string"
@@ -43197,6 +43197,12 @@
               },
               "method": {
                 "type": "string"
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "role": {
                 "$ref": "#/$defs/Role"
@@ -43218,6 +43224,18 @@
               "timestamp_ms": {
                 "format": "int64",
                 "type": "integer"
+              },
+              "workflow": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [

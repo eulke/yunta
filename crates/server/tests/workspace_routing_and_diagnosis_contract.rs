@@ -585,7 +585,7 @@ async fn automation_rules_validate_centrally_and_route_github_jira_with_traceabi
         .as_array_mut()
         .unwrap()
         .push(json!({
-            "id": "gh-mobile-retries-conflict",
+            "id": "gh-mobile-retries",
             "source": "github",
             "pattern": "*retry*",
             "project": "mobile",
@@ -599,32 +599,55 @@ async fn automation_rules_validate_centrally_and_route_github_jira_with_traceabi
         }));
     admin(&d, "workspace.save", json!({ "workspace": checkout_ws })).await;
 
-    let ambiguous = rpc(
-        &d,
-        &relay,
-        "ingestion.submit",
-        json!({
-            "envelope": {
-                "source": "github",
-                "external_id": "acme/shop#45",
-                "fingerprint": "github:acme/shop#45",
-                "idempotency_key": "gh-45-1",
-                "target": { "project_id": "", "workflow": "" },
-                "trigger_actor": { "external_account_id": "gh-alice" },
-                "content_trust": "internal",
-                "payload": {
-                    "title": "Webhook retry loop conflict",
-                    "issue_type": "Issue",
-                    "labels": ["bug"]
-                }
-            },
-            "cooldown_ms": 0
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(ambiguous.0, ErrorCode::Conflict);
-    assert_eq!(ambiguous.1.as_deref(), Some("ambiguous_routing_rule"));
+    let for_both = json!({
+        "envelope": {
+            "source": "github",
+            "external_id": "acme/shop#45",
+            "fingerprint": "github:acme/shop#45",
+            "idempotency_key": "gh-45-1",
+            "target": { "project_id": "", "workflow": "" },
+            "trigger_actor": { "external_account_id": "gh-alice" },
+            "content_trust": "internal",
+            "payload": {
+                "title": "Webhook retry loop in both apps",
+                "issue_type": "Issue",
+                "labels": ["bug"]
+            }
+        }
+    });
+    let started = rpc(&d, &relay, "ingestion.submit", for_both.clone())
+        .await
+        .unwrap();
+    assert_eq!(started["refused"], json!([]));
+    let mut traces = Vec::new();
+    for run in started["runs"].as_array().unwrap() {
+        assert_eq!(run["started"], true);
+        let events = admin(&d, "run.events", json!({ "run_id": run["run_id"] })).await;
+        let created = events["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["body"]["kind"] == "run_created")
+            .unwrap();
+        let trace = &created["body"]["inputs"]["automation_rule"];
+        traces.push(json!([run["project"], run["workflow"], trace]));
+    }
+    assert_eq!(
+        traces,
+        [
+            json!(["shop", "checkout-fix", "gh-shop-retries"]),
+            json!(["mobile", "review", "gh-mobile-retries"]),
+        ]
+    );
+
+    let joined = rpc(&d, &relay, "ingestion.submit", for_both).await.unwrap();
+    for app in 0..2 {
+        assert_eq!(joined["runs"][app]["started"], false);
+        assert_eq!(
+            joined["runs"][app]["run_id"],
+            started["runs"][app]["run_id"]
+        );
+    }
 }
 
 #[tokio::test]

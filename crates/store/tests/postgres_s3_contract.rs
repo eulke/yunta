@@ -17,7 +17,7 @@ use yunta_domain::id::{
     DecisionId, Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind, Timestamp,
     WorkflowName,
 };
-use yunta_domain::ingestion::IncidentKey;
+use yunta_domain::ingestion::{Cooldown, IncidentKey};
 use yunta_store::backend::ControlStore;
 use yunta_store::migrations::{sqlite_migrations, SCHEMA_VERSION};
 use yunta_store::postgres::pubsub::PG_CHANNEL_RUN_EVENTS;
@@ -418,7 +418,7 @@ fn postgres_real_migrations_events_concurrency_gc_and_p95() {
                         PreparedIngestItem::prepare(
                             work(key),
                             1_700_000_501_000,
-                            60_000,
+                            Cooldown::AsGiven,
                             run_created_event(&id),
                             &[],
                         )
@@ -620,7 +620,7 @@ fn ticket(key: &str, run: &RunId, at_once: &[(Actor, EventBody)]) -> PreparedIng
         config.limits.parallel_runs = 1;
     }
     let now = created.at.as_millis();
-    PreparedIngestItem::prepare(work(key), now, 60_000, created, at_once).unwrap()
+    PreparedIngestItem::prepare(work(key), now, Cooldown::AsGiven, created, at_once).unwrap()
 }
 
 /// What the ticket `fingerprint` asks for when only the default project has work in it.
@@ -636,12 +636,24 @@ fn work(fingerprint: &str) -> IncidentKey {
 
 /// Asks `store` for the work of `key` with a run `run` of its own.
 fn ask(store: &ControlStore, key: &IncidentKey, run: &RunId) -> IncidentCheck {
+    ask_after(store, 0, Cooldown::AsGiven, key, run)
+}
+
+/// Like [`ask`], `after_ms` later and held for `cooldown`.
+fn ask_after(
+    store: &ControlStore,
+    after_ms: i64,
+    cooldown: Cooldown,
+    key: &IncidentKey,
+    run: &RunId,
+) -> IncidentCheck {
     let mut created = run_created_event(run);
+    created.at = Timestamp::from_millis(created.at.as_millis() + after_ms);
     if let EventBody::RunCreated { config, .. } = &mut created.body {
         config.limits.parallel_runs = 100;
     }
     let now = created.at.as_millis();
-    let item = PreparedIngestItem::prepare(key.clone(), now, 60_000, created, &[]).unwrap();
+    let item = PreparedIngestItem::prepare(key.clone(), now, cooldown, created, &[]).unwrap();
     let mut answers = store
         .ingest_incident_and_create_run_batch(vec![item])
         .unwrap();
@@ -719,6 +731,54 @@ fn sqlite_each_work_of_a_ticket_has_its_run() {
 #[test]
 fn postgres_each_work_of_a_ticket_has_its_run() {
     on_postgres("works", check_each_work_of_a_ticket);
+}
+
+/// A run that is over holds the events of its work for the time it was given. It does not hold
+/// somebody known who asks for the work now, and an event that names a time of its own counts that
+/// one from the start of the run. A run that is not over holds them all.
+fn check_what_a_run_holds(store: &ControlStore) {
+    let run = |nth| RunId::from_parts(1_700_000_360_000, nth);
+    let ticket = work("github:acme/shop#3");
+    let starts = |nth, minute: i64, cooldown| {
+        let answer = ask_after(store, minute * 60_000, cooldown, &ticket, &run(nth));
+        answer == IncidentCheck::Accepted
+    };
+    let close = |nth| {
+        let at = Timestamp::from_millis(1_700_000_360_000);
+        let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+        store.append_next_batch(&run(nth), at, closed).unwrap();
+    };
+    let named = |minutes: i64| Cooldown::Named(minutes * 60_000);
+
+    assert!(starts(1, 0, Cooldown::AsGiven));
+    for cooldown in [Cooldown::AsGiven, Cooldown::Skipped, named(0)] {
+        assert!(!starts(2, 1, cooldown), "run 1 is at work: {cooldown:?}");
+    }
+    close(1);
+    assert!(!starts(2, 29, Cooldown::AsGiven));
+    assert!(!starts(2, 29, named(30)));
+    assert!(starts(2, 29, Cooldown::Skipped));
+    close(2);
+    assert!(
+        !starts(3, 30, Cooldown::AsGiven),
+        "run 2 started a minute ago"
+    );
+    assert!(starts(3, 30, named(0)));
+    close(3);
+    assert!(starts(4, 31, Cooldown::AsGiven), "run 3 was given no time");
+    close(4);
+    assert!(!starts(5, 60, Cooldown::AsGiven));
+    assert!(starts(5, 61, Cooldown::AsGiven), "the time of run 4 is up");
+}
+
+#[test]
+fn sqlite_a_run_that_is_over_holds_its_work_for_a_while() {
+    on_sqlite(check_what_a_run_holds);
+}
+
+#[test]
+fn postgres_a_run_that_is_over_holds_its_work_for_a_while() {
+    on_postgres("cooldown", check_what_a_run_holds);
 }
 
 /// Events that ask for one work at the same moment give one run, which the others join.
