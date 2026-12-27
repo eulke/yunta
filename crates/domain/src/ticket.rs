@@ -34,11 +34,17 @@ impl GitHubTicket {
     /// Reads `github:<owner>/<name>#<number>`, whatever its case.
     #[must_use]
     pub fn from_fingerprint(fingerprint: &str) -> Option<Self> {
-        let (source, ticket) = fingerprint.trim().split_once(':')?;
+        let (source, reference) = fingerprint.trim().split_once(':')?;
         if !source.eq_ignore_ascii_case("github") {
             return None;
         }
-        let (repository, number) = ticket.rsplit_once('#')?;
+        Self::from_reference(reference)
+    }
+
+    /// Reads `<owner>/<name>#<number>`, as GitHub writes a ticket of another repository.
+    #[must_use]
+    pub fn from_reference(reference: &str) -> Option<Self> {
+        let (repository, number) = reference.rsplit_once('#')?;
         Self::new(repository, number.trim().parse().ok()?)
     }
 

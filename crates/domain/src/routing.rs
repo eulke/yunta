@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ingestion::{WorkItemEnvelope, WorkItemSource};
 use crate::organizations::{is_valid_label, is_valid_slug};
+use crate::ticket::GitHubTicket;
 use crate::workspaces::{Access, SlackOrigin, Workspace};
 
 /// Maximum UTF-8 byte length permitted on an automation rule `pattern` to keep
@@ -563,21 +564,12 @@ pub fn contains_phrase_ci(haystack: &str, needle: &str) -> bool {
 /// Extracts a GitHub `owner/repo` slug from an ingestion envelope's fingerprint or external id.
 #[must_use]
 pub fn extract_github_repository(envelope: &WorkItemEnvelope) -> Option<String> {
-    let raw = envelope
-        .fingerprint
-        .trim()
-        .strip_prefix("github:")
-        .or_else(|| {
-            (envelope.source == WorkItemSource::Github).then_some(envelope.external_id.trim())
-        })?;
-    let (repo_part, _) = raw.rsplit_once('#')?;
-    let (owner, repo) = repo_part.split_once('/')?;
-    let owner = owner.trim();
-    let repo = repo.trim();
-    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
-        return None;
-    }
-    Some(format!("{owner}/{repo}").to_ascii_lowercase())
+    GitHubTicket::from_fingerprint(&envelope.fingerprint)
+        .or_else(|| match envelope.source {
+            WorkItemSource::Github => GitHubTicket::from_reference(&envelope.external_id),
+            _ => None,
+        })
+        .map(|ticket| ticket.repository().to_owned())
 }
 
 /// Extracts a Jira `site_id` from a canonical `jira:<site_id>:<issue_key>` fingerprint.
@@ -964,6 +956,43 @@ mod tests {
         let mut disabled = rule.clone();
         disabled.enabled = false;
         assert!(!rule_matches(&disabled, &good));
+    }
+
+    /// A rule for a repository holds for its tickets in any case. The external id says the repository
+    /// when the fingerprint is not GitHub's own, and only for an envelope that comes from GitHub.
+    /// Reached by: `crates/domain/src/ticket.rs`
+    #[test]
+    fn a_github_ticket_says_its_repository_in_any_case() {
+        let repository = |source: &str, external_id: &str, fingerprint: &str| {
+            let envelope = serde_json::from_value(serde_json::json!({
+                "source": source,
+                "external_id": external_id,
+                "fingerprint": fingerprint,
+                "idempotency_key": "7",
+                "target": {"project_id": "shop", "workflow": "yunta/fix"},
+                "payload": {"title": "The cart is empty"},
+            }));
+            extract_github_repository(&envelope.unwrap())
+        };
+        for (source, external_id, fingerprint) in [
+            ("github", "issue-7", "github:Acme/App#7"),
+            ("github", "issue-7", " GitHub:acme/app#7 "),
+            ("github", "Acme/App#7", "cart-7"),
+            ("workspace", "issue-7", "github:acme/app#7"),
+        ] {
+            assert_eq!(
+                repository(source, external_id, fingerprint).as_deref(),
+                Some("acme/app"),
+                "{fingerprint}"
+            );
+        }
+        for (source, external_id, fingerprint) in [
+            ("github", "issue-7", "cart-7"),
+            ("jira", "acme/app#7", "jira:acme:PAY-7"),
+            ("github", "acme/app/more#7", "cart-7"),
+        ] {
+            assert_eq!(repository(source, external_id, fingerprint), None);
+        }
     }
 
     #[test]
