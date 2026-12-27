@@ -97,7 +97,6 @@ const DELETED_WITH_RUN: &[&str] = &[
     "run_starters",
     "worker_leases",
     "worker_queue",
-    "active_branches",
     "active_worktrees",
     "opened_places",
     "gateway_run_usage",
@@ -2437,9 +2436,6 @@ async fn rebuild_projections_on_client_tx(
     tx.execute("DELETE FROM run_starters", &[])
         .await
         .map_err(pg_err)?;
-    tx.execute("DELETE FROM active_branches", &[])
-        .await
-        .map_err(pg_err)?;
     tx.execute("DELETE FROM active_worktrees", &[])
         .await
         .map_err(pg_err)?;
@@ -2554,8 +2550,6 @@ fn is_steady_state_projection(body: &EventBody) -> bool {
         EventBody::RunCreated { .. }
             | EventBody::DecisionOpened { .. }
             | EventBody::DecisionResolved { .. }
-            | EventBody::BranchBound { .. }
-            | EventBody::BranchRebound { .. }
             | EventBody::TreeLeased { .. }
             | EventBody::RunFinished { .. }
             | EventBody::RunClosed
@@ -2871,56 +2865,6 @@ async fn apply_event_projections_in_tx(
                 .map_err(pg_err)?;
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
-        EventBody::BranchBound { branch_name, .. } => {
-            let project_s = next_state
-                .project
-                .as_ref()
-                .map(ProjectId::as_str)
-                .unwrap_or("default");
-            let stmt = tx
-                .prepare_cached(
-                    "INSERT INTO active_branches (project_id, branch_name, run_id)
-                     VALUES ($1, $2, $3)
-                     ON CONFLICT (project_id, branch_name) DO UPDATE SET run_id = EXCLUDED.run_id",
-                )
-                .await
-                .map_err(pg_err)?;
-            tx.execute(&stmt, &[&project_s, &branch_name, &run_s])
-                .await
-                .map_err(pg_err)?;
-            update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
-        }
-        EventBody::BranchRebound {
-            old_branch,
-            new_branch,
-        } => {
-            let project_s = next_state
-                .project
-                .as_ref()
-                .map(ProjectId::as_str)
-                .unwrap_or("default");
-            let del_stmt = tx
-                .prepare_cached(
-                    "DELETE FROM active_branches WHERE project_id = $1 AND branch_name = $2",
-                )
-                .await
-                .map_err(pg_err)?;
-            tx.execute(&del_stmt, &[&project_s, &old_branch])
-                .await
-                .map_err(pg_err)?;
-            let ins_stmt = tx
-                .prepare_cached(
-                    "INSERT INTO active_branches (project_id, branch_name, run_id)
-                     VALUES ($1, $2, $3)
-                     ON CONFLICT (project_id, branch_name) DO UPDATE SET run_id = EXCLUDED.run_id",
-                )
-                .await
-                .map_err(pg_err)?;
-            tx.execute(&ins_stmt, &[&project_s, &new_branch, &run_s])
-                .await
-                .map_err(pg_err)?;
-            update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
-        }
         EventBody::TreeLeased { tree, .. } => {
             let wt_stmt = tx
                 .prepare_cached(
@@ -2941,11 +2885,6 @@ async fn apply_event_projections_in_tx(
                 .await
                 .map_err(pg_err)?;
             tx.execute(&del_dec, &[&run_s]).await.map_err(pg_err)?;
-            let del_br = tx
-                .prepare_cached("DELETE FROM active_branches WHERE run_id = $1")
-                .await
-                .map_err(pg_err)?;
-            tx.execute(&del_br, &[&run_s]).await.map_err(pg_err)?;
             let del_wt = tx
                 .prepare_cached("DELETE FROM active_worktrees WHERE run_id = $1")
                 .await

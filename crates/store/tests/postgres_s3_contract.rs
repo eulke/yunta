@@ -976,16 +976,6 @@ fn postgres_tickets_kept_by_project_keep_their_runs() {
         return;
     };
     let schema = unique_test_schema("tickets");
-    let sql = |batch: &str| {
-        let batch = format!("SET search_path TO {schema}; {batch}");
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let (client, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-                .await
-                .unwrap();
-            tokio::spawn(conn);
-            client.batch_execute(&batch).await.unwrap();
-        });
-    };
     check_tickets_kept_by_project(
         || {
             ControlStore::connect_postgres(PostgresConfig {
@@ -995,12 +985,139 @@ fn postgres_tickets_kept_by_project_keep_their_runs() {
             })
             .unwrap()
         },
-        sql,
+        |batch| {
+            postgres_sql(&dsn, &schema, batch);
+        },
         |run| format!("DELETE FROM events WHERE run_id = '{run}'"),
         "UPDATE meta SET value = '9' WHERE key = 'schema_version';
          DELETE FROM schema_migrations WHERE version = 10;",
     );
 }
+
+/// Runs `batch` in `schema` behind the back of its store, and answers the text it selects last.
+fn postgres_sql(dsn: &str, schema: &str, batch: &str) -> Option<String> {
+    let batch = format!("SET search_path TO {schema}; {batch}");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (client, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        let said = client.simple_query(&batch).await.unwrap();
+        said.iter().rev().find_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
+            _ => None,
+        })
+    })
+}
+
+/// The database at `path` as a release with `schema` and `projection` left it, with `log` in it.
+fn sqlite_of_an_earlier_release(
+    path: &std::path::Path,
+    schema: u32,
+    projection: u32,
+    log: &[Event],
+) {
+    let mut conn = Connection::open(path).unwrap();
+    sqlite_migrations()
+        .to_version(&mut conn, schema as usize)
+        .unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO meta (key, value) VALUES
+             ('schema_version', '{schema}'), ('projection_version', '{projection}')"
+    ))
+    .unwrap();
+    for event in log {
+        conn.execute(
+            "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                event.run.as_str(),
+                i64::try_from(event.seq.get()).unwrap(),
+                event.at.as_millis(),
+                event.body.kind_name(),
+                serde_json::to_string(&event.actor).unwrap(),
+                serde_json::to_string(&event.body).unwrap(),
+            ],
+        )
+        .unwrap();
+    }
+}
+
+/// The schema and the projection of the last release and of the store this one replaces.
+const EARLIER_SQLITE: [(u32, u32); 2] = [(11, 2), (13, 3)];
+
+/// Reached by: `crates/store/src/migrations.rs`
+#[test]
+fn sqlite_a_store_of_an_earlier_release_opens_without_the_table_of_branches() {
+    for (schema, projection) in EARLIER_SQLITE {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("yunta.db");
+        let run = RunId::from_parts(1_700_000_380_000, 1);
+        sqlite_of_an_earlier_release(&path, schema, projection, &[run_created_event(&run)]);
+
+        let store = ControlStore::open_sqlite(path.clone()).unwrap();
+        assert_eq!(
+            store.events_for_run(&run).unwrap().len(),
+            1,
+            "from {schema}"
+        );
+        let tables: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'active_branches'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "from {schema}");
+    }
+}
+
+/// Reached by: `crates/store/src/postgres/migrations.rs`
+#[test]
+fn postgres_a_store_of_an_earlier_release_opens_without_the_table_of_branches() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let config = PostgresConfig {
+        dsn: dsn.clone(),
+        schema: unique_test_schema("earlier"),
+        ..PostgresConfig::default()
+    };
+    let run = RunId::from_parts(1_700_000_380_000, 1);
+    {
+        let store = PostgresStore::connect(config.clone()).unwrap();
+        store.append(&run_created_event(&run)).unwrap();
+    }
+    postgres_sql(&dsn, &config.schema, POSTGRES_OF_THE_STORE_BEFORE);
+
+    let store = ControlStore::connect_postgres(config.clone()).unwrap();
+    assert_eq!(store.events_for_run(&run).unwrap().len(), 1);
+    let table = postgres_sql(
+        &dsn,
+        &config.schema,
+        "SELECT to_regclass('active_branches')",
+    );
+    assert_eq!(table, None);
+}
+
+/// Takes a PostgreSQL store back to the one this store replaces, with the runs it has.
+const POSTGRES_OF_THE_STORE_BEFORE: &str = "DROP TABLE incidents;
+    CREATE TABLE incidents (
+        fingerprint TEXT PRIMARY KEY,
+        active_run_id TEXT,
+        active_pr_number BIGINT,
+        occurrence_count BIGINT NOT NULL DEFAULT 1,
+        cooldown_until_ms BIGINT
+    );
+    CREATE TABLE IF NOT EXISTS active_branches (
+        project_id TEXT NOT NULL,
+        branch_name TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        PRIMARY KEY (project_id, branch_name)
+    );
+    UPDATE meta SET value = '9' WHERE key = 'schema_version';
+    DELETE FROM schema_migrations WHERE version = 10;";
 
 fn check_run_admission(store: &yunta_store::backend::ControlStore) {
     let prepare = |key: &str, n| ticket(key, &RunId::from_parts(1_700_000_310_000, n), &[]);

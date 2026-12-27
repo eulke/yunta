@@ -46,7 +46,6 @@ const DELETED_WITH_RUN: &[&str] = &[
     "run_starters",
     "worker_leases",
     "worker_queue",
-    "active_branches",
     "active_worktrees",
     "opened_places",
     "gateway_run_usage",
@@ -316,23 +315,6 @@ impl SqliteStore {
     #[must_use]
     pub fn failed_webhook_deliveries_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.failed_webhook_deliveries)
-    }
-
-    /// Lists all active `(branch_name, run_id)` bindings recorded in `active_branches`.
-    pub fn active_branches(&self) -> Result<Vec<(String, RunId)>, StoreError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT branch_name, run_id FROM active_branches ORDER BY branch_name ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (branch, run_s) = row?;
-            out.push((branch, RunId::parse(run_s)?));
-        }
-        Ok(out)
     }
 
     /// Records an active worktree relative path bound to `run_id`.
@@ -4147,7 +4129,7 @@ pub struct RebuildProjectionsCounts {
 }
 
 /// Rebuilds all run-derived SQLite tables (`runs`, `run_snapshots`, `decisions`,
-/// `decision_runs`, `run_open_findings`, `run_starters`, `active_branches`,
+/// `decision_runs`, `run_open_findings`, `run_starters`,
 /// `active_worktrees`, and `run`-owned `object_refs`) transactionally from `events`
 /// while preserving pre-attribution `run_starters.project_id` entries and stamping
 /// `meta.projection_version = PROJECTION_VERSION`.
@@ -4178,7 +4160,6 @@ pub fn rebuild_projections_on_conn(
     tx.execute("DELETE FROM decision_runs", [])?;
     tx.execute("DELETE FROM run_open_findings", [])?;
     tx.execute("DELETE FROM run_starters", [])?;
-    tx.execute("DELETE FROM active_branches", [])?;
     tx.execute("DELETE FROM active_worktrees", [])?;
     tx.execute("DELETE FROM object_refs WHERE owner_kind = 'run'", [])?;
 
@@ -4541,8 +4522,6 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
             .execute(params![run_id, outcome_s, seq, at_ms])?;
             tx.prepare_cached("DELETE FROM decisions WHERE run_id = ?1")?
                 .execute([run_id])?;
-            tx.prepare_cached("DELETE FROM active_branches WHERE run_id = ?1")?
-                .execute([run_id])?;
             tx.prepare_cached("DELETE FROM active_worktrees WHERE run_id = ?1")?
                 .execute([run_id])?;
             insert_run_object_ref(tx, run_id, receipt)?;
@@ -4554,8 +4533,6 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
             .execute(params![run_id, seq, at_ms])?;
             tx.prepare_cached("DELETE FROM decisions WHERE run_id = ?1")?
                 .execute([run_id])?;
-            tx.prepare_cached("DELETE FROM active_branches WHERE run_id = ?1")?
-                .execute([run_id])?;
             tx.prepare_cached("DELETE FROM active_worktrees WHERE run_id = ?1")?
                 .execute([run_id])?;
         }
@@ -4565,45 +4542,6 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
                  VALUES (?1, ?2)",
             )?
             .execute(params![tree, run_id])?;
-            tx.prepare_cached(
-                "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
-            )?
-            .execute(params![run_id, seq, at_ms])?;
-        }
-        EventBody::BranchBound { branch_name, .. } => {
-            let project_id: String = tx
-                .prepare_cached("SELECT project_id FROM runs WHERE run_id = ?1")?
-                .query_row([run_id], |r| r.get(0))
-                .optional()?
-                .unwrap_or_else(|| "default".to_string());
-            tx.prepare_cached(
-                "INSERT OR REPLACE INTO active_branches (project_id, branch_name, run_id)
-                 VALUES (?1, ?2, ?3)",
-            )?
-            .execute(params![project_id, branch_name, run_id])?;
-            tx.prepare_cached(
-                "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
-            )?
-            .execute(params![run_id, seq, at_ms])?;
-        }
-        EventBody::BranchRebound {
-            old_branch,
-            new_branch,
-        } => {
-            let project_id: String = tx
-                .prepare_cached("SELECT project_id FROM runs WHERE run_id = ?1")?
-                .query_row([run_id], |r| r.get(0))
-                .optional()?
-                .unwrap_or_else(|| "default".to_string());
-            tx.prepare_cached(
-                "DELETE FROM active_branches WHERE project_id = ?1 AND branch_name = ?2",
-            )?
-            .execute(params![project_id, old_branch])?;
-            tx.prepare_cached(
-                "INSERT OR REPLACE INTO active_branches (project_id, branch_name, run_id)
-                 VALUES (?1, ?2, ?3)",
-            )?
-            .execute(params![project_id, new_branch, run_id])?;
             tx.prepare_cached(
                 "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
             )?

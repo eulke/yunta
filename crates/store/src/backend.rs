@@ -167,10 +167,6 @@ impl ControlStore {
         dispatch_store!(self, failed_webhook_deliveries_handle())
     }
 
-    pub fn active_branches(&self) -> Result<Vec<(String, RunId)>, StoreError> {
-        dispatch_store!(self, active_branches())
-    }
-
     pub fn record_active_worktree(
         &self,
         worktree_rel_path: &str,

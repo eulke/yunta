@@ -140,28 +140,6 @@ impl PostgresStore {
         })
     }
 
-    /// Lists all active `(branch_name, run_id)` bindings recorded in `active_branches`.
-    pub fn active_branches(&self) -> Result<Vec<(String, RunId)>, StoreError> {
-        let pool = self.pool();
-        self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
-                    "SELECT branch_name, run_id FROM active_branches ORDER BY branch_name ASC",
-                )
-                .await
-                .map_err(pg_err)?;
-            let rows = client.query(&stmt, &[]).await.map_err(pg_err)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let branch: String = row.get(0);
-                let run_s: String = row.get(1);
-                out.push((branch, RunId::parse(run_s)?));
-            }
-            Ok(out)
-        })
-    }
-
     /// Records an active worktree relative path bound to `run`.
     pub fn record_active_worktree(
         &self,

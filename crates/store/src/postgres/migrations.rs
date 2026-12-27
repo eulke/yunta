@@ -1,10 +1,12 @@
 //! Checksummed forward-only PostgreSQL schema migrations with advisory-lock
 //! serialization across concurrent Control Plane replicas.
 
-use sha2::{Digest as _, Sha256};
 use tokio_postgres::Client;
 
-use crate::migrations::PROJECTION_VERSION;
+use crate::migrations::{
+    migration_checksum_parts, DROP_ACTIVE_BRANCHES_SQL, INCIDENTS_BY_WORK_SQL, PROJECTION_VERSION,
+    RUN_VOICE_SQL, SIDE_CHAT_SQL, WORKSPACE_EVENTS_SQL,
+};
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
@@ -578,17 +580,17 @@ WHERE fingerprint NOT LIKE 'proj:%'
 const POSTGRES_MIGRATION_6_SQL: &str =
     "ALTER TABLE gateway_run_usage ADD COLUMN reserved_tokens BIGINT NOT NULL DEFAULT 0;";
 
-const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
-    (1, POSTGRES_MIGRATION_1_SQL),
-    (2, POSTGRES_MIGRATION_2_SQL),
-    (3, POSTGRES_MIGRATION_3_SQL),
-    (4, POSTGRES_MIGRATION_4_SQL),
-    (5, POSTGRES_MIGRATION_5_SQL),
-    (6, POSTGRES_MIGRATION_6_SQL),
-    (7, crate::migrations::WORKSPACE_EVENTS_SQL),
-    (8, crate::migrations::RUN_VOICE_SQL),
-    (9, crate::migrations::SIDE_CHAT_SQL),
-    (10, crate::migrations::INCIDENTS_BY_WORK_SQL),
+const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
+    (1, &[POSTGRES_MIGRATION_1_SQL]),
+    (2, &[POSTGRES_MIGRATION_2_SQL]),
+    (3, &[POSTGRES_MIGRATION_3_SQL]),
+    (4, &[POSTGRES_MIGRATION_4_SQL]),
+    (5, &[POSTGRES_MIGRATION_5_SQL]),
+    (6, &[POSTGRES_MIGRATION_6_SQL]),
+    (7, &[WORKSPACE_EVENTS_SQL]),
+    (8, &[RUN_VOICE_SQL]),
+    (9, &[SIDE_CHAT_SQL]),
+    (10, &[INCIDENTS_BY_WORK_SQL, DROP_ACTIVE_BRANCHES_SQL]),
 ];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
@@ -615,10 +617,6 @@ pub fn validate_pg_schema(schema: &str) -> Result<(), StoreError> {
         )));
     }
     Ok(())
-}
-
-fn pg_checksum(sql: &str) -> String {
-    const_hex::encode(Sha256::digest(sql.as_bytes()))
 }
 
 /// Applies all pending forward PostgreSQL migrations inside `schema` under an
@@ -822,8 +820,8 @@ async fn read_pg_versions_and_verify_checksums(
                     supported: POSTGRES_SCHEMA_VERSION,
                 });
             }
-            if let Some((_, sql)) = POSTGRES_MIGRATIONS.iter().find(|(v, _)| *v == ver) {
-                let expected = pg_checksum(sql);
+            if let Some((_, parts)) = POSTGRES_MIGRATIONS.iter().find(|(v, _)| *v == ver) {
+                let expected = migration_checksum_parts(parts);
                 if stored_sum != expected {
                     return Err(StoreError::ChecksumMismatch {
                         migration: usize::try_from(ver).unwrap_or(0),
@@ -863,7 +861,7 @@ pub(crate) async fn apply_migrations_locked(
     }
 
     let now_ms = jiff::Timestamp::now().as_millisecond();
-    for &(version, sql) in POSTGRES_MIGRATIONS {
+    for &(version, parts) in POSTGRES_MIGRATIONS {
         if version <= current_version {
             continue;
         }
@@ -871,9 +869,11 @@ pub(crate) async fn apply_migrations_locked(
             .transaction()
             .await
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
-        tx.batch_execute(sql).await.map_err(|e| {
-            StoreError::Migration(format!("postgres migration {version} failed: {e}"))
-        })?;
+        for part in parts {
+            tx.batch_execute(part).await.map_err(|e| {
+                StoreError::Migration(format!("postgres migration {version} failed: {e}"))
+            })?;
+        }
         if version == 4 {
             // Malformed-JSON-safe `audit.allowed` backfill parsed via `serde_json` in Rust
             // rather than casting untrusted TEXT `detail_json` to `jsonb`.
@@ -898,7 +898,7 @@ pub(crate) async fn apply_migrations_locked(
                 }
             }
         }
-        let checksum = pg_checksum(sql);
+        let checksum = migration_checksum_parts(parts);
         tx.execute(
             "INSERT INTO schema_migrations (version, checksum, applied_at_ms)
              VALUES ($1, $2, $3)
@@ -1041,7 +1041,7 @@ mod tests {
             ),
             (
                 10u32,
-                "b9aa3728c7394e9a2bfb696d73865b21edd27ad429c9213f6eaaeb75b17a0942",
+                "31de749fc92db86b6f08343b68e3fd170d7236904b880b516ff89b1ace66f08f",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());
@@ -1049,10 +1049,11 @@ mod tests {
             expected.len(),
             usize::try_from(POSTGRES_SCHEMA_VERSION).unwrap()
         );
-        for (&(ver, sql), &(exp_ver, exp_sum)) in POSTGRES_MIGRATIONS.iter().zip(expected.iter()) {
+        for (&(ver, parts), &(exp_ver, exp_sum)) in POSTGRES_MIGRATIONS.iter().zip(expected.iter())
+        {
             assert_eq!(ver, exp_ver);
             assert_eq!(
-                pg_checksum(sql),
+                migration_checksum_parts(parts),
                 exp_sum,
                 "PostgreSQL migration {ver} checksum changed; shipped migrations are immutable"
             );

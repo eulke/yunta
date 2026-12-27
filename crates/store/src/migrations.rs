@@ -656,6 +656,9 @@ const UNREADABLE_INCIDENTS_SQL: &str = "DELETE FROM incidents WHERE EXISTS (
     WHERE e.run_id = incidents.active_run_id AND e.seq = 1 AND NOT json_valid(e.body_json)
 );";
 
+/// Drops a table nobody reads: the log of a run says its branch.
+pub(crate) const DROP_ACTIVE_BRANCHES_SQL: &str = "DROP TABLE IF EXISTS active_branches;";
+
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
     &[MIGRATION_2_SQL],
@@ -684,7 +687,13 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[WORKSPACE_EVENTS_SQL],
     &[RUN_VOICE_SQL],
     &[SIDE_CHAT_SQL],
-    &[UNREADABLE_INCIDENTS_SQL, "\n", INCIDENTS_BY_WORK_SQL],
+    &[
+        UNREADABLE_INCIDENTS_SQL,
+        "\n",
+        INCIDENTS_BY_WORK_SQL,
+        "\n",
+        DROP_ACTIVE_BRANCHES_SQL,
+    ],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -728,6 +737,7 @@ fn key_incidents_by_work(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::
         tx.execute_batch(UNREADABLE_INCIDENTS_SQL)?;
         tx.execute_batch(INCIDENTS_BY_WORK_SQL)?;
     }
+    tx.execute_batch(DROP_ACTIVE_BRANCHES_SQL)?;
     Ok(())
 }
 
@@ -2118,7 +2128,7 @@ mod tests {
             "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
             "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
             "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
-            "5daf6c08c407bdd0c48c6d08dd518f596b1e799dbd824cb050cd93cf51815cc2",
+            "1328c6478fcf4de3ea9924746b7a95f05d9079fa0848f349f6543190ef28b549",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

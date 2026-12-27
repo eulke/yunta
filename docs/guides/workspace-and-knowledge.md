@@ -108,6 +108,6 @@ Every resolved branch passes through a seven-step Git reference sanitizer enforc
 
 The folder follows the same steps. It takes the name that `workspace.worktree` gives, then `${project.slug}/${run.short_id}-wt`, and then that name with the run's short ID after it. A preview counts the folders and branches in use, so it shows the names the next run gets.
 
-If someone manually renames a run's branch in Git, Yunta detects the rename, appends a `branch_rebound` event to the run log, updates `active_branches`, and keeps `yunta status` and replay accurate.
+If someone manually renames a run's branch in Git, Yunta detects the rename, appends a `branch_rebound` event to the run log, and keeps `yunta status` and replay accurate.
 
 [Check your project settings](configure.md) · [Recover or clean up a worktree](recovery.md)
