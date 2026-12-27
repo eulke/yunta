@@ -1226,13 +1226,20 @@ async fn a_model_said_at_the_end_of_a_turn_is_not_lost() {
     }
 }
 
-/// Waits until `is_due` says so of the events of the run that `engine` drives, and says which run it
-/// is.
+/// Waits until `is_due` says so of the events of the only run of `engine`, and says which run it is.
+/// The run can be past that before this listens, and nothing more would say so, so this reads what
+/// is there before it waits for more.
 async fn once(engine: &Engine, is_due: impl Fn(&[Event]) -> bool) -> RunId {
     let (says, mut changed) = tokio::sync::mpsc::unbounded_channel();
     engine.set_run_event_sink(Arc::new(move |run| drop(says.send(run.clone()))));
+    let is_due = |run: &RunId| is_due(&engine.events_for_run(run).unwrap());
+    let there = engine.list_runs().unwrap();
+    assert!(there.len() < 2, "it cannot tell one run from another");
+    if let Some(run) = there.into_iter().find(|run| is_due(&run.id)) {
+        return run.id;
+    }
     while let Some(run) = changed.recv().await {
-        if is_due(&engine.events_for_run(&run).unwrap()) {
+        if is_due(&run) {
             return run;
         }
     }
