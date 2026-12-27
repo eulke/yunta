@@ -127,6 +127,9 @@ impl std::fmt::Debug for LaunchEntry {
 /// The script in the session directory with the variables of the agent's commands.
 const COMMANDS_ENV_FILENAME: &str = "commands-env.sh";
 
+/// The folder in the session directory where the `zsh` of the agent's commands finds that script.
+const COMMANDS_ZSH_FOLDER: &str = "commands-zsh";
+
 /// The leaf-glob characters a catalog login path may end in.
 const GLOB_CHARS: [char; 6] = ['*', '?', '[', ']', '{', '}'];
 
@@ -152,8 +155,6 @@ pub fn derive_launch(
     let mut confinement = site.confinement;
     let command_env = cli.and_then(|cli| cli.profile().command_env);
     if command_env.is_none() {
-        // The commands run with the environment of the CLI, where the home is the person's:
-        // nobody would find another one.
         confinement.tools_home = confinement.tools_home.filter(|home| !home.stands_apart());
     }
     let for_commands = confinement.variables_of_commands();
@@ -328,35 +329,40 @@ fn variables_for_commands(
     if variables.is_empty() {
         return;
     }
-    match way {
-        CommandEnv::Script(variable) => {
-            let Some(session_dir) = &confinement.session_dir else {
-                return;
-            };
-            let path = session_dir.join(COMMANDS_ENV_FILENAME);
-            let text = variables
-                .iter()
-                .map(|(name, value)| format!("export {name}='{}'\n", value.replace('\'', r"'\''")))
-                .collect();
-            confinement
-                .env
-                .insert(variable.to_string(), path.to_string_lossy().into_owned());
-            confinement.protected.push(path.clone());
-            files.push(LaunchFile {
-                path,
-                entry: LaunchEntry::File {
-                    text,
-                    private: false,
-                },
-            });
-        }
-        CommandEnv::Setting(table) => {
+    let (variable, named, script) = match (way, &confinement.session_dir) {
+        (CommandEnv::Setting(table), _) => {
             for (name, value) in variables {
                 let setting = format_codex_toml_override(&format!("{table}.{name}"), value.into());
                 trailing_args.extend(["-c".to_string(), setting]);
             }
+            return;
         }
-    }
+        (_, None) => return,
+        (CommandEnv::Script(variable), Some(session_dir)) => {
+            let script = session_dir.join(COMMANDS_ENV_FILENAME);
+            (variable, script.clone(), script)
+        }
+        (CommandEnv::Zsh, Some(session_dir)) => {
+            let folder = session_dir.join(COMMANDS_ZSH_FOLDER);
+            let script = folder.join(".zshenv");
+            ("ZDOTDIR", folder, script)
+        }
+    };
+    let text = variables
+        .iter()
+        .map(|(name, value)| format!("export {name}='{}'\n", value.replace('\'', r"'\''")))
+        .collect();
+    confinement
+        .env
+        .insert(variable.to_string(), named.to_string_lossy().into_owned());
+    confinement.protected.push(named);
+    files.push(LaunchFile {
+        path: script,
+        entry: LaunchEntry::File {
+            text,
+            private: false,
+        },
+    });
 }
 
 /// The CLI's own home, granted in place: its state written (or read, for a launch that writes

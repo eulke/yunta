@@ -55,7 +55,7 @@ The box hides the person's home, and nearly every tool writes in it: a cache, a 
 - **It is new for each launch.** It holds nothing but what the box may read of the person's, and it goes when the process ends. What an agent leaves there never reaches the checks that judge its work.
 - **The tools of the person are in it.** Each folder and file that `permissions.read.allow` opens is where its tool looks for it, so a check finds the toolchains, and the dependencies already downloaded.
 - **The person's stays as it was.** A package manager that writes in its folder writes in a copy, or in a layer over the folder on Linux, and what it adds goes with the home.
-- **The CLI of an agent keeps the person's home,** where its login is. Only the commands it runs get the other one. Claude Code and Codex can tell the two apart. Antigravity cannot, so on macOS its commands look for the person's home, where they read what is open and write nothing.
+- **The CLI of an agent keeps the person's home,** where its login is. Only the commands it runs get the other one. Claude Code, Codex and Antigravity can tell the two apart. An agent that you connect with `acp` cannot, so on macOS its commands look for the person's home, where they read what is open and write nothing.
 
 Two package managers need more on macOS, where a home is at another path each time:
 

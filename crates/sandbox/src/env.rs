@@ -90,6 +90,7 @@ pub fn is_confinement_owned_env_var(name: &str) -> bool {
             | "CLAUDE_CODE_TMPDIR"
             | "CLAUDE_ENV_FILE"
             | "CODEX_HOME"
+            | "ZDOTDIR"
     ) || crate::ca_bundle::is_tls_trust_variable(name)
 }
 

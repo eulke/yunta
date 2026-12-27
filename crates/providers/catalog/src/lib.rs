@@ -121,6 +121,9 @@ pub enum CommandEnv {
     Script(&'static str),
     /// This table of the CLI's configuration, which the launch fills on the command line.
     Setting(&'static str),
+    /// The CLI has no setting for it and runs each command in `zsh`, which starts with the script
+    /// `.zshenv` of the folder that `ZDOTDIR` names.
+    Zsh,
 }
 
 /// How a CLI holds a conversation it keeps no copy of.

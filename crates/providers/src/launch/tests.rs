@@ -1477,14 +1477,17 @@ fn a_cli_with_local_ports_stays_off_the_services_of_the_person() {
 }
 
 /// The commands that an agent runs find the home of the tools, and its CLI keeps the person's,
-/// where its login and its conversations are. A CLI with no way to tell them apart gets no such
-/// home, and its commands still reach the servers of the step without the proxy.
+/// where its login and its conversations are. A CLI that nobody knows how to tell gets no such home,
+/// and its commands still reach the servers of the step without the proxy.
 /// Reached by: `crates/providers/catalog/src/**`, `crates/sandbox/src/tools_home.rs`
 #[test]
 fn only_the_commands_of_an_agent_find_the_home_of_the_tools() {
     let machine = Machine::new();
     machine.codex_login();
     let home = machine.root.join("session/the agent's/home");
+    let mut corp = provider(None);
+    corp.acp = vec!["corp-agent".to_string()];
+    let config = config(vec![("corp", corp)]);
     let launch = |provider: &str| {
         let mut confinement = machine.session_box(&[]);
         confinement.loopback_ipc = true;
@@ -1504,12 +1507,18 @@ fn only_the_commands_of_an_agent_find_the_home_of_the_tools() {
             conversation_dir: &conversation,
             run_token: None,
         };
-        let resolved = resolve(&machine, &Config::default(), provider, |_| {});
+        let resolved = resolve(&machine, &config, provider, |_| {});
         let launch = derive_launch(&resolved, site).unwrap();
         let theirs = machine.host_paths.home.to_str().unwrap();
         assert_eq!(launch.confinement.env["HOME"], theirs, "{provider}");
         launch
     };
+
+    let said_by = |shell: &mut std::process::Command| {
+        let output = shell.env_remove("NO_PROXY").output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let expected = format!("{}|localhost,127.0.0.1,::1", home.display());
 
     let claude = launch("claude");
     let script = machine.root.join("session/commands-env.sh");
@@ -1517,18 +1526,9 @@ fn only_the_commands_of_an_agent_find_the_home_of_the_tools() {
     assert_eq!(Path::new(named), script);
     assert!(claude.confinement.protected.contains(&script));
     std::fs::write(&script, file_text(&claude, &script).unwrap()).unwrap();
-    let read_back = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#". "$0" && printf '%s|%s' "$HOME" "$NO_PROXY""#,
-            named,
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8(read_back.stdout).unwrap(),
-        format!("{}|localhost,127.0.0.1,::1", home.display())
-    );
+    let read_first = r#". "$0" && printf '%s|%s' "$HOME" "$NO_PROXY""#;
+    let mut sh = std::process::Command::new("/bin/sh");
+    assert_eq!(said_by(sh.args(["-c", read_first, named])), expected);
 
     let codex = launch("codex");
     let settings = codex.trailing_args.iter();
@@ -1540,9 +1540,23 @@ fn only_the_commands_of_an_agent_find_the_home_of_the_tools() {
         .collect::<Vec<_>>();
     assert_eq!(named, [toml::Value::from(home.to_str().unwrap())]);
 
-    let agy = launch("antigravity").confinement;
-    assert_eq!(agy.tools_home, None);
-    assert_eq!(agy.env["NO_PROXY"], "localhost,127.0.0.1,::1");
+    if cfg!(target_os = "macos") {
+        let agy = launch("antigravity");
+        let folder = machine.root.join("session/commands-zsh");
+        let named = &agy.confinement.env["ZDOTDIR"];
+        assert_eq!(Path::new(named), folder);
+        assert!(agy.confinement.protected.contains(&folder));
+        let script = folder.join(".zshenv");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&script, file_text(&agy, &script).unwrap()).unwrap();
+        let mut zsh = std::process::Command::new("/bin/zsh");
+        zsh.args(["-c", r#"printf '%s|%s' "$HOME" "$NO_PROXY""#]);
+        assert_eq!(said_by(zsh.env("ZDOTDIR", named)), expected);
+    }
+
+    let corp = launch("corp").confinement;
+    assert_eq!(corp.tools_home, None);
+    assert_eq!(corp.env["NO_PROXY"], "localhost,127.0.0.1,::1");
 }
 
 /// Codex under `loads: run` gets a home built for the conversation: `config.toml` holds the file

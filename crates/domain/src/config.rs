@@ -1899,6 +1899,7 @@ pub fn is_safe_provider_env_var(name: &str) -> bool {
             | "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
             | "CLAUDE_ENV_FILE"
             | "CODEX_HOME"
+            | "ZDOTDIR"
             | "NODE_EXTRA_CA_CERTS"
             | "SSL_CERT_FILE"
             | "SSL_CERT_DIR"
@@ -6538,6 +6539,7 @@ providers:
             "CLAUDE_CODE_USE_MANTLE",
             "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
             "CLAUDE_ENV_FILE",
+            "ZDOTDIR",
             "CFFIXED_USER_HOME",
             "TMPPREFIX",
             "NODE_EXTRA_CA_CERTS",
