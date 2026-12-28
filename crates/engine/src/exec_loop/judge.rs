@@ -27,6 +27,7 @@ use yunta_domain::naming::{
     WorkspaceVarSpec, WorktreeNamingConfig,
 };
 use yunta_domain::network::NetworkSpec;
+use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
 use yunta_domain::relay::conversations;
 use yunta_domain::workflow::{NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
@@ -41,9 +42,8 @@ use yunta_workspace::lease::LeaseKind;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
-    bind_session_proxy_with_policy, build_command_confinement, closed_settings_patterns,
-    resolve_declared_secrets, unconditional_protected_patterns, CommandConfinementInput,
-    ProxyBindError,
+    bind_session_proxy_with_policy, build_command_confinement, resolve_declared_secrets,
+    unconditional_protected_patterns, CommandConfinementInput, ProxyBindError,
 };
 use crate::exec_loop::prompt::resolve_scope_patterns;
 use crate::exec_loop::{
@@ -576,7 +576,6 @@ pub async fn execute_run_command(
             }
             let mut protected_patterns = unconditional_protected_patterns(&state.config);
             protected_patterns.extend(state.config.judges.iter().cloned());
-            protected_patterns.extend(closed_settings_patterns(&scope_patterns, &state.config));
             let ignored_markers = yunta_sandbox::bwrap::active_markers_under(&tree);
             if let Ok(audit) = engine.workspace().audit_tree_excluding(
                 &tree,
@@ -596,6 +595,16 @@ pub async fn execute_run_command(
                     .filter(|p| !path_in_scope_list(p, &scope_patterns))
                     .cloned()
                     .collect();
+                let settings = OpenedSettings::by(&scope_patterns);
+                let touched_protected: Vec<String> = changed
+                    .iter()
+                    .filter(|p| {
+                        audit.touched_protected.contains(p)
+                            || is_rule_of_a_run(p)
+                            || settings.leave_closed(p)
+                    })
+                    .cloned()
+                    .collect();
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -606,7 +615,7 @@ pub async fn execute_run_command(
                         silencers: Vec::new(),
                     },
                 )?;
-                if !audit.touched_protected.is_empty() {
+                if !touched_protected.is_empty() {
                     return engine.append_next_event(
                         run_id,
                         Actor::engine(),
@@ -614,8 +623,7 @@ pub async fn execute_run_command(
                             node,
                             visit,
                             failure: Failure::Protected {
-                                paths: audit
-                                    .touched_protected
+                                paths: touched_protected
                                     .into_iter()
                                     .map(|p| (p, "protected path".to_string()))
                                     .collect(),

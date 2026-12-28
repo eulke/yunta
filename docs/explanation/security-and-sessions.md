@@ -43,10 +43,11 @@ Every confined session receives a declarative confinement specification enforced
 
 An editor runs the tasks of the folder it opens, a coding agent starts its hooks and its servers, and a shell loads its variables. What a step writes in those files runs later as you, outside any box and before you read the change. So a wide `scope` such as `**` or `tree` does not include them:
 
-- **What is closed:** the settings of editors, coding agents, shells and Git, such as `.vscode/`, `.claude/`, `.mcp.json`, `.envrc` or `.gitmodules`, in any directory of the project. A run shows those your project has among its protected paths.
-- **How a step gets one:** its `scope` names it, as in `scope: ["src/**", ".vscode/**"]`. A task about one of them does so.
-- **What an agent does when it meets one:** it asks with `request_scope`, and the request waits for you unless a pattern of `permissions.scope_requests.allow` names that file.
-- **Who holds it:** the box, for those at the root of the project, and the audit after the step for the rest.
+- **What is closed:** the settings of editors, coding agents, shells and Git, such as `.vscode/`, `.claude/`, `.mcp.json`, `.envrc` or `.gitmodules`, in any directory of the project and in any letter case. A run shows those your project has among its protected paths.
+- **How a step gets one:** a pattern of its `scope` says the name, and opens what it matches. `scope: ["src/**", ".vscode/**"]` opens the one at the root, and not `web/.vscode/`. A task about one of them does so.
+- **What an agent does when it meets one:** it asks with `request_scope`, and the request waits for you. With `permissions.scope_requests.mode: rules`, a pattern of `allow` that says the name answers for you.
+- **Who holds it:** the box, for those at the root of the project, and an audit for the rest, when the step ends and again after its checks. On Linux the box holds the ones your project has, and the audit finds a new one.
+- **What stays in reach:** one below the root that Git ignores. It never reaches your branch, and it is in the worktree of the run while that exists, so look before you open that directory in an editor.
 
 ## The home of the tools
 

@@ -16,10 +16,11 @@ use yunta_domain::event::{DecisionKind, DecisionOption, EventBody, NoteKey};
 use yunta_domain::id::{
     CommandName, DecisionId, Digest, FindingId, GateId, NodePath, OptionId, OutputName, SessionId,
 };
-use yunta_domain::protected::settings_closed_to;
+use yunta_domain::protected::OpenedSettings;
 use yunta_domain::workflow::OutputType;
 use yunta_store::traits::BlobStore;
 
+use crate::exec_loop::confinement::rules_that_grant_scope;
 use crate::knowledge::KnowledgeRegistry;
 use crate::tools::validate::{
     self, apply_submission_patch, is_broad_or_leading_wildcard, is_hard_protected_path,
@@ -1032,9 +1033,8 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 ));
             }
             ScopeRequestMode::Rules => {
-                if self.rt.node_ask != Some(AskPolicy::Always)
-                    && self.rt.config.run.default_ask != AskPolicy::Always
-                {
+                let by_rule = rules_that_grant_scope(&self.rt.config.run, self.rt.node_ask);
+                if !by_rule.is_empty() {
                     let max_files =
                         usize::try_from(self.rt.config.run.permissions.scope_requests_max_files)
                             .unwrap_or(0);
@@ -1044,15 +1044,10 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         .lock()
                         .map(|st| st.granted_extra_scope.len())
                         .unwrap_or(0);
-                    let by_rule = &self.rt.config.run.permissions.scope_requests_allow;
-                    // A rule opens the settings of a tool only when it names them, and the box of
-                    // the session has them open from the start. Others need another box, which the
-                    // answer of a person starts.
-                    let opens_more_settings = settings_closed_to(by_rule)
-                        != settings_closed_to(by_rule.iter().chain(&paths));
-                    let all_allowed = !by_rule.is_empty()
-                        && !opens_more_settings
-                        && already_granted.saturating_add(paths.len()) <= max_files
+                    // The box of the session has open the settings of tools that a rule names.
+                    // The others need another box, which the answer of a person starts.
+                    let settings = OpenedSettings::by(by_rule);
+                    let all_allowed = already_granted.saturating_add(paths.len()) <= max_files
                         && paths.iter().all(|p| {
                             let norm = p.trim().trim_start_matches("./");
                             !norm.contains('*')
@@ -1061,6 +1056,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                                 && !norm.contains('{')
                                 && !norm.contains('}')
                                 && path_matches_pattern_list(norm, by_rule)
+                                && !settings.leave_closed(norm)
                         });
                     if all_allowed {
                         (self.rt.expand_scope)(&paths)
@@ -1959,8 +1955,8 @@ mod tests {
             (AskPolicy::WhenNeeded, "**", ".vscode/launch.json", waits),
             (
                 AskPolicy::WhenNeeded,
-                "**",
-                "web/.claude/settings.json",
+                "web/**",
+                "web/.Claude/settings.json",
                 waits,
             ),
             (

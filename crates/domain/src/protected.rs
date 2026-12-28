@@ -6,12 +6,17 @@
 //! folder that it opens, an agent its hooks and its servers, a shell its variables. What a step
 //! writes there runs later as the person, outside any box and before anybody reads the change. So
 //! a step changes them only when its scope names them, as the scope of a task about them does.
+//! [`OpenedSettings`] says which ones a scope names, and where.
 //! `.husky` and other scripts of a project are not among them: they run when the person commits or
 //! builds, with the change in sight.
 //!
+//! Neither depends on letter case. The disk of a Mac gives `.VSCode` to the editor that looks for
+//! `.vscode`, also when the step ran on Linux.
+//!
 //! What a project protects besides, `judges` and `permissions.paths.deny`, is in its configuration.
 
-use std::collections::BTreeSet;
+#[cfg(feature = "full")]
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What holds the rules of a run and of its agents. No scope, approval or setting opens it.
 pub const RULES_OF_A_RUN: [&str; 4] = [".git", ".yunta", "AGENTS.md", "CLAUDE.md"];
@@ -32,42 +37,188 @@ pub const SETTINGS_OF_TOOLS: [&str; 11] = [
     ".zed/",
 ];
 
-/// The [`SETTINGS_OF_TOOLS`] that no pattern of `scope` names. `.vscode/launch.json` and
-/// `web/.vscode/**` name `.vscode/`, and `**` names none.
-#[must_use]
-pub fn settings_closed_to<'a>(scope: impl IntoIterator<Item = &'a String>) -> Vec<&'static str> {
-    let named: BTreeSet<&str> = scope
-        .into_iter()
-        .flat_map(|pattern| pattern.trim().split('/'))
-        .collect();
-    let is_named = |settings: &&str| named.contains(settings.trim_end_matches('/'));
-    SETTINGS_OF_TOOLS
-        .into_iter()
-        .filter(|settings| !is_named(settings))
-        .collect()
+/// `name` as the disk of a Mac compares it, which takes `ſ` for an `s` too.
+fn folded(name: &str) -> String {
+    let upper = name.chars().flat_map(char::to_uppercase);
+    upper.flat_map(char::to_lowercase).collect()
 }
 
-#[cfg(test)]
+/// Whether `path` of the tree is one of [`RULES_OF_A_RUN`] or is inside it.
+#[must_use]
+pub fn is_rule_of_a_run(path: &str) -> bool {
+    let first = folded(path.split('/').next().unwrap_or_default());
+    RULES_OF_A_RUN.iter().any(|rules| first == folded(rules))
+}
+
+/// The [`SETTINGS_OF_TOOLS`] that the patterns of a scope open: those that a pattern names, in the
+/// places that it matches. `web/.vscode/**` opens those of `web` and leaves those of the root
+/// closed, and `**` opens none.
+#[cfg(feature = "full")]
+#[derive(Debug, Default)]
+pub struct OpenedSettings {
+    /// For each of the settings, the patterns that name it.
+    named: BTreeMap<&'static str, globset::GlobSet>,
+    at_the_root: BTreeSet<&'static str>,
+}
+
+#[cfg(feature = "full")]
+impl OpenedSettings {
+    #[must_use]
+    pub fn by<'a>(scope: impl IntoIterator<Item = &'a String>) -> Self {
+        let scope: Vec<&str> = scope
+            .into_iter()
+            .map(|pattern| pattern.trim().trim_start_matches("./"))
+            .collect();
+        let mut opened = Self::default();
+        for settings in SETTINGS_OF_TOOLS {
+            let mut naming = Vec::new();
+            for pattern in &scope {
+                let places = places_of(settings, pattern);
+                if places.iter().any(|place| place.is_match(name_of(settings))) {
+                    opened.at_the_root.insert(settings);
+                }
+                if !places.is_empty() {
+                    naming.push((*pattern).to_owned());
+                }
+            }
+            if let Some(naming) = crate::config::compile_protected_globs_best_effort(&naming) {
+                opened.named.insert(settings, naming);
+            }
+        }
+        opened
+    }
+
+    /// Whether `path` of the tree is, or is inside, a setting that stays closed.
+    #[must_use]
+    pub fn leave_closed(&self, path: &str) -> bool {
+        let is_open = |settings| {
+            let naming = self.named.get(settings);
+            naming.is_some_and(|naming| naming.is_match(path))
+        };
+        folded(path).split('/').any(|part| {
+            let mut settings = SETTINGS_OF_TOOLS.into_iter();
+            settings.any(|settings| part == name_of(settings) && !is_open(settings))
+        })
+    }
+
+    /// The settings that stay closed at the root of the tree, where a box holds them whole.
+    #[must_use]
+    pub fn closed_at_the_root(&self) -> Vec<&'static str> {
+        let settings = SETTINGS_OF_TOOLS.into_iter();
+        settings
+            .filter(|settings| !self.at_the_root.contains(settings))
+            .collect()
+    }
+}
+
+/// One of [`SETTINGS_OF_TOOLS`] without the `/` of a folder.
+#[cfg(feature = "full")]
+fn name_of(settings: &str) -> &str {
+    settings.trim_end_matches('/')
+}
+
+/// The places where `pattern` names `settings`: the pattern up to each name, with the braces that
+/// are open there closed. `{web/.vscode,src}/**` gives `{web/.vscode}`.
+#[cfg(feature = "full")]
+fn places_of(settings: &str, pattern: &str) -> Vec<globset::GlobMatcher> {
+    let pattern = folded(pattern);
+    let ends = pattern.match_indices(['/', '{', '}', ',']);
+    let ends = ends.map(|(at, _)| at).chain([pattern.len()]);
+    let mut places = Vec::new();
+    let mut start = 0;
+    for end in ends {
+        let is_named = pattern.get(start..end) == Some(name_of(settings));
+        start = end + 1;
+        if !is_named {
+            continue;
+        }
+        let place = pattern.get(..end).unwrap_or_default();
+        let closed = place.matches('}').count();
+        let open = place.matches('{').count().saturating_sub(closed);
+        let place = place.to_owned() + &"}".repeat(open);
+        let glob = globset::GlobBuilder::new(&place)
+            .literal_separator(true)
+            .build();
+        places.extend(glob.map(|glob| glob.compile_matcher()));
+    }
+    places
+}
+
+#[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;
 
+    fn opened_by(scope: &[&str]) -> OpenedSettings {
+        OpenedSettings::by(&scope.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+
     #[test]
-    fn a_scope_opens_the_settings_of_a_tool_only_when_it_names_them() {
-        let closed = |scope: &[&str]| {
-            let scope: Vec<String> = scope.iter().map(ToString::to_string).collect();
-            settings_closed_to(&scope)
-        };
-        for wide in [
-            &[][..],
-            &["**"],
-            &["*", "src/**", ".v*/**", "docs/vscode/**"],
+    fn a_scope_opens_the_settings_that_it_names_and_no_other() {
+        let (closed, open) = (true, false);
+        for (scope, path, expected) in [
+            (&["**"][..], "src/main.rs", open),
+            (&["**"], ".vscode/tasks.json", closed),
+            (&["**"], "web/.envrc", closed),
+            // A Mac reads these two as `web/.vscode/tasks.json`.
+            (&["**"], "web/.VSCode/tasks.json", closed),
+            (&["**"], "web/.v\u{17f}code/tasks.json", closed),
+            (&[".v*/**", "docs/vscode/**"], ".vscode/tasks.json", closed),
+            (&[".vscode/**"], ".vscode/tasks.json", open),
+            (&[".vscode"], ".vscode/tasks.json", open),
+            (&["**/.vscode/**"], "web/.vscode/tasks.json", open),
+            (&["{.vscode,src}/**"], ".vscode/tasks.json", open),
+            (&["**", "docs/.vscode/**"], "docs/.vscode/tasks.json", open),
+            (&["**", "docs/.vscode/**"], ".vscode/tasks.json", closed),
+            (&["**", ".vscode/launch.json"], ".vscode/tasks.json", closed),
+            (&[".vscode/**"], ".vscode/.envrc", closed),
         ] {
-            assert_eq!(closed(wide), SETTINGS_OF_TOOLS, "{wide:?}");
+            assert_eq!(
+                opened_by(scope).leave_closed(path),
+                expected,
+                "{scope:?}: {path}"
+            );
         }
-        let named = closed(&["./.vscode/launch.json", "web/.claude/**", " .mcp.json"]);
-        for opened in [".vscode/", ".claude/", ".mcp.json"] {
-            assert!(!named.contains(&opened), "{opened} in {named:?}");
+    }
+
+    #[test]
+    fn a_box_holds_the_settings_of_the_root_that_no_pattern_reaches() {
+        assert_eq!(opened_by(&["**"]).closed_at_the_root(), SETTINGS_OF_TOOLS);
+        let (closed, open) = (true, false);
+        for (pattern, expected) in [
+            (".vscode/launch.json", open),
+            (" ./.vscode/**", open),
+            (".VSCode/**", open),
+            ("**/.vscode/**", open),
+            ("{.vscode,src}/**", open),
+            ("{src,.vscode/launch.json}", open),
+            ("docs/.vscode/**", closed),
+            ("*/.vscode/**", closed),
+            ("{docs,web}/.vscode/**", closed),
+            ("{docs/.vscode,src}/**", closed),
+        ] {
+            let held = opened_by(&[pattern]).closed_at_the_root();
+            assert_eq!(held.contains(&".vscode/"), expected, "{pattern}");
+            assert!(held.contains(&".envrc"), "{pattern}");
         }
-        assert_eq!(named.len(), SETTINGS_OF_TOOLS.len() - 3);
+    }
+
+    #[test]
+    fn the_rules_of_a_run_are_at_the_root_in_any_letter_case() {
+        for rules in [
+            ".git",
+            ".yunta/config.yaml",
+            ".Yunta/config.yaml",
+            "Claude.md",
+        ] {
+            assert!(is_rule_of_a_run(rules), "{rules}");
+        }
+        for other in [
+            "docs/AGENTS.md",
+            ".gitignore",
+            "AGENTS.mdx",
+            "yunta/config.yaml",
+        ] {
+            assert!(!is_rule_of_a_run(other), "{other}");
+        }
     }
 }

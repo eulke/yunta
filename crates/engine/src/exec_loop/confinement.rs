@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use yunta_domain::config::KnownCli;
 use yunta_domain::config::{
-    Config, ReadMode, RunConfig, KNOWN_CREDENTIAL_DIRS, KNOWN_CREDENTIAL_FILES,
+    AskPolicy, Config, ReadMode, RunConfig, ScopeRequestMode, KNOWN_CREDENTIAL_DIRS,
+    KNOWN_CREDENTIAL_FILES,
 };
 use yunta_domain::launch::NetworkCeilingIssue;
 use yunta_domain::launch::SecretIssue;
 use yunta_domain::network::{is_localhost, NetworkHosts, NetworkSpec};
-use yunta_domain::protected::{settings_closed_to, RULES_OF_A_RUN};
+use yunta_domain::protected::{OpenedSettings, RULES_OF_A_RUN};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_providers::launch::normalize_host;
@@ -166,22 +167,16 @@ pub(crate) fn exemptible_protected_patterns(config: &RunConfig) -> Vec<String> {
     patterns
 }
 
-/// The settings of the person's tools that a launch with this `scope` leaves as they are. A rule
-/// that grants requests for more scope opens those that it names from the start, because the box
-/// of a session does not change once it is open.
-pub(crate) fn closed_settings(scope: &[String], config: &RunConfig) -> Vec<&'static str> {
-    settings_closed_to(scope.iter().chain(&config.permissions.scope_requests_allow))
-}
-
-/// The patterns of [`closed_settings`] at any depth of the tree, because a person also opens a
-/// folder inside it. A box holds the ones at its root, and these hold the others in the session
-/// and in the audit after it.
-pub(crate) fn closed_settings_patterns(scope: &[String], config: &RunConfig) -> Vec<String> {
-    let names = closed_settings(scope, config).into_iter();
-    names
-        .map(|settings| settings.trim_end_matches('/'))
-        .flat_map(|name| [format!("**/{name}"), format!("**/{name}/**")])
-        .collect()
+/// The rules that grant a request for more scope without a person, in a step that asks as `ask`
+/// says. None where a person answers every request.
+pub(crate) fn rules_that_grant_scope(config: &RunConfig, ask: Option<AskPolicy>) -> &[String] {
+    let permissions = &config.permissions;
+    let always = ask == Some(AskPolicy::Always) || config.default_ask == AskPolicy::Always;
+    if permissions.scope_requests_mode == ScopeRequestMode::Rules && !always {
+        &permissions.scope_requests_allow
+    } else {
+        &[]
+    }
 }
 
 /// Inserts a protected path into `out`, preferring trailing-slash directory markers over
@@ -234,10 +229,10 @@ fn held_by_the_box(protected: Vec<PathBuf>, tree: &Path) -> Vec<PathBuf> {
     held.collect()
 }
 
-/// Expands hard-unconditional protected paths, the [`closed_settings`] of `scope`, `config.judges`
-/// and project-only `permissions.paths_deny` inside `tree`, omitting only paths explicitly matched
-/// by `approved_judge_paths` (never exempting [`RULES_OF_A_RUN`], the settings of tools, or
-/// organization-mandated `org_paths_deny`).
+/// Expands hard-unconditional protected paths, the settings of tools that `scope` leaves closed at
+/// the root, `config.judges` and project-only `permissions.paths_deny` inside `tree`, omitting only
+/// paths explicitly matched by `approved_judge_paths` (never exempting [`RULES_OF_A_RUN`], the
+/// settings of tools, or organization-mandated `org_paths_deny`).
 pub(crate) fn expand_protected_paths_with_judges(
     tree: &Path,
     config: &RunConfig,
@@ -248,9 +243,12 @@ pub(crate) fn expand_protected_paths_with_judges(
     for p in expand_protected_paths(tree, &hard_unconditional_protected_patterns(config)) {
         insert_protected_path(&mut out, p);
     }
-    for settings in closed_settings(scope, config) {
+    for settings in OpenedSettings::by(scope).closed_at_the_root() {
         let path = tree.join(settings);
-        if !matches!(place_of(&path, tree), Place::Away) {
+        // A box of Linux closes a name that does not exist with a mount over it, and `git clean`
+        // fails there. The audit after the step finds what was made under that name.
+        let can_be_held = cfg!(not(target_os = "linux")) || path.exists();
+        if can_be_held && !matches!(place_of(&path, tree), Place::Away) {
             insert_protected_path(&mut out, path);
         }
     }
@@ -2107,31 +2105,54 @@ mod tests {
         );
     }
 
-    /// What the box holds at the root of the tree, the broker and the audit hold at any depth. All
-    /// of them open the settings that the scope names, and those of a rule that grants requests,
-    /// because the box of a session does not change when the rule answers.
+    /// macOS closes a name at the root of the tree whether it exists or not. Linux closes those that
+    /// exist, and the audit after the step finds the others.
     /// Reached by: `crates/domain/src/protected.rs`
     #[test]
-    fn the_settings_of_tools_are_closed_until_a_scope_or_a_rule_names_them() {
-        let tree = Path::new("/tree");
+    fn a_box_closes_the_settings_of_tools_that_no_scope_names() {
+        let td = tempfile::tempdir().unwrap();
+        let tree = td.path();
+        std::fs::create_dir(tree.join(".claude")).unwrap();
+        std::fs::create_dir(tree.join(".vscode")).unwrap();
+        let scope = ["**".to_string(), ".vscode/launch.json".to_string()];
+        let run = Config::default().run;
+        let held = expand_protected_paths_with_judges(tree, &run, &scope, &BTreeSet::new());
+        let absent = cfg!(not(target_os = "linux"));
+        for (settings, closed) in [
+            (".claude/", true),
+            (".vscode/", false),
+            (".zed/", absent),
+            (".mcp.json", absent),
+        ] {
+            // A folder keeps its `/`, which tells a box what is under a name that does not exist.
+            let path = tree.join(settings);
+            let is_held = held.iter().any(|held| held.as_os_str() == path.as_os_str());
+            assert_eq!(is_held, closed, "{settings} in {held:?}");
+        }
+    }
+
+    /// The box of a session is open to what a rule can grant, so a rule that never answers opens
+    /// nothing.
+    #[test]
+    fn a_rule_grants_scope_where_no_person_answers_every_request() {
+        use AskPolicy::{Always, WhenNeeded};
         let mut run = Config::default().run;
         run.permissions.scope_requests_allow = vec![".zed/**".into()];
-        let scope = ["**".to_string(), "web/.vscode/launch.json".to_string()];
-        let of_the_box = expand_protected_paths_with_judges(tree, &run, &scope, &BTreeSet::new());
-        let at_any_depth = closed_settings_patterns(&scope, &run);
-        for (settings, nested, closed) in [
-            (".claude/", "web/.claude/settings.json", true),
-            (".mcp.json", "web/.mcp.json", true),
-            (".vscode/", "web/.vscode/tasks.json", false),
-            (".zed/", ".zed/tasks.json", false),
+        for (mode, default_ask, ask, grants) in [
+            (ScopeRequestMode::Rules, WhenNeeded, None, true),
+            (ScopeRequestMode::Rules, WhenNeeded, Some(Always), false),
+            (ScopeRequestMode::Rules, Always, None, false),
+            (ScopeRequestMode::Ask, WhenNeeded, None, false),
+            (ScopeRequestMode::Deny, WhenNeeded, None, false),
         ] {
-            // A folder that does not exist keeps its `/`, which tells the box what to put there.
-            let marked = of_the_box
-                .iter()
-                .any(|path| path.as_os_str() == tree.join(settings).as_os_str());
-            assert_eq!(marked, closed, "{settings} in {of_the_box:?}");
-            let found = crate::tools::validate::path_matches_pattern_list(nested, &at_any_depth);
-            assert_eq!(found, closed, "{nested} in {at_any_depth:?}");
+            run.permissions.scope_requests_mode = mode;
+            run.default_ask = default_ask;
+            let rules = rules_that_grant_scope(&run, ask);
+            assert_eq!(
+                !rules.is_empty(),
+                grants,
+                "{mode:?} {default_ask:?} {ask:?}"
+            );
         }
     }
 

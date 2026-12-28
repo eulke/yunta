@@ -21,6 +21,7 @@ use yunta_domain::expr::{eval_expr, expr_calls_open, ExprValue};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{CommandName, NodePath, RunId, SessionId, StepId, StepKind};
 use yunta_domain::launch::LaunchIssue;
+use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{NodeCriterion, PermissionsMode};
 use yunta_exec::command::{run_confined_command, ExecError};
@@ -33,7 +34,7 @@ use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
-    build_command_confinement, closed_settings_patterns, exemptible_protected_patterns,
+    build_command_confinement, exemptible_protected_patterns,
     hard_unconditional_protected_patterns, prepare_command_spec_runtime, CommandConfinementInput,
 };
 use crate::exec_loop::judge::evaluate_gone_criterion;
@@ -333,6 +334,57 @@ pub(crate) fn effective_session_scope(
     effective_scope
 }
 
+/// What the tree of a session has changed so far, against what its step may change. `None` where
+/// Git cannot tell.
+async fn audit_of_session(
+    engine: &Engine,
+    inv: &SessionInvocation,
+    tool_state: &Arc<Mutex<SessionToolState>>,
+) -> Option<AuditedTree> {
+    let (extra_scope, accepted_plan_self) = tool_state
+        .lock()
+        .map(|g| (g.granted_extra_scope.clone(), g.accepted_tasks.clone()))
+        .unwrap_or_default();
+    let level0_test_paths = (inv.state.effective_level == Some(0))
+        .then_some(inv.state.config.workspace.test_paths.as_slice());
+    let effective_scope = effective_session_scope(
+        inv.plan_self,
+        &inv.scope_patterns,
+        &inv.granted_scope,
+        accepted_plan_self.as_ref(),
+        &extra_scope,
+        level0_test_paths,
+    );
+    audit_tree_against_policy(
+        engine.workspace(),
+        &inv.tree,
+        &inv.base_commit,
+        &inv.state.config,
+        &effective_scope,
+        level0_test_paths,
+        inv.current_task.as_ref(),
+        inv.accepted_spec.as_ref(),
+        &inv.spec_protected_files,
+        &inv.closed_task_guards,
+        &inv.approved_judge_paths,
+    )
+    .await
+}
+
+fn checkout_not_inspected() -> ClosingVerdict {
+    ClosingVerdict::Terminal(Failure::Infra {
+        detail: "Cannot inspect the task checkout before judgment".into(),
+        retries: 0,
+    })
+}
+
+fn protected_failure(paths: Vec<String>) -> Failure {
+    let paths = paths.into_iter();
+    Failure::Protected {
+        paths: paths.map(|p| (p, "protected path".to_string())).collect(),
+    }
+}
+
 pub(crate) async fn evaluate_closing_judgment(
     engine: &Engine,
     inv: &SessionInvocation,
@@ -395,38 +447,10 @@ pub(crate) async fn evaluate_closing_judgment(
     // 3. For writer nodes: audit worktree changes against scope, protected paths, and silencers.
     let writes_tree =
         inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
+    let is_audited = writes_tree && has_checkout(&inv.tree, &inv.base_commit);
     let mut tree_had_changes = false;
-    if writes_tree && has_checkout(&inv.tree, &inv.base_commit) {
-        let (extra_scope, accepted_plan_self) = tool_state
-            .lock()
-            .map(|g| (g.granted_extra_scope.clone(), g.accepted_tasks.clone()))
-            .unwrap_or_default();
-        let level0_test_paths = (inv.state.effective_level == Some(0))
-            .then_some(inv.state.config.workspace.test_paths.as_slice());
-        let effective_scope = effective_session_scope(
-            inv.plan_self,
-            &inv.scope_patterns,
-            &inv.granted_scope,
-            accepted_plan_self.as_ref(),
-            &extra_scope,
-            level0_test_paths,
-        );
-
-        if let Some(audited) = audit_tree_against_policy(
-            engine.workspace(),
-            &inv.tree,
-            &inv.base_commit,
-            &inv.state.config,
-            &effective_scope,
-            level0_test_paths,
-            inv.current_task.as_ref(),
-            inv.accepted_spec.as_ref(),
-            &inv.spec_protected_files,
-            &inv.closed_task_guards,
-            &inv.approved_judge_paths,
-        )
-        .await
-        {
+    if is_audited {
+        if let Some(audited) = audit_of_session(engine, inv, tool_state).await {
             let AuditedTree {
                 changed,
                 out_of_scope,
@@ -452,12 +476,7 @@ pub(crate) async fn evaluate_closing_judgment(
                         "Closing judgment refused (`protected-paths`): revert modifications to protected paths: {}",
                         touched_protected.join(", ")
                     ),
-                    failure: Failure::Protected {
-                        paths: touched_protected
-                            .into_iter()
-                            .map(|p| (p, "protected path".to_string()))
-                            .collect(),
-                    },
+                    failure: protected_failure(touched_protected),
                 });
             }
             if !out_of_scope.is_empty() {
@@ -481,10 +500,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 });
             }
         } else {
-            return Ok(ClosingVerdict::Terminal(Failure::Infra {
-                detail: "Cannot inspect the task checkout before judgment".into(),
-                retries: 0,
-            }));
+            return Ok(checkout_not_inspected());
         }
     }
 
@@ -1091,6 +1107,26 @@ pub(crate) async fn evaluate_closing_judgment(
                 failure: Failure::Criteria { red: red_criteria },
             });
         }
+
+        // The commit takes what the checks wrote too.
+        if is_audited && had_specs {
+            let audited = audit_of_session(engine, inv, tool_state).await;
+            let Some(AuditedTree {
+                touched_protected, ..
+            }) = audited
+            else {
+                return Ok(checkout_not_inspected());
+            };
+            if !touched_protected.is_empty() {
+                return Ok(ClosingVerdict::Retryable {
+                    feedback: format!(
+                        "Closing judgment refused (`protected-paths`): the checks changed protected paths: {}. Revert them, and make the checks leave them as they are.",
+                        touched_protected.join(", ")
+                    ),
+                    failure: protected_failure(touched_protected),
+                });
+            }
+        }
     }
 
     // 4b. Enforce the disk ceiling over the working tree before accepting close.
@@ -1426,7 +1462,6 @@ async fn audit_tree_against_policy(
     }
 
     let mut uncond_patterns = hard_unconditional_protected_patterns(config);
-    uncond_patterns.extend(closed_settings_patterns(scope, config));
     for sp in spec_protected_files {
         if let Ok(rel) = sp.strip_prefix(tree) {
             uncond_patterns.push(rel.to_string_lossy().replace('\\', "/"));
@@ -1449,32 +1484,34 @@ async fn audit_tree_against_policy(
         .audit_tree_excluding(tree, base_commit, &audit_patterns, &ignored_markers, false)
         .ok()?;
 
-    let mut touched_protected: Vec<String> = audit
-        .touched_protected
-        .into_iter()
-        .filter(|p| {
-            if unchanged_spec_files.contains(p) {
-                return false;
-            }
-            let is_unconditional =
-                is_hard_protected_path(p) || path_matches_pattern_list(p, &uncond_patterns);
-            if is_unconditional {
-                return true;
-            }
-            !path_matches_pattern_list(p, &approved_list)
-        })
-        .collect();
-    for tampered in tampered_spec_files {
-        if !touched_protected.contains(&tampered) {
-            touched_protected.push(tampered);
-        }
-    }
     let changed: Vec<String> = audit
         .modified_files
         .iter()
         .chain(audit.untracked_files.iter())
         .cloned()
         .collect();
+    let settings = OpenedSettings::by(scope);
+    let mut touched_protected: Vec<String> = changed
+        .iter()
+        .filter(|p| {
+            if unchanged_spec_files.contains(p.as_str()) {
+                return false;
+            }
+            if is_rule_of_a_run(p) || settings.leave_closed(p) {
+                return true;
+            }
+            audit.touched_protected.contains(p)
+                && (is_hard_protected_path(p)
+                    || path_matches_pattern_list(p, &uncond_patterns)
+                    || !path_matches_pattern_list(p, &approved_list))
+        })
+        .cloned()
+        .collect();
+    for tampered in tampered_spec_files {
+        if !touched_protected.contains(&tampered) {
+            touched_protected.push(tampered);
+        }
+    }
     let out_of_scope: Vec<String> = changed
         .iter()
         .filter(|p| {
@@ -2249,20 +2286,21 @@ mod tests {
     }
 
     /// The box closes the settings of tools at the root of the tree, and the audit finds the rest:
-    /// a person opens the folders inside it too. The scope of a step about them opens them.
-    /// Reached by: `crates/domain/src/protected.rs`, `crates/engine/src/exec_loop/confinement.rs`
+    /// a person opens the folders inside it too, and a Mac finds them in any letter case. The scope
+    /// of a step about them opens them.
+    /// Reached by: `crates/domain/src/protected.rs`
     #[tokio::test]
     async fn an_audit_finds_the_settings_of_tools_that_no_scope_names() {
         let tree = Audited::new(&["web/.vscode/tasks.json", "web/main.ts"]);
-        let changed = ["web/.vscode/tasks.json", "web/main.ts", "web/.envrc"];
+        let changed = ["web/.vscode/tasks.json", "web/main.ts", "web/.Envrc"];
         tree.write(&changed, "// updated\n");
 
         let wide = tree.audit(&["**"], None).await;
         assert_eq!(
             wide.touched_protected,
-            ["web/.vscode/tasks.json", "web/.envrc"]
+            ["web/.vscode/tasks.json", "web/.Envrc"]
         );
-        let about_them = ["web/**", "web/.vscode/**", "web/.envrc"];
+        let about_them = ["web/**", "web/.vscode/**", "web/.Envrc"];
         let named = tree.audit(&about_them, None).await;
         assert_eq!(named.touched_protected, [""; 0]);
         assert_eq!(named.out_of_scope, [""; 0]);

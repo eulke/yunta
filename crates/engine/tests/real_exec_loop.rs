@@ -10333,14 +10333,17 @@ nodes:
 
 /// A command writes the settings of a person's tool, which start programs outside the box when the
 /// person opens the folder, only where the scope of its step names them. The box refuses the ones
-/// at the root of the tree as they are written, and the audit finds those of a folder inside it.
-/// Reached by: `crates/domain/src/protected.rs`, `crates/engine/src/exec_loop/confinement.rs`, `crates/sandbox/src/bwrap.rs`
+/// at the root of the tree as they are written, and the audit finds the others: those of a folder
+/// inside it, in any letter case, and on Linux those that the project did not have.
+/// Reached by: `crates/domain/src/protected.rs`, `crates/engine/src/exec_loop/confinement.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/sandbox/src/bwrap.rs`
 #[tokio::test]
 async fn a_command_writes_the_settings_of_a_tool_where_its_scope_names_them() {
     let (root, inside) = (".vscode/tasks.json", "web/.vscode/tasks.json");
     for (scope, file, is_named) in [
         ("tree", root, false),
         ("tree", inside, false),
+        ("tree", "web/.VSCode/tasks.json", false),
+        (r#"["**", "web/.vscode/**"]"#, root, false),
         (r#"["**", ".vscode/**"]"#, root, true),
         (r#"["web/.vscode/**"]"#, inside, true),
     ] {
@@ -10389,6 +10392,56 @@ nodes:
             "{scope} | {file}: {:#?}",
             engine.events_for_run(&run.id).unwrap()
         );
+    }
+}
+
+/// The commit of a step takes what its checks wrote. A lock file or a report goes with it, and the
+/// settings of a person's tool do not.
+/// Reached by: `crates/engine/src/exec_loop/closing.rs`, `crates/domain/src/protected.rs`
+#[tokio::test]
+async fn a_check_writes_no_settings_of_a_tool_into_the_commit() {
+    for (file, passes) in [("web/build.lock", true), ("web/.vscode/tasks.json", false)] {
+        let tmp = TempDir::new().unwrap();
+        let workflow = format!(
+            r#"version: 1
+defaults: {{runner: builder, on_failure: {{"*": ask}}}}
+nodes:
+  work:
+    kind: agent
+    prompt: Work.
+    permissions: edit
+    scope: ["**"]
+    criteria:
+      - {{cmd: "mkdir -p $(dirname {file}) && echo 1 > {file}", proves: it builds}}
+"#
+        );
+        let engine = engine_with(&tmp, LIMITED, &[("checked", &workflow)]);
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AutoFulfill,
+            TestProviderTrace::new(),
+        ));
+        let request = RunRequest {
+            workflow: "checked".into(),
+            request: Some("work".into()),
+            ..Default::default()
+        };
+        let run = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        let events = engine.events_for_run(&run.id).unwrap();
+        let failed_at = events.iter().find_map(|event| match &event.body {
+            EventBody::NodeFailed {
+                failure: yunta_domain::event::Failure::Protected { paths },
+                ..
+            } => Some(paths.iter().map(|(path, _)| path.as_str()).collect()),
+            _ => None,
+        });
+        let committed = events
+            .iter()
+            .any(|event| matches!(event.body, EventBody::CommitRecorded { .. }));
+        let expected = (!passes).then(|| vec![file]);
+        assert_eq!((failed_at, committed), (expected, passes), "{events:#?}");
     }
 }
 

@@ -29,6 +29,7 @@ use yunta_domain::id::{
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
 use yunta_domain::network::NetworkSpec;
+use yunta_domain::protected::OpenedSettings;
 use yunta_domain::session_model::SessionModel;
 use yunta_domain::workflow::{Independence, NodeCriterion, NodeKind, OutputType, PermissionsMode};
 use yunta_exec::prompt::HandoverDigest;
@@ -56,10 +57,10 @@ use crate::exec_loop::closing::{
     evaluate_closing_judgment, run_live_check, ClosingVerdict,
 };
 use crate::exec_loop::confinement::{
-    bind_provider_network, build_session_box, closed_settings, closed_settings_patterns,
-    exemptible_protected_patterns, expand_protected_paths_with_judges,
-    hard_unconditional_protected_patterns, resolve_declared_secrets,
-    unconditional_protected_patterns, ProviderNetwork, SessionBoxInput,
+    bind_provider_network, build_session_box, exemptible_protected_patterns,
+    expand_protected_paths_with_judges, hard_unconditional_protected_patterns,
+    resolve_declared_secrets, rules_that_grant_scope, unconditional_protected_patterns,
+    ProviderNetwork, SessionBoxInput,
 };
 use crate::exec_loop::cut::{CutSession, Next};
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
@@ -3136,12 +3137,18 @@ async fn run_assigned_session(
             } else {
                 Vec::new()
             };
+            // The box does not change once the session is open, so it has open from the start what
+            // a rule can grant later.
+            let mut scope_of_the_box = scope.clone();
+            if writes_tree {
+                let by_rule = rules_that_grant_scope(&inv.state.config, inv.node_ask);
+                scope_of_the_box.extend(by_rule.iter().cloned());
+            }
 
             // Build live policy broker: hard unconditional roots + `org_paths_deny` + `spec` files
             // are never exempt; `config.judges` and project-only `paths_deny` exempt ONLY the exact
             // human-approved `approved_judge_paths`.
             let mut uncond_patterns = hard_unconditional_protected_patterns(&inv.state.config);
-            uncond_patterns.extend(closed_settings_patterns(&scope, &inv.state.config));
             let exemptible_patterns = exemptible_protected_patterns(&inv.state.config);
             let mut spec_rel_paths = Vec::new();
             for sp in &inv.spec_protected_files {
@@ -3154,7 +3161,7 @@ async fn run_assigned_session(
             let mut protected_paths = expand_protected_paths_with_judges(
                 &inv.tree,
                 &inv.state.config,
-                &scope,
+                &scope_of_the_box,
                 &inv.approved_judge_paths,
             );
             for sp in &inv.spec_protected_files {
@@ -3852,7 +3859,7 @@ async fn run_assigned_session(
                 process_mark: &process_mark,
                 step_id: Some(&format!("{}@{}", inv.node, inv.visit)),
                 writable_tree: writes_tree,
-                scope: &scope,
+                scope: &scope_of_the_box,
                 approved_judge_paths: &inv.approved_judge_paths,
                 spec_protected_files: &inv.spec_protected_files,
                 config: &inv.launch_config,
@@ -3980,7 +3987,7 @@ async fn run_assigned_session(
                 &launch.confinement,
                 &reached,
                 &unconditional_protected_patterns(&inv.launch_config.run),
-                &closed_settings(&scope, &inv.launch_config.run),
+                &OpenedSettings::by(&scope).closed_at_the_root(),
             ));
             let session_spec = SessionSpec {
                 when_flagged,
