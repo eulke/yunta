@@ -323,7 +323,7 @@ pub fn render_metrics_summary(view: &MetricsSummaryView) -> Document {
             vec![kv_block(vec![
                 kv("total runs", f.total_runs.to_string()),
                 kv("running", f.running_runs.to_string()),
-                kv("waiting", f.waiting_runs.to_string()),
+                kv("waiting for an answer", f.waiting_runs.to_string()),
                 kv("finished", f.finished_runs.to_string()),
                 kv("delivered", f.delivered_runs.to_string()),
                 kv("median duration", format!("{} ms", f.median_duration_ms)),
@@ -334,7 +334,7 @@ pub fn render_metrics_summary(view: &MetricsSummaryView) -> Document {
         doc = doc.with(section(
             "Quality and rework",
             vec![kv_block(vec![
-                kv("reroutes", q.total_reroutes.to_string()),
+                kv("repeat visits", q.repeat_visits.said()),
                 kv("open findings", q.open_findings.to_string()),
                 kv("quarantined flaky", q.quarantined_flaky_tests.to_string()),
                 kv(

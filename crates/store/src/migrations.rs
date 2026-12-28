@@ -28,12 +28,13 @@ pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 
 /// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 15;
+pub const SCHEMA_VERSION: u32 = 16;
 
-/// Current derived-projection format version stored in `meta.projection_version`. Six, because
-/// a stored run snapshot holds every visit the run made, and one without them must be rebuilt from
-/// the log or the run would read as if it had never come back to a step.
-pub const PROJECTION_VERSION: u32 = 6;
+/// Current derived-projection format version stored in `meta.projection_version`. Seven, because a
+/// stored run snapshot holds every visit the run made, and the row of the run how many repeated. A
+/// store without them must be rebuilt from the log, or its runs would read as if they had never come
+/// back to a step.
+pub const PROJECTION_VERSION: u32 = 7;
 
 /// Maximum event rows automatically rebuilt on local SQLite startup before deferring to maintenance mode.
 pub const AUTO_REBUILD_EVENT_THRESHOLD: u64 = 50_000;
@@ -750,6 +751,12 @@ CREATE INDEX idx_side_chat_spending_day ON side_chat_spending(person, at);";
 /// state it folds with each event.
 const RUN_TURNS_SQL: &str = "ALTER TABLE runs ADD COLUMN turns_json TEXT;";
 
+const VISITS_AFTER_FAILURE_SQL: &str =
+    "ALTER TABLE runs ADD COLUMN repeat_visits_after_failure INTEGER NOT NULL DEFAULT 0;";
+const VISITS_SENT_BACK_SQL: &str =
+    "ALTER TABLE runs ADD COLUMN repeat_visits_sent_back INTEGER NOT NULL DEFAULT 0;";
+const DROP_REROUTES_SQL: &str = "ALTER TABLE runs DROP COLUMN reroutes;";
+
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
     &[MIGRATION_2_SQL],
@@ -792,6 +799,13 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         DROP_ACTIVE_BRANCHES_SQL,
     ],
     &[REAL_SPEND_SQL, RUN_TURNS_SQL],
+    &[
+        VISITS_AFTER_FAILURE_SQL,
+        "\n",
+        VISITS_SENT_BACK_SQL,
+        "\n",
+        DROP_REROUTES_SQL,
+    ],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -816,6 +830,7 @@ pub fn sqlite_migrations() -> Migrations<'static> {
         M::up(SIDE_CHAT_SQL),
         M::up_with_hook("", keep_incidents_by_work),
         M::up_with_hook("", keep_real_spend),
+        M::up_with_hook("", count_repeat_visits),
     ])
 }
 
@@ -851,6 +866,21 @@ fn keep_real_spend(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookRe
     }
     if !table_has_column(tx, "runs", "turns_json")? {
         tx.execute_batch(RUN_TURNS_SQL)?;
+    }
+    Ok(())
+}
+
+/// The columns start at zero. The log has the visits of each run, and
+/// [`crate::sqlite::rebuild_projections_on_conn`] writes them.
+fn count_repeat_visits(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
+    if !table_has_column(tx, "runs", "repeat_visits_after_failure")? {
+        tx.execute_batch(VISITS_AFTER_FAILURE_SQL)?;
+    }
+    if !table_has_column(tx, "runs", "repeat_visits_sent_back")? {
+        tx.execute_batch(VISITS_SENT_BACK_SQL)?;
+    }
+    if table_has_column(tx, "runs", "reroutes")? {
+        tx.execute_batch(DROP_REROUTES_SQL)?;
     }
     Ok(())
 }
@@ -1043,6 +1073,10 @@ fn backfill_audit_allowed_from_detail_json(
 fn backfill_pre_schema_6_run_metrics(
     tx: &rusqlite::Transaction<'_>,
 ) -> Result<(), rusqlite::Error> {
+    // Restoring an older schema marker leaves a store without the column of the routes.
+    if !table_has_column(tx, "runs", "reroutes")? {
+        return Ok(());
+    }
     let run_ids: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT DISTINCT r.run_id
@@ -2251,6 +2285,7 @@ mod tests {
             "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
             "56f555479791ddc07e52f9025224559ccae047f94888384a0fdb85d6fa8fad65",
             "6ab45b141a07572d0735d3c2f9cdff3c02449f4e938358bdd2bf708e92759a2a",
+            "b282877f700b3ae3ad4d0431c2b31ba769fff5e7532872bb8da128895afdc443",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());
@@ -2602,15 +2637,15 @@ mod tests {
         assert_eq!(denied_count, 1);
 
         // Verify runs metrics backfill.
-        let metrics: (i64, i64, i64, i64, i64) = conn
+        let metrics: (i64, i64, i64, i64) = conn
             .query_row(
-                "SELECT reroutes, confined, untrusted_gated, engine_faults, cache_read_tokens
+                "SELECT confined, untrusted_gated, engine_faults, cache_read_tokens
                  FROM runs WHERE run_id = 'run-m'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
-        assert_eq!(metrics, (1, 0, 1, 1, 300));
+        assert_eq!(metrics, (0, 1, 1, 300));
     }
 
     #[test]

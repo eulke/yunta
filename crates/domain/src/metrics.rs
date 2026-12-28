@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::spend::Usd;
+use crate::visits::RepeatVisits;
 
 /// Minimum observed failures within the window before a flaky test qualifies for quarantine.
 pub const FLAKY_QUARANTINE_MIN_FAILURES: u32 = 3;
@@ -78,7 +79,7 @@ pub struct FlowMetrics {
 /// Quality and rework quadrant summary metrics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QualityReworkMetrics {
-    pub total_reroutes: u64,
+    pub repeat_visits: RepeatVisits,
     pub open_findings: u64,
     pub quarantined_flaky_tests: u64,
     pub clean_delivery_rate_bps: u32,

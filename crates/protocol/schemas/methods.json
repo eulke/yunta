@@ -64240,17 +64240,35 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "total_reroutes": {
-                "format": "uint64",
+              "repeat_visits": {
+                "$ref": "#/$defs/RepeatVisits"
+              }
+            },
+            "required": [
+              "repeat_visits",
+              "open_findings",
+              "quarantined_flaky_tests",
+              "clean_delivery_rate_bps"
+            ],
+            "type": "object"
+          },
+          "RepeatVisits": {
+            "description": "How many times a run had to come back to a step or to a delivery check. Not in it are the tasks\nof a plan, because the step that builds them already counts, and the steps that came again with\nthe workflow they are part of, because the call does.",
+            "properties": {
+              "after_failure": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sent_back": {
+                "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               }
             },
             "required": [
-              "total_reroutes",
-              "open_findings",
-              "quarantined_flaky_tests",
-              "clean_delivery_rate_bps"
+              "after_failure",
+              "sent_back"
             ],
             "type": "object"
           },
@@ -64641,17 +64659,35 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "total_reroutes": {
-                "format": "uint64",
+              "repeat_visits": {
+                "$ref": "#/$defs/RepeatVisits"
+              }
+            },
+            "required": [
+              "repeat_visits",
+              "open_findings",
+              "quarantined_flaky_tests",
+              "clean_delivery_rate_bps"
+            ],
+            "type": "object"
+          },
+          "RepeatVisits": {
+            "description": "How many times a run had to come back to a step or to a delivery check. Not in it are the tasks\nof a plan, because the step that builds them already counts, and the steps that came again with\nthe workflow they are part of, because the call does.",
+            "properties": {
+              "after_failure": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sent_back": {
+                "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               }
             },
             "required": [
-              "total_reroutes",
-              "open_findings",
-              "quarantined_flaky_tests",
-              "clean_delivery_rate_bps"
+              "after_failure",
+              "sent_back"
             ],
             "type": "object"
           },

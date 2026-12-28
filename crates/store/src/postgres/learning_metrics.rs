@@ -5,6 +5,7 @@ use yunta_domain::learning::{LearningProposal, LearningSignal};
 use yunta_domain::metrics::{
     FlakyTestRecord, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView, QualityReworkMetrics,
 };
+use yunta_domain::visits::RepeatVisits;
 
 use crate::postgres::{get_client, pg_err, PostgresStore, POSTGRES_LEARNING_EVENTS_LOCK_KEY};
 use crate::spend::economics_of_runs;
@@ -434,7 +435,8 @@ impl PostgresStore {
                             COALESCE(SUM(CASE WHEN r.status = 'finished' THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN r.outcome = 'delivered' THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(CAST(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY GREATEST(r.updated_at_ms - r.created_at_ms, 0)) FILTER (WHERE r.status = 'finished') AS BIGINT), 0),
-                            COALESCE(SUM(r.reroutes), 0)::BIGINT,
+                            COALESCE(SUM(r.repeat_visits_after_failure), 0)::BIGINT,
+                            COALESCE(SUM(r.repeat_visits_sent_back), 0)::BIGINT,
                             COALESCE(SUM(r.open_findings), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN r.confined THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN r.untrusted_gated THEN 1 ELSE 0 END), 0)::BIGINT,
@@ -463,7 +465,8 @@ impl PostgresStore {
                             COALESCE(SUM(CASE WHEN status = 'finished' THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN outcome = 'delivered' THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(CAST(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY GREATEST(updated_at_ms - created_at_ms, 0)) FILTER (WHERE status = 'finished') AS BIGINT), 0),
-                            COALESCE(SUM(reroutes), 0)::BIGINT,
+                            COALESCE(SUM(repeat_visits_after_failure), 0)::BIGINT,
+                            COALESCE(SUM(repeat_visits_sent_back), 0)::BIGINT,
                             COALESCE(SUM(open_findings), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN confined THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN untrusted_gated THEN 1 ELSE 0 END), 0)::BIGINT,
@@ -487,13 +490,16 @@ impl PostgresStore {
             let finished_runs: i64 = row.get(3);
             let delivered_runs: i64 = row.get(4);
             let median_dur_ms: i64 = row.get(5);
-            let total_reroutes: i64 = row.get(6);
-            let open_findings: i64 = row.get(7);
-            let confined_runs: i64 = row.get(8);
-            let untrusted_gated_runs: i64 = row.get(9);
-            let engine_faults: i64 = row.get(10);
-            let spent: [i64; 5] = [row.get(11), row.get(12), row.get(13), row.get(14), row.get(15)];
-            let priced_runs: i64 = row.get(16);
+            let repeat_visits = RepeatVisits {
+                after_failure: u32::try_from(row.get::<_, i64>(6)).unwrap_or(0),
+                sent_back: u32::try_from(row.get::<_, i64>(7)).unwrap_or(0),
+            };
+            let open_findings: i64 = row.get(8);
+            let confined_runs: i64 = row.get(9);
+            let untrusted_gated_runs: i64 = row.get(10);
+            let engine_faults: i64 = row.get(11);
+            let spent: [i64; 5] = [row.get(12), row.get(13), row.get(14), row.get(15), row.get(16)];
+            let priced_runs: i64 = row.get(17);
 
             let q_row = if let Some(ref proj) = project_owned {
                 client
@@ -549,7 +555,7 @@ impl PostgresStore {
                     median_duration_ms: u64::try_from(median_dur_ms).unwrap_or(0),
                 }),
                 quality_rework: Some(QualityReworkMetrics {
-                    total_reroutes: u64::try_from(total_reroutes).unwrap_or(0),
+                    repeat_visits,
                     open_findings: u64::try_from(open_findings).unwrap_or(0),
                     quarantined_flaky_tests: u64::try_from(quarantined_flaky).unwrap_or(0),
                     clean_delivery_rate_bps: clean_bps,

@@ -11,7 +11,8 @@ import {
   isDeliveredRun,
   isFinishedRun,
 } from "./healthData";
-import { cacheSays, extraVisits, unpricedNote } from "./healthHistory";
+import { cacheSays, unpricedNote } from "./healthHistory";
+import { RepeatVisits } from "./RepeatVisits";
 
 export function HealthSnapshot({
   data,
@@ -59,7 +60,7 @@ export function HealthSnapshot({
         quality && flow?.finished_runs !== 0
           ? `${(quality.clean_delivery_rate_bps / 100).toFixed(1)}%`
           : null,
-      Reroutes: count("Reroutes", quality?.total_reroutes, (r) => extraVisits(r) > 0),
+      "Repeat visits": quality && <RepeatVisits of={quality.repeat_visits} />,
       "Open findings": count("Open findings", quality?.open_findings, (r) =>
         r.findings.some((f) => !f.settled),
       ),

@@ -59,6 +59,9 @@ const SECONDARY_SPLIT_MIN_COLS: u16 = 80;
 /// Upper list rows when Providers is stacked vertically at `60..79` columns.
 const PROVIDERS_STACKED_LIST_ROWS: u16 = 6;
 
+/// As wide as `waiting for an answer`, the longest name of a metric.
+const METRIC_NAME_WIDTH: usize = 21;
+
 /// Maximum bucket samples listed per row inside the Health `Enter` inspection pane.
 const INSPECT_BUCKETS_PER_LINE: usize = 6;
 
@@ -307,11 +310,18 @@ fn render_health_table(
 
     let mut flat: Vec<(Option<usize>, Line<'static>)> = Vec::new();
     let compact = w < 68;
+    // The narrow table gives 24 cells to the cursor, to what the metric is now and to its trend.
+    let name = if compact {
+        w.saturating_sub(24).clamp(14, METRIC_NAME_WIDTH)
+    } else {
+        METRIC_NAME_WIDTH
+    };
+    let first = name + 2;
     let hdr = if compact {
-        format!("{:<16} {:>8} {:<12}", "Metric", "Now", "Trend")
+        format!("{:<first$} {:>8} {:<12}", "Metric", "Now", "Trend")
     } else {
         format!(
-            "{:<20} {:>9} {:>9}  {:<12}  {}",
+            "{:<first$} {:>9} {:>9}  {:<12}  {}",
             "Metric", "Now", "Detail", "Trend", "Scale"
         )
     };
@@ -344,15 +354,15 @@ fn render_health_table(
         let spark = render_sparkline(&row.buckets, row.min_val, row.max_val, style);
         let text = if compact {
             format!(
-                "{cursor} {:<14} {:>8} {}",
-                truncate_to_width(&row.name, 14, theme.ellipsis()),
+                "{cursor} {:<name$} {:>8} {}",
+                truncate_to_width(&row.name, name, theme.ellipsis()),
                 row.now_label,
                 spark
             )
         } else {
             format!(
-                "{cursor} {:<18} {:>9} {:>9}  {}  {}",
-                truncate_to_width(&row.name, 18, theme.ellipsis()),
+                "{cursor} {:<name$} {:>9} {:>9}  {}  {}",
+                truncate_to_width(&row.name, name, theme.ellipsis()),
                 row.now_label,
                 row.p95_label,
                 spark,
@@ -451,35 +461,35 @@ fn render_health_inspector(
     let present = metric.buckets.iter().filter(|b| b.is_some()).count();
     let gaps = metric.buckets.len().saturating_sub(present);
     let spark = render_sparkline(&metric.buckets, metric.min_val, metric.max_val, style);
-    let mut lines = vec![
-        Line::from(Span::styled(
-            truncate_to_width(
-                &format!(
-                    "{} ({})  now: {}  detail: {}  scale: {}",
-                    metric.name,
-                    metric.unit,
-                    metric.now_label,
-                    metric.p95_label,
-                    metric.scale_label
-                ),
-                w,
-                theme.ellipsis(),
+    let mut lines = vec![Line::from(Span::styled(
+        truncate_to_width(
+            &format!(
+                "{} ({})  now: {}  detail: {}  scale: {}",
+                metric.name, metric.unit, metric.now_label, metric.p95_label, metric.scale_label
             ),
-            theme.primary(),
-        )),
-        Line::from(Span::styled(
-            truncate_to_width(
-                &format!(
-                    "Sparkline: {spark}  ({}, {})",
-                    counted(present, "sample", "samples"),
-                    counted(gaps, "gap", "gaps")
-                ),
-                w,
-                theme.ellipsis(),
-            ),
+            w,
+            theme.ellipsis(),
+        ),
+        theme.primary(),
+    ))];
+    if let Some(parts) = &metric.parts {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(parts, w, theme.ellipsis()),
             theme.body(),
-        )),
-    ];
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        truncate_to_width(
+            &format!(
+                "Sparkline: {spark}  ({}, {})",
+                counted(present, "sample", "samples"),
+                counted(gaps, "gap", "gaps")
+            ),
+            w,
+            theme.ellipsis(),
+        ),
+        theme.body(),
+    )));
 
     if metric.policy_denied {
         lines.push(Line::from(Span::styled(

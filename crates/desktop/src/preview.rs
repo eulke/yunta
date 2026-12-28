@@ -858,7 +858,10 @@ nodes:
             median_duration_ms: 485_000,
         }),
         quality_rework: Some(QualityReworkMetrics {
-            total_reroutes: 6,
+            repeat_visits: yunta_domain::visits::RepeatVisits {
+                after_failure: 5,
+                sent_back: 1,
+            },
             open_findings: 2,
             quarantined_flaky_tests: 1,
             clean_delivery_rate_bps: 8_570,

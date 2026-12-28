@@ -22,8 +22,9 @@ use serde_with::serde_as;
 
 use crate::event::{
     ActorKind, CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionResolutionHow, Event,
-    Failure,
+    EventBody, Failure,
 };
+use crate::grant::grouped;
 use crate::id::{DecisionId, NodePath, OptionId, Seq, SessionId, TaskId, Timestamp};
 use crate::mark::{Answerer, Mark, Marked};
 use crate::outline::{enumeration, step_name};
@@ -436,6 +437,32 @@ impl RepeatVisits {
     #[must_use]
     pub const fn total(self) -> u32 {
         self.after_failure.saturating_add(self.sent_back)
+    }
+
+    /// `30: 25 after a failure, 5 sent back`. One part alone is the total: `3 after a failure`.
+    #[must_use]
+    pub fn said(self) -> String {
+        let after_failure = format!("{} after a failure", grouped(self.after_failure.into()));
+        let sent_back = format!("{} sent back", grouped(self.sent_back.into()));
+        match (self.after_failure, self.sent_back) {
+            (0, 0) => "0".to_owned(),
+            (_, 0) => after_failure,
+            (0, _) => sent_back,
+            _ => format!(
+                "{}: {after_failure}, {sent_back}",
+                grouped(self.total().into())
+            ),
+        }
+    }
+
+    /// Whether `event` can raise them. A return is known as soon as its visit starts, so whoever
+    /// keeps the count of a run has nothing to do for any other event.
+    #[must_use]
+    pub const fn may_rise_with(event: &EventBody) -> bool {
+        matches!(
+            event,
+            EventBody::NodeStarted { .. } | EventBody::DeliveryJudged { .. }
+        )
     }
 }
 
@@ -1086,7 +1113,7 @@ pub(crate) fn path_of_point(point: &str) -> NodePath {
 mod tests {
     use super::*;
     use crate::event::{
-        Actor, CapKind, DecisionKind, EventBody, LimitStop, RouteRule, RoutingDecision, Surface,
+        Actor, CapKind, DecisionKind, LimitStop, RouteRule, RoutingDecision, Surface,
     };
     use crate::fold::{fold, RunState};
     use crate::grant::cap_stop;
@@ -1149,7 +1176,13 @@ mod tests {
                 actor,
                 body,
             };
+            let before = self.state.visits.repeats();
             self.state = fold(std::mem::take(&mut self.state), &event);
+            let rose = self.state.visits.repeats() != before;
+            assert!(
+                !rose || RepeatVisits::may_rise_with(&event.body),
+                "{event:?}"
+            );
         }
 
         fn log(&mut self, body: EventBody) {
@@ -2117,6 +2150,22 @@ mod tests {
             run.lines(&step("check")),
             ["1st · failed · exit 1", "2nd · done · after fix"]
         );
+    }
+
+    #[test]
+    fn repeat_visits_say_a_total_only_when_both_parts_are_in_it() {
+        let said = |after_failure, sent_back| {
+            RepeatVisits {
+                after_failure,
+                sent_back,
+            }
+            .said()
+        };
+        assert_eq!(said(0, 0), "0");
+        assert_eq!(said(3, 0), "3 after a failure");
+        assert_eq!(said(0, 1), "1 sent back");
+        assert_eq!(said(25, 5), "30: 25 after a failure, 5 sent back");
+        assert_eq!(said(1200, 1), "1,201: 1,200 after a failure, 1 sent back");
     }
 
     #[test]

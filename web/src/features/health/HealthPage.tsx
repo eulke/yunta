@@ -533,8 +533,11 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
           </p>
           <p>
             Delivery rate divides deliveries by finished runs. A successful run can finish without
-            changes. Changes in rates use percentage points (pp). Rework counts runs that visit a
-            step more than once.
+            changes. Changes in rates use percentage points (pp).
+          </p>
+          <p>
+            Repeat visits count the times that a run came back to a step or to a delivery check,
+            after a failure or because the work was sent back. Runs with rework have one or more.
           </p>
           <p>
             Cost is what the tokens of a run are worth at API prices. It leaves out the tokens of a

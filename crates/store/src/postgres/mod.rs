@@ -48,6 +48,7 @@ use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
     DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
+use yunta_domain::visits::RepeatVisits;
 
 use crate::migrations::PROJECTION_VERSION;
 use crate::postgres::migrations::{
@@ -2594,14 +2595,13 @@ fn is_steady_state_projection(body: &EventBody) -> bool {
             | EventBody::TreeLeased { .. }
             | EventBody::RunFinished { .. }
             | EventBody::RunClosed
-            | EventBody::NodeRouted { .. }
             | EventBody::FindingPosted { .. }
             | EventBody::FindingWithdrawn { .. }
             | EventBody::FindingSettled { .. }
             | EventBody::EngineFault { .. }
             | EventBody::TurnFinished { .. }
             | EventBody::PullRequestOpened { .. }
-    )
+    ) && !RepeatVisits::may_rise_with(body)
 }
 
 pub(super) async fn lock_run_xact(
@@ -2934,17 +2934,31 @@ async fn apply_event_projections_in_tx(
             tx.execute(&del_wt, &[&run_s]).await.map_err(pg_err)?;
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
-        EventBody::NodeRouted { .. } => {
+        body if RepeatVisits::may_rise_with(body) => {
+            let repeats = next_state.visits.repeats();
+            let after_failure = i64::from(repeats.after_failure);
+            let sent_back = i64::from(repeats.sent_back);
             let stmt = tx
                 .prepare_cached(
-                    "UPDATE runs SET reroutes = reroutes + 1, status = $2, outcome = $3, last_seq = $4, updated_at_ms = $5
-                     WHERE run_id = $1",
+                    "UPDATE runs SET repeat_visits_after_failure = $2, repeat_visits_sent_back = $3,
+                     status = $4, outcome = $5, last_seq = $6, updated_at_ms = $7 WHERE run_id = $1",
                 )
                 .await
                 .map_err(pg_err)?;
-            tx.execute(&stmt, &[&run_s, &status_s, &outcome_s, &seq_i, &at_ms])
-                .await
-                .map_err(pg_err)?;
+            tx.execute(
+                &stmt,
+                &[
+                    &run_s,
+                    &after_failure,
+                    &sent_back,
+                    &status_s,
+                    &outcome_s,
+                    &seq_i,
+                    &at_ms,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
         }
         EventBody::FindingPosted { .. }
         | EventBody::FindingWithdrawn { .. }

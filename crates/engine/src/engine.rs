@@ -3792,6 +3792,7 @@ impl Engine {
         summary: &MetricsSummaryView,
     ) {
         use prometheus_client::metrics::counter::Counter;
+        use prometheus_client::metrics::family::Family;
         use prometheus_client::metrics::gauge::Gauge;
         use std::sync::atomic::AtomicU64;
 
@@ -3817,12 +3818,20 @@ impl Engine {
             );
         }
         if let Some(ref q) = summary.quality_rework {
-            let reroutes = Counter::<u64>::default();
-            reroutes.inc_by(q.total_reroutes);
+            let repeat_visits = Family::<[(&str, &str); 1], Counter>::default();
+            for (reason, visits) in [
+                ("after_failure", q.repeat_visits.after_failure),
+                ("sent_back", q.repeat_visits.sent_back),
+            ] {
+                let visits = u64::from(visits);
+                repeat_visits
+                    .get_or_create(&[("reason", reason)])
+                    .inc_by(visits);
+            }
             registry.register(
-                "yunta_factory_reroutes",
-                "Total workflow reroutes triggered by failures or rejections",
-                reroutes,
+                "yunta_factory_repeat_visits",
+                "Times a run came back to a step or to a delivery check",
+                repeat_visits,
             );
 
             let findings = Gauge::<i64>::default();

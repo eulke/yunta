@@ -3219,6 +3219,23 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
     );
 }
 
+#[test]
+fn a_value_inside_another_says_its_place_in_tsv() {
+    let summary = json!({
+        "flow": { "total_runs": 30, "delivered_runs": 4 },
+        "quality_rework": {
+            "repeat_visits": { "after_failure": 25, "sent_back": 5 },
+            "open_findings": 1,
+            "by_project": {}
+        }
+    });
+    assert_eq!(
+        format_generic_tsv(&summary),
+        "flow\ttotal_runs=30;delivered_runs=4\n\
+         quality_rework\trepeat_visits.after_failure=25;repeat_visits.sent_back=5;open_findings=1;by_project=\n"
+    );
+}
+
 /// The exit code of a blocked preflight says whose fix it is, by the kind of each issue, and
 /// `yunta run` prints the report `run.start` is refused by, with the same code, whether its
 /// preflight passed or blocked: the start alone says whether the run starts.

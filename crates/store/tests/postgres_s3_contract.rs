@@ -2844,6 +2844,137 @@ fn postgres_confined_runs_follow_the_launch_record() {
     );
 }
 
+/// Health adds up how many times each run came back, after a failure and after somebody sent the
+/// work back. The stored count is the one the log folds to after every event, and also once the
+/// tables are rebuilt.
+/// Reached by: `crates/domain/src/visits.rs`, `crates/store/src/sqlite.rs`,
+/// `crates/store/src/postgres/mod.rs`
+fn repeat_visits_follow_the_log(store: &ControlStore) {
+    use yunta_domain::event::{
+        CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, DecisionResolutionHow,
+        Failure, RouteRule, RoutingDecision,
+    };
+    use yunta_domain::visits::RepeatVisits;
+
+    let node = |name: &str| NodePath::parse(name).unwrap();
+    let starts = |name: &str, visit| EventBody::NodeStarted {
+        node: node(name),
+        visit,
+        base_commit: "abc1234".into(),
+        reads: Vec::new(),
+        run_changed_digest: None,
+    };
+    let finishes = |name: &str, visit| EventBody::NodeFinished {
+        node: node(name),
+        visit,
+        outputs: BTreeMap::new(),
+    };
+    let fails = |name: &str, visit| EventBody::NodeFailed {
+        node: node(name),
+        visit,
+        failure: Failure::Command {
+            exit_code: Some(1),
+            output: None,
+        },
+    };
+    let judges = |verdict| EventBody::DeliveryJudged {
+        step: StepId::derive(&NodePath::delivery(), 1, None, StepKind::Judge, 1),
+        commit: "abc1234".into(),
+        delivery_point: NodePath::delivery().as_str().into(),
+        results: vec![CriterionJudgment {
+            name: "invariant:lint".into(),
+            verdict,
+            output: None,
+            duration_ms: 1,
+            reused: false,
+            phase: CriterionPhase::Head,
+            red_on_base: false,
+        }],
+        includes_enclosing_invariants: false,
+    };
+    let decision = DecisionId::from_parts(1_700_000_300_000, 1);
+    let adjust = OptionId::parse("adjust").unwrap();
+    let opens = EventBody::DecisionOpened {
+        decision: decision.clone(),
+        decision_kind: DecisionKind::Gate,
+        node: node("review"),
+        menu: Vec::new(),
+        commit: None,
+        expires_at: None,
+        parked_session: None,
+        discarded_auto: None,
+        allowed_approvers: None,
+    };
+    let answers = EventBody::DecisionResolved {
+        decision,
+        option: adjust.clone(),
+        text: None,
+        how: DecisionResolutionHow::Person,
+        checked_revision: None,
+    };
+    let sends_back = EventBody::NodeRouted {
+        from: node("review"),
+        to: node("check"),
+        round: 1,
+        rule: RouteRule::Option {
+            of: RoutingDecision::Gate,
+            option: adjust,
+        },
+    };
+
+    let run = RunId::from_parts(1_700_000_300_000, 1);
+    let created = run_created_event(&run);
+    store.append(&created).unwrap();
+    let stored = || {
+        let summary = store.compute_metrics_summary().unwrap();
+        let repeats: RepeatVisits = summary.quality_rework.unwrap().repeat_visits;
+        (repeats.after_failure, repeats.sent_back)
+    };
+    let mut last = 1;
+    for (then, events) in [
+        ((0, 0), vec![starts("check", 1), fails("check", 1)]),
+        ((1, 0), vec![starts("check", 2), fails("check", 2)]),
+        ((2, 0), vec![starts("check", 3)]),
+        (
+            (2, 0),
+            vec![finishes("check", 3), starts("review", 1), opens],
+        ),
+        ((2, 0), vec![answers, finishes("review", 1), sends_back]),
+        ((2, 1), vec![starts("check", 4), finishes("check", 4)]),
+        ((2, 1), vec![judges(CriterionVerdict::Red { exit_code: 1 })]),
+        ((3, 1), vec![judges(CriterionVerdict::Green)]),
+    ] {
+        let said = format!("{events:?}");
+        let engine = events.into_iter().map(|body| (Actor::engine(), body));
+        let appended = store.append_checked_batch(&run, last, created.at, engine.collect());
+        last += u64::try_from(appended.unwrap().unwrap().len()).unwrap();
+        assert_eq!(stored(), then, "{said}");
+    }
+    store.rebuild_projections().unwrap();
+    assert_eq!(stored(), (3, 1));
+}
+
+#[test]
+fn sqlite_repeat_visits_follow_the_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    repeat_visits_follow_the_log(&ControlStore::open_sqlite(tmp.path().join("visits.db")).unwrap());
+}
+
+#[test]
+fn postgres_repeat_visits_follow_the_log() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    repeat_visits_follow_the_log(
+        &ControlStore::connect_postgres(PostgresConfig {
+            dsn,
+            schema: unique_test_schema("visits"),
+            ..PostgresConfig::default()
+        })
+        .unwrap(),
+    );
+}
+
 fn gateway_reservations(open: impl Fn() -> yunta_store::backend::ControlStore) {
     let run = "gateway-balance";
     let first = open();

@@ -39,6 +39,8 @@ pub struct HealthMetricRow {
     pub unit: &'static str,
     pub now_label: String,
     pub p95_label: String,
+    /// What the count is made of, for whoever opens the row.
+    pub parts: Option<String>,
     pub scale_label: String,
     pub min_val: f64,
     pub max_val: f64,
@@ -138,7 +140,7 @@ impl HealthState {
         let clean_pct = quality.map_or(0.0, |q| {
             f64::from(q.clean_delivery_rate_bps) / BPS_PER_PERCENT
         });
-        let reroutes = quality.map_or(0, |q| q.total_reroutes);
+        let repeats = quality.map_or(0, |q| u64::from(q.repeat_visits.total()));
         let open_findings = quality.map_or(0, |q| q.open_findings);
 
         let confined = harness.map_or(0, |h| h.confined_runs);
@@ -222,6 +224,7 @@ impl HealthState {
                 } else {
                     format!("{:.1}s", med_sec)
                 },
+                parts: None,
                 scale_label: format!("0-{max_active:.0}"),
                 min_val: 0.0,
                 max_val: max_active,
@@ -234,7 +237,7 @@ impl HealthState {
             },
             HealthMetricRow {
                 quadrant: "Flow",
-                name: "waiting gates".to_string(),
+                name: "waiting for an answer".to_string(),
                 unit: "runs",
                 now_label: if flow_denied {
                     "denied".to_string()
@@ -246,6 +249,7 @@ impl HealthState {
                 } else {
                     flow.map_or_else(|| "0".to_string(), |f| f.delivered_runs.to_string())
                 },
+                parts: None,
                 scale_label: format!("0-{max_wait:.0}"),
                 min_val: 0.0,
                 max_val: max_wait,
@@ -275,6 +279,7 @@ impl HealthState {
                         self.flaky.iter().filter(|f| f.quarantined).count()
                     )
                 },
+                parts: None,
                 scale_label: "0-100%".to_string(),
                 min_val: 0.0,
                 max_val: 100.0,
@@ -283,21 +288,24 @@ impl HealthState {
             },
             HealthMetricRow {
                 quadrant: "Quality",
-                name: "rework & findings".to_string(),
+                name: "repeats & findings".to_string(),
                 unit: "count",
                 now_label: if quality_denied {
                     "denied".to_string()
                 } else {
-                    format!("{reroutes}/{open_findings}")
+                    format!("{repeats}/{open_findings}")
                 },
                 p95_label: if quality_denied {
                     "-".to_string()
                 } else {
                     format!("{} open", open_findings)
                 },
-                scale_label: format!("0-{}", (reroutes + open_findings).max(5)),
+                parts: quality
+                    .filter(|q| q.repeat_visits.total() > 0)
+                    .map(|q| format!("repeat visits  {}", q.repeat_visits.said())),
+                scale_label: format!("0-{}", (repeats + open_findings).max(5)),
                 min_val: 0.0,
-                max_val: ((reroutes + open_findings).max(5)) as f64,
+                max_val: ((repeats + open_findings).max(5)) as f64,
                 buckets: rework_buckets,
                 policy_denied: quality_denied,
             },
@@ -318,6 +326,7 @@ impl HealthState {
                         |h| format!("{} gated", h.untrusted_gated_runs),
                     )
                 },
+                parts: None,
                 scale_label: format!("0-{}", confined.max(4)),
                 min_val: 0.0,
                 max_val: (confined.max(4)) as f64,
@@ -338,6 +347,7 @@ impl HealthState {
                 } else {
                     counted(faults as usize, "fault", "faults")
                 },
+                parts: None,
                 scale_label: format!("0-{max_faults:.0}"),
                 min_val: 0.0,
                 max_val: max_faults,
@@ -350,6 +360,7 @@ impl HealthState {
                 unit: "$",
                 now_label: or_denied(cost_per_run.reading()),
                 p95_label: of_the_total(|e| e.cost.reading()),
+                parts: None,
                 scale_label: format!("0-${max_cost:.2}"),
                 min_val: 0.0,
                 max_val: max_cost,
@@ -362,6 +373,7 @@ impl HealthState {
                 unit: "% of what models were sent",
                 now_label: or_denied(format!("{cache_pct:.1}%")),
                 p95_label: of_the_total(|e| tokens_reading(e.input_tokens)),
+                parts: None,
                 scale_label: "0-100%".to_string(),
                 min_val: 0.0,
                 max_val: 100.0,
@@ -377,6 +389,7 @@ impl HealthState {
                 unit: "tokens",
                 now_label: tokens_reading(unpriced),
                 p95_label: of_the_total(|e| tokens_reading(e.tokens)),
+                parts: None,
                 scale_label: format!("0-{}", tokens_reading(max_unpriced as u64)),
                 min_val: 0.0,
                 max_val: max_unpriced,
@@ -470,14 +483,9 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
             }
         }
         let open_findings = run.findings.iter().filter(|f| !f.settled).count() as f64;
-        let reroutes = run
-            .route
-            .nodes
-            .iter()
-            .map(|node| f64::from(node.visits.saturating_sub(1)))
-            .sum::<f64>();
+        let repeats = f64::from(run.repeat_visits.total());
         if let Some(slot) = rework_findings.get_mut(bucket) {
-            *slot = Some(slot.unwrap_or(0.0) + open_findings + reroutes);
+            *slot = Some(slot.unwrap_or(0.0) + open_findings + repeats);
         }
         if !run.sessions.is_empty() {
             // A run is confined while every session it opened launched inside the OS sandbox,

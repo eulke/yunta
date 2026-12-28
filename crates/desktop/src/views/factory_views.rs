@@ -3880,7 +3880,7 @@ fn render_flow_card(f: &FlowMetrics, theme: &DesktopTheme) -> gpui::Div {
             metric(f.total_runs, "total run", "total runs")
         ),
         &format!(
-            "running: {} | waiting: {} | median: {}s",
+            "running: {} | waiting for an answer: {} | median: {}s",
             f.running_runs, f.waiting_runs, median_s
         ),
         bars,
@@ -3892,7 +3892,10 @@ fn render_quality_card(q: &QualityReworkMetrics, theme: &DesktopTheme) -> gpui::
     let pct = (q.clean_delivery_rate_bps as f32) / 100.0;
     let bars = vec![
         (pct, theme.tone_success_fg()),
-        ((q.total_reroutes as f32) * 10.0, theme.tone_warning_fg()),
+        (
+            (q.repeat_visits.total() as f32) * 10.0,
+            theme.tone_warning_fg(),
+        ),
         ((q.open_findings as f32) * 10.0, theme.tone_danger_fg()),
         (
             (q.quarantined_flaky_tests as f32) * 10.0,
@@ -3903,8 +3906,10 @@ fn render_quality_card(q: &QualityReworkMetrics, theme: &DesktopTheme) -> gpui::
         "QUALITY & REWORK",
         &format!("{pct:.1}% clean delivery"),
         &format!(
-            "reroutes: {} | open findings: {} | flaky: {}",
-            q.total_reroutes, q.open_findings, q.quarantined_flaky_tests
+            "repeat visits: {} | open findings: {} | flaky: {}",
+            q.repeat_visits.total(),
+            q.open_findings,
+            q.quarantined_flaky_tests
         ),
         bars,
         theme,
@@ -4087,7 +4092,7 @@ fn render_health_table(
         rows.push(("Flow", "Delivered runs", f.delivered_runs.to_string()));
         rows.push((
             "Flow",
-            "Running / Waiting",
+            "Running / Waiting for an answer",
             format!("{} / {}", f.running_runs, f.waiting_runs),
         ));
         rows.push((
@@ -4104,7 +4109,7 @@ fn render_health_table(
             "Clean delivery rate",
             format!("{:.1}%", (q.clean_delivery_rate_bps as f32) / 100.0),
         ));
-        rows.push(("Quality", "Total reroutes", q.total_reroutes.to_string()));
+        rows.push(("Quality", "Repeat visits", q.repeat_visits.said()));
         rows.push(("Quality", "Open findings", q.open_findings.to_string()));
         rows.push((
             "Quality",

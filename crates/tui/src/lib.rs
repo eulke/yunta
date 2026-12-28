@@ -738,7 +738,10 @@ mod tests {
                 median_duration_ms: 14_200,
             }),
             quality_rework: Some(QualityReworkMetrics {
-                total_reroutes: 1,
+                repeat_visits: yunta_domain::visits::RepeatVisits {
+                    after_failure: 2,
+                    sent_back: 1,
+                },
                 open_findings: 2,
                 quarantined_flaky_tests: 1,
                 clean_delivery_rate_bps: 9450,
@@ -772,7 +775,7 @@ mod tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
         app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
         let inspected = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
-        assert!(inspected.contains("waiting gates"));
+        assert!(inspected.contains("Inspect Flow waiting for an answer"));
         assert!(inspected.contains("gaps"));
 
         // ASCII theme keeps Health 100% ASCII with zero Braille leak.
@@ -782,6 +785,17 @@ mod tests {
             grid_asc.is_ascii(),
             "Health ASCII view leaked non-ASCII:\n{grid_asc}"
         );
+        for whole in [
+            "waiting for an answer        1",
+            "repeats & findings         3/2",
+        ] {
+            assert!(grid_asc.contains(whole), "{whole}:\n{grid_asc}");
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        let opened = assert_exact_grid_geometry(&mut app, 60, 24, &asc);
+        let why = "repeat visits  3: 2 after a failure, 1 sent back";
+        assert!(opened.contains(why), "{why}:\n{opened}");
 
         // Policy-disabled state displays calm explanation without fabricated numbers.
         let _ = app.apply_news(News::MetricsPolicyDisabled(

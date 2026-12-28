@@ -7,7 +7,7 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | Flag | Environment variable | Purpose |
 | --- | --- | --- |
 | `--json` | — | Print raw protocol JSON views instead of formatted terminal output |
-| `--tsv` | — | Print headerless tab-separated records with zero ANSI escape sequences |
+| `--tsv` | — | Print headerless tab-separated records with zero ANSI escape sequences. A field with several values holds `name=value` pairs split by `;`, such as `repeat_visits.after_failure=25;open_findings=1` |
 | `--color <auto\|always\|never>` | `NO_COLOR` | Control ANSI terminal color output |
 | `--glyphs <auto\|unicode\|ascii>` | `YUNTA_GLYPHS` | Select Unicode or 7-bit ASCII boxes and sparklines |
 | `--socket <path>` | `YUNTA_SOCKET` | Connect to a specific local Unix daemon socket |

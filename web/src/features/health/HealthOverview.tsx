@@ -12,7 +12,6 @@ import {
   cacheSays,
   cards,
   display,
-  extraVisits,
   type Metric,
   metrics,
   type Report,
@@ -20,6 +19,7 @@ import {
   totals,
   unpricedNote,
 } from "./healthHistory";
+import { RepeatVisits, repeatVisitsOf, totalRepeats } from "./RepeatVisits";
 
 type Inspect = (selection: Inspection) => void;
 export function Breakdown({ title, rows }: { title: string; rows: Record<string, ReactNode> }) {
@@ -131,14 +131,15 @@ function Detail({
             <Breakdown
               title="Rework"
               rows={{
-                "Extra node visits": stats.extra,
+                "Repeat visits":
+                  stats.visits === null ? null : <RepeatVisits of={repeatVisitsOf(runs)} />,
                 "Open findings": metricLink("Open findings", stats.open, (r) =>
                   r.findings.some((f) => !f.settled),
                 ),
-                "Runs with repeated steps": metricLink(
-                  "Repeated steps",
+                "Runs with rework": metricLink(
+                  "Runs with rework",
                   stats.repeated,
-                  (r) => extraVisits(r) > 0,
+                  (r) => totalRepeats(r.repeat_visits) > 0,
                 ),
               }}
             />
@@ -151,7 +152,7 @@ function Detail({
               }}
             />
           </div>
-          <p>Extra visits can be intentional. Inspect the route before changing the workflow.</p>
+          <p>Repeat visits can be intentional. Inspect the route before changing the workflow.</p>
         </>
       ) : (
         <>
@@ -178,7 +179,7 @@ function Detail({
       )}
       {!denied.has("quality_rework") && (
         <>
-          <h2>Runs with and without repeated steps</h2>
+          <h2>Runs with and without repeat visits</h2>
           <div className="health-table">
             <table>
               <thead>
@@ -190,8 +191,10 @@ function Detail({
                 </tr>
               </thead>
               <tbody>
-                {["Single pass", "Repeated steps"].map((title, i) => {
-                  const items = runs.filter((r) => Boolean(extraVisits(r)) === Boolean(i));
+                {["Single pass", "Repeat visits"].map((title, i) => {
+                  const items = runs.filter(
+                    (r) => totalRepeats(r.repeat_visits) > 0 === Boolean(i),
+                  );
                   const row = totals(items, denied);
                   return (
                     <tr key={title}>
@@ -255,7 +258,7 @@ export function HealthOverview({
     .map((k) => (k === "median" && workflow ? "total" : k))
     .filter(
       (k) =>
-        !(denied.has("quality_rework") && (k === "repeat" || k === "extra")) &&
+        !(denied.has("quality_rework") && (k === "repeat" || k === "visits")) &&
         !(
           denied.has("economics") &&
           (k === "cost" || k === "unit" || k === "avg" || k === "tokens")

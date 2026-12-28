@@ -13,13 +13,13 @@ import {
   contributes,
   dateLabel,
   display,
-  extraVisits,
   type Metric,
   metrics,
   totals,
   unpricedNote,
   usedBy,
 } from "./healthHistory";
+import { totalRepeats } from "./RepeatVisits";
 
 export interface Inspection {
   title: string;
@@ -141,7 +141,7 @@ export function HealthRuns({
         <ul>
           {rows.slice(index * 12, index * 12 + 12).map((run) => {
             const time = decodeUlidTimestampMs(run.id);
-            const visits = denied.has("quality_rework") ? null : extraVisits(run);
+            const visits = denied.has("quality_rework") ? 0 : totalRepeats(run.repeat_visits);
             return (
               <li key={run.id}>
                 <Link
@@ -157,7 +157,7 @@ export function HealthRuns({
                     <small>
                       {extractProjectName(run)}
                       {time !== null ? ` · ${dateLabel(time)}` : ""}
-                      {visits ? ` · ${counted(visits, "extra visit", "extra visits")}` : ""}
+                      {visits ? ` · ${counted(visits, "repeat visit", "repeat visits")}` : ""}
                     </small>
                   </span>
                   {economic && run.usage.meter ? (

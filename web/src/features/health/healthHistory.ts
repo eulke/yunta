@@ -1,6 +1,7 @@
 import { decodeUlidTimestampMs, formatDollars, formatTokens, microsOf } from "../../lib/format";
 import type { RunView } from "../../protocol/generated";
 import { formatDurationMs, isDeliveredRun, isFinishedRun } from "./healthData";
+import { totalRepeats } from "./RepeatVisits";
 
 /** Keep each rolling interval exactly 24 hours even at a daylight saving boundary. */
 export const DAY_MS = 86_400_000;
@@ -13,27 +14,23 @@ export const metrics = {
   rate: ["Delivery rate", "Delivered ÷ finished", 1],
   median: ["Median duration", "Finished runs only", -1],
   unit: ["Cost / delivery", "Cost ÷ deliveries", -1],
-  repeat: ["Runs with rework", "Extra node visits", -1],
+  repeat: ["Runs with rework", "One or more repeat visits", -1],
   total: ["Runs", "Runs started", 0],
   delivered: ["Deliveries", "Delivered runs", 0],
   closed: ["Closed runs", "Closed without outcome", 0],
   tokens: ["Tokens", "All runs", 0],
   cost: ["Cost", "All runs", 0],
   avg: ["Tokens / run", "Tokens ÷ runs", -1],
-  extra: ["Extra visits", "Visits beyond the first", -1],
+  visits: ["Repeat visits", "After a failure or sent back", -1],
 } as const;
 
 export type Metric = keyof typeof metrics;
 export const cards: Record<Report, Metric[]> = {
   Overview: ["rate", "median", "unit", "repeat"],
   Volume: ["total", "delivered", "closed", "tokens"],
-  Quality: ["rate", "repeat", "extra", "total"],
+  Quality: ["rate", "repeat", "visits", "total"],
   Cost: ["unit", "cost", "avg", "tokens"],
 };
-
-export function extraVisits(run: RunView) {
-  return run.route.nodes.reduce((sum, node) => sum + Math.max(0, node.visits - 1), 0);
-}
 
 /** What some runs used. The cost is in millionths of a dollar and leaves `unpriced` tokens out. */
 interface UsedByRuns {
@@ -84,7 +81,7 @@ export function totals(
   const finished = count(isFinishedRun);
   const delivered = count(isDeliveredRun);
   const quality = !denied.has("quality_rework");
-  const visits = quality ? runs.map(extraVisits) : [];
+  const visits = quality ? runs.map((run) => totalRepeats(run.repeat_visits)) : [];
   const repeated = quality ? visits.filter(Boolean).length : null;
   const used = denied.has("economics") ? null : usedBy(runs);
   const tokens = used?.tokens ?? null;
@@ -104,7 +101,7 @@ export function totals(
     noChanges: count((r) => r.outcome === "no_changes"),
     rate: finished ? (100 * delivered) / finished : null,
     repeat: total && repeated !== null ? (100 * repeated) / total : null,
-    extra: quality ? visits.reduce((sum, v) => sum + v, 0) : null,
+    visits: quality ? visits.reduce((sum, v) => sum + v, 0) : null,
     open: quality
       ? runs.reduce((sum, r) => sum + r.findings.filter((f) => !f.settled).length, 0)
       : null,
@@ -196,8 +193,8 @@ export function contributes(metric: Metric, run: RunView) {
       return isDeliveredRun(run);
     case "closed":
       return run.status === "closed" && !run.outcome;
-    case "extra":
-      return extraVisits(run) > 0;
+    case "visits":
+      return totalRepeats(run.repeat_visits) > 0;
     default:
       return true;
   }

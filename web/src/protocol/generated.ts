@@ -3412,7 +3412,7 @@ export type QualityReworkMetrics = {
   clean_delivery_rate_bps: number;
   open_findings: number;
   quarantined_flaky_tests: number;
-  total_reroutes: number;
+  repeat_visits: RepeatVisits;
 };
 
 export type QuestionItem = {

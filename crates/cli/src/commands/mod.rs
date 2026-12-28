@@ -1620,9 +1620,21 @@ fn tsv_scalar(val: &Value) -> String {
             .join(","),
         Value::Object(map) => map
             .iter()
-            .map(|(k, v)| format!("{k}={}", tsv_scalar(v)))
+            .flat_map(|(key, value)| tsv_pairs(key, value))
             .collect::<Vec<_>>()
             .join(";"),
+    }
+}
+
+/// `key=value`. What an object holds inside another is `key.inner=value`, so a script that splits a
+/// field on `;` and `=` finds each value with its place.
+fn tsv_pairs(key: &str, value: &Value) -> Vec<String> {
+    match value {
+        Value::Object(inner) if !inner.is_empty() => inner
+            .iter()
+            .flat_map(|(name, value)| tsv_pairs(&format!("{key}.{name}"), value))
+            .collect(),
+        _ => vec![format!("{key}={}", tsv_scalar(value))],
     }
 }
 
