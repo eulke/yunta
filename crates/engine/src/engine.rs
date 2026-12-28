@@ -8760,6 +8760,7 @@ impl Engine {
         let mut denied_loopback_ports = self.all_denied_loopback_ports();
         let mut network: Option<crate::exec_loop::confinement::ProviderNetwork> = None;
         let mut base_url: Option<(String, String)> = None;
+        let mut gateway_is_ours = false;
         if let Some(raw_provider) = provider.map(str::trim).filter(|s| !s.is_empty()) {
             let pid = yunta_domain::id::ProviderId::parse(raw_provider).map_err(|_| {
                 crate::refusal::launch_refusal(
@@ -8808,6 +8809,10 @@ impl Engine {
             })?;
             denied_loopback_ports.clone_from(&resolved.denied_loopback_ports);
             base_url = resolved.command_base_url();
+            gateway_is_ours = matches!(
+                resolved.gateway,
+                Some(yunta_providers::launch::ResolvedProviderGateway::Builtin { .. })
+            );
             network = Some(bound);
         }
 
@@ -8832,9 +8837,12 @@ impl Engine {
                 config: &cfg,
                 secrets: &BTreeMap::new(),
                 proxy: proxy_ep.as_ref(),
-                // Opened below: with a provider, `localhost` is where its gateway may listen, and
-                // only the proxy reaches that port.
-                localhost: false,
+                localhost: crate::exec_loop::confinement::network_of_step(
+                    None,
+                    &cfg.run,
+                    active_policy.as_ref(),
+                )
+                .localhost,
                 external_sandbox: self.external_sandbox,
                 helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
                 host_paths: &self.host_paths,
@@ -8858,9 +8866,11 @@ impl Engine {
                 return Err(err);
             }
         };
-        conf.loopback_ipc =
-            crate::exec_loop::confinement::network_of_step(None, &cfg.run, active_policy.as_ref())
-                .localhost;
+        if gateway_is_ours {
+            // It listens on this machine, and only the proxy reaches its port.
+            conf.env
+                .retain(|name, _| !name.eq_ignore_ascii_case("NO_PROXY"));
+        }
         conf.denied_loopback_ports = denied_loopback_ports;
         if let Some(network) = network.as_mut() {
             conf.pinned_loopback = std::mem::take(&mut network.pinned_loopback);

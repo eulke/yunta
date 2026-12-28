@@ -38,4 +38,5 @@ pub mod process;
 pub mod proxy;
 pub mod refusal;
 pub mod seatbelt;
+mod sight;
 pub mod tools_home;

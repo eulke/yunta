@@ -134,6 +134,16 @@ impl SandboxBackend {
             Self::Bubblewrap => false,
         }
     }
+
+    /// Whether a box of this backend has ports of its own. Its programs start servers there and
+    /// reach them with no permission, and neither meets a port of this machine.
+    #[must_use]
+    pub const fn has_ports_of_its_own(self) -> bool {
+        match self {
+            Self::Bubblewrap => true,
+            Self::Seatbelt | Self::External => false,
+        }
+    }
 }
 
 /// What `session_opened` records of how the CLI was launched: the host config in force, which a

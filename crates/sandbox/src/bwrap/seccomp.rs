@@ -12,11 +12,6 @@
 //!
 //! The filter is written out here, for every machine in one. The libraries that write them end a
 //! program of 32 bits, which makes the same calls with other numbers.
-//!
-//! `bwrap` reads the filter from a descriptor that it inherits, and so does every other program
-//! that starts while the descriptor is open. A box that had the one of another could read from it,
-//! and the other `bwrap` would find the filter begun, or nothing. So a box starts alone, for as
-//! long as its filter is open.
 
 /// The families of socket that a box makes: Unix, IPv4, IPv6, and netlink, which tells a program
 /// the addresses of its own network.
@@ -186,38 +181,28 @@ fn filter() -> Vec<u8> {
         .collect()
 }
 
-/// The filter in a descriptor for the one `bwrap` that starts while this lives.
+/// The filter in a descriptor for the one `bwrap` that starts while this lives. Every program that
+/// starts meanwhile has it too, so only [`super::start`] opens one.
 #[cfg(target_os = "linux")]
-pub(crate) struct OpenFilter {
-    file: std::fs::File,
-    _alone: std::sync::MutexGuard<'static, ()>,
-}
+pub(super) struct OpenFilter(std::fs::File);
 
 #[cfg(target_os = "linux")]
 impl OpenFilter {
-    /// Waits for the box that is starting, if there is one.
-    pub(crate) fn new() -> std::io::Result<Self> {
+    pub(super) fn new() -> std::io::Result<Self> {
         use std::io::{Seek, Write};
-        static STARTING: yunta_blocking::Mutex<()> = yunta_blocking::Mutex::new(());
 
-        let alone = STARTING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Without `CLOEXEC`, because this is the way it reaches `bwrap`.
         let file = rustix::fs::memfd_create("seccomp", rustix::fs::MemfdFlags::empty())?;
         let mut file = std::fs::File::from(file);
         file.write_all(&filter())?;
         file.rewind()?;
-        Ok(Self {
-            file,
-            _alone: alone,
-        })
+        Ok(Self(file))
     }
 
     /// What tells `bwrap` where its filter is.
-    pub(crate) fn arguments(&self) -> [String; 2] {
+    pub(super) fn arguments(&self) -> [String; 2] {
         use std::os::fd::AsRawFd;
-        ["--seccomp".to_string(), self.file.as_raw_fd().to_string()]
+        ["--seccomp".to_string(), self.0.as_raw_fd().to_string()]
     }
 }
 

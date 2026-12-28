@@ -124,7 +124,9 @@ Set `limits.judgment_timeout` (default `10m`, e.g. `90s` or `15m`) to bound any 
 
 - **Where it goes:** on a step of kind `agent`, `tasks` or `command`, and on a command under `commands:`. `network.hosts` in the configuration speaks for all of them. Its hosts are open to every agent session, and its `localhost` to every step, command and check, except a step with `network: none` and a command with `network: []`.
 - **`localhost` is for tests that start a server:** a web application, a database, a browser. Some tools talk to themselves over a port and stop without it, as Gradle does. A check that runs one of the `commands:` gets what that command declares. A check written as a shell line gets `localhost` only from `network.hosts`.
-- **It opens no server of yours on macOS:** a port where somebody listens when the step starts stays closed, so a test never reaches the database you work with. A program that starts to listen later can be reached. On Linux each step has ports of its own. Declare the word for both.
+- **It opens no server of yours on macOS:** a port that a program has when the step starts stays closed, so a test never reaches the database you work with. A program that starts to listen later can be reached.
+- **A server of the step needs a free port on macOS:** on one that you already use it gets `Permission denied`, and not `Address already in use`. A tool that tries the next port only after the second message stops there, so give it another port, or port `0`, which takes any that is free.
+- **On Linux each step has ports of its own:** it starts servers with the word or without it, and never meets yours. Declare the word anyway, so that the workflow also runs on macOS.
 - **No port and no address:** write `localhost`, not `localhost:3000` nor `127.0.0.1`. The word opens every free port.
 
 ## Runner configuration (`model` and `effort`)

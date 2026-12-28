@@ -41,9 +41,9 @@
 //! server listens on every address: no rule tells it from one on `127.0.0.1`.
 //!
 //! Every box of this machine shares its ports, with each other and with the programs of the
-//! person. One that may use local ports is for servers of its own, so the ports where somebody
-//! listens when it starts are closed to it: a database, the Docker API, a server that another box
-//! left running. A program that starts to listen later can be reached.
+//! person. One that may use local ports is for servers of its own, so the ports that somebody has
+//! when it starts are closed to it, to connect and to listen: a database, the Docker API, a server
+//! that another box left running. A program that starts to listen later can be reached.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ use crate::confinement::{
     verify_declared_paths, verify_no_nested_writable_link, verify_no_protected_symlink_escapes,
     Confinement, Network, ProxyEndpoint, SandboxError, SystemPart, WrappedCommand,
 };
-use crate::ports::ports_in_use;
+use crate::ports::{ports_in_use, Port};
 use crate::refusal::Limit;
 use yunta_domain::launch::SandboxBackend;
 
@@ -65,7 +65,7 @@ pub const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
 /// `/var`: the time zone, which developer tools `git` and `python3` stand for, and which shell
 /// `sh` is. Without them `git` does not run, and macOS asks the person at the screen to install
 /// the tools they have. All are links and tables of the system.
-const SYSTEM_PLACES: [&str; 3] = [
+pub(crate) const SYSTEM_PLACES: [&str; 3] = [
     "/private/var/db/timezone",
     "/private/var/db/xcode_select_link",
     "/private/var/select",
@@ -124,6 +124,13 @@ impl Profile {
     fn keep(&mut self, limit: Limit, filter: &str) {
         self.rule(&format!("keep \"{}\"", limit.word()), filter);
     }
+
+    /// Lets a program go through `link` to what it leads to, which has a rule of its own. macOS
+    /// asks whether a file exists by the name it was given, so the names below are open too.
+    fn follow(&mut self, link: &Path) {
+        self.rule("show", &at(link));
+        self.rule("cross", &below(link));
+    }
 }
 
 /// `path` and everything below it.
@@ -141,9 +148,14 @@ fn matching(glob: &Path) -> Option<String> {
     leaf_glob_seatbelt_regex(glob).map(|rx| format!("(regex #\"{rx}\")"))
 }
 
-/// A port of this machine.
+/// A port of this machine, or all of them.
+fn on_this_machine(port: impl std::fmt::Display) -> String {
+    format!("\"localhost:{port}\"")
+}
+
+/// Whoever has `port` of this machine.
 fn port_filter(port: impl std::fmt::Display) -> String {
-    format!("(remote ip \"localhost:{port}\")")
+    format!("(remote ip {})", on_this_machine(port))
 }
 
 fn depth(path: &Path) -> usize {
@@ -200,37 +212,37 @@ impl Places {
 
 /// Renders the exact Seatbelt Scheme profile for `confinement`, on a machine where nobody listens.
 pub fn render_profile(confinement: &Confinement) -> String {
-    render_profile_for(confinement, None, &BTreeSet::new())
+    profile_of(confinement, None, &BTreeSet::new()).0
 }
 
-/// Renders the Seatbelt Scheme profile for `confinement`, optionally allowing read access
-/// to an absolute `program` binary (so binaries built inside `$HOME` still execute under
-/// private-home confinement without exposing `$HOME`). Somebody listens on each port of `taken`.
-pub fn render_profile_for(
+/// The profile of `confinement`, which may read `program`: a binary that was built inside `$HOME`
+/// runs in a box that hides it. Somebody has each port of `taken`.
+fn profile_of(
     confinement: &Confinement,
     program: Option<&Path>,
-    taken: &BTreeSet<u16>,
-) -> String {
+    taken: &BTreeSet<Port>,
+) -> Profile {
     let places = Places::of(confinement);
     let mut profile = Profile(SYSTEM.to_string());
     network(&mut profile, confinement, &places, taken);
     writes(&mut profile, confinement, &places);
     reads(&mut profile, confinement, &places, program);
     system(&mut profile, confinement);
-    profile.0
+    profile
 }
 
 /// Nothing of the network, then the ports and sockets of the confinement one by one, and the
-/// sockets that the box makes in its own folders.
+/// sockets that the box makes in its own folders. Somebody has each port of `taken`.
 ///
 /// How a rule is written decides whether macOS holds it. With `localhost:*` open, a rule against
-/// one port closes it only after a rule against every address; written as one rule for all the
-/// ports, or as an exception of the opening, it closes some and says nothing about the others.
+/// one port closes it only after a rule against every address, and with one port and one direction
+/// in each rule. Written as one rule for all the ports, or as an exception of the opening, it
+/// closes some and says nothing about the others.
 fn network(
     profile: &mut Profile,
     confinement: &Confinement,
     places: &Places,
-    taken: &BTreeSet<u16>,
+    taken: &BTreeSet<Port>,
 ) {
     if confinement.network != Network::None {
         let service = format!("(global-name \"{TRUST_SERVICE}\")");
@@ -258,16 +270,21 @@ fn network(
         profile.deny(Limit::Network, "network-outbound", "(remote unix-socket)");
         profile.deny(Limit::Network, "network-outbound", "(remote ip \"*:*\")");
         profile.allow("network-outbound", &port_filter("*"));
-        let mut denied_ports: BTreeSet<u16> = taken.difference(&pinned_ports).copied().collect();
-        denied_ports.extend(confinement.denied_loopback_ports.iter().copied());
-        for port in denied_ports.difference(&own_ports) {
-            profile.deny(Limit::Network, "network-outbound", &port_filter(port));
+        for port in &confinement.denied_loopback_ports {
+            profile.rule("taken", &format!("ip {}", on_this_machine(port)));
+        }
+        for port in taken {
+            let (protocol, number) = match port {
+                Port::Tcp(number) => ("tcp", number),
+                Port::Udp(number) => ("udp", number),
+            };
+            profile.rule("taken", &format!("{protocol} {}", on_this_machine(number)));
         }
     } else {
         profile.deny(Limit::Network, "network*", "");
-        for port in own_ports.union(&pinned_ports) {
-            profile.allow("network-outbound", &port_filter(port));
-        }
+    }
+    for port in own_ports.union(&pinned_ports) {
+        profile.allow("network-outbound", &port_filter(port));
     }
 
     // Every program of Apple tries the old log first.
@@ -443,13 +460,12 @@ fn reads(
         }
         files.push(real);
     }
-    let endpoints = confinement.env_endpoints.iter().map(|ep| &ep.socket_path);
-    files.extend(
-        endpoints
-            .chain(&confinement.sockets)
-            .map(|socket| canonicalize_best_effort(socket)),
-    );
-    files.extend(confinement.system_paths());
+    files.extend(confinement.named_places());
+    let links: Vec<PathBuf> = confinement
+        .links_to_what_it_shows()
+        .into_iter()
+        .filter(|link| places.hidden.iter().any(|root| link.starts_with(root)))
+        .collect();
 
     // The parents of all that is open can be crossed and not listed: `getcwd` and `realpath` ask
     // about each one.
@@ -460,6 +476,7 @@ fn reads(
     let parents: BTreeSet<&Path> = folders()
         .chain(&targets)
         .chain(&files)
+        .chain(&links)
         .chain(&inside)
         .flat_map(|path| path.ancestors().skip(1))
         .filter(|dir| !dir.as_os_str().is_empty() && *dir != Path::new("/"))
@@ -470,6 +487,9 @@ fn reads(
     }
     for file in &files {
         profile.rule("show", &at(file));
+    }
+    for link in &links {
+        profile.follow(link);
     }
     // The language of the person, which every program of Apple asks for and does without.
     profile.rule(
@@ -525,23 +545,15 @@ pub(crate) fn wrap_with_alias(
     } else {
         BTreeSet::new()
     };
-    let mut profile = render_profile_for(confinement, Some(program), &taken);
-    // The link itself, and the names below it: macOS asks whether a file exists by the name it was
-    // given, before it follows the link. What is read is still the target, which has its own rule.
+    let mut profile = profile_of(confinement, Some(program), &taken);
     if let Some(alias) = cache_alias {
-        for rule in [
-            format!("(show {})", at(alias)),
-            format!("(cross {})", below(alias)),
-        ] {
-            profile.push_str(&rule);
-            profile.push('\n');
-        }
+        profile.follow(alias);
     }
     let mut wrapped_args = Vec::with_capacity(args.len() + 5);
     wrapped_args.push("-D".to_string());
     wrapped_args.push(format!("{BOX}={}", confinement.name()));
     wrapped_args.push("-p".to_string());
-    wrapped_args.push(profile);
+    wrapped_args.push(profile.0);
     wrapped_args.push(program.to_string_lossy().into_owned());
     wrapped_args.extend(args.iter().cloned());
     let mut env = confinement.env.clone();
@@ -838,12 +850,8 @@ mod tests {
         assert!(allow_ro > deny_data);
         assert!(allow_sock > deny_data);
         assert!(profile.contains("(hide (subpath \"/Users/alice/.ssh\"))"));
-        assert!(profile.contains(
-            "(deny network-outbound (refused \"network\") (remote ip \"localhost:19001\"))"
-        ));
-        assert!(profile.contains(
-            "(deny network-outbound (refused \"network\") (remote ip \"localhost:54321\"))"
-        ));
+        assert!(profile.contains("(taken ip \"localhost:19001\")"));
+        assert!(profile.contains("(taken ip \"localhost:54321\")"));
     }
 
     #[test]
@@ -1262,17 +1270,20 @@ mod tests {
             ],
             ..base
         };
-        let taken = BTreeSet::from([5432, 8080]);
-        let ipc_profile = render_profile_for(&ipc, None, &taken);
-        assert!(!ipc_profile.contains(
-            "(deny network-outbound (refused \"network\") (remote ip \"localhost:8080\"))"
-        ));
-        assert!(ipc_profile.contains(
-            "(deny network-outbound (refused \"network\") (remote ip \"localhost:5432\"))"
-        ));
-        assert!(ipc_profile.contains(
-            "(deny network-outbound (refused \"network\") (remote ip \"localhost:19000\"))"
-        ));
+        let taken = [Port::Tcp(5432), Port::Tcp(8080)].into();
+        let ipc_profile = profile_of(&ipc, None, &taken).0;
+        // The last rule about a port decides whether the box reaches it.
+        let last_about = |port: u16| {
+            let named = format!("localhost:{port}\"");
+            let mut about = ipc_profile.lines().filter(|rule| rule.contains(&named));
+            about.next_back().unwrap().to_string()
+        };
+        assert_eq!(
+            last_about(8080),
+            "(allow network-outbound (remote ip \"localhost:8080\"))"
+        );
+        assert_eq!(last_about(5432), "(taken tcp \"localhost:5432\")");
+        assert_eq!(last_about(19000), "(taken ip \"localhost:19000\")");
     }
 
     /// The daemon copies the person's list of developer tools into a box. A command that ran before

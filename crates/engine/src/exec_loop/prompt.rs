@@ -14,6 +14,7 @@ use yunta_domain::event::{Event, EventBody, NoteKey};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{GateId, NodePath, OptionId, ProviderId, RunId, SessionId, TaskId};
+use yunta_domain::launch::SandboxBackend;
 use yunta_domain::model::Candidate;
 use yunta_domain::network::{NetworkHosts, NetworkSpec};
 use yunta_domain::scheduler::value_env_for_node;
@@ -305,12 +306,13 @@ fn format_expr_val(v: ExprValue) -> String {
 /// machine or of the code, and an agent that takes it for one looks for another way to the same
 /// answer. Nothing where Yunta puts no box.
 pub(crate) fn build_box_rules(
+    backend: SandboxBackend,
     confinement: &Confinement,
     network: &NetworkSpec,
     protected: &[String],
     closed_settings: &[&str],
 ) -> String {
-    if confinement.external {
+    if backend == SandboxBackend::External {
         return String::new();
     }
     let places = confinement.places_it_writes();
@@ -345,8 +347,12 @@ pub(crate) fn build_box_rules(
     } else {
         ".\n"
     });
-    out.push_str(if network.localhost {
-        "- A command starts servers on this machine and reaches them at `localhost`.\n"
+    out.push_str(if backend.has_ports_of_its_own() {
+        "- A command starts servers and reaches them at `localhost`, and no server from outside \
+         the sandbox is there.\n"
+    } else if network.localhost {
+        "- A command starts servers and reaches them at `localhost`. A port that another program \
+         has answers `Permission denied`: use another.\n"
     } else {
         "- The ports of this machine are closed, also to a test that starts its own server.\n"
     });
@@ -3133,7 +3139,7 @@ mod tests {
         let mut config = Config::default();
         config.host.system.allow = vec!["/run/one.sock".into(), "com.apple.one".into()];
         let host_paths = yunta_testkit::host::host_paths(td.path().join("home"));
-        let rules = |writable_tree: bool, external_sandbox: bool, network: &[&str]| {
+        let rules = |writable_tree: bool, backend: SandboxBackend, network: &[&str]| {
             let confinement = build_command_confinement(&CommandConfinementInput {
                 tree: &td.path().join("w"),
                 project_root: &td.path().join("w"),
@@ -3147,13 +3153,14 @@ mod tests {
                 secrets: &BTreeMap::new(),
                 proxy: None,
                 localhost: false,
-                external_sandbox,
+                external_sandbox: backend == SandboxBackend::External,
                 helper_binary: None,
                 host_paths: &host_paths,
             })
             .unwrap();
             let words: Vec<String> = network.iter().map(ToString::to_string).collect();
             build_box_rules(
+                backend,
                 &confinement,
                 &words.into(),
                 &[".git".into(), "docs/**".into()],
@@ -3161,19 +3168,20 @@ mod tests {
             )
         };
 
-        let edits = rules(true, false, &["crates.io", "localhost"]);
+        let edits = rules(true, SandboxBackend::Seatbelt, &["crates.io", "localhost"]);
         for said in [
             "`Operation not permitted`",
             "writes in the worktree, `$HOME` and `$TMPDIR`.",
             "No command changes `.git`, `docs/**`.",
             "- `.envrc`, `.vscode/` start programs on the person's computer",
             "reaches `crates.io`, through the proxy of `HTTPS_PROXY`.",
-            "starts servers on this machine",
+            "starts servers and reaches them at `localhost`.",
+            "A port that another program has answers `Permission denied`",
             "also uses `/run/one.sock`, `com.apple.one` of this machine.",
         ] {
             assert!(edits.contains(said), "{said:?} is not in {edits}");
         }
-        let reads = rules(false, false, &[]);
+        let reads = rules(false, SandboxBackend::Seatbelt, &[]);
         for said in [
             "writes in `$HOME` and `$TMPDIR`, and not in the worktree.",
             "reaches no host.",
@@ -3182,7 +3190,12 @@ mod tests {
             assert!(reads.contains(said), "{said:?} is not in {reads}");
         }
         assert!(!reads.contains("changes"), "{reads}");
-        assert_eq!(rules(true, true, &[]), "");
+        for network in [&[][..], &["localhost"]] {
+            let on_linux = rules(false, SandboxBackend::Bubblewrap, network);
+            let said = "starts servers and reaches them at `localhost`, and no server from outside";
+            assert!(on_linux.contains(said), "{network:?}: {on_linux}");
+        }
+        assert_eq!(rules(true, SandboxBackend::External, &[]), "");
     }
 
     #[test]

@@ -58,26 +58,29 @@ The box hides the person's home, and nearly every tool writes in it: a cache, a 
 - **The person's stays as it was.** A package manager that writes in its folder writes in a copy, or in a layer over the folder on Linux, and what it adds goes with the home.
 - **The CLI of an agent keeps the person's home,** where its login is. Only the commands it runs get the other one. Claude Code, Codex and Antigravity can tell the two apart. An agent that you connect with `acp` cannot, so on macOS its commands look for the person's home, where they read what is open and write nothing.
 
-Two package managers need more on macOS, where a home is at another path each time:
+Some tools need more on macOS, where a home is at another path each time and a sandbox starts fewer programs:
 
 | Tool | What happens | What to do |
 | --- | --- | --- |
 | Cargo | It reads the crates of the person, and cannot add one | Seed `CARGO_HOME` as a [private tool cache](#private-tool-caches) |
 | pnpm | It refuses to change a `node_modules` that it installed from another home | Run it with `CI=true`, which installs it again |
+| Swift | It compiles the modules of the system again in each launch, which takes minutes with the Command Line Tools and no Xcode. A package also starts a sandbox of its own, and macOS puts none inside another | Keep the modules in the project and leave out that sandbox: `CLANG_MODULE_CACHE_PATH="$PWD/.build/modules" swift test --disable-sandbox` |
+| `pkill`, `pgrep` | They ask for the arguments of every program of yours, and stop | `killall NAME` ends what the command started, and `killall -s NAME` lists it |
+| `ps`, `top` | They run as another user, and macOS starts no such program in a sandbox | `killall -s NAME`, or `lsof -c NAME` for what a program has open |
 
 ## What a box says when it refuses
 
-A program that meets a limit of its box prints `Operation not permitted`, or that a file does not exist, and both look like a fault of the code. So Yunta says what the box refused, below the output of a command that failed:
+A program that meets a limit of its box prints `Operation not permitted`, or that a file does not exist, and both look like a fault of the code. So Yunta says what the box closes, below the output of a command that failed:
 
 ```text
 --- sandbox ---
-While the command ran, the sandbox refused this. It may not be why the command failed.
+The sandbox closes this to the command. It may not be why the command failed.
 - A connection to `crates.io`. `network` of the step or the command opens hosts.
 - A server on port 3000. `network: [localhost]` opens the ports of this machine.
 ```
 
 - **Where you read it:** in the output of a check, a criterion or a `command` step, which the agent also gets, and in `yunta doctor --box`.
-- **What it knows:** on macOS, what the log of the system says of that box. Only an account that administers the machine can read that log, and for any other this part is missing. Linux keeps no such log, so there Yunta goes by the words of the program. On both, it adds the hosts that the proxy did not open and the hidden paths that the output names.
+- **What it knows:** on macOS, what the log of the system says of that box. Only an account that administers the machine can read that log, and for any other this part is missing. Linux keeps no such log, so there Yunta goes by the words of the program. On both, it adds the hosts that the proxy did not open, and each hidden path that the output names beside words such as `No such file`.
 - **What it does not tell:** whether something is at a hidden path.
 - **What an agent knows before:** its session starts with the rules of its box: where it writes, what it reaches and what a refusal looks like. The commands it runs by itself print no explanation.
 

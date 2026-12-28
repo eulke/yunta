@@ -3984,6 +3984,7 @@ async fn run_assigned_session(
             ));
             let mut system_rules = build_system_rules(&offered_specs);
             system_rules.push_str(&build_box_rules(
+                resolved.backend,
                 &launch.confinement,
                 &reached,
                 &unconditional_protected_patterns(&inv.launch_config.run),

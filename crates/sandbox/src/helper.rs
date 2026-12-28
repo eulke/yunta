@@ -224,7 +224,6 @@ async fn run_sandbox_helper_with_signals(
         ] {
             cmd.env(var, &proxy_url);
         }
-        cmd.env_remove("NO_PROXY").env_remove("no_proxy");
     }
 
     for ep in env_endpoints {

@@ -37,6 +37,13 @@
     (allow iokit-open-user-client (iokit-user-client-class name))))
 (define (use-all start) (allow mach-lookup mach-register (global-name-prefix start)))
 
+; A port that a program outside the box has. macOS gives one port to two servers when their
+; addresses differ, so a server of the box could answer whoever asks for that program. `EACCES` is
+; what a server gets for a port that is not for it, and some tools go on to the next one then.
+(define (taken protocol port)
+  (deny network-bind (with errno EACCES) (refused "network") (local protocol port))
+  (deny network-outbound (refused "network") (remote protocol port)))
+
 (deny default (refused "system"))
 
 ; Processes. A box starts what it wants, and sees and signals only its own: another may be an
@@ -47,20 +54,28 @@
 (allow process-fork)
 (deny process-info* (with no-report))
 (allow process-info* (target same-sandbox))
+; `nohup` asks about no process in particular when it leaves the console.
+(allow process-info-pidinfo
+  (require-not (require-any (target others) (target pgrp) (target initproc))))
 ; The numbers alone, which `lsof` walks before it asks about each process.
 (allow process-info-listpids)
 (deny signal (refused "process"))
 (allow signal (target same-sandbox))
+; A debugger, on a program that the box started.
+(allow mach-priv-task-port system-debug (target same-sandbox))
 
 ; Files. The rules of each box take away what it may not read, and give what it may write.
 (show)
 (allow file-map-executable)
 
 ; Terminals of its own, for a tool that runs another inside one. macOS marks the ones that the box
-; opened, so the terminals of the person stay closed.
+; opened. What the person types in the others is not for a box to read.
 (allow pseudo-tty)
 (allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))
-(allow file-ioctl (literal "/dev/dtracehelper") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$"))
+(allow file-ioctl (literal "/dev/dtracehelper") (literal "/dev/tty"))
+(deny file-read-data file-ioctl (refused "system") (regex #"^/dev/ttys[0-9]+$"))
+(allow file-read-data file-ioctl
+  (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
 
 (allow sysctl-read
   ; Processors and memory: every runtime.

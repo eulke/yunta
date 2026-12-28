@@ -355,20 +355,10 @@ pub struct WatchdogSample {
     pub rss_bytes: u64,
 }
 
-/// Starts `wrapped`. A box of Linux gets its filter of the kernel's calls here and not among its
-/// arguments, because the filter is open only while the box starts.
+/// Starts `wrapped`. A box of Linux starts in a thread of its own, with its filter.
 fn start(wrapped: &WrappedCommand) -> std::io::Result<Child> {
     let mut cmd = Command::new(&wrapped.program);
-    #[cfg(target_os = "linux")]
-    let filter = (wrapped.backend == SandboxBackend::Bubblewrap)
-        .then(crate::bwrap::OpenFilter::new)
-        .transpose()?;
-    #[cfg(target_os = "linux")]
-    if let Some(filter) = &filter {
-        cmd.args(filter.arguments());
-    }
-    cmd.args(&wrapped.args)
-        .current_dir(&wrapped.cwd)
+    cmd.current_dir(&wrapped.cwd)
         .env_clear()
         .envs(&wrapped.env)
         .stdin(Stdio::piped())
@@ -381,7 +371,11 @@ fn start(wrapped: &WrappedCommand) -> std::io::Result<Child> {
         cmd.process_group(0);
     }
 
-    cmd.spawn()
+    #[cfg(target_os = "linux")]
+    if wrapped.backend == SandboxBackend::Bubblewrap {
+        return crate::bwrap::start(cmd, wrapped.args.clone());
+    }
+    cmd.args(&wrapped.args).spawn()
 }
 
 impl ConfinedChild {

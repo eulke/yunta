@@ -1846,16 +1846,22 @@ E"#)
             &mut terminal,
         )
         .unwrap();
-        let write = format!("printf typed > {}", terminal.trim());
-        assert!(outside(&write).status.success());
-        let (did, _, _) = plain.sh(&write).await;
-        assert!(!did, "a box wrote to a terminal of the person: {terminal}");
+        let terminal = terminal.trim();
+        for uses in [
+            format!("printf typed > {terminal}"),
+            format!(": < {terminal}"),
+        ] {
+            assert!(outside(&uses).status.success());
+            let (did, _, _) = plain.sh(&uses).await;
+            assert!(!did, "a box used a terminal of the person: {uses}");
+        }
         drop(theirs.stdin.take());
         theirs.wait().unwrap();
     }
 
     /// The program that listens on a socket acts from outside the box, so seeing its path is not
-    /// enough to reach it. One in the folders of the box is its own.
+    /// enough to reach it, and one that opened it aside and moved it is no different. A socket in
+    /// the folders of the box is its own.
     #[tokio::test]
     async fn a_box_does_not_reach_a_program_through_a_socket_that_it_sees() {
         let plain = PlainBox::new("contract-seen");
@@ -1863,7 +1869,12 @@ E"#)
         std::fs::create_dir(&seen).unwrap();
         std::fs::write(seen.join("beside"), "read").unwrap();
         let (theirs, own) = (seen.join("theirs.sock"), plain.tree.join("own.sock"));
-        let _listening = [&theirs, &own].map(|socket| UnixListener::bind(socket).unwrap());
+        let (aside, moved) = (seen.join(".new"), seen.join("moved.sock"));
+        std::fs::create_dir(&aside).unwrap();
+        let _listening =
+            [&theirs, &own, &aside.join("s")].map(|socket| UnixListener::bind(socket).unwrap());
+        std::fs::rename(aside.join("s"), &moved).unwrap();
+        std::fs::remove_dir(&aside).unwrap();
         let mut conf = plain.conf.clone();
         conf.readable.push(seen.clone());
 
@@ -1874,10 +1885,12 @@ E"#)
                 socket.display()
             )
         };
-        assert!(outside(&connect(&theirs)).status.success());
-        let (reached, read, _) = run_sh(&conf, &connect(&theirs), "contract-seen").await;
-        assert_eq!(read, "read", "the box has to see the folder");
-        assert!(!reached, "a box reached a program outside it");
+        for socket in [&theirs, &moved] {
+            assert!(outside(&connect(socket)).status.success());
+            let (reached, read, _) = run_sh(&conf, &connect(socket), "contract-seen").await;
+            assert_eq!(read, "read", "the box has to see the folder");
+            assert!(!reached, "a box reached {socket:?} outside it");
+        }
         let (reached, _, err) = run_sh(&conf, &connect(&own), "contract-seen").await;
         assert!(reached, "{err}");
     }
@@ -1907,6 +1920,50 @@ E"#)
         for closed in [connect(&beside), format!("cat {}/note", hidden.display())] {
             assert!(outside(&closed).status.success(), "{closed}");
             let (did, _, _) = run_sh(&conf, &closed, "contract-named").await;
+            assert!(!did, "{closed}");
+        }
+    }
+
+    /// A person names a place as they know it, and links can be on the way: Docker leaves one to its
+    /// socket, and `~/.cargo` can lead to another disk. A program goes by the name, so the box finds
+    /// each of those links, and still nothing beside them.
+    #[tokio::test]
+    async fn a_box_finds_what_a_person_names_through_links_that_it_hides() {
+        let plain = PlainBox::new("contract-links");
+        let hidden = plain.tree.with_file_name("hidden");
+        std::fs::create_dir_all(hidden.join("disk/tool")).unwrap();
+        std::fs::create_dir(hidden.join("run")).unwrap();
+        std::fs::write(hidden.join("disk/tool/conf"), "of the tool").unwrap();
+        std::fs::write(hidden.join("disk/note"), "theirs").unwrap();
+        let _listening = UnixListener::bind(hidden.join("disk/real.sock")).unwrap();
+        for (leads_to, link) in [
+            ("disk", "way"),
+            ("../way/real.sock", "run/docker.sock"),
+            ("way/tool", "tool"),
+            ("disk/note", "note"),
+        ] {
+            std::os::unix::fs::symlink(leads_to, hidden.join(link)).unwrap();
+        }
+        let mut conf = plain.conf.clone();
+        conf.unreadable.push(hidden.clone());
+        conf.readable.push(hidden.join("tool"));
+        conf.system
+            .push(SystemPart::Path(hidden.join("run/docker.sock")));
+
+        let at = |place: &str| hidden.join(place).display().to_string();
+        let connects = format!(
+            "python3 -c 'import os, socket; assert os.path.exists(\"{0}\"); \
+             socket.socket(socket.AF_UNIX).connect(\"{0}\")'",
+            at("run/docker.sock")
+        );
+        for open in [connects, format!("cat {}/conf", at("tool"))] {
+            let (did, _, err) = run_sh(&conf, &open, "contract-links").await;
+            assert!(did, "{open}: {err}");
+        }
+        for place in ["note", "way/note", "disk/note"] {
+            let closed = format!("cat {}", at(place));
+            assert!(outside(&closed).status.success(), "{closed}");
+            let (did, _, _) = run_sh(&conf, &closed, "contract-links").await;
             assert!(!did, "{closed}");
         }
     }
@@ -1983,11 +2040,11 @@ E"#)
     #[tokio::test(flavor = "multi_thread")]
     async fn no_box_finds_the_filter_of_another() {
         let plain = PlainBox::new("contract-filters");
-        let boxes = (0..24).map(|_| {
+        let boxes = (0..24).map(|number| {
             let conf = plain.conf.clone();
-            tokio::spawn(
-                async move { run_sh(&conf, "ls -l /proc/self/fd", "contract-filters").await },
-            )
+            // The end of a launch takes every process of its name with it.
+            let launch = format!("contract-filters-{number}");
+            tokio::spawn(async move { run_sh(&conf, "ls -l /proc/self/fd", &launch).await })
         });
         for one in boxes.collect::<Vec<_>>() {
             let (ok, open, err) = one.await.unwrap();
@@ -1996,23 +2053,46 @@ E"#)
         }
     }
 
-    /// On Linux a name that does not exist is protected by a placeholder. The box must not take it
-    /// for a file of the project: git says nothing of it, a check that reads every file of a kind
-    /// finds it valid, and nothing of it stays.
+    /// The threads of a runtime come and go, and the kernel can end a process together with the
+    /// thread that started it, which is how `bwrap` ends a box with its daemon.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_box_outlives_the_thread_that_asked_for_it() {
+        let plain = PlainBox::new("contract-thread");
+        let (conf, runtime) = (plain.conf.clone(), tokio::runtime::Handle::current());
+        let asks = std::thread::spawn(move || {
+            let _runtime = runtime.enter();
+            let script = "echo up; read -r said; test \"$said\" = on";
+            let wrapped =
+                wrap_command(&conf, Path::new("/bin/sh"), &["-c".into(), script.into()]).unwrap();
+            let mark = ProcessMark::new(&conf.tree, "contract-thread");
+            let mut child = ConfinedChild::spawn(wrapped, mark).unwrap();
+            let mut up = [0; 3];
+            let out = child.child.stdout.as_mut().unwrap();
+            runtime.block_on(out.read_exact(&mut up)).unwrap();
+            assert_eq!(&up, b"up\n");
+            child
+        });
+        let mut child = asks.join().unwrap();
+        let mut stdin = child.child.stdin.take().unwrap();
+        // A box that ended reads nothing, and its status says so below.
+        let _ = stdin.write_all(b"on\n").await;
+        let status = child.child.wait().await.unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    /// On Linux a name that does not exist is protected by a placeholder. Git must not take it for
+    /// a file of the project, and nothing of it stays.
     #[tokio::test]
     async fn protecting_a_file_that_does_not_exist_leaves_no_trace_of_it() {
         let mut plain = PlainBox::new("contract-absent");
         let git = "git init -q . && touch new.txt && git status --short --untracked-files=all";
-        plain.conf.protected = [".envrc", ".mcp.json", "odd [name]*", ".vscode/"]
+        plain.conf.protected = ["AGENTS.md", "odd [name]*", "tests/"]
             .map(|name| plain.tree.join(name))
             .to_vec();
         let (ok, told, err) = plain.sh(git).await;
         assert!(ok, "{err}");
         assert_eq!(told, "?? new.txt\n");
-        let valid = "test ! -e .mcp.json || python3 -m json.tool .mcp.json";
-        let (ok, _, err) = plain.sh(valid).await;
-        assert!(ok, "{err}");
-        let (wrote, _, _) = plain.sh("echo own > .envrc").await;
+        let (wrote, _, _) = plain.sh("echo own > AGENTS.md").await;
         assert!(!wrote, "a box wrote a protected file");
 
         let mut left: Vec<_> = std::fs::read_dir(&plain.tree)
@@ -2183,58 +2263,69 @@ E"#;
     }
 
     /// Every program of this Mac shares its ports, the other boxes included. A box that may use
-    /// them stays off the ones where somebody listens when it starts, but for its own gateway.
+    /// them stays off the ones that somebody has when it starts, but for its own gateway: it does
+    /// not reach who has one, and it does not take the place of them, which macOS allows to a
+    /// server on another address of the same port.
     ///
     /// macOS closes one port of an open `localhost:*` for some ways of writing the rule and not
-    /// for others, so many are tried. The box refuses with `EPERM`, before the system can answer
-    /// that nobody is there.
-    /// Reached by: `crates/sandbox/src/seatbelt.rs`
+    /// for others, so many are tried. The box refuses before the system can answer that nobody is
+    /// there.
+    /// Reached by: `crates/sandbox/src/seatbelt.rs`, `crates/sandbox/src/seatbelt/system.sbpl`
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn a_box_with_localhost_reaches_no_server_that_was_there_before() {
+    async fn a_box_with_localhost_leaves_the_ports_that_somebody_had_before() {
         let mut plain = PlainBox::new("contract-ports");
         let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = |listener: &std::net::TcpListener| listener.local_addr().unwrap().port();
         let (database, gateway) = (listen(), listen());
+        let everywhere = std::net::TcpListener::bind("[::]:0").unwrap();
         let datagrams = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let theirs = datagrams.local_addr().unwrap().port();
         let free: Vec<u16> = [listen(), listen(), listen()].iter().map(port).collect();
+        let denied: Vec<u16> = (19001..19011).chain([54321]).collect();
         plain.conf.loopback_ipc = true;
-        plain.conf.denied_loopback_ports = (19001..19011).chain([54321]).collect();
+        plain.conf.denied_loopback_ports.clone_from(&denied);
         plain.conf.pinned_loopback = vec![yunta_sandbox::confinement::PinnedLoopbackEndpoint {
             port: port(&gateway),
             socket_path: None,
         }];
-        let mut closed = plain.conf.denied_loopback_ports.clone();
-        closed.extend([port(&database), datagrams.local_addr().unwrap().port()]);
-        let mut open = free;
-        open.push(port(&gateway));
-        let script = format!("CLOSED, OPEN = {closed:?}, {open:?}\n");
+        let taken = [port(&database), port(&everywhere)];
+        let script = format!(
+            "DENIED, TCP, UDP, GATEWAY, FREE = {denied:?}, {taken:?}, [{theirs}], [{}], {free:?}\n",
+            port(&gateway)
+        );
         let (ok, out, err) = plain
             .sh(&format!(
                 "python3 - <<'E'\n{script}{}\nE",
                 r#"import errno, socket
-def refused(family, kind, address, port):
-    asks = socket.socket(family, kind)
-    asks.settimeout(2)
-    try:
-        asks.connect((address, port))
-        if kind == socket.SOCK_DGRAM:
-            asks.send(b"x")
-    except OSError as failed:
-        return failed.errno == errno.EPERM
-    return False
-KINDS = (socket.SOCK_STREAM, socket.SOCK_DGRAM)
+STREAM, DATAGRAM = socket.SOCK_STREAM, socket.SOCK_DGRAM
 HERE = ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"))
-for ports, expected in ((CLOSED, True), (OPEN, False)):
+def refused(way, kind, family, address, port):
+    with socket.socket(family, kind) as asks:
+        asks.settimeout(2)
+        asks.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            getattr(asks, way)((address, port))
+            if way == "connect" and kind == DATAGRAM:
+                asks.send(b"x")
+        except OSError as failed:
+            return failed.errno in (errno.EPERM, errno.EACCES)
+        return False
+def expect(answer, way, kind, ports, places):
     for port in ports:
-        for kind in KINDS:
-            for family, address in HERE:
-                if refused(family, kind, address, port) != expected:
-                    print("refused" if not expected else "open", port, kind, address)
+        for family, address in places:
+            if refused(way, kind, family, address, port) != answer:
+                print("open" if answer else "refused", way, kind, address, port)
+ANY = ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::"))
+for kind, held, others in ((STREAM, TCP, UDP), (DATAGRAM, UDP, TCP)):
+    expect(True, "connect", kind, DENIED + held, HERE)
+    expect(True, "bind", kind, DENIED + held, HERE + ANY)
+    expect(False, "connect", kind, others + GATEWAY + FREE, HERE)
+    expect(False, "bind", kind, others + FREE, HERE + ANY)
+expect(True, "bind", STREAM, GATEWAY, HERE + ANY)
 for family, address in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
-    for kind in KINDS:
-        if not refused(family, kind, address, 4433):
-            print("open to", address, kind)"#
+    for kind in (STREAM, DATAGRAM):
+        expect(True, "connect", kind, [4433], [(family, address)])"#
             ))
             .await;
         assert!(ok, "{err}");

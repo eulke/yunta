@@ -4,7 +4,7 @@
 //! whatever [`Confinement`] data it is given and refuses to run unwrapped unless
 //! `external: true` was explicitly declared in the machine layer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use path_clean::PathClean;
@@ -16,6 +16,8 @@ use yunta_domain::launch::SandboxBackend;
 use yunta_domain::network::LOCALHOST;
 
 use crate::host_paths::HostPaths;
+#[cfg(unix)]
+use crate::sight::Sight;
 use crate::tools_home::ToolsHome;
 
 /// Local seed and lifetime policy for private tool directories.
@@ -269,12 +271,55 @@ impl Confinement {
         }
     }
 
-    /// The sockets and the devices of `system`, each at the place where its links lead.
-    pub(crate) fn system_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+    /// The sockets and the devices of `system`, by the names that the person gives them.
+    fn named_of_the_system(&self) -> impl Iterator<Item = &PathBuf> {
         self.system.iter().filter_map(|part| match part {
-            SystemPart::Path(path) => Some(canonicalize_best_effort(path)),
+            SystemPart::Path(path) => Some(path),
             SystemPart::Name(_) => None,
         })
+    }
+
+    /// The sockets and the devices of `system`, each at the place where its links lead.
+    pub(crate) fn system_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.named_of_the_system()
+            .map(|path| canonicalize_best_effort(path))
+    }
+
+    /// What this box is given by name: the sockets of its session, of the services around it and of
+    /// its proxy, and the sockets and devices that a person lets it use.
+    pub(crate) fn named_places(&self) -> BTreeSet<PathBuf> {
+        let of_services = self.env_endpoints.iter().map(|ep| &ep.socket_path);
+        let of_ports = self.pinned_loopback.iter().flat_map(|ep| &ep.socket_path);
+        let of_the_proxy = match &self.network {
+            Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, .. }) => Some(socket_path),
+            _ => None,
+        };
+        self.sockets
+            .iter()
+            .chain(of_services)
+            .chain(of_ports)
+            .chain(of_the_proxy)
+            .map(|socket| canonicalize_best_effort(socket))
+            .chain(self.system_paths())
+            .collect()
+    }
+
+    /// The links between the names of what this box shows and the places where it is. A program
+    /// goes by the name, so it finds nothing where the box hides one of them.
+    pub(crate) fn links_to_what_it_shows(&self) -> BTreeSet<PathBuf> {
+        self.readable
+            .iter()
+            .chain(self.named_of_the_system())
+            .flat_map(|path| links_followed(path))
+            .collect()
+    }
+
+    /// Whether its programs start servers and reach them at `localhost`.
+    #[must_use]
+    pub fn starts_servers(&self) -> bool {
+        self.loopback_ipc
+            || SandboxBackend::on_host(self.external)
+                .is_some_and(SandboxBackend::has_ports_of_its_own)
     }
 
     /// The variables of the commands that run in this box: its own process when it is a command,
@@ -298,7 +343,7 @@ impl Confinement {
             .flat_map(|home| home.variables(given))
             .map(|(name, path)| (name, path.to_string_lossy().into_owned()))
             .collect();
-        if self.loopback_ipc && self.network != Network::None {
+        if self.starts_servers() && self.network != Network::None {
             for name in ["NO_PROXY", "no_proxy"] {
                 variables.insert(name.to_string(), format!("{LOCALHOST},127.0.0.1,::1"));
             }
@@ -951,12 +996,22 @@ impl DirectoryIdentity {
 }
 
 /// Whether resolving the absolute `path` passes through a symbolic link that stands inside one
-/// of `roots`: in such a directory, or in one below it on the way the path takes. It resolves
-/// as the kernel does: `..` leaves the directory the links before it led to, and a link's
-/// target is resolved in the link's place, so a link an alias reaches is judged like one the
-/// path names. It stops at a component that does not exist, below which there is no link to
-/// follow.
+/// of `roots`: in such a directory, or in one below it on the way the path takes.
 fn passes_link_inside(path: &Path, roots: &[DirectoryIdentity]) -> bool {
+    links_followed(path).iter().any(|link| {
+        link.ancestors()
+            .skip(1)
+            .filter_map(DirectoryIdentity::of)
+            .any(|above| roots.contains(&above))
+    })
+}
+
+/// The symbolic links that resolving the absolute `path` passes through, each at the place where it
+/// stands, which holds no other link. It resolves as the kernel does: `..` leaves the directory the
+/// links before it led to, and a link's target is resolved in the link's place, so a link an alias
+/// reaches is found like one the path names. It stops at a component that does not exist, below
+/// which there is no link to follow.
+fn links_followed(path: &Path) -> Vec<PathBuf> {
     use std::path::Component;
 
     // Components still to resolve, the next one last.
@@ -969,7 +1024,7 @@ fn passes_link_inside(path: &Path, roots: &[DirectoryIdentity]) -> bool {
     let mut pending = unresolved(path);
     // What the components resolved so far name, with no link left in it.
     let mut resolved = PathBuf::new();
-    let mut links_followed = 0_usize;
+    let mut links = Vec::new();
     while let Some(part) = pending.pop() {
         match Path::new(&part).components().next() {
             None | Some(Component::CurDir) => {}
@@ -981,32 +1036,22 @@ fn passes_link_inside(path: &Path, roots: &[DirectoryIdentity]) -> bool {
             Some(Component::Normal(name)) => {
                 let next = resolved.join(name);
                 let Ok(meta) = std::fs::symlink_metadata(&next) else {
-                    return false;
+                    break;
                 };
                 if !meta.file_type().is_symlink() {
                     resolved = next;
                     continue;
                 }
-                // `resolved` holds no link, so the directories above the link are its ancestors.
-                if resolved
-                    .ancestors()
-                    .filter_map(DirectoryIdentity::of)
-                    .any(|above| roots.contains(&above))
-                {
-                    return true;
-                }
-                links_followed += 1;
-                let Ok(target) = std::fs::read_link(&next) else {
-                    return false;
+                let target = std::fs::read_link(&next);
+                links.push(next);
+                let Some(target) = target.ok().filter(|_| links.len() <= MAX_LINKS_FOLLOWED) else {
+                    break;
                 };
-                if links_followed > MAX_LINKS_FOLLOWED {
-                    return false;
-                }
                 pending.extend(unresolved(&target));
             }
         }
     }
-    false
+    links
 }
 
 fn protected_paths_within_writable_roots(confinement: &Confinement) -> Vec<PathBuf> {
@@ -1064,7 +1109,7 @@ fn with_tools_home(
         .as_ref()
         .filter(|_| !confinement.external)
     {
-        let furnished = yunta_blocking::run(|| home.furnish(&confinement.unreadable))?;
+        let furnished = yunta_blocking::run(|| home.furnish(&Sight::of(confinement)))?;
         wrapped
             .belongings
             .extend(furnished.map(|home| Box::new(home) as _));

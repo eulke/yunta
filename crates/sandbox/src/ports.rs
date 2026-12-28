@@ -3,16 +3,20 @@
 //! On macOS a box shares its ports with every program of the person, and only time tells its own
 //! servers from the others: what listens before the box starts is not of the box.
 //!
-//! `lsof` lists who listens, for the programs of the same user. A service installed for the whole
-//! machine runs as a user of its own, so the ports where one is usually found are asked one by one.
-//! Not `netstat`: macOS gives it an empty list, and no error, when a program that is not Apple's
-//! started it. Any list may go the same way, so this one is believed only when it shows a port
-//! that this process holds.
+//! `lsof` lists what the programs of the same user have. Not `netstat`: macOS gives it an empty
+//! list, and no error, when a program that is not Apple's started it. Any list may go the same way,
+//! so this one is believed only when it shows a port that this process holds.
+//!
+//! A service of the whole machine runs as a user of its own, and no list shows it. The system does
+//! not give its port to anyone else, so asking for one says whether somebody has it. Asking for
+//! every port takes seconds, so only those where a service is usually found are asked. Not a
+//! connection, which may start the service behind it.
 
 use std::collections::BTreeSet;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+
+use tokio::net::TcpSocket;
 
 /// The program of macOS that lists the open files of the user, sockets among them.
 const LSOF_BIN: &str = "/usr/sbin/lsof";
@@ -23,61 +27,72 @@ pub const SERVICE_PORTS: [u16; 14] = [
     22, 80, 443, 2375, 2376, 3306, 5432, 6379, 8000, 8080, 8443, 9200, 11434, 27017,
 ];
 
-/// The first port that is not the system's. One below it is never of a box, and asking may start
-/// the service behind it.
+/// The first port that is not for the services of the system.
 const FIRST_FREE_PORT: u16 = 1024;
 
-/// How long a port may take to say that nobody listens. This machine answers itself in
-/// microseconds, so a silent port has somebody behind it.
-const ANSWER: Duration = Duration::from_millis(50);
+/// A port of this machine. Whoever has a number for one protocol leaves it free for the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Port {
+    Tcp(u16),
+    Udp(u16),
+}
 
-/// The ports where a program listens now.
-pub(crate) fn ports_in_use() -> io::Result<BTreeSet<u16>> {
+/// The ports that a program has now: a TCP server, or a UDP socket that takes what anyone sends.
+pub(crate) fn ports_in_use() -> io::Result<BTreeSet<Port>> {
     let proof = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let listed = std::process::Command::new(LSOF_BIN)
-        .args(["-nPwb", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-Fn"])
+        .args(["-nPwb", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-FnP"])
         .env_clear()
         .output()?;
-    let mut ports = listening_ports(&String::from_utf8_lossy(&listed.stdout));
-    if !ports.remove(&proof.local_addr()?.port()) {
+    let mut ports = ports_in(&String::from_utf8_lossy(&listed.stdout));
+    if !ports.remove(&Port::Tcp(proof.local_addr()?.port())) {
         let why = String::from_utf8_lossy(&listed.stderr);
         return Err(io::Error::other(format!(
             "`{LSOF_BIN}` does not list the ports in use: {}",
             why.trim()
         )));
     }
-    ports.extend(
-        SERVICE_PORTS
-            .into_iter()
-            .filter(|port| *port < FIRST_FREE_PORT || somebody_answers(*port)),
-    );
+    let of_services = (1..FIRST_FREE_PORT).chain(SERVICE_PORTS);
+    ports.extend(of_services.filter(|port| is_taken(*port)).map(Port::Tcp));
     Ok(ports)
 }
 
-/// The ports that `listed`, the output of `lsof -Fn`, has somebody on: a TCP server, or a UDP
-/// socket that takes what anyone sends.
-fn listening_ports(listed: &str) -> BTreeSet<u16> {
-    listed
-        .lines()
-        .filter_map(|line| line.strip_prefix('n'))
-        .filter(|address| !address.contains("->"))
-        .filter_map(|address| address.rsplit_once(':')?.1.parse().ok())
-        .collect()
+/// The ports in `listed`, the output of `lsof -FnP`: a line with the protocol of each socket, and
+/// one with its address.
+fn ports_in(listed: &str) -> BTreeSet<Port> {
+    let mut ports = BTreeSet::new();
+    let mut of = Port::Tcp as fn(u16) -> Port;
+    for line in listed.lines() {
+        match line.split_at_checked(1) {
+            Some(("P", protocol)) => {
+                of = if protocol == "UDP" {
+                    Port::Udp
+                } else {
+                    Port::Tcp
+                }
+            }
+            Some(("n", address)) if !address.contains("->") => ports.extend(
+                address
+                    .rsplit_once(':')
+                    .and_then(|(_, port)| port.parse().ok())
+                    .map(of),
+            ),
+            _ => {}
+        }
+    }
+    ports
 }
 
-/// Whether a server takes connections from this machine on `port`.
-fn somebody_answers(port: u16) -> bool {
-    [
-        IpAddr::from(Ipv4Addr::LOCALHOST),
-        Ipv6Addr::LOCALHOST.into(),
-    ]
-    .into_iter()
-    .any(
-        |address| match TcpStream::connect_timeout(&(address, port).into(), ANSWER) {
-            Ok(_) => true,
-            Err(err) => err.kind() == io::ErrorKind::TimedOut,
-        },
-    )
+/// Whether a program of any user has `port` for TCP, on whatever address of this machine. The
+/// system answers for the addresses of one family at a time.
+fn is_taken(port: u16) -> bool {
+    let is_refused = |socket: io::Result<TcpSocket>, any: IpAddr| {
+        socket
+            .and_then(|socket| socket.bind((any, port).into()))
+            .is_err_and(|refused| refused.kind() == io::ErrorKind::AddrInUse)
+    };
+    is_refused(TcpSocket::new_v4(), Ipv4Addr::UNSPECIFIED.into())
+        || is_refused(TcpSocket::new_v6(), Ipv6Addr::UNSPECIFIED.into())
 }
 
 #[cfg(test)]
@@ -85,42 +100,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_listed_port_is_in_use_where_somebody_listens() {
+    fn a_listed_port_is_in_use_for_its_protocol_where_somebody_listens() {
         let listed = "\
 p501
 f7
+PTCP
 n127.0.0.1:5432
 f9
+PTCP
 n[::1]:8080
 f12
+PUDP
 n*:5353
 f13
+PUDP
 n*:*
 p777
 f4
+PUDP
 n192.168.0.2:50112->192.168.0.1:53
 ";
-        assert_eq!(listening_ports(listed), BTreeSet::from([5353, 5432, 8080]));
+        let expected = [Port::Tcp(5432), Port::Tcp(8080), Port::Udp(5353)];
+        assert_eq!(ports_in(listed), expected.into());
     }
 
     #[test]
-    fn a_port_answers_while_somebody_listens() {
-        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = server.local_addr().unwrap().port();
-        assert!(somebody_answers(port));
-        drop(server);
-        assert!(!somebody_answers(port));
+    fn a_port_is_taken_while_somebody_listens_on_any_address() {
+        for address in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"] {
+            let server = TcpListener::bind(address).unwrap();
+            let port = server.local_addr().unwrap().port();
+            assert!(is_taken(port), "{address}");
+            drop(server);
+            assert!(!is_taken(port), "{address}");
+        }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_ports_in_use_hold_every_server_of_the_user_and_the_ports_of_the_system() {
+    fn the_ports_in_use_hold_every_server_and_every_datagram_socket_of_the_user() {
         let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let datagrams = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let in_use = ports_in_use().unwrap();
-        for address in [server.local_addr(), datagrams.local_addr()] {
-            assert!(in_use.contains(&address.unwrap().port()));
+        for held in [
+            Port::Tcp(server.local_addr().unwrap().port()),
+            Port::Udp(datagrams.local_addr().unwrap().port()),
+        ] {
+            assert!(in_use.contains(&held), "{held:?}");
         }
-        assert!(in_use.contains(&22));
     }
 }

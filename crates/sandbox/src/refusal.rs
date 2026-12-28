@@ -11,16 +11,23 @@
 //! has the words that a refusal leaves, and not after every test that fails. Linux keeps no log of
 //! this, and there the words alone say which limit it was.
 //!
+//! A program says in one line what it wanted and what became of it, so a path counts only with the
+//! words beside it: a report that names a hidden file met no limit.
+//!
 //! It never says whether something is at a hidden path: that is what the box keeps to itself.
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::confinement::{
-    canonicalize_best_effort, is_leaf_glob, leaf_glob_matches, Confinement, Network,
-};
-use crate::proxy::{ProxyDenial, ProxyDenialReason, ProxyStats};
+use yunta_domain::network::names_this_machine;
+use yunta_domain::protected::OpenedSettings;
+
+use crate::confinement::{canonicalize_best_effort, Confinement, Network};
+use crate::proxy::{is_forbidden_ip, ProxyDenial, ProxyDenialReason, ProxyStats};
+use crate::sight::{is_temporary_of_all, Sight};
 
 /// What a rule of a box holds back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -87,6 +94,8 @@ enum Refusal {
     Device(PathBuf),
     /// A process that is not of the box.
     Process,
+    /// A program that runs as another user than the one that starts it.
+    RunsAsAnother(PathBuf),
     Hidden(PathBuf),
     /// A service or a driver of the system, which a person can open by its name.
     Service(String),
@@ -96,7 +105,7 @@ enum Refusal {
 
 /// Words of a program that ran into a limit of its box on macOS, in lower case. A program can also
 /// print them for reasons of its own, so they only say that asking is worth the time.
-const WORDS_OF_A_REFUSAL: [&str; 10] = [
+const WORDS_OF_A_REFUSAL: [&str; 11] = [
     "not permitted",
     "permission",
     "resolve host",
@@ -106,10 +115,35 @@ const WORDS_OF_A_REFUSAL: [&str; 10] = [
     "unknownhost",
     "lookup address",
     "connection invalid",
+    "process list",
     "sandbox",
 ];
 
-/// Words that Linux answers inside a box to a write outside its folders.
+/// Words beside a path where a program found nothing, or nobody to connect to.
+const WORDS_OF_NOTHING_THERE: [&str; 17] = [
+    "no such",
+    "nosuchfile",
+    "enoent",
+    "notfound",
+    "not found",
+    "not find",
+    "n't find",
+    "not exist",
+    "n't exist",
+    "not open",
+    "n't open",
+    "not read",
+    "n't read",
+    "not load",
+    "failed to",
+    "unable to",
+    "connect",
+];
+
+/// Words of macOS beside a program that it does not start.
+const WORDS_OF_A_PROGRAM_NOT_STARTED: [&str; 2] = ["operation not permitted", "eperm"];
+
+/// Words that Linux answers inside a box to a write outside its folders, or to a protected file.
 const WORDS_OF_A_READ_ONLY_PLACE: [&str; 2] = ["read-only file system", "erofs"];
 
 /// Words that Linux answers inside a box to a program that looks for another machine.
@@ -151,34 +185,18 @@ pub async fn explain(
         .flat_map(|stats| &stats.denied_targets)
         .filter_map(of_the_proxy)
         .collect();
-    refused.extend(
-        hidden_paths(confinement, output)
-            .into_iter()
-            .map(Refusal::Hidden),
-    );
-    refused.extend(of_the_system(confinement.name(), ran_for, output).await);
+    refused.extend(of_the_output(confinement, output));
+    let low = output.to_ascii_lowercase();
+    if cfg!(target_os = "macos") && has_any(&low, &WORDS_OF_A_REFUSAL) {
+        let name = confinement.name();
+        let log = tokio::time::timeout(LOG_TIME_LIMIT, log_of(name, ran_for)).await;
+        refused.extend(of_the_log(&log.unwrap_or_default(), name));
+    }
     told(refused, confinement)
 }
 
-/// What the system says that it refused: macOS in its log, Linux only in what the program printed.
-async fn of_the_system(name: &str, ran_for: Duration, output: &str) -> Vec<Refusal> {
-    let low = output.to_ascii_lowercase();
-    let says = |words: &[&str]| words.iter().any(|word| low.contains(word));
-    let mut refused = Vec::new();
-    if cfg!(target_os = "macos") {
-        if says(&WORDS_OF_A_REFUSAL) {
-            let asked = tokio::time::timeout(LOG_TIME_LIMIT, log_of(name, ran_for)).await;
-            refused.extend(of_the_log(&asked.unwrap_or_default(), name));
-        }
-        return refused;
-    }
-    if says(&WORDS_OF_A_READ_ONLY_PLACE) {
-        refused.push(Refusal::Write(None));
-    }
-    if says(&WORDS_OF_NO_NETWORK) {
-        refused.push(Refusal::Address);
-    }
-    refused
+fn has_any(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| text.contains(word))
 }
 
 /// What the log of macOS has of the box `name` since a command that ran for `ran_for` started.
@@ -270,83 +288,124 @@ fn of_the_proxy(denial: &ProxyDenial) -> Option<Refusal> {
     }
 }
 
-/// The paths in `output` that the box hides: the program found nothing there, whatever there is.
-fn hidden_paths(confinement: &Confinement, output: &str) -> BTreeSet<PathBuf> {
-    let ends_a_path = |c: char| c.is_whitespace() || "\"'`<>|;,()[]{}=".contains(c);
-    let mut named = BTreeSet::new();
-    let printed = output
-        .split(ends_a_path)
-        .map(|word| word.trim_end_matches([':', '.']))
-        .filter(|word| word.len() > 1 && word.starts_with('/') && !word.starts_with("//"))
-        .filter(|word| named.insert(*word));
+/// What each line of `output` says that the box closes, on this system.
+fn of_the_output(confinement: &Confinement, output: &str) -> BTreeSet<Refusal> {
     let sight = Sight::of(confinement);
-    printed
-        .take(PATHS_LOOKED_UP)
-        .map(PathBuf::from)
-        .filter(|path| sight.hides(path))
-        .collect()
-}
-
-/// The rules of a box about what it sees, each at the place where its links lead.
-struct Sight {
-    shown: Vec<PathBuf>,
-    hidden: Vec<PathBuf>,
-}
-
-impl Sight {
-    fn of(confinement: &Confinement) -> Self {
-        let in_place = |rule: &PathBuf| match (rule.parent(), rule.file_name()) {
-            (Some(folder), Some(glob)) if is_leaf_glob(rule) => {
-                canonicalize_best_effort(folder).join(glob)
+    let mut named = BTreeSet::new();
+    let mut refused = BTreeSet::new();
+    for line in output.lines() {
+        let low = line.to_ascii_lowercase();
+        if has_any(&low, &WORDS_OF_NOTHING_THERE) {
+            for word in words(line) {
+                let Some(path) = path_in(word) else { continue };
+                let is_new = named.len() < PATHS_LOOKED_UP && named.insert(path);
+                if is_new && sight.hides(path) {
+                    refused.insert(of_a_hidden(path, word));
+                }
             }
-            _ => canonicalize_best_effort(rule),
-        };
-        let shown = confinement.readable.iter().chain(&confinement.writable);
-        Self {
-            shown: shown.map(in_place).collect(),
-            hidden: confinement.unreadable.iter().map(in_place).collect(),
+        }
+        if cfg!(target_os = "macos") {
+            if has_any(&low, &WORDS_OF_A_PROGRAM_NOT_STARTED) {
+                refused.extend(program_of_another(&sight, line));
+            }
+            continue;
+        }
+        if has_any(&low, &WORDS_OF_A_READ_ONLY_PLACE) {
+            refused.insert(write_refused_in(confinement, line));
+        }
+        if has_any(&low, &WORDS_OF_NO_NETWORK) {
+            refused.insert(Refusal::Address);
         }
     }
+    refused
+}
 
-    /// Whether the box hides `path`: the nearest of its rules decides, and hiding wins a tie.
-    fn hides(&self, path: &Path) -> bool {
-        let path = canonicalize_best_effort(path);
-        let nearest = |rules: &[PathBuf]| {
-            rules
-                .iter()
-                .filter(|rule| covers(rule, &path))
-                .map(|rule| rule.components().count())
-                .max()
-        };
-        let (shown, hidden) = (nearest(&self.shown), nearest(&self.hidden));
-        (hidden.is_some() && hidden >= shown) || (shown.is_none() && is_temporary_of_all(&path))
+/// The words of a line, without the marks that a program puts around what it names.
+fn words(line: &str) -> impl Iterator<Item = &str> {
+    let between = |c: char| c.is_whitespace() || "\"'`‘’“”<>|;,()[]{}=".contains(c);
+    line.split(between)
+        .map(|word| word.trim_end_matches([':', '.']))
+        .filter(|word| !word.is_empty())
+}
+
+/// The absolute path that `word` is, without the line and the column that can follow it.
+fn absolute(word: &str) -> Option<&Path> {
+    let path = word.split(':').next()?;
+    let is_absolute = path.len() > 1 && path.starts_with('/') && !path.starts_with("//");
+    is_absolute.then(|| Path::new(path))
+}
+
+/// The path that `word` is, or that it has as the address of a socket: `unix:/path` or
+/// `unix:///path`.
+fn path_in(word: &str) -> Option<&Path> {
+    let address = word.strip_prefix("unix:");
+    absolute(address.map_or(word, |path| path.strip_prefix("//").unwrap_or(path)))
+}
+
+/// What a box refuses when it hides `path`, which a program printed as `word`. A socket is told
+/// apart by how it is named alone, because the text never says what is at a hidden path.
+fn of_a_hidden(path: &Path, word: &str) -> Refusal {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let is_socket =
+        word.starts_with("unix:") || name.ends_with(".sock") || name.starts_with(".s.PGSQL.");
+    if is_socket {
+        Refusal::Socket(path.into())
+    } else {
+        Refusal::Hidden(path.into())
     }
 }
 
-/// Whether `path` is in a temporary folder that every program shares. A box of Linux has empty
-/// ones of its own in their place.
-fn is_temporary_of_all(path: &Path) -> bool {
-    cfg!(target_os = "macos")
-        && crate::seatbelt::TEMPORARY_OF_ALL
+/// The program that `line` says was not started, when it runs as another user, such as `ps` and
+/// `sudo`. macOS starts none of those in a sandbox, whatever its rules say, and its log does not
+/// say in which one it was.
+fn program_of_another(sight: &Sight, line: &str) -> Option<Refusal> {
+    // After these comes its name alone. Anywhere else, `at` or `write` is a word of the language.
+    let alone = ["spawn ", "not permitted: "]
+        .into_iter()
+        .filter_map(|before| words(line.split_once(before)?.1).next())
+        .flat_map(|name| {
+            ["/bin", "/usr/bin", "/usr/sbin", "/sbin"].map(|folder| Path::new(folder).join(name))
+        });
+    let named = words(line).filter_map(absolute).map(PathBuf::from);
+    named
+        .chain(alone)
+        .find(|program| !sight.hides(program) && runs_as_another(program))
+        .map(Refusal::RunsAsAnother)
+}
+
+fn runs_as_another(program: &Path) -> bool {
+    /// The bits of a file that make a program run as its owner or as its group.
+    const AS_OWNER_OR_GROUP: u32 = 0o6000;
+    std::fs::metadata(program)
+        .is_ok_and(|meta| meta.is_file() && meta.mode() & AS_OWNER_OR_GROUP != 0)
+}
+
+/// The write that `line` says Linux refused: to a protected file, or outside the folders of the
+/// box. Both get the same words, and a program that works in another folder may name neither.
+fn write_refused_in(confinement: &Confinement, line: &str) -> Refusal {
+    let [said, _] = WORDS_OF_A_READ_ONLY_PLACE;
+    let low = line.to_ascii_lowercase();
+    // Those words are no names, and a project can have a folder called `system`.
+    let (before, after) = low.find(said).map_or((line, ""), |at| {
+        let (before, rest) = line.split_at(at);
+        (before, rest.get(said.len()..).unwrap_or_default())
+    });
+    let mut outside = None;
+    for (at, word) in words(before).chain(words(after)).enumerate() {
+        let path = confinement.tree.join(word);
+        if confinement
+            .protected
             .iter()
-            .any(|root| path.starts_with(root))
-}
-
-/// Whether `rule`, a path or a leaf glob, is about `path` or a folder that holds it.
-fn covers(rule: &Path, path: &Path) -> bool {
-    if !is_leaf_glob(rule) {
-        return path.starts_with(rule);
+            .any(|rule| path.starts_with(rule))
+        {
+            return Refusal::Protected(path);
+        }
+        // The first word of a line is the program that says it.
+        if at > 0 {
+            outside = absolute(word).map(PathBuf::from).or(outside);
+        }
     }
-    let (Some(folder), Some(glob)) = (
-        rule.parent(),
-        rule.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return false;
-    };
-    path.strip_prefix(folder)
-        .ok()
-        .and_then(|rest| rest.components().next()?.as_os_str().to_str())
-        .is_some_and(|name| leaf_glob_matches(glob, name))
+    Refusal::Write(outside)
 }
 
 /// The text for whoever reads the output. A service of the system is told only when nothing else
@@ -364,8 +423,8 @@ fn told(refused: BTreeSet<Refusal>, confinement: &Confinement) -> Option<String>
     if count == 0 {
         return None;
     }
-    let mut text = "While the command ran, the sandbox refused this. It may not be why the \
-                    command failed.\n"
+    let mut text = "The sandbox closes this to the command. It may not be why the command \
+                    failed.\n"
         .to_string();
     for refusal in refused.iter().take(count.min(TOLD)) {
         text.push_str(&format!("- {}\n", refusal.sentence(confinement)));
@@ -391,29 +450,56 @@ impl Refusal {
             Self::Write(Some(path)) => {
                 format!("A write to `{}`. It writes {places}.", path.display())
             }
-            Self::Write(None) => format!("A write outside its folders. It writes {places}."),
+            Self::Write(None) => format!(
+                "A write outside its folders, or to a file that the run protects. It writes \
+                 {places}."
+            ),
             Self::Protected(path) => {
-                format!("A change to `{}`, which the run protects.", path.display())
+                let opens = if is_a_setting(path, confinement) {
+                    " A `scope` that names it opens it."
+                } else {
+                    ""
+                };
+                format!(
+                    "A change to `{}`, which the run protects.{opens}",
+                    path.display()
+                )
             }
-            Self::Host(host, reason) => match reason {
-                ProxyDenialReason::PolicyDeniedHost => {
-                    format!("A connection to `{host}`, which the organization denies.")
-                }
-                ProxyDenialReason::PrivateOrLoopbackForbidden
-                | ProxyDenialReason::DeniedLoopbackPort => {
-                    format!("A connection to `{host}`, a private address. {OPENS_PORTS}")
-                }
-                ProxyDenialReason::NonStandardPortForbidden => {
-                    format!("A connection to `{host}` on a port that is not 443 or 80.")
-                }
-                _ => format!("A connection to `{host}`. {OPENS_HOSTS}"),
-            },
+            Self::Host(host, reason) => {
+                let is_private = matches!(
+                    reason,
+                    ProxyDenialReason::PrivateOrLoopbackForbidden
+                        | ProxyDenialReason::DeniedLoopbackPort
+                ) || host.parse::<IpAddr>().is_ok_and(is_forbidden_ip);
+                let of_this_machine = names_this_machine(host);
+                let why = match reason {
+                    ProxyDenialReason::PolicyDeniedHost => {
+                        ", which the organization denies.".into()
+                    }
+                    _ if of_this_machine && confinement.starts_servers() => {
+                        " through the proxy of `HTTPS_PROXY`, which opens no port of this machine. \
+                         It is open without the proxy."
+                            .into()
+                    }
+                    _ if of_this_machine => format!(". {OPENS_PORTS}"),
+                    _ if is_private => ", a private address. No setting opens one.".into(),
+                    ProxyDenialReason::NonStandardPortForbidden => {
+                        " on a port that is not 443 or 80.".into()
+                    }
+                    _ => format!(". {OPENS_HOSTS}"),
+                };
+                format!("A connection to `{host}`{why}")
+            }
             Self::Address if confinement.network == Network::None => {
                 format!("The address of a host. {OPENS_HOSTS}")
             }
             Self::Address => "The address of a host, for a program that does not use the proxy of \
                               `HTTPS_PROXY`. Every host is behind it."
                 .to_string(),
+            Self::Server(Some(port)) if confinement.loopback_ipc => format!(
+                "A server on port {port}, which another program had when the command started. The \
+                 ports that nobody had are open."
+            ),
             Self::Server(port) => {
                 let port = port.map_or_else(String::new, |port| format!(" on port {port}"));
                 format!("A server{port}. {OPENS_PORTS}")
@@ -435,11 +521,15 @@ impl Refusal {
                 format!("`{}`, a device. {OPENS_THE_SYSTEM}", path.display())
             }
             Self::Process => "A signal to a process that it did not start.".to_string(),
+            Self::RunsAsAnother(program) => format!(
+                "`{}`, which runs as another user. macOS starts no such program in a sandbox.",
+                program.display()
+            ),
             Self::Hidden(path) => {
                 let instead = if is_temporary_of_all(&canonicalize_best_effort(path)) {
                     "`$TMPDIR` is its temporary folder."
                 } else {
-                    "`permissions.read.allow` opens a path that keeps no credentials."
+                    "`permissions.read.allow` opens a path to read, when it keeps no credentials."
                 };
                 format!(
                     "`{}`, which is hidden and answers that it does not exist. {instead}",
@@ -452,6 +542,14 @@ impl Refusal {
             Self::System(asked) => format!("`{asked}`, an operation of the system."),
         }
     }
+}
+
+/// Whether `path` is one of the settings of a person's tools in the worktree.
+fn is_a_setting(path: &Path, confinement: &Confinement) -> bool {
+    let tree = canonicalize_best_effort(&confinement.tree);
+    let path = canonicalize_best_effort(path);
+    path.strip_prefix(tree)
+        .is_ok_and(|path| OpenedSettings::default().leave_closed(&path.to_string_lossy()))
 }
 
 #[cfg(test)]
@@ -589,7 +687,7 @@ mod tests {
         for (output, told) in [
             (
                 "touch: cannot touch '/usr/x': Read-only file system",
-                Some("A write outside its folders."),
+                Some("A write to `/usr/x`."),
             ),
             (
                 "curl: (6) Could not resolve host: example.com",
@@ -603,9 +701,45 @@ mod tests {
         }
     }
 
-    /// The nearest rule says whether a path is hidden, and only those the output names are told.
+    /// Linux says the same of a protected file and of a folder that the box does not write.
     #[test]
-    fn a_hidden_path_is_told_when_the_output_names_it() {
+    fn a_write_that_linux_refuses_is_told_by_the_name_beside_it() {
+        let mut plain = writable_box(Path::new("/w"), vec!["/w".into()]);
+        plain.protected = ["/w/AGENTS.md", "/w/tests/", "/w/system"]
+            .map(PathBuf::from)
+            .to_vec();
+        let protected = |path: &str| Refusal::Protected(path.into());
+        let outside = |path: &str| Refusal::Write(Some(path.into()));
+        for (line, refused) in [
+            (
+                "/bin/sh: 1: cannot create AGENTS.md: Read-only file system",
+                protected("/w/AGENTS.md"),
+            ),
+            (
+                "touch: cannot touch './tests/new.rs': Read-only file system",
+                protected("/w/tests/new.rs"),
+            ),
+            (
+                "Error: EROFS: read-only file system, open '/w/tests/a.rs'",
+                protected("/w/tests/a.rs"),
+            ),
+            (
+                "OSError: [Errno 30] Read-only file system: '/usr/x'",
+                outside("/usr/x"),
+            ),
+            (
+                "/bin/bash: line 1: note.txt: Read-only file system",
+                Refusal::Write(None),
+            ),
+        ] {
+            assert_eq!(write_refused_in(&plain, line), refused, "{line}");
+        }
+    }
+
+    /// The nearest rule says whether a path is hidden. A program that names one without missing it
+    /// met no limit, and the place of a socket opens with another key than a file.
+    #[test]
+    fn a_hidden_path_is_told_when_a_program_misses_it() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
         let home = root.join("home");
@@ -616,25 +750,53 @@ mod tests {
             home.join(".tool/token"),
         ];
         plain.readable = vec![home.join(".tool"), root.join("open")];
+        plain.sockets = vec![home.join("open.sock")];
         let output = format!(
             "cat: {home}/.netrc: No such file or directory\n\
-             open '{home}/.tool/token', '{home}/.tool/version' or '{root}/open/a.key'.\n\
-             see https://example.com/x, {root}/open/b.txt and {root}/w/main.rs:3:7",
+             Error: ENOENT, open '{home}/.tool/token', '{home}/.tool/version'\n\
+             can't open {root}/open/a.key:3:7 nor {root}/open/b.txt nor {root}/w/main.rs\n\
+             Cannot connect to the daemon at unix://{home}/.docker/docker.sock. Is it running?\n\
+             connect {home}/open.sock\n\
+             assertion failed, see {home}/report.txt and https://example.com/x",
             home = home.display(),
             root = root.display(),
         );
-        let hidden = [
-            home.join(".netrc"),
-            home.join(".tool/token"),
-            root.join("open/a.key"),
+        let expected = [
+            Refusal::Hidden(home.join(".netrc")),
+            Refusal::Hidden(home.join(".tool/token")),
+            Refusal::Hidden(root.join("open/a.key")),
+            Refusal::Socket(home.join(".docker/docker.sock")),
         ];
-        assert_eq!(hidden_paths(&plain, &output), hidden.into());
+        assert_eq!(of_the_output(&plain, &output), expected.into());
 
-        let line = |at: usize| format!("{}/{at}\n", home.display());
+        let line = |at: usize| format!("missing: a b c d {}/{at} not found\n", home.display());
         let long: String = (0..PATHS_LOOKED_UP * 2).map(line).collect();
-        let first = hidden_paths(&plain, &long);
+        let first = of_the_output(&plain, &long);
+        assert!(first.contains(&Refusal::Hidden(home.join("0"))));
         assert_eq!(first.len(), PATHS_LOOKED_UP);
-        assert!(first.contains(&home.join("0")));
+    }
+
+    /// macOS starts no program that runs as another user in a sandbox. The name of one is also an
+    /// English word, and then nothing was refused.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_of_another_user_is_told_by_its_name() {
+        let plain = writable_box(Path::new("/w"), vec!["/w".into()]);
+        for (line, told) in [
+            ("/bin/sh: /bin/ps: Operation not permitted", Some("/bin/ps")),
+            ("zsh:1: operation not permitted: ps", Some("/bin/ps")),
+            ("Error: spawn ps EPERM", Some("/bin/ps")),
+            (
+                "PermissionError: Operation not permitted: 'top'",
+                Some("/usr/bin/top"),
+            ),
+            ("operation not permitted at line 3, no write", None),
+            ("/bin/sh: /bin/ls: Operation not permitted", None),
+        ] {
+            let told = told.map(|program| Refusal::RunsAsAnother(program.into()));
+            let refused = of_the_output(&plain, line);
+            assert_eq!(refused, told.into_iter().collect(), "{line}");
+        }
     }
 
     /// A box that only reads the worktree, or that has no proxy, hears of none.
@@ -647,7 +809,21 @@ mod tests {
             port: 1,
             token: String::new(),
         });
+        let mut starts_servers = reaches_hosts.clone();
+        starts_servers.loopback_ipc = true;
         let (write, port) = (Refusal::Write(None), Refusal::Port(5432));
+        let server = Refusal::Server(Some(3000));
+        let not_allowed = ProxyDenialReason::HostNotAllowed;
+        let host = |host: &str| Refusal::Host(host.into(), not_allowed);
+        let (own, private) = (host("127.0.0.1"), host("10.0.0.7"));
+        let protected = |path: &str| Refusal::Protected(Path::new("/w").join(path));
+        let (settings, rules) = (protected(".vscode/tasks.json"), protected("AGENTS.md"));
+        // A box of Linux has ports of its own, with the permission or without it.
+        let its_own_server = if cfg!(target_os = "linux") {
+            "It is open without the proxy."
+        } else {
+            "opens the ports of this machine."
+        };
         for (refusal, of, said) in [
             (&write, &writes, "It writes in the worktree and `$TMPDIR`."),
             (
@@ -661,6 +837,17 @@ mod tests {
                 "`network` of the step or the command opens hosts.",
             ),
             (&port, &reaches_hosts, "behind the proxy of `HTTPS_PROXY`."),
+            (&server, &writes, "opens the ports of this machine."),
+            (
+                &server,
+                &starts_servers,
+                "The ports that nobody had are open.",
+            ),
+            (&own, &reaches_hosts, its_own_server),
+            (&own, &starts_servers, "It is open without the proxy."),
+            (&private, &reaches_hosts, "No setting opens one."),
+            (&settings, &writes, "A `scope` that names it opens it."),
+            (&rules, &writes, "which the run protects."),
         ] {
             let sentence = refusal.sentence(of);
             assert!(sentence.ends_with(said), "{sentence}");

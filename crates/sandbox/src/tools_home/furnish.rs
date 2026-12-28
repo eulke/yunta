@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use rustix::fs::{chmodat, AtFlags, Mode, CWD};
 
 use super::{remove_all, Stand, ToolsHome, WRITTEN};
-use crate::confinement::{is_leaf_glob, leaf_glob_matches};
+use crate::sight::Sight;
 
 impl ToolsHome {
     /// Puts it in its place, for the one process that starts next. `None` where it covers the
-    /// person's: the backend makes it. What the box hides, in `hidden`, is in no copy.
-    pub(crate) fn furnish(&self, hidden: &[PathBuf]) -> io::Result<Option<FurnishedHome>> {
+    /// person's: the backend makes it. It has nothing of what `sight` hides, nor the name of it.
+    pub(crate) fn furnish(&self, sight: &Sight) -> io::Result<Option<FurnishedHome>> {
         if !self.stands_apart() {
             return Ok(None);
         }
@@ -28,15 +28,18 @@ impl ToolsHome {
         let home = aside.path().join("home");
         fs::create_dir(&home)?;
         for place in &self.shown {
-            self.show(place, &home, hidden)?;
+            self.show(place, &home, sight)?;
         }
         fs::rename(&home, &self.path)?;
         Ok(Some(FurnishedHome(self.path.clone())))
     }
 
     /// Puts what the person has at `place` in the same place of `home`, or what stands for it.
-    fn show(&self, place: &Path, home: &Path, hidden: &[PathBuf]) -> io::Result<()> {
+    fn show(&self, place: &Path, home: &Path, sight: &Sight) -> io::Result<()> {
         let (theirs, own) = (self.person.join(place), home.join(place));
+        if sight.hides(&theirs) {
+            return Ok(());
+        }
         let holds_another = |(folder, ..): &(&str, Stand, Stand)| {
             Path::new(folder) != place && Path::new(folder).starts_with(place)
         };
@@ -44,7 +47,7 @@ impl ToolsHome {
             fs::create_dir_all(&own)?;
             // What the daemon cannot read, a box of the same account cannot either.
             for entry in fs::read_dir(&theirs).into_iter().flatten().flatten() {
-                self.show(&place.join(entry.file_name()), home, hidden)?;
+                self.show(&place.join(entry.file_name()), home, sight)?;
             }
             return Ok(());
         }
@@ -58,35 +61,11 @@ impl ToolsHome {
         if stand == Stand::Theirs {
             return symlink(&theirs, &own);
         }
-        let whole = !hidden.iter().any(|path| self.hides(path, &theirs));
-        if whole && reflink_copy::reflink(&theirs, &own).is_err() {
+        if !sight.hides_inside(&theirs) && reflink_copy::reflink(&theirs, &own).is_err() {
             // best-effort: without a copy, the tool starts a folder of its own.
             let _ = remove_all(&own);
         }
         Ok(())
-    }
-
-    /// Whether `hidden`, a path or a leaf glob that the box hides, takes something of `folder`
-    /// away: the folder itself, one above it in the home of the person, or something inside.
-    fn hides(&self, hidden: &Path, folder: &Path) -> bool {
-        if self.person.starts_with(hidden) {
-            // The whole home is hidden, and the folder is one of the places the box may read.
-            return false;
-        }
-        let (Some(parent), Some(name)) = (hidden.parent(), hidden.file_name()) else {
-            return true;
-        };
-        let inside = if is_leaf_glob(hidden) { parent } else { hidden };
-        inside.starts_with(folder)
-            || folder.ancestors().any(|path| {
-                path.parent() == Some(parent)
-                    && path
-                        .file_name()
-                        .zip(name.to_str())
-                        .is_some_and(|(it, glob)| {
-                            it.to_str().is_some_and(|it| leaf_glob_matches(glob, it))
-                        })
-            })
     }
 }
 
@@ -162,12 +141,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
         let person = root.join("person");
-        let places = [".cargo", ".cache/uv", ".npm", "go", "tool.conf"];
+        let places = [".cargo", ".cache/uv", ".m2", ".npm", "go", "tool.conf"];
         for file in [
             ".cargo/bin/cargo",
             ".cache/uv/wheel",
             ".npm/index",
             ".npm/keys/one.key",
+            ".m2/settings.xml",
+            ".m2/repository/one",
             "go/bin/gopls",
             "go/pkg/mod/one",
             "tool.conf",
@@ -181,19 +162,29 @@ mod tests {
         let own = home.path.clone();
         let is_link = |place: &str| own.join(place).is_symlink();
 
-        let kept = home.furnish(std::slice::from_ref(&person)).unwrap();
-        for link in [".cargo", ".npm", "go/bin", "go/pkg", "tool.conf"] {
+        let hides = |hidden: &[&str]| {
+            let hidden: Vec<PathBuf> = hidden.iter().map(|place| person.join(place)).collect();
+            Sight::with(readable.clone(), &hidden)
+        };
+        let kept = home.furnish(&hides(&["", ".m2/settings.xml"])).unwrap();
+        for link in [
+            ".cargo",
+            ".m2/repository",
+            ".npm",
+            "go/bin",
+            "go/pkg",
+            "tool.conf",
+        ] {
             assert!(is_link(link), "{link}");
         }
-        for absent in [".cache/uv", ".ssh"] {
-            assert!(!own.join(absent).exists(), "{absent}");
+        for absent in [".cache/uv", ".m2/settings.xml", ".ssh"] {
+            assert!(own.join(absent).symlink_metadata().is_err(), "{absent}");
         }
         drop(kept);
         assert!(!own.exists());
 
         home.downloads = true;
-        let hidden = [person.clone(), person.join(".npm/keys/*.key")];
-        let _kept = home.furnish(&hidden).unwrap();
+        let _kept = home.furnish(&hides(&["", ".npm/keys/*.key"])).unwrap();
         assert!(is_link(".cargo") && is_link("go/bin"));
         for copy in [".cache/uv/wheel", "go/pkg/mod/one"] {
             assert_eq!(fs::read_to_string(own.join(copy)).unwrap(), "theirs");
@@ -214,38 +205,9 @@ mod tests {
         fs::create_dir(&session).unwrap();
         let home = ToolsHome::new(&session, &person, &[]);
         symlink(person.join("notes"), &home.path).unwrap();
-        let kept = home.furnish(&[]).unwrap();
+        let kept = home.furnish(&Sight::with(vec![root], &[])).unwrap();
         assert!(home.path.is_dir() && !home.path.is_symlink());
         drop(kept);
         assert_eq!(fs::read_dir(person.join("notes")).unwrap().count(), 1);
-    }
-
-    /// A copy would show what the box hides, wherever in it that is.
-    #[test]
-    fn a_hidden_path_takes_away_the_copy_of_a_folder_it_touches() {
-        let home = ToolsHome {
-            path: "/data/session/home".into(),
-            person: "/people/ana".into(),
-            shown: vec![".npm".into()],
-            downloads: true,
-        };
-        let folder = Path::new("/people/ana/.npm");
-        for hidden in [
-            "/people/ana/.npm",
-            "/people/ana/.npm/_auth",
-            "/people/ana/.npm/keys/*.key",
-            "/people/ana/.n*",
-        ] {
-            assert!(home.hides(Path::new(hidden), folder), "{hidden}");
-        }
-        for hidden in [
-            "/people/ana",
-            "/people",
-            "/people/ana/.ssh",
-            "/people/ana/.npm-other",
-            "/people/ana/*.key",
-        ] {
-            assert!(!home.hides(Path::new(hidden), folder), "{hidden}");
-        }
     }
 }

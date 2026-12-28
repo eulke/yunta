@@ -7,7 +7,8 @@
 //! isolation (`--unshare-net` + proxy Unix socket bridged via `yunta sandbox-helper`),
 //! socket covers (`--tmpfs` over `/run`, `/tmp`, `/var/tmp`, `/dev/shm`, and what `sockets` finds
 //! elsewhere), the calls to the kernel that go around that network (`seccomp`), and
-//! PID namespace teardown (`--unshare-pid`, `--die-with-parent`).
+//! PID namespace teardown (`--unshare-pid`, `--die-with-parent`, which is why `start` has a thread
+//! of its own).
 //!
 //! One predicate says when a box needs `yunta sandbox-helper`: environment endpoints, pinned
 //! loopback endpoints, or a proxy on a Unix socket. Such a box with no `helper_binary` is
@@ -38,9 +39,11 @@ use yunta_domain::launch::SandboxBackend;
 #[cfg(any(target_os = "linux", test))]
 mod seccomp;
 mod sockets;
+#[cfg(target_os = "linux")]
+mod start;
 
 #[cfg(target_os = "linux")]
-pub(crate) use seccomp::OpenFilter;
+pub(crate) use start::start;
 
 /// Where programs keep the sockets that others reach them by. A box has these folders empty, so
 /// it does not meet the ones that open later either.
@@ -341,7 +344,7 @@ pub fn wrap_with_bin(
     let mut pinned_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
     let mut protected_existing_dirs: Vec<PathBuf> = Vec::new();
     let mut absent_protected_dirs: Vec<PathBuf> = Vec::new();
-    let mut ro_file_placeholders: BTreeMap<&str, PathBuf> = BTreeMap::new();
+    let mut ro_file_placeholder: Option<PathBuf> = None;
     let mut ro_dir_placeholder: Option<PathBuf> = None;
     for idx in 0..sorted_protected.len() {
         let Some((canon, explicit_wants_dir)) = sorted_protected.get(idx).cloned() else {
@@ -421,18 +424,17 @@ pub fn wrap_with_bin(
                     absent_protected_dirs.push(canon.clone());
                     ro_dir_placeholder.clone()
                 } else {
-                    let content = content_of_a_placeholder(&canon);
-                    if !ro_file_placeholders.contains_key(content) {
+                    if ro_file_placeholder.is_none() {
                         let ph = create_ephemeral_ro_placeholder(
                             daemon_marker_dir.as_deref(),
                             &existing_writable_dirs,
-                            content,
+                            "",
                         )?;
                         register_absent_mountpoint(&ph, false);
                         rollback_guard.markers.push(ph.clone());
-                        ro_file_placeholders.insert(content, ph);
+                        ro_file_placeholder = Some(ph);
                     }
-                    ro_file_placeholders.get(content).cloned()
+                    ro_file_placeholder.clone()
                 };
                 if let Some(placeholder) = placeholder {
                     ops.push(MountOp::ProtectedPlaceholder {
@@ -509,21 +511,30 @@ pub fn wrap_with_bin(
         }
     }
 
-    let named = named_places(confinement);
-    let in_sight = |socket: &Path| {
-        let innermost = ops
+    let named = confinement.named_places();
+    let innermost = |path: &Path| {
+        ops.iter()
+            .filter(|op| path.starts_with(op.target()))
+            .max_by_key(|op| (op.target().components().count(), op.priority()))
+    };
+    let in_an_emptied_folder = |path: &Path| {
+        FOLDERS_OF_SOCKETS
             .iter()
-            .filter(|op| socket.starts_with(op.target()))
-            .max_by_key(|op| (op.target().components().count(), op.priority()));
-        match innermost {
-            Some(MountOp::Readable(_) | MountOp::Layered(_) | MountOp::ProtectedExisting(_)) => {
-                true
-            }
+            .any(|folder| path.starts_with(folder))
+    };
+    let hidden_links: Vec<PathBuf> = confinement
+        .links_to_what_it_shows()
+        .into_iter()
+        .filter(|link| match innermost(link) {
+            Some(MountOp::UnreadableDir(_) | MountOp::Emptied(_)) => true,
             Some(_) => false,
-            None => !FOLDERS_OF_SOCKETS
-                .iter()
-                .any(|folder| socket.starts_with(folder)),
-        }
+            None => in_an_emptied_folder(link),
+        })
+        .collect();
+    let in_sight = |socket: &Path| match innermost(socket) {
+        Some(MountOp::Readable(_) | MountOp::Layered(_) | MountOp::ProtectedExisting(_)) => true,
+        Some(_) => false,
+        None => !in_an_emptied_folder(socket),
     };
     let of_others: BTreeSet<PathBuf> = sockets::open_on_this_machine()?
         .iter()
@@ -674,6 +685,11 @@ pub fn wrap_with_bin(
         pinned_forwards.push((ep.port, canon));
     }
 
+    for link in &hidden_links {
+        let target = std::fs::read_link(link)?;
+        bwrap_args.extend(["--symlink".to_string(), path_str(&target), path_str(link)]);
+    }
+
     for place in named.iter().filter(|place| place.exists()) {
         let mount = if is_a_device(place) {
             "--dev-bind"
@@ -771,29 +787,6 @@ pub fn wrap_with_bin(
         backend: SandboxBackend::Bubblewrap,
         cleanup_markers,
     })
-}
-
-/// What the box is given by name: the sockets of its session, of the services around it and of
-/// its proxy, and the sockets and devices that a person lets it use.
-fn named_places(confinement: &Confinement) -> BTreeSet<PathBuf> {
-    let of_services = confinement.env_endpoints.iter().map(|ep| &ep.socket_path);
-    let of_ports = confinement
-        .pinned_loopback
-        .iter()
-        .flat_map(|ep| &ep.socket_path);
-    let of_the_proxy = match &confinement.network {
-        Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, .. }) => Some(socket_path),
-        _ => None,
-    };
-    confinement
-        .sockets
-        .iter()
-        .chain(of_services)
-        .chain(of_ports)
-        .chain(of_the_proxy)
-        .map(|socket| canonicalize_best_effort(socket))
-        .chain(confinement.system_paths())
-        .collect()
 }
 
 /// Whether `path` is a device, which works only in a mount that says so.
@@ -1160,15 +1153,6 @@ fn resolve_placeholder_parent(
         )));
     }
     Ok(parent)
-}
-
-/// What the tools in a box find in the place of a protected file that does not exist: nothing, or
-/// what a file of its kind needs to be valid, because a check of every file of the project reads it.
-fn content_of_a_placeholder(absent: &Path) -> &'static str {
-    match absent.extension().and_then(std::ffi::OsStr::to_str) {
-        Some("json") => "{}\n",
-        _ => "",
-    }
 }
 
 /// The line that makes git leave out the file at `path` of the tree, and no other: a pattern that

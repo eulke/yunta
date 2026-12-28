@@ -128,7 +128,8 @@ fn is_word(written: &str, word: &str) -> bool {
 }
 
 /// Whether `word` is `localhost` or an address of it, with a port or a scheme or without them.
-fn names_this_machine(word: &str) -> bool {
+#[must_use]
+pub fn names_this_machine(word: &str) -> bool {
     let word = word.trim();
     let address = word.split_once("://").map_or(word, |(_, rest)| rest);
     let address = address.split('/').next().unwrap_or(address);

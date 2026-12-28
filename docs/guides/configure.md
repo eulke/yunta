@@ -71,7 +71,7 @@ A setup check can find an installed CLI even when it cannot complete a turn. It 
 
 ### Let tests start servers
 
-A step reaches nothing on this machine unless something says so. When a test starts a server, or a tool talks to itself over a port, add `localhost` to the command that runs it:
+On macOS a step reaches no port of your machine unless something says so. When a test starts a server, or a tool talks to itself over a port, add `localhost` to the command that runs it:
 
 ```yaml
 version: 1
@@ -87,7 +87,7 @@ network:
   hosts: [localhost]
 ```
 
-The servers that you have running stay out of reach on macOS and Linux. [What each value of `network` opens](../reference/language.md#what-a-step-reaches-network)
+The servers that you have running stay out of reach, and on macOS their ports too: a test that always uses port 3000 stops while your own server has it. On Linux each step has ports of its own. [What each value of `network` opens](../reference/language.md#what-a-step-reaches-network)
 
 ### Set up the side chat
 

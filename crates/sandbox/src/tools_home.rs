@@ -23,9 +23,9 @@
 //! # Adding a tool
 //!
 //! A tool that works outside and stops in a box of macOS, with its folder in
-//! `permissions.read.allow`, goes in one of the two lists here. [`NAMED`] is for a tool that can be
-//! told where the folder of the person is, and [`WRITTEN`] for one that writes in it. Run it in a
-//! box with a network and in one without, and keep the first of [`Stand`] that lets it work.
+//! `permissions.read.allow`, goes in one of the two lists here. `NAMED` is for a tool that can be
+//! told where the folder of the person is, and `WRITTEN` for one that writes in it. Run it in a
+//! box with a network and in one without, and keep the first of `Stand` that lets it work.
 //!
 //! Cargo is only in `NAMED`: a copy would be at another path in each box, and it builds every
 //! dependency again when the path changes. So a box of macOS has no place for a new crate, but for
