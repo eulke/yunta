@@ -2152,14 +2152,14 @@ mod tests {
             let args = wrap_with_bin(&conf, shell, &[], mode, bwrap)
                 .expect("wrap")
                 .args;
-            let is_of_the_person = |place: &&String| Path::new(place).starts_with(&person);
-            let mounts = args.windows(2).filter(|pair| is_of_the_person(&&pair[1]));
+            let mounts = args.windows(2).filter(|pair| pair[0].starts_with("--"));
             mounts
-                .filter(|pair| pair[0].starts_with("--"))
-                .map(|pair| {
-                    let place = Path::new(&pair[1]).strip_prefix(&person).expect("place");
-                    format!("{} {}", pair[0], place.display())
+                .filter_map(|pair| {
+                    let place = Path::new(&pair[1]).strip_prefix(&person).ok()?;
+                    Some(format!("{} {}", pair[0], place.display()))
                 })
+                // Its home has a cover of its own only where the folders above it are in sight.
+                .filter(|mount| mount != "--tmpfs ")
                 .collect::<Vec<_>>()
         };
         let layer = |place: &str| {
@@ -2168,12 +2168,13 @@ mod tests {
                 format!("--tmp-overlay {place}"),
             ]
         };
-        let mut layered = vec!["--tmpfs ".to_string()];
-        layered.extend([".cargo", ".npm", "go"].into_iter().flat_map(layer));
+        let mut layered: Vec<String> = [".cargo", ".npm", "go"]
+            .into_iter()
+            .flat_map(layer)
+            .collect();
         layered.push("--ro-bind tool.conf".to_string());
         assert_eq!(mounts("0"), layered);
         let bare = [
-            "--tmpfs ",
             "--ro-bind .cargo",
             "--ro-bind go",
             "--ro-bind tool.conf",

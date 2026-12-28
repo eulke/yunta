@@ -143,8 +143,10 @@ n192.168.0.2:50112->192.168.0.1:53
                 Port::Udp(datagrams.local_addr().unwrap().port()),
             ];
             assert!(held.into_iter().all(is_taken), "{address}: {held:?}");
-            drop((server, datagrams));
-            assert!(!held.into_iter().any(is_taken), "{address}: {held:?}");
+        }
+        // Another program can have any one port, but not fifty in a row.
+        for of in [Port::Tcp as fn(u16) -> Port, Port::Udp] {
+            assert!((20_000..20_050).map(of).any(|port| !is_taken(port)));
         }
     }
 

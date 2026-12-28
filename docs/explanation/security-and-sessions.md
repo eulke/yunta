@@ -80,7 +80,7 @@ The sandbox closes this to the command. It may not be why the command failed.
 ```
 
 - **Where you read it:** in the output of a check, a criterion or a `command` step, which the agent also gets, and in `yunta doctor --box`.
-- **What it knows:** on macOS, what the log of the system says of that box. Only an account that administers the machine can read that log, and for any other this part is missing. Linux keeps no such log, so there Yunta goes by the words of the program. On both, it adds the hosts that the proxy did not open, and each hidden path that the output names beside words such as `No such file`.
+- **What it knows:** the hosts that the proxy did not open, and what the output names beside the words of a refusal: a path, a port, the address of another machine. On macOS it adds what the log of the system says of that box, such as a service or a signal. Only an account that administers the machine can read that log.
 - **What it does not tell:** whether something is at a hidden path.
 - **What an agent knows before:** its session starts with the rules of its box: where it writes, what it reaches and what a refusal looks like. The commands it runs by itself print no explanation.
 

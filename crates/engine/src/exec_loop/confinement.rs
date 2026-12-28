@@ -2496,8 +2496,9 @@ mod tests {
             }
 
             // 2. Linux bwrap mount ordering: tree, session_dir, and knowledge_ro MUST be mounted
-            //    AFTER `--tmpfs ~/.yunta` and `--tmpfs ~/.yunta/data`, and ~/.cargo/credentials.toml
-            //    MUST be masked with `/dev/null` AFTER `--ro-bind ~/.cargo`.
+            //    AFTER the `--tmpfs` that hides ~/.yunta/data, on it or on a directory above it, and
+            //    ~/.cargo/credentials.toml MUST be masked with `/dev/null` AFTER
+            //    `--ro-bind ~/.cargo`.
             let wrapped = yunta_sandbox::bwrap::wrap_with_bin(
                 &conf,
                 Path::new("/bin/sh"),
@@ -2506,16 +2507,11 @@ mod tests {
                 PathBuf::from("/usr/bin/bwrap"),
             )
             .expect("bwrap wrap");
-            let yunta_tmpfs = wrapped
+            let hides_data = wrapped
                 .args
                 .windows(2)
-                .rposition(|w| w[0] == "--tmpfs" && w[1] == canon_yunta.to_string_lossy())
-                .expect("yunta tmpfs");
-            let data_tmpfs = wrapped
-                .args
-                .windows(2)
-                .rposition(|w| w[0] == "--tmpfs" && w[1] == canon_data.to_string_lossy())
-                .expect("data tmpfs");
+                .rposition(|w| w[0] == "--tmpfs" && canon_data.starts_with(&w[1]))
+                .expect("tmpfs over the data");
             let tree_bind = wrapped
                 .args
                 .windows(3)
@@ -2531,18 +2527,13 @@ mod tests {
                 .windows(3)
                 .rposition(|w| w[0] == "--ro-bind" && w[1] == canon_ro.to_string_lossy())
                 .expect("ro bind");
-            assert!(
-                tree_bind > yunta_tmpfs && tree_bind > data_tmpfs,
-                "mode={mode:?}: bwrap worktree bind must follow .yunta/data tmpfs"
-            );
-            assert!(
-                session_bind > yunta_tmpfs && session_bind > data_tmpfs,
-                "mode={mode:?}: bwrap session bind must follow .yunta/data tmpfs"
-            );
-            assert!(
-                ro_bind > yunta_tmpfs && ro_bind > data_tmpfs,
-                "mode={mode:?}: bwrap knowledge ro-bind must follow .yunta/data tmpfs"
-            );
+            for bind in [tree_bind, session_bind, ro_bind] {
+                assert!(
+                    bind > hides_data,
+                    "mode={mode:?}: `{}` must be mounted over what hides the data",
+                    wrapped.args[bind + 1]
+                );
+            }
             let creds_mask = wrapped
                 .args
                 .windows(3)

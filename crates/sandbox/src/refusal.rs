@@ -6,13 +6,14 @@
 //! refusal, beside the [`Confinement::name`] of the box.
 //!
 //! [`explain`] says it beside the output of a command that failed. It asks the three that know:
-//! the log of macOS, the proxy, for the hosts it did not open, and the output itself, for a path
-//! that the box hides. The log takes a few seconds to answer, so it is asked only when the output
-//! has the words that a refusal leaves, and not after every test that fails. Linux keeps no log of
-//! this, and there the words alone say which limit it was.
+//! the proxy, for the hosts it did not open, the output itself, for what its words name, and the
+//! log of macOS, for the rest. The log takes a few seconds to answer, so it is asked only when the
+//! output has the words that a refusal leaves, and not after every test that fails. What the words
+//! can say does not wait for it: Linux keeps no such log, and the one of macOS answers only to an
+//! account that administers the machine, and loses some of the refusals that Node meets.
 //!
-//! A program says in one line what it wanted and what became of it, so a path counts only with the
-//! words beside it: a report that names a hidden file met no limit.
+//! A program says in one line what it wanted and what became of it, so a path or a port counts only
+//! with the words beside it: a report that names a hidden file met no limit.
 //!
 //! It never says whether something is at a hidden path: that is what the box keeps to itself.
 
@@ -105,20 +106,31 @@ enum Refusal {
 
 /// Words of a program that ran into a limit of its box on macOS, in lower case. A program can also
 /// print them for reasons of its own, so they only say that asking is worth the time.
-const WORDS_OF_A_REFUSAL: [&str; 13] = [
+const WORDS_OF_A_REFUSAL: [&str; 8] = [
     "not permitted",
     "permission",
     "eperm",
     "eacces",
-    "resolve host",
-    "servname",
-    "enotfound",
-    "no such host",
-    "unknownhost",
-    "lookup address",
+    "connect to",
     "connection invalid",
     "process list",
     "sandbox",
+];
+
+/// Words of a program that did not get the address of another machine, or a way to it.
+const WORDS_OF_NO_NETWORK: [&str; 11] = [
+    "network is unreachable",
+    "enetunreach",
+    "name resolution",
+    "name or service not known",
+    "servname",
+    "resolve host",
+    "lookup address",
+    "eai_again",
+    // The space keeps out `FileNotFoundException`.
+    " enotfound",
+    "no such host",
+    "unknownhost",
 ];
 
 /// Words beside a path that a program did not get to.
@@ -146,22 +158,12 @@ const WORDS_OF_THE_SYSTEM: [&str; 4] = [
     "read-only file system",
 ];
 
-/// Words of macOS beside a program that it does not start.
-const WORDS_OF_A_PROGRAM_NOT_STARTED: [&str; 2] = ["operation not permitted", "eperm"];
-
-/// Words that Linux answers inside a box to a write outside its folders, or to a protected file.
-const WORDS_OF_A_READ_ONLY_PLACE: [&str; 2] = ["read-only file system", "erofs"];
-
-/// Words that Linux answers inside a box to a program that looks for another machine.
-const WORDS_OF_NO_NETWORK: [&str; 7] = [
-    "network is unreachable",
-    "enetunreach",
-    "name resolution",
-    "name or service not known",
-    "resolve host",
-    "eai_again",
-    "no such host",
-];
+/// What macOS answers to all that a box refuses, and Linux only to a write.
+const WORDS_OF_A_RULE: [&str; 2] = if cfg!(target_os = "macos") {
+    ["operation not permitted", "eperm"]
+} else {
+    ["read-only file system", "erofs"]
+};
 
 /// How many refusals are told: an agent acts on the first ones, and the rest are often the same
 /// thing tried again.
@@ -193,7 +195,8 @@ pub async fn explain(
         .collect();
     refused.extend(of_the_output(confinement, output));
     let low = output.to_ascii_lowercase();
-    if cfg!(target_os = "macos") && has_any(&low, &WORDS_OF_A_REFUSAL) {
+    let is_worth_it = has_any(&low, &WORDS_OF_A_REFUSAL) || has_any(&low, &WORDS_OF_NO_NETWORK);
+    if cfg!(target_os = "macos") && is_worth_it {
         let name = confinement.name();
         let log = tokio::time::timeout(LOG_TIME_LIMIT, log_of(name, ran_for)).await;
         refused.extend(of_the_log(&log.unwrap_or_default(), name));
@@ -315,17 +318,17 @@ fn of_the_output(confinement: &Confinement, output: &str) -> BTreeSet<Refusal> {
                 });
             }
         }
-        if cfg!(target_os = "macos") {
-            if has_any(&low, &WORDS_OF_A_PROGRAM_NOT_STARTED) {
-                refused.extend(program_of_another(&sight, line));
-            }
-            continue;
-        }
-        if has_any(&low, &WORDS_OF_A_READ_ONLY_PLACE) {
-            refused.insert(write_refused_in(confinement, line));
-        }
         if has_any(&low, &WORDS_OF_NO_NETWORK) {
             refused.insert(Refusal::Address);
+        }
+        if has_any(&low, &WORDS_OF_A_RULE) {
+            refused.extend(if cfg!(target_os = "macos") {
+                program_of_another(&sight, line)
+                    .or_else(|| port_refused_in(line, &low))
+                    .or_else(|| write_refused_in(confinement, line))
+            } else {
+                write_refused_in(confinement, line).or(Some(Refusal::Write(None)))
+            });
         }
     }
     refused
@@ -448,25 +451,59 @@ fn runs_as_another(program: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.mode() & AS_OWNER_OR_GROUP != 0)
 }
 
-/// The write that `line` says Linux refused: to a protected file, or outside the folders of the
-/// box. Both get the same words, and a program that works in another folder may name neither.
-fn write_refused_in(confinement: &Confinement, line: &str) -> Refusal {
+/// The connection or the server that `line` says was refused, by the port beside it.
+fn port_refused_in(line: &str, low: &str) -> Option<Refusal> {
+    if has_any(low, &["listen", "bind"]) {
+        Some(Refusal::Server(Some(port_in(line)?)))
+    } else if has_any(low, &["connect", "dial"]) {
+        port_in(line).map(Refusal::Port)
+    } else {
+        None
+    }
+}
+
+/// The port of the last address in `line`, such as `127.0.0.1:5432`, `:::3000` or `port 5432`.
+/// Port 0 is any, and Node ends its lines with one.
+fn port_in(line: &str) -> Option<u16> {
+    let words = words_of(line);
+    let of_an_address = words.iter().filter_map(|word| {
+        let (host, port) = word.rsplit_once(':')?;
+        let is_a_host =
+            host.is_empty() || names_this_machine(host) || host.parse::<IpAddr>().is_ok();
+        is_a_host.then_some(port)
+    });
+    let of_a_sentence = words
+        .iter()
+        .zip(words.iter().skip(1))
+        .filter(|(word, _)| **word == "port")
+        .map(|(_, port)| *port);
+    of_an_address
+        .chain(of_a_sentence)
+        .filter_map(|port| port.parse().ok().filter(|port| *port != 0))
+        .next_back()
+}
+
+/// The write that `line` says was refused: to a protected file, or outside the folders of the box.
+/// Both get the same words, and a program that works in another folder may name neither.
+fn write_refused_in(confinement: &Confinement, line: &str) -> Option<Refusal> {
+    let is_in = |path: &Path, places: &[PathBuf]| places.iter().any(|at| path.starts_with(at));
     let mut outside = None;
     for (at, word) in words(line).into_iter().enumerate() {
         let path = confinement.tree.join(word);
-        if confinement
-            .protected
-            .iter()
-            .any(|rule| path.starts_with(rule))
-        {
-            return Refusal::Protected(path);
+        if is_in(&path, &confinement.protected) {
+            return Some(Refusal::Protected(canonicalize_best_effort(&path)));
         }
         // The first word of a line is the program that says it.
-        if at > 0 {
-            outside = absolute(word).map(PathBuf::from).or(outside);
+        if at > 0 && absolute(word).is_some_and(|path| !is_in(path, &confinement.writable)) {
+            outside = absolute(word).or(outside);
         }
     }
-    Refusal::Write(outside)
+    let outside = canonicalize_best_effort(outside?);
+    Some(if outside.starts_with("/dev") {
+        Refusal::Device(outside)
+    } else {
+        Refusal::Write(Some(outside))
+    })
 }
 
 /// The text for whoever reads the output. A service of the system is told only when nothing else
@@ -742,37 +779,83 @@ mod tests {
         }
     }
 
-    /// Linux keeps no log of this, and the words of the program say which limit it was.
-    #[cfg(not(target_os = "macos"))]
-    #[tokio::test]
-    async fn the_words_of_a_program_say_which_limit_it_met() {
+    /// Linux keeps no log of this, and the one of macOS is not for every account. The words of the
+    /// program say which limit it was, as each system and each language writes them.
+    #[test]
+    fn the_words_of_a_program_say_which_limit_it_met() {
         let plain = writable_box(Path::new("/w"), vec!["/w".into()]);
-        for (output, told) in [
+        let outside = |path: &str| Some(Refusal::Write(Some(path.into())));
+        let (port, server) = (Some(Refusal::Port(5432)), Some(Refusal::Server(Some(3000))));
+        let on_both = [
+            ("assertion failed: left == right", None),
+            (
+                "curl: (6) Could not resolve host: a.example",
+                Some(Refusal::Address),
+            ),
+            (
+                "Error: getaddrinfo ENOTFOUND a.example",
+                Some(Refusal::Address),
+            ),
+        ];
+        let on_macos = [
+            ("open /opt/x: operation not permitted", outside("/opt/x")),
+            (
+                "Error: connect EPERM 127.0.0.1:5432 - Local (0.0.0.0:0)",
+                port.clone(),
+            ),
+            ("connect EPERM ::1:5432 - Local (:::0)", port.clone()),
+            (
+                "22:55:41 dial tcp [::1]:5432: connect: operation not permitted",
+                port.clone(),
+            ),
+            (
+                "connection to server at \"127.0.0.1\", port 5432 failed: Operation not permitted",
+                port,
+            ),
+            (
+                "listen EPERM: operation not permitted 0.0.0.0:3000",
+                server.clone(),
+            ),
+            (
+                "listen tcp :3000: bind: operation not permitted",
+                server.clone(),
+            ),
+            ("listen EPERM: operation not permitted :::3000", server),
+            ("connect: operation not permitted at 22:55:41", None),
+            ("connect ECONNREFUSED 127.0.0.1:5432", None),
+            ("kill: (81) - Operation not permitted", None),
+        ];
+        let on_linux = [
             (
                 "touch: cannot touch '/usr/x': Read-only file system",
-                Some("A write to `/usr/x`."),
+                outside("/usr/x"),
             ),
             (
-                "curl: (6) Could not resolve host: example.com",
-                Some("The address of a host."),
+                "bash: line 1: note: Read-only file system",
+                Some(Refusal::Write(None)),
             ),
-            ("assertion failed: left == right", None),
-        ] {
-            let text = explain(&plain, Duration::ZERO, output, None).await;
-            assert_eq!(text.is_some(), told.is_some(), "{output}: {text:?}");
-            assert!(text.unwrap_or_default().contains(told.unwrap_or_default()));
+            ("connect ECONNREFUSED 127.0.0.1:5432", None),
+        ];
+        let of_this_system: &[_] = if cfg!(target_os = "macos") {
+            &on_macos
+        } else {
+            &on_linux
+        };
+        for (line, refused) in on_both.iter().chain(of_this_system) {
+            let expected = refused.iter().cloned().collect();
+            assert_eq!(of_the_output(&plain, line), expected, "{line}");
         }
     }
 
-    /// Linux says the same of a protected file and of a folder that the box does not write.
+    /// A system says the same of a protected file and of a folder that the box does not write.
     #[test]
-    fn a_write_that_linux_refuses_is_told_by_the_name_beside_it() {
+    fn a_refused_write_is_told_by_the_name_beside_it() {
         let mut plain = writable_box(Path::new("/w"), vec!["/w".into()]);
         plain.protected = ["/w/AGENTS.md", "/w/tests/", "/w/system"]
             .map(PathBuf::from)
             .to_vec();
-        let protected = |path: &str| Refusal::Protected(path.into());
-        let outside = |path: &str| Refusal::Write(Some(path.into()));
+        let protected = |path: &str| Some(Refusal::Protected(path.into()));
+        let outside = |path: &str| Some(Refusal::Write(Some(path.into())));
         for (line, refused) in [
             (
                 "/bin/sh: 1: cannot create AGENTS.md: Read-only file system",
@@ -794,9 +877,19 @@ mod tests {
                 "/bin/bash: line 1: /usr/a folder/x: Read-only file system",
                 outside("/usr/a folder/x"),
             ),
+            ("/bin/bash: line 1: note.txt: Read-only file system", None),
             (
-                "/bin/bash: line 1: note.txt: Read-only file system",
-                Refusal::Write(None),
+                "rm: AGENTS.md: Operation not permitted",
+                protected("/w/AGENTS.md"),
+            ),
+            (
+                "EPERM: operation not permitted, mkdir '/opt/a folder'",
+                outside("/opt/a folder"),
+            ),
+            ("chown: /w/src/a.rs: Operation not permitted", None),
+            (
+                "cat: /dev/random: Operation not permitted",
+                Some(Refusal::Device("/dev/random".into())),
             ),
         ] {
             assert_eq!(write_refused_in(&plain, line), refused, "{line}");
@@ -873,7 +966,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_program_of_another_user_is_told_by_its_name() {
-        let plain = writable_box(Path::new("/w"), vec!["/w".into()]);
+        let sight = Sight::of(&writable_box(Path::new("/w"), vec!["/w".into()]));
         for (line, told) in [
             ("/bin/sh: /bin/ps: Operation not permitted", Some("/bin/ps")),
             ("zsh:1: operation not permitted: ps", Some("/bin/ps")),
@@ -886,8 +979,7 @@ mod tests {
             ("/bin/sh: /bin/ls: Operation not permitted", None),
         ] {
             let told = told.map(|program| Refusal::RunsAsAnother(program.into()));
-            let refused = of_the_output(&plain, line);
-            assert_eq!(refused, told.into_iter().collect(), "{line}");
+            assert_eq!(program_of_another(&sight, line), told, "{line}");
         }
     }
 
