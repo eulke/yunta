@@ -1545,6 +1545,8 @@ mod tests {
         let body =
             crate::format_decision_comment_with_run(&review, None, crate::GITHUB_COMMENT_LIMIT);
         for line in [
+            "Support global pack flag",
+            "Undo: ",
             "Document fallback when HOME is unset",
             "implement",
             "1 more time after this",
@@ -1562,6 +1564,7 @@ mod tests {
             crate::format_decision_comment_with_run(&review, None, crate::GITHUB_COMMENT_LIMIT);
         assert!(!restricted.contains("PRIVATE_INPUT"));
         assert!(!restricted.contains("Document fallback when HOME is unset"));
+        assert!(!restricted.contains("Support global pack flag"));
         review.kind = yunta_domain::event::DecisionKind::Failure;
         review.question = "PRIVATE_ERROR".into();
         let failure =

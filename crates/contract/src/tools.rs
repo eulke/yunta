@@ -122,7 +122,7 @@ pub fn tools_for_session(ctx: &SessionToolContext) -> Vec<ToolSpec> {
         add(RunTool::Submit, "Submit a typed node output or document.");
         add(
             RunTool::PatchSubmission,
-            "Patch a task, criterion, or field of the prior submission and validate the full document.",
+            "Patch a step, criterion, or field of the prior submission and validate the full document.",
         );
     }
     if ctx.node_kind == SessionNodeKind::Agent {

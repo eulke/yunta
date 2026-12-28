@@ -9,90 +9,143 @@ use regex::Regex;
 use serde_json::Value;
 use yunta_contract::rules::{refusal, RuleId, ToolRefusal};
 use yunta_domain::config::{Config, RunConfig};
-use yunta_domain::document::{RecommendationDocument, SpecDocument, TaskCriterion, TasksDocument};
+use yunta_domain::document::{
+    split_lines, Passage, RecommendationDocument, SpecDocument, TaskCriterion,
+};
 use yunta_domain::id::{GateId, OptionId, TaskId};
+use yunta_domain::plan::check::{faults, PlanRule};
+use yunta_domain::plan::PlanDocument;
 
-/// Result of validating a [`TasksDocument`] statically against plan and policy rules.
+/// Result of validating a [`PlanDocument`] statically against plan and policy rules.
 #[derive(Debug, Default)]
 pub(crate) struct TasksStaticValidation {
     /// Judge files named inside task scopes (triggers person confirmation, never silently allowed).
     pub(crate) touched_judges: Vec<String>,
 }
 
-/// Validates a submitted [`TasksDocument`] against static plan rules:
+/// Refuses `plan` once with everything it says wrong, one line for each thing: what
+/// [`faults`] finds, a reason that comes from a line `tree` does not have and, where agents of this
+/// run build the plan, a step somebody else does. The refusal carries the rule of the first line.
+pub(crate) fn validate_what_a_plan_says(
+    plan: &PlanDocument,
+    tree: &Path,
+    is_built: bool,
+) -> Result<(), ToolRefusal> {
+    let own = faults(plan).into_iter();
+    let mut wrong: Vec<(RuleId, String)> = own
+        .map(|fault| (rule_of(fault.rule), format!("{}: {}", fault.at, fault.says)))
+        .collect();
+    for (at, from) in plan.why.from.iter().enumerate() {
+        if let Some(says) = missing_line(tree, from) {
+            wrong.push((RuleId::PlanNames, format!("/why/from/{at}: {says}")));
+        }
+    }
+    if is_built {
+        wrong.extend(steps_of_others(plan).map(|says| (RuleId::CriteriaPresent, says)));
+    }
+    let Some((first, _)) = wrong.first() else {
+        return Ok(());
+    };
+    let rule = *first;
+    let lines: Vec<String> = wrong.into_iter().map(|(_, line)| line).collect();
+    Err(ToolRefusal {
+        why: lines.join("\n"),
+        ..refusal(rule, None)
+    })
+}
+
+/// One line for each step of `plan` that is not for an agent to build. Building around what a
+/// person does is not something a `tasks` step can do.
+fn steps_of_others(plan: &PlanDocument) -> impl Iterator<Item = String> + '_ {
+    plan.steps.iter().enumerate().filter_map(|(at, step)| {
+        let who = step.who.as_ref()?;
+        Some(format!(
+            "/steps/{at}/who: agents of this run build every step of this plan, and {who} does step `{}`: leave the step out and name it in `limits.left_out`, or leave `who` out and say how an agent proves it",
+            step.id
+        ))
+    })
+}
+
+const fn rule_of(rule: PlanRule) -> RuleId {
+    match rule {
+        PlanRule::Says => RuleId::PlanSays,
+        PlanRule::Names => RuleId::PlanNames,
+        PlanRule::Sums => RuleId::PlanSums,
+        PlanRule::Order => RuleId::PlanOrder,
+        PlanRule::WayBack => RuleId::PlanWayBack,
+        PlanRule::Picture => RuleId::PlanPicture,
+    }
+}
+
+/// What is wrong with `from` when it names a file of `tree` with a line, as `src/retry.rs:18`, and
+/// that line is not there. A ticket, a message or a log somewhere else names no such line.
+fn missing_line(tree: &Path, from: &str) -> Option<String> {
+    let (path, lines) = from.trim().rsplit_once(':')?;
+    let lines = Passage::parse(lines).ok()?;
+    let looks_like_a_path = path.contains(['/', '.']) && !path.contains("://");
+    if !looks_like_a_path || path.contains(char::is_whitespace) {
+        return None;
+    }
+    let Ok(text) = crate::workflows::read_confined_text_file(tree, path) else {
+        return Some(format!("the repository has no file `{path}` to read"));
+    };
+    let has = split_lines(&text).len();
+    let last = usize::try_from(lines.end).unwrap_or(usize::MAX);
+    (last > has).then(|| format!("`{path}` has {has} lines and no line {last}"))
+}
+
+/// Validates a submitted [`PlanDocument`] against static plan rules:
 /// `criteria-present`, `proof-declared`, `unproven-declared`, `depends-acyclic`,
 /// `shapes-owned`, `scope-allowed`, `judge-change-declared`, and `plan-against-spec`.
+///
+/// What a step declares is always checked. What it leaves out is asked for only where `is_built`,
+/// because nobody runs the criteria of a plan that no agent of the run builds. It takes the plan as
+/// [`validate_what_a_plan_says`] accepts it.
 pub(crate) fn validate_tasks_static(
-    doc: &TasksDocument,
+    plan: &PlanDocument,
     raw_value: &Value,
     config: &Config,
     accepted_spec: Option<&SpecDocument>,
     allows_protected_proposal: &[String],
+    is_built: bool,
 ) -> Result<TasksStaticValidation, ToolRefusal> {
-    if doc.tasks.is_empty() {
-        return Err(refusal(
-            RuleId::Shape,
-            Some("`tasks` plan must contain at least one task"),
-        ));
-    }
-
-    let mut task_ids: BTreeSet<TaskId> = BTreeSet::new();
-    let mut task_scopes: BTreeMap<TaskId, Vec<String>> = BTreeMap::new();
-    for task in &doc.tasks {
-        if !task_ids.insert(task.id.clone()) {
-            return Err(refusal(
-                RuleId::Shape,
-                Some(&format!("duplicate task id `{}`", task.id)),
-            ));
-        }
-        task_scopes.insert(task.id.clone(), task.scope.clone());
-    }
+    let step_ids: BTreeSet<&TaskId> = plan.steps.iter().map(|step| &step.id).collect();
 
     // Check `shapes-owned`.
     let mut shape_owners: BTreeMap<String, (TaskId, String)> = BTreeMap::new();
-    for shape in &doc.shapes {
-        if !task_ids.contains(&shape.owner) {
+    for shape in &plan.shapes {
+        let Some(owner) = plan.step(&shape.owner) else {
             return Err(refusal(
                 RuleId::ShapesOwned,
                 Some(&format!(
-                    "shape `{}` owner `{}` is not a task in this plan",
+                    "shape `{}` owner `{}` is not a step of this plan",
                     shape.name, shape.owner
                 )),
             ));
-        }
+        };
         let file = plan_file(&shape.file);
-        if let Some(owner_scope) = task_scopes.get(&shape.owner) {
-            if !path_in_scope_list(&file, owner_scope) {
-                return Err(refusal(
-                    RuleId::ShapesOwned,
-                    Some(&format!(
-                        "shape `{}` file `{}` is outside owner `{}` scope",
-                        shape.name, shape.file, shape.owner
-                    )),
-                ));
-            }
+        let has_a_scope = is_built || !owner.scope.is_empty();
+        if has_a_scope && !path_in_scope_list(&file, &owner.scope) {
+            return Err(refusal(
+                RuleId::ShapesOwned,
+                Some(&format!(
+                    "shape `{}` file `{}` is outside owner `{}` scope",
+                    shape.name, shape.file, shape.owner
+                )),
+            ));
         }
         shape_owners.insert(shape.name.clone(), (shape.owner.clone(), file));
     }
 
     // Build dependency graph (`depends_on` + `uses` -> shape owner) and verify `depends-acyclic`.
     let mut deps: BTreeMap<TaskId, BTreeSet<TaskId>> = BTreeMap::new();
-    for task in &doc.tasks {
+    for task in &plan.steps {
         let mut set = BTreeSet::new();
         for dep in &task.depends_on {
-            if !task_ids.contains(dep) {
-                return Err(refusal(
-                    RuleId::DependsAcyclic,
-                    Some(&format!(
-                        "task `{}` depends_on unknown task `{dep}`",
-                        task.id
-                    )),
-                ));
-            }
             if dep == &task.id {
                 return Err(refusal(
                     RuleId::DependsAcyclic,
-                    Some(&format!("task `{}` cannot depend on itself", task.id)),
+                    Some(&format!("step `{}` cannot depend on itself", task.id)),
                 ));
             }
             set.insert(dep.clone());
@@ -102,7 +155,7 @@ pub(crate) fn validate_tasks_static(
                 return Err(refusal(
                     RuleId::ShapesOwned,
                     Some(&format!(
-                        "task `{}` uses undeclared shape `{used}`",
+                        "step `{}` uses undeclared shape `{used}`",
                         task.id
                     )),
                 ));
@@ -119,7 +172,7 @@ pub(crate) fn validate_tasks_static(
                     return Err(refusal(
                         RuleId::ShapesOwned,
                         Some(&format!(
-                            "task `{}` modifies shape `{shape_name}` file `{shape_file}` owned by `{owner}`",
+                            "step `{}` modifies shape `{shape_name}` file `{shape_file}` owned by `{owner}`",
                             task.id
                         )),
                     ));
@@ -132,22 +185,22 @@ pub(crate) fn validate_tasks_static(
 
     let mut touched_judges = Vec::new();
 
-    // Check raw tasks array for explicit `proof` key presence on non-guard cmd/run criteria.
-    let raw_tasks = raw_value.get("tasks").and_then(Value::as_array);
+    // Check raw steps array for explicit `proof` key presence on non-guard cmd/run criteria.
+    let raw_steps = raw_value.get("steps").and_then(Value::as_array);
 
-    for (t_idx, task) in doc.tasks.iter().enumerate() {
+    for (t_idx, task) in plan.steps.iter().enumerate() {
         // `criteria-present`
-        if task.criteria.is_empty() {
+        if is_built && task.criteria.is_empty() {
             return Err(refusal(
                 RuleId::CriteriaPresent,
-                Some(&format!("task `{}` declares no criteria", task.id)),
+                Some(&format!("step `{}` declares no criteria", task.id)),
             ));
         }
 
         // `proof-declared` and `unproven-declared`
         let changes: BTreeSet<_> = task.changes.iter().map(|c| plan_file(&c.at)).collect();
         let mut all_guards = true;
-        let raw_criteria = raw_tasks
+        let raw_criteria = raw_steps
             .and_then(|arr| arr.get(t_idx))
             .and_then(|t| t.get("criteria"))
             .and_then(Value::as_array);
@@ -170,7 +223,7 @@ pub(crate) fn validate_tasks_static(
                             return Err(refusal(
                                 RuleId::ProofDeclared,
                                 Some(&format!(
-                                    "task `{}` criterion #{} omits required `proof` key (use `proof: []` if self-contained)",
+                                    "step `{}` criterion #{} omits required `proof` key (use `proof: []` if self-contained)",
                                     task.id,
                                     c_idx + 1
                                 )),
@@ -183,11 +236,11 @@ pub(crate) fn validate_tasks_static(
                 }
             }
         }
-        if all_guards && task.unproven.as_deref().unwrap_or("").trim().is_empty() {
+        if is_built && all_guards && task.unproven.as_deref().unwrap_or("").trim().is_empty() {
             return Err(refusal(
                 RuleId::UnprovenDeclared,
                 Some(&format!(
-                    "task `{}` has only guard criteria and omits `unproven` explanation",
+                    "step `{}` has only guard criteria and omits `unproven` explanation",
                     task.id
                 )),
             ));
@@ -200,7 +253,7 @@ pub(crate) fn validate_tasks_static(
                 return Err(refusal(
                     RuleId::ScopeAllowed,
                     Some(&format!(
-                        "invalid scope entry `{pat}` in task `{}`",
+                        "invalid scope entry `{pat}` in step `{}`",
                         task.id
                     )),
                 ));
@@ -211,7 +264,7 @@ pub(crate) fn validate_tasks_static(
                 return Err(refusal(
                     RuleId::ScopeAllowed,
                     Some(&format!(
-                        "task `{}` scope `{norm}` reaches an unconditionally protected path",
+                        "step `{}` scope `{norm}` reaches an unconditionally protected path",
                         task.id
                     )),
                 ));
@@ -225,7 +278,7 @@ pub(crate) fn validate_tasks_static(
                     return Err(refusal(
                         RuleId::ScopeAllowed,
                         Some(&format!(
-                            "task `{}` scope `{norm}` reaches a protected path",
+                            "step `{}` scope `{norm}` reaches a protected path",
                             task.id
                         )),
                     ));
@@ -240,11 +293,11 @@ pub(crate) fn validate_tasks_static(
     if let Some(spec) = accepted_spec {
         let mut accepted_proof_files: BTreeMap<String, TaskId> = BTreeMap::new();
         for (tid, tspec) in &spec.tasks {
-            if !task_ids.contains(tid) {
+            if !step_ids.contains(tid) {
                 return Err(refusal(
                     RuleId::PlanAgainstSpec,
                     Some(&format!(
-                        "revised plan dropped task `{tid}` that has accepted spec proofs"
+                        "revised plan dropped step `{tid}` that has accepted spec proofs"
                     )),
                 ));
             }
@@ -252,13 +305,13 @@ pub(crate) fn validate_tasks_static(
                 accepted_proof_files.insert(plan_file(&file.path), tid.clone());
             }
         }
-        for task in &doc.tasks {
+        for task in &plan.steps {
             for ch in &task.changes {
                 if let Some(spec_owner) = accepted_proof_files.get(&plan_file(&ch.at)) {
                     return Err(refusal(
                         RuleId::PlanAgainstSpec,
                         Some(&format!(
-                            "task `{}` attempts to change accepted spec proof file `{}` (from task `{spec_owner}`)",
+                            "step `{}` attempts to change accepted spec proof file `{}` (from step `{spec_owner}`)",
                             task.id, ch.at
                         )),
                     ));
@@ -274,7 +327,7 @@ pub(crate) fn validate_tasks_static(
 /// under Adoption Level 0 (`repro_only`).
 pub(crate) fn validate_adoption_level_0_tasks(
     adoption_level: yunta_domain::ingestion::AdoptionLevel,
-    doc: &TasksDocument,
+    plan: &PlanDocument,
     config: &RunConfig,
 ) -> Result<(), ToolRefusal> {
     if adoption_level != yunta_domain::ingestion::AdoptionLevel::ReproOnly {
@@ -286,12 +339,12 @@ pub(crate) fn validate_adoption_level_0_tasks(
             Some("Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`"),
         ));
     }
-    for task in &doc.tasks {
+    for task in &plan.steps {
         if task.scope.is_empty() {
             return Err(refusal(
                 RuleId::ScopeAllowed,
                 Some(&format!(
-                    "task `{}` must declare explicit scope within `workspace.test_paths` under Adoption Level 0",
+                    "step `{}` must declare explicit scope within `workspace.test_paths` under Adoption Level 0",
                     task.id
                 )),
             ));
@@ -302,7 +355,7 @@ pub(crate) fn validate_adoption_level_0_tasks(
                 return Err(refusal(
                     RuleId::ScopeAllowed,
                     Some(&format!(
-                        "task `{}` scope `{norm}` is outside `workspace.test_paths` under Adoption Level 0 (repro_only)",
+                        "step `{}` scope `{norm}` is outside `workspace.test_paths` under Adoption Level 0 (repro_only)",
                         task.id
                     )),
                 ));
@@ -401,7 +454,7 @@ pub(crate) fn validate_adoption_level_0_spec(
                 return Err(refusal(
                     RuleId::ScopeAllowed,
                     Some(&format!(
-                        "spec proof file `{}` for task `{tid}` is outside `workspace.test_paths` under Adoption Level 0 (repro_only)",
+                        "spec proof file `{}` for step `{tid}` is outside `workspace.test_paths` under Adoption Level 0 (repro_only)",
                         file.path
                     )),
                 ));
@@ -478,19 +531,19 @@ pub(crate) fn scope_pattern_contained_in(scope_pat: &str, allowed_patterns: &[St
     false
 }
 
-/// Validates a submitted [`SpecDocument`] against an accepted [`TasksDocument`] (`spec-covers-plan`).
+/// Validates a submitted [`SpecDocument`] against an accepted [`PlanDocument`] (`spec-covers-plan`).
 pub fn validate_spec_against_plan(
     spec: &SpecDocument,
-    plan: &TasksDocument,
+    plan: &PlanDocument,
 ) -> Result<(), ToolRefusal> {
     if spec.tasks.is_empty() {
         return Err(refusal(
             RuleId::Shape,
-            Some("`spec` must define proofs for at least one task"),
+            Some("`spec` must define proofs for at least one step"),
         ));
     }
     let scopes: BTreeMap<&TaskId, &[String]> = plan
-        .tasks
+        .steps
         .iter()
         .map(|t| (&t.id, t.scope.as_slice()))
         .collect();
@@ -505,7 +558,7 @@ pub fn validate_spec_against_plan(
         if tspec.tests.is_empty() {
             return Err(refusal(
                 RuleId::SpecCoversPlan,
-                Some(&format!("spec for task `{tid}` declares no tests")),
+                Some(&format!("spec for step `{tid}` declares no tests")),
             ));
         }
         for file in &tspec.files {
@@ -542,12 +595,12 @@ pub fn validate_spec_against_plan(
 /// Event digests remain bound to the original, unmodified submission.
 pub(crate) fn validate_spec_for_run(
     mut spec: SpecDocument,
-    plan: &TasksDocument,
+    plan: &PlanDocument,
     config: &RunConfig,
     approved: &BTreeSet<String>,
 ) -> Result<SpecDocument, ToolRefusal> {
     validate_spec_against_plan(&spec, plan)?;
-    for task in &plan.tasks {
+    for task in &plan.steps {
         let Some(proofs) = spec.tasks.get_mut(&task.id) else {
             continue;
         };
@@ -563,7 +616,7 @@ pub(crate) fn validate_spec_for_run(
                 return Err(refusal(
                     RuleId::ProtectedPaths,
                     Some(&format!(
-                        "Proof file `{}` is protected for task `{}`",
+                        "Proof file `{}` is protected for step `{}`",
                         path.escape_debug(),
                         task.id
                     )),
@@ -723,28 +776,39 @@ pub fn detect_added_silencers(unified_diff: &str, patterns: &[String]) -> Vec<St
     hits
 }
 
-/// Applies a JSON Pointer `path` or `task_id` patch onto `previous` submission JSON.
+/// The place of `ptr` in `document`. A field that its object leaves out is there to be filled,
+/// because a refusal also names by its pointer what is missing.
+fn place_of<'a>(document: &'a mut Value, ptr: &str) -> Option<&'a mut Value> {
+    let (parent, field) = ptr.rsplit_once('/')?;
+    if let Value::Object(fields) = document.pointer_mut(parent)? {
+        let field = field.replace("~1", "/").replace("~0", "~");
+        fields.entry(field).or_insert(Value::Null);
+    }
+    document.pointer_mut(ptr)
+}
+
+/// Applies a JSON Pointer `path` or `step_id` patch onto `previous` submission JSON.
 pub fn apply_submission_patch(
     previous: &Value,
     path: Option<&str>,
-    task_id: Option<&str>,
+    step_id: Option<&str>,
     replacement: Value,
 ) -> Result<Value, ToolRefusal> {
     let mut updated = previous.clone();
-    if let Some(tid) = task_id {
-        let Some(tasks) = updated.get_mut("tasks").and_then(Value::as_array_mut) else {
+    if let Some(id) = step_id {
+        let Some(steps) = updated.get_mut("steps").and_then(Value::as_array_mut) else {
             return Err(refusal(
                 RuleId::Shape,
-                Some("previous submission has no `tasks` array to patch by `task_id`"),
+                Some("previous submission has no `steps` array to patch by `step_id`"),
             ));
         };
-        let Some(slot) = tasks
+        let Some(slot) = steps
             .iter_mut()
-            .find(|t| t.get("id").and_then(Value::as_str) == Some(tid))
+            .find(|step| step.get("id").and_then(Value::as_str) == Some(id))
         else {
             return Err(refusal(
                 RuleId::Shape,
-                Some(&format!("task `{tid}` not found in previous submission")),
+                Some(&format!("step `{id}` not found in previous submission")),
             ));
         };
         *slot = replacement;
@@ -755,7 +819,7 @@ pub fn apply_submission_patch(
         if ptr.is_empty() || ptr == "/" {
             return Ok(replacement);
         }
-        let Some(slot) = updated.pointer_mut(ptr) else {
+        let Some(slot) = place_of(&mut updated, ptr) else {
             return Err(refusal(
                 RuleId::Shape,
                 Some(&format!(
@@ -769,7 +833,7 @@ pub fn apply_submission_patch(
 
     Err(refusal(
         RuleId::Shape,
-        Some("pass either `path` (JSON Pointer) or `task_id` to `patch_submission`"),
+        Some("pass either `path` (JSON Pointer) or `step_id` to `patch_submission`"),
     ))
 }
 
@@ -944,17 +1008,18 @@ fn check_deps_acyclic(deps: &BTreeMap<TaskId, BTreeSet<TaskId>>) -> Result<(), T
 mod tests {
     use super::*;
     use serde_json::json;
+    use yunta_testkit::plans;
 
     /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/tools/session_handler.rs`
     #[test]
     fn overlapping_tasks_cannot_replace_a_proof_with_different_contents() {
-        let mut plan = TasksDocument::example();
-        let mut other = plan.tasks[0].clone();
+        let mut plan = plans::parser();
+        let mut other = plan.steps[0].clone();
         other.id = TaskId::parse("second").unwrap();
-        other.depends_on = vec![plan.tasks[0].id.clone()];
-        plan.tasks.push(other.clone());
+        other.depends_on = vec![plan.steps[0].id.clone()];
+        plan.steps.push(other.clone());
         let mut spec = SpecDocument::example();
-        let mut proofs = spec.tasks[&plan.tasks[0].id].clone();
+        let mut proofs = spec.tasks[&plan.steps[0].id].clone();
         proofs.files[0].path = "./tests/parse.rs".into();
         spec.tasks.insert(other.id.clone(), proofs.clone());
         validate_spec_against_plan(&spec, &plan).unwrap();
@@ -968,14 +1033,14 @@ mod tests {
     /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/tools/session_handler.rs`
     #[test]
     fn a_broad_task_scope_cannot_grant_proof_writes_on_protected_paths() {
-        let mut plan = TasksDocument::example();
+        let mut plan = plans::parser();
         let mut spec = SpecDocument::example();
         spec.tasks.values_mut().next().unwrap().files[0].path = "./tests//./parse.rs".into();
         let mut cfg = Config::default();
         let file = "tests/parse.rs".to_string();
         cfg.run.judges.push(file.clone());
         let approved = BTreeSet::from([file.clone()]);
-        let validate = |plan: &TasksDocument, cfg: &Config, grants: &BTreeSet<String>| {
+        let validate = |plan: &PlanDocument, cfg: &Config, grants: &BTreeSet<String>| {
             validate_spec_for_run(spec.clone(), plan, &cfg.run, grants)
                 .map(|_| ())
                 .map_err(|e| e.rule)
@@ -985,7 +1050,7 @@ mod tests {
             Err(RuleId::ProtectedPaths)
         );
         assert_eq!(validate(&plan, &cfg, &approved), Ok(()));
-        plan.tasks[0].scope = vec!["**".into()];
+        plan.steps[0].scope = vec!["**".into()];
         assert_eq!(
             validate(&plan, &cfg, &approved),
             Err(RuleId::ProtectedPaths)
@@ -996,7 +1061,7 @@ mod tests {
             validate(&plan, &cfg, &approved),
             Err(RuleId::ProtectedPaths)
         );
-        plan.tasks[0].scope = vec![file];
+        plan.steps[0].scope = vec![file];
         assert_eq!(validate(&plan, &cfg, &approved), Ok(()));
         cfg.run.permissions.org_paths_deny.push("tests/**".into());
         assert_eq!(
@@ -1008,14 +1073,14 @@ mod tests {
     /// Reached by: `crates/engine/src/tools/session_handler.rs`, `crates/workspace/src/manager.rs`
     #[test]
     fn proof_overlays_cannot_copy_the_solution_under_another_name() {
-        let check = |plan: &TasksDocument| {
+        let check = |plan: &PlanDocument| {
             let raw = serde_json::to_value(plan).unwrap();
-            validate_tasks_static(plan, &raw, &Config::default(), None, &[])
+            validate_tasks_static(plan, &raw, &Config::default(), None, &[], true)
                 .map(|_| ())
                 .map_err(|err| err.rule)
         };
-        let mut plan = TasksDocument::example();
-        plan.tasks[0].criteria[0] = TaskCriterion::Cmd {
+        let mut plan = plans::parser();
+        plan.steps[0].criteria[0] = TaskCriterion::Cmd {
             cmd: "grep -q fixed src/parse.rs".into(),
             proves: "The parser handles empty input".into(),
             proof: vec!["tests/parse.rs".into(), "./src//./parse.rs".into()],
@@ -1024,8 +1089,8 @@ mod tests {
         };
         assert_eq!(check(&plan), Err(RuleId::ProofDeclared));
 
-        plan.tasks[0].changes[0].at = "./src/./parse.rs".into();
-        plan.tasks[0].criteria[0] = TaskCriterion::Run {
+        plan.steps[0].changes[0].at = "./src/./parse.rs".into();
+        plan.steps[0].criteria[0] = TaskCriterion::Run {
             run: yunta_domain::id::CommandName::parse("verify").unwrap(),
             proves: "The parser handles empty input".into(),
             proof: vec!["src/parse.rs".into()],
@@ -1034,65 +1099,96 @@ mod tests {
         };
         assert_eq!(check(&plan), Err(RuleId::ProofDeclared));
 
-        let mut separate = plan.tasks[0].changes[0].clone();
+        let mut separate = plan.steps[0].changes[0].clone();
         separate.at = "src/error.rs".into();
-        plan.tasks[0].changes.push(separate);
+        plan.steps[0].changes.push(separate);
         assert_eq!(check(&plan), Ok(()));
 
-        let mut other = plan.tasks[0].clone();
+        let mut other = plan.steps[0].clone();
         other.id = TaskId::parse("consumer").unwrap();
-        plan.tasks.push(other);
+        plan.steps.push(other);
         assert_eq!(check(&plan), Err(RuleId::ShapesOwned));
     }
 
     #[test]
     fn validates_tasks_rules_and_catches_cycles_missing_proof_and_unproven() {
         let cfg = Config::default();
-        let valid = TasksDocument::example();
+        let valid = plans::parser();
         let raw = serde_json::to_value(&valid).unwrap();
-        assert!(validate_tasks_static(&valid, &raw, &cfg, None, &[]).is_ok());
+        assert!(validate_tasks_static(&valid, &raw, &cfg, None, &[], true).is_ok());
 
         let mut revised = valid.clone();
-        let mut edit = revised.tasks[0].changes[0].clone();
+        let mut edit = revised.steps[0].changes[0].clone();
         edit.at = "tests//./parse.rs".into();
-        revised.tasks[0].changes.push(edit);
+        revised.steps[0].changes.push(edit);
         let mut spec = SpecDocument::example();
         spec.tasks.values_mut().next().unwrap().files[0].path = "./tests/parse.rs".into();
         let revision = serde_json::to_value(&revised).unwrap();
-        let err = validate_tasks_static(&revised, &revision, &cfg, Some(&spec), &[]).unwrap_err();
+        let err =
+            validate_tasks_static(&revised, &revision, &cfg, Some(&spec), &[], true).unwrap_err();
         assert_eq!(err.rule, RuleId::PlanAgainstSpec);
 
         // Missing `proof` key -> ProofDeclared
         let mut no_proof = raw.clone();
-        no_proof["tasks"][0]["criteria"][0]
+        no_proof["steps"][0]["criteria"][0]
             .as_object_mut()
             .unwrap()
             .remove("proof");
-        let parsed: TasksDocument = serde_json::from_value(no_proof.clone()).unwrap();
-        let err = validate_tasks_static(&parsed, &no_proof, &cfg, None, &[]).unwrap_err();
+        let parsed: PlanDocument = serde_json::from_value(no_proof.clone()).unwrap();
+        let err = validate_tasks_static(&parsed, &no_proof, &cfg, None, &[], true).unwrap_err();
         assert_eq!(err.rule, RuleId::ProofDeclared);
 
         // Guard-only without unproven -> UnprovenDeclared
         let mut guard_only = raw.clone();
-        guard_only["tasks"][0]["criteria"][0]["guard"] = json!(true);
-        let parsed_g: TasksDocument = serde_json::from_value(guard_only.clone()).unwrap();
-        let err_g = validate_tasks_static(&parsed_g, &guard_only, &cfg, None, &[]).unwrap_err();
+        guard_only["steps"][0]["criteria"][0]["guard"] = json!(true);
+        let parsed_g: PlanDocument = serde_json::from_value(guard_only.clone()).unwrap();
+        let err_g =
+            validate_tasks_static(&parsed_g, &guard_only, &cfg, None, &[], true).unwrap_err();
         assert_eq!(err_g.rule, RuleId::UnprovenDeclared);
 
         // Protected scope -> ScopeAllowed
         let mut bad_scope = valid.clone();
-        bad_scope.tasks[0].scope.push(".yunta/config.yaml".into());
-        let err_s = validate_tasks_static(&bad_scope, &raw, &cfg, None, &[]).unwrap_err();
+        bad_scope.steps[0].scope.push(".yunta/config.yaml".into());
+        let err_s = validate_tasks_static(&bad_scope, &raw, &cfg, None, &[], true).unwrap_err();
         assert_eq!(err_s.rule, RuleId::ScopeAllowed);
     }
 
     #[test]
-    fn patch_submission_updates_by_pointer_and_task_id() {
-        let base = serde_json::to_value(TasksDocument::example()).unwrap();
+    fn a_patch_lands_on_the_field_or_the_step_it_names() {
+        let base = serde_json::to_value(plans::parser()).unwrap();
         let patched =
-            apply_submission_patch(&base, Some("/summary"), None, json!("Updated summary"))
-                .unwrap();
-        assert_eq!(patched["summary"], "Updated summary");
+            apply_submission_patch(&base, Some("/claim"), None, json!("Updated claim")).unwrap();
+        assert_eq!(patched["claim"], "Updated claim");
+
+        let mut step = base["steps"][0].clone();
+        step["title"] = json!("Another title");
+        let id = step["id"].as_str().unwrap();
+        let patched = apply_submission_patch(&base, None, Some(id), step.clone()).unwrap();
+        assert_eq!(patched["steps"][0], step);
+        assert_eq!(patched["claim"], base["claim"]);
+        let nobody = apply_submission_patch(&base, None, Some("nobody"), step.clone());
+        assert_eq!(nobody.unwrap_err().rule, RuleId::Shape);
+    }
+
+    #[test]
+    fn a_patch_fills_a_field_the_plan_leaves_out_and_invents_no_place() {
+        let mut base = serde_json::to_value(plans::parser()).unwrap();
+        let ask = json!({ "what": "Delete the old table?" });
+        let patch = |path| apply_submission_patch(&base, Some(path), None, ask.clone());
+
+        let patched = patch("/steps/0/ask_first").unwrap();
+        assert_eq!(patched["steps"][0]["ask_first"], ask);
+        for nowhere in [
+            "/steps/9",
+            "/steps/9/ask_first",
+            "/none/ask_first",
+            "ask_first",
+        ] {
+            assert_eq!(patch(nowhere).unwrap_err().rule, RuleId::Shape, "{nowhere}");
+        }
+
+        base["steps"][0]["ask_first"] = patched["steps"][0]["ask_first"].clone();
+        assert_eq!(base, patched, "nothing else moves");
     }
 
     #[test]
@@ -1132,8 +1228,8 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.run.workspace.test_paths = allowed;
-        let mut bad_plan = TasksDocument::example();
-        bad_plan.tasks[0].scope = vec!["src/**".to_string()];
+        let mut bad_plan = plans::parser();
+        bad_plan.steps[0].scope = vec!["src/**".to_string()];
         let err = validate_adoption_level_0_tasks(
             yunta_domain::ingestion::AdoptionLevel::ReproOnly,
             &bad_plan,
@@ -1146,7 +1242,7 @@ mod tests {
             tasks: BTreeMap::new(),
         };
         bad_spec.tasks.insert(
-            bad_plan.tasks[0].id.clone(),
+            bad_plan.steps[0].id.clone(),
             yunta_domain::document::TaskSpec {
                 files: vec![yunta_domain::document::SpecFile {
                     path: "src/main.rs".to_string(),

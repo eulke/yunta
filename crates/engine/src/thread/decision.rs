@@ -14,10 +14,12 @@ use super::words::{self, Reads};
 use super::{Place, Sources};
 use crate::answers;
 use crate::model_views::NobodyLeft;
+use crate::working_time::Moment;
 
 pub(super) struct Asked {
     pub(super) place: Place,
     pub(super) at: Timestamp,
+    pub(super) moment: Moment,
     pub(super) decision: DecisionId,
     pub(super) kind: DecisionKind,
     pub(super) node: NodePath,
@@ -69,7 +71,32 @@ pub(super) struct Answer {
     pub(super) applied: Option<String>,
 }
 
+impl Answer {
+    /// Whether a person gave it, here or in the forge, and not a rule or an agent for them.
+    pub(super) const fn is_a_persons(&self) -> bool {
+        matches!(
+            self.how,
+            DecisionResolutionHow::Person | DecisionResolutionHow::Forge
+        )
+    }
+}
+
 impl Asked {
+    /// The plan it shows, by its place among those of the run.
+    pub(super) const fn plan(&self) -> Option<usize> {
+        match &self.about {
+            About::Gate { plan, .. } => *plan,
+            _ => None,
+        }
+    }
+
+    /// Whether the run waited for somebody there. One whose time ran out did.
+    pub(super) fn stops_for_a_person(&self) -> bool {
+        self.answer.as_ref().is_none_or(|answer| {
+            answer.is_a_persons() || answer.how == DecisionResolutionHow::Expiry
+        })
+    }
+
     /// What waits for the answer: the agent that asked, the checks that failed, or the step.
     pub(super) fn whom(&self) -> String {
         match (&self.about, &self.asker) {

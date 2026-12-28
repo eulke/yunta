@@ -5,20 +5,24 @@
 //! the same recorded invocations for delivery and merge queue judgment.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::{Config, LoadsPolicy, RunConfig};
-use yunta_domain::document::{DocumentKind, SpecDocument, TaskCriterion, TaskItem, TasksDocument};
+use yunta_domain::config::{Config, LimitsConfig, LoadsPolicy, RunConfig};
+use yunta_domain::document::{DocumentKind, SpecDocument, TaskCriterion};
 use yunta_domain::event::{
     Actor, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
     StopReason as RunStopReason,
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{NodePath, OutputName, RunId, StepId, StepKind, TaskId};
+use yunta_domain::plan::{PlanDocument, PlanStep};
 use yunta_domain::scheduler::retains_checks;
-use yunta_domain::workflow::{Concurrency, NodeKind, OutputType, PermissionsMode, TaskPlanSource};
+use yunta_domain::workflow::{
+    Concurrency, NodeKind, OutputType, PermissionsMode, TaskPlanSource, TasksNode,
+};
 use yunta_exec::judge::{CheckSpec, CheckStatus, JudgmentPhase};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_sandbox::process::ProcessMark;
@@ -311,7 +315,7 @@ pub async fn execute_run_tasks(
                             ),
                         )
                     })?;
-                    let plan: TasksDocument =
+                    let plan: PlanDocument =
                         serde_json::from_slice(&plan_bytes).map_err(|err| {
                             ProtocolError::new(
                                 ErrorCode::Internal,
@@ -322,7 +326,7 @@ pub async fn execute_run_tasks(
                                 ),
                             )
                         })?;
-                    for t in &plan.tasks {
+                    for t in &plan.steps {
                         engine.append_next_event(
                             run_id,
                             Actor::engine(),
@@ -484,19 +488,14 @@ pub async fn execute_run_tasks(
                 }
             }
             closed_tasks.siblings = plan
-                .tasks
+                .steps
                 .iter()
                 .filter(|t| closed_ids.contains(t.id.as_str()))
                 .cloned()
                 .collect();
 
             let waves = topological_task_waves(&plan);
-            let max_parallel = match tasks_node.concurrency {
-                Concurrency::Fixed(n) => usize::try_from(n.max(1)).unwrap_or(1),
-                Concurrency::Auto => {
-                    usize::try_from(state.config.limits.parallel_sessions.max(1)).unwrap_or(1)
-                }
-            };
+            let max_parallel = max_parallel(tasks_node, &state.config.limits).get();
 
             let mut current_head = base_commit;
 
@@ -542,10 +541,10 @@ pub async fn execute_run_tasks(
                     }
                 }
             }
-            let saved_base = |task: &TaskItem| saved.get(&task.id).map(|(base, ..)| *base);
+            let saved_base = |task: &PlanStep| saved.get(&task.id).map(|(base, ..)| *base);
 
             for wave in waves {
-                let pending_wave: Vec<TaskItem> = wave
+                let pending_wave: Vec<PlanStep> = wave
                     .into_iter()
                     .filter(|t| !closed_ids.contains(t.id.as_str()))
                     .collect();
@@ -672,7 +671,7 @@ pub async fn execute_run_tasks(
                         // Execute parallel wave tasks CONCURRENTLY in isolated task worktrees,
                         // then integrate commits in deterministic plan order with judged integration
                         // and rollback on regression.
-                        let mut prepared_trees: Vec<(TaskItem, PathBuf)> =
+                        let mut prepared_trees: Vec<(PlanStep, PathBuf)> =
                             Vec::with_capacity(chunk.len());
                         for task in chunk {
                             let prior = saved.get(&task.id).copied();
@@ -761,7 +760,7 @@ pub async fn execute_run_tasks(
                         // (allowing warm in-session repair on conflict/regression) and is always
                         // closed cleanly on every exit path.
                         let mut pending: Vec<(
-                            &TaskItem,
+                            &PlanStep,
                             &PathBuf,
                             Result<TaskRunResult, ProtocolError>,
                         )> = prepared_trees
@@ -1323,7 +1322,7 @@ enum ProofCheckout<'a> {
 /// existing files must match the accepted spec.
 fn materialize_proofs(
     tree: &Path,
-    task: &TaskItem,
+    task: &PlanStep,
     spec: Option<&SpecDocument>,
     checkout: ProofCheckout<'_>,
 ) -> Result<Vec<PathBuf>, ProtocolError> {
@@ -1424,7 +1423,7 @@ fn rollback_integration(
 fn restart_for_repair(
     engine: &Engine,
     session: &SessionInvocation,
-    task: &TaskItem,
+    task: &PlanStep,
     commit: &str,
     base: &str,
     tree_binding_seq: Option<u64>,
@@ -1458,8 +1457,8 @@ fn restart_for_repair(
 
 fn cleanup_task_trees(
     engine: &Engine,
-    prepared: &[(TaskItem, PathBuf)],
-    remove: impl Fn(&TaskItem) -> bool,
+    prepared: &[(PlanStep, PathBuf)],
+    remove: impl Fn(&PlanStep) -> bool,
 ) {
     for (task, tree) in prepared {
         if !remove(task) {
@@ -1583,7 +1582,7 @@ enum TaskRunResult {
 
 /// Recheck the original criterion numbers even when an earlier proof is waived.
 pub(super) fn task_base_criteria<'a>(
-    task: &'a TaskItem,
+    task: &'a PlanStep,
     waived: &'a BTreeSet<String>,
 ) -> impl Iterator<Item = (String, &'a TaskCriterion)> {
     task.criteria
@@ -1603,8 +1602,8 @@ async fn run_single_plan_task(
     checked: &CheckedWorkflow,
     node: &NodePath,
     visit: u32,
-    task: &TaskItem,
-    plan: &TasksDocument,
+    task: &PlanStep,
+    plan: &PlanDocument,
     plan_digest: &yunta_domain::id::Digest,
     plan_origin: Option<u64>,
     plan_source: Option<&crate::exec_loop::prompt::PlanSource>,
@@ -2023,7 +2022,7 @@ struct TaskContract<'a> {
     /// A self-planner closes its tasks before publishing. Later drafts and
     /// their decisions belong to a different visit, even for identical bytes.
     history: &'a [Event],
-    plan: TasksDocument,
+    plan: PlanDocument,
     spec: Option<SpecDocument>,
     source: BoundDocument,
     proof: Option<BoundDocument>,
@@ -2285,7 +2284,7 @@ fn task_contract<'a>(
         })
         .cloned()
         .ok_or_else(|| format!("Missing published plan for {path}"))?;
-    let plan: TasksDocument = source.load(engine)?;
+    let plan: PlanDocument = source.load(engine)?;
     let level = state
         .effective_level
         .map(yunta_domain::ingestion::AdoptionLevel::from_u8);
@@ -2787,7 +2786,7 @@ fn include_approved_plans<'a>(
             if !include && proof.is_none() {
                 continue;
             }
-            let mut plan: TasksDocument = source.load(engine)?;
+            let mut plan: PlanDocument = source.load(engine)?;
             let spec = proof
                 .as_ref()
                 .map(|d| {
@@ -2808,7 +2807,7 @@ fn include_approved_plans<'a>(
                 })
                 .transpose()?;
             if !include {
-                for task in &mut plan.tasks {
+                for task in &mut plan.steps {
                     task.criteria.clear();
                 }
             }
@@ -2889,10 +2888,10 @@ fn applied_contracts<'a>(
         let mut contract = task_contract(engine, state, events, checked, path)?;
         let closed = contract.closed(engine, path);
         if !require_complete {
-            contract.plan.tasks.retain(|task| closed.contains(&task.id));
+            contract.plan.steps.retain(|task| closed.contains(&task.id));
         } else if let Some(task) = contract
             .plan
-            .tasks
+            .steps
             .iter()
             .find(|task| !closed.contains(&task.id))
         {
@@ -2978,7 +2977,7 @@ pub(super) fn applied_checks(
     let mut seen = BTreeSet::new();
     let mut shared = BTreeSet::new();
     for (_, contract, _) in &contracts {
-        for task in &contract.plan.tasks {
+        for task in &contract.plan.steps {
             if !seen.insert(&task.id) {
                 shared.insert(&task.id);
             }
@@ -2988,7 +2987,7 @@ pub(super) fn applied_checks(
     let mut repeated = BTreeSet::new();
     let mut local = BTreeSet::new();
     for (owner, contract, _) in &contracts {
-        for task in &contract.plan.tasks {
+        for task in &contract.plan.steps {
             if !local.insert((owner, &task.id)) {
                 repeated.insert((owner, &task.id));
             }
@@ -2997,7 +2996,7 @@ pub(super) fn applied_checks(
     let no_evidence = super::CriterionEvidence::default();
     for (index_in_run, (owner, contract, closing)) in contracts.iter().enumerate() {
         let evidence = closing.as_ref().unwrap_or(&no_evidence);
-        for task in &contract.plan.tasks {
+        for task in &contract.plan.steps {
             if let Some(spec) = contract
                 .spec
                 .as_ref()
@@ -3054,7 +3053,7 @@ pub(super) fn applied_checks(
 /// editor inherits checks already bound to each originating node.
 #[derive(Clone, Default)]
 pub(crate) struct ClosedTasks {
-    siblings: Vec<TaskItem>,
+    siblings: Vec<PlanStep>,
     upstream: std::sync::Arc<TaskChecks>,
 }
 
@@ -3085,7 +3084,7 @@ impl ClosedTasks {
         })
     }
 
-    fn with_siblings(&self, siblings: Vec<TaskItem>) -> Self {
+    fn with_siblings(&self, siblings: Vec<PlanStep>) -> Self {
         Self {
             siblings,
             upstream: self.upstream.clone(),
@@ -3150,10 +3149,10 @@ fn unchanged_assignments(
     node: &NodePath,
     source: &str,
     seq: u64,
-    plan: &TasksDocument,
+    plan: &PlanDocument,
     spec_sequence: u64,
     head: &str,
-) -> Vec<TaskItem> {
+) -> Vec<PlanStep> {
     let mut closed = BTreeSet::new();
     let mut integrated = false;
     let published = super::published_documents(events);
@@ -3185,13 +3184,13 @@ fn unchanged_assignments(
                     .get(digest)
                     .ok()
                     .filter(|b| yunta_domain::id::Digest::of_bytes(b) == *digest)
-                    .and_then(|b| serde_json::from_slice::<TasksDocument>(&b).ok())
+                    .and_then(|b| serde_json::from_slice::<PlanDocument>(&b).ok())
                 else {
                     return Vec::new();
                 };
-                let impacted = plan.impacted_tasks(&previous);
+                let impacted = plan.impacted_steps(&previous);
                 return plan
-                    .tasks
+                    .steps
                     .iter()
                     .filter(|task| closed.contains(&task.id) && !impacted.contains(&task.id))
                     .cloned()
@@ -3222,7 +3221,7 @@ fn unchanged_assignments(
 
 fn changed_assignment_proof(
     tree: &Path,
-    tasks: &[TaskItem],
+    tasks: &[PlanStep],
     spec: Option<&SpecDocument>,
 ) -> Option<String> {
     let document = spec?;
@@ -3346,14 +3345,24 @@ async fn verify_integrated_tasks_hold(
     Ok(IntegrationJudgment::Checked(regressed))
 }
 
-fn topological_task_waves(plan: &TasksDocument) -> Vec<Vec<TaskItem>> {
+/// How many tasks of a plan `node` builds at the same time.
+pub(crate) fn max_parallel(node: &TasksNode, limits: &LimitsConfig) -> NonZeroUsize {
+    let sessions = match node.concurrency {
+        Concurrency::Fixed(sessions) => sessions,
+        Concurrency::Auto => limits.parallel_sessions,
+    };
+    let sessions = usize::try_from(sessions).ok().and_then(NonZeroUsize::new);
+    sessions.unwrap_or(NonZeroUsize::MIN)
+}
+
+fn topological_task_waves(plan: &PlanDocument) -> Vec<Vec<PlanStep>> {
     let shape_owner: BTreeMap<&str, &TaskId> = plan
         .shapes
         .iter()
         .map(|s| (s.name.as_str(), &s.owner))
         .collect();
-    let mut remaining: BTreeMap<TaskId, (TaskItem, BTreeSet<TaskId>)> = BTreeMap::new();
-    for task in &plan.tasks {
+    let mut remaining: BTreeMap<TaskId, (PlanStep, BTreeSet<TaskId>)> = BTreeMap::new();
+    for task in &plan.steps {
         let mut deps: BTreeSet<TaskId> = task.depends_on.iter().cloned().collect();
         for u in &task.uses {
             if let Some(&owner) = shape_owner.get(u.as_str()) {
@@ -3397,11 +3406,12 @@ fn topological_task_waves(plan: &TasksDocument) -> Vec<Vec<TaskItem>> {
 mod tests {
     use super::*;
     use yunta_domain::id::NodeId;
+    use yunta_testkit::plans;
 
     fn publish_plan_and_proofs(
         engine: &Engine,
         append: &mut impl FnMut(EventBody),
-        plan: &TasksDocument,
+        plan: &PlanDocument,
         spec: &SpecDocument,
     ) {
         for (name, out, doc_kind, bytes) in [
@@ -3493,16 +3503,16 @@ nodes:
         publish_plan_and_proofs(
             &engine,
             &mut append,
-            &TasksDocument::example(),
+            &plans::parser(),
             &SpecDocument::example(),
         );
         let task = TaskId::parse("edit").unwrap();
         let mut revisits = Vec::new();
         for name in ["first", "second"] {
             let node = NodePath::parse(name).unwrap();
-            let mut plan = TasksDocument::example();
-            plan.tasks[0].id = task.clone();
-            let TaskCriterion::Cmd { cmd, .. } = &mut plan.tasks[0].criteria[0] else {
+            let mut plan = plans::parser();
+            plan.steps[0].id = task.clone();
+            let TaskCriterion::Cmd { cmd, .. } = &mut plan.steps[0].criteria[0] else {
                 panic!("command")
             };
             *cmd = format!("test -s {name}");
@@ -3592,10 +3602,7 @@ nodes:
             let digest = if node.as_str() == "first" {
                 engine
                     .blobs()
-                    .put(
-                        &serde_json::to_vec(&TasksDocument::example()).unwrap(),
-                        1_000_000,
-                    )
+                    .put(&serde_json::to_vec(&plans::parser()).unwrap(), 1_000_000)
                     .unwrap()
             } else {
                 prior
@@ -3809,7 +3816,7 @@ nodes:
         publish_plan_and_proofs(
             &engine,
             &mut append,
-            &TasksDocument::example(),
+            &plans::parser(),
             &SpecDocument::example(),
         );
         gate_answer(&engine, &mut append, "approve", false);
@@ -3819,8 +3826,8 @@ nodes:
             out_of_scope: vec![],
             silencers: vec![],
         });
-        let mut revised = TasksDocument::example();
-        let TaskCriterion::Cmd { cmd, .. } = &mut revised.tasks[0].criteria[0] else {
+        let mut revised = plans::parser();
+        let TaskCriterion::Cmd { cmd, .. } = &mut revised.steps[0].criteria[0] else {
             panic!("command")
         };
         *cmd = "echo replacement".into();
@@ -3901,21 +3908,21 @@ nodes:
         publish_plan_and_proofs(
             &engine,
             &mut append,
-            &TasksDocument::example(),
+            &plans::parser(),
             &SpecDocument::example(),
         );
-        let mut revised = TasksDocument::example();
+        let mut revised = plans::parser();
         append(EventBody::TaskClosed {
             plan_digest: None,
             plan_origin: None,
             spec_digest: None,
             spec_origin: None,
             node: NodePath::parse("implement").unwrap(),
-            task: revised.tasks[0].id.clone(),
+            task: revised.steps[0].id.clone(),
             passed: true,
             commit: Some("work".into()),
         });
-        revised.tasks[0].scope = vec!["src/**".into()];
+        revised.steps[0].scope = vec!["src/**".into()];
         let digest = engine
             .blobs()
             .put(&serde_json::to_vec(&revised).unwrap(), 1_000_000)
@@ -3997,7 +4004,7 @@ nodes:
         publish_plan_and_proofs(
             &engine,
             &mut append,
-            &TasksDocument::example(),
+            &plans::parser(),
             &SpecDocument::example(),
         );
         gate_answer(&engine, &mut append, "approve", false);
@@ -4192,7 +4199,7 @@ nodes:
 "#;
         let workflow = yunta_domain::workflow::parse_workflow(source).unwrap();
         let checked = check_workflow(workflow, &cfg, &CheckContext::default()).unwrap();
-        let plan = TasksDocument::example();
+        let plan = plans::parser();
         let spec = SpecDocument::example();
         let worker = NodePath::parse("build").unwrap();
         let mut events = Vec::new();
@@ -4220,7 +4227,7 @@ nodes:
             out_of_scope: vec![],
             silencers: vec![],
         });
-        for task in &plan.tasks {
+        for task in &plan.steps {
             append(EventBody::TaskStarted {
                 binding_seq: None,
                 node: worker.clone(),
@@ -4249,7 +4256,7 @@ nodes:
                 matches!(event.body, EventBody::TaskStarted { .. }).then_some(origin)
             })
             .collect();
-        assert_eq!(origins, vec![1; plan.tasks.len()]);
+        assert_eq!(origins, vec![1; plan.steps.len()]);
         let contracts =
             applied_contracts(&engine, &state, &events, &checked, Checkpoint::Delivery).unwrap();
         assert_eq!(contracts.len(), 1);
@@ -4335,7 +4342,7 @@ nodes:
         // All consumers check the same approved bytes, including a script
         // replaced with another one that exits successfully.
         let tree = root.join("candidate");
-        let file = &spec.tasks[&plan.tasks[0].id].files[0];
+        let file = &spec.tasks[&plan.steps[0].id].files[0];
         let target = tree.join(&file.path);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(&target, &file.content).unwrap();
@@ -4345,7 +4352,7 @@ nodes:
             let found = delivery.proofs.changed(&tree);
             assert_eq!(editor.changed_proof(&tree, None), found);
             assert_eq!(
-                changed_assignment_proof(&tree, &plan.tasks, Some(&spec)),
+                changed_assignment_proof(&tree, &plan.steps, Some(&spec)),
                 found
             );
             found
@@ -4369,7 +4376,7 @@ nodes:
                 "head",
             )
         };
-        assert_eq!(inherited(3), plan.tasks);
+        assert_eq!(inherited(3), plan.steps);
         assert!(inherited(state.last_seq).is_empty());
 
         // A first edit can also activate a proof producer. Publish its document
@@ -4445,8 +4452,8 @@ nodes:
     fn fresh_proofs_replace_tracked_files_but_restored_edits_survive_rejection() {
         let tmp = tempfile::tempdir().unwrap();
         let tree = tmp.path();
-        let plan = TasksDocument::example();
-        let task = plan.tasks[0].clone();
+        let plan = plans::parser();
+        let task = plan.steps[0].clone();
         let mut spec = SpecDocument::example();
         let tracked = "tests/parse.rs";
         spec.tasks.get_mut(&task.id).unwrap().files[0].path = "./tests//./parse.rs".into();

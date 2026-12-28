@@ -1,7 +1,8 @@
 //! One task of a plan: how it is proved, what it changes, and what its agent said.
 
-use yunta_domain::document::{Part, TaskItem};
+use yunta_domain::document::Part;
 use yunta_domain::id::{Digest, TaskId};
+use yunta_domain::plan::PlanStep;
 use yunta_protocol::thread::{RunPlan, ThreadTask, ThreadTaskState};
 use yunta_protocol::views::FindingView;
 use yunta_render::run_window::evidence::{
@@ -20,8 +21,8 @@ pub(super) fn task(tell: &mut Telling, desk: &mut Desk, document: &Digest, task:
     if let Some(why) = planned.and_then(|planned| planned.unproven.clone()) {
         tell.say("unproven", 4., Voice::Soft, why);
     }
-    let part = Part::Task {
-        task: task.id.clone(),
+    let part = Part::Step {
+        step: task.id.clone(),
     };
     tell.notes_on("notes", 8., &part, None);
     let place = Quoted {
@@ -46,11 +47,11 @@ pub(super) fn task(tell: &mut Telling, desk: &mut Desk, document: &Digest, task:
     desk.talks.tell(tell, &task.sessions, works, 8.);
 }
 
-fn item<'a>(plan: &'a RunPlan, task: &TaskId) -> Option<&'a TaskItem> {
-    plan.plan.tasks.iter().find(|held| held.id == *task)
+fn item<'a>(plan: &'a RunPlan, task: &TaskId) -> Option<&'a PlanStep> {
+    plan.plan.steps.iter().find(|held| held.id == *task)
 }
 
-fn whole(tell: &mut Telling, desk: &mut Desk, document: &Digest, plan: &RunPlan, task: &TaskItem) {
+fn whole(tell: &mut Telling, desk: &mut Desk, document: &Digest, plan: &RunPlan, task: &PlanStep) {
     what_proves_it(tell, desk, document, plan, task);
     for (at, change) in task.changes.iter().enumerate() {
         if at == 0 {
@@ -64,7 +65,7 @@ fn whole(tell: &mut Telling, desk: &mut Desk, document: &Digest, plan: &RunPlan,
             tell.say(&what, 2., Voice::Body, change.what.clone());
         }
         let part = Part::Change {
-            task: task.id.clone(),
+            step: task.id.clone(),
             path: change.at.clone(),
         };
         let code = change.code.as_ref().unwrap_or(&change.what);
@@ -106,7 +107,7 @@ fn what_proves_it(
     desk: &mut Desk,
     document: &Digest,
     plan: &RunPlan,
-    task: &TaskItem,
+    task: &PlanStep,
 ) {
     for (at, criterion) in proves_of(task, plan).into_iter().enumerate() {
         if at == 0 {
@@ -132,7 +133,7 @@ fn what_proves_it(
         let name = format!("proof:{path}");
         tell.say(&name, 8., Voice::Strong, path.to_string());
         let part = Part::ProofFile {
-            task: task.id.clone(),
+            step: task.id.clone(),
             path: path.to_string(),
         };
         let name = format!("{name}/code");

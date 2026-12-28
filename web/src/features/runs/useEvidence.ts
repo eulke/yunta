@@ -103,11 +103,11 @@ export function useMarkOpened(live: LiveRun, evidence: Evidence | null): void {
 function partsOf(evidence: Evidence): readonly Part[] {
   switch (evidence.kind) {
     case "task":
-      return [{ kind: "task", task: evidence.task }];
+      return [{ kind: "step", step: evidence.task }];
     case "choice":
       return [{ kind: "choice", id: evidence.choice }];
     case "plan":
-      return [{ kind: "choices" }, { kind: "out_of_scope" }, { kind: "risks" }];
+      return [{ kind: "choices" }, { kind: "left_out" }, { kind: "risks" }];
     case "file":
       return [{ kind: "changed_file", path: evidence.path }];
     case "findings":

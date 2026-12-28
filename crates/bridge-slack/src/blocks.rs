@@ -57,15 +57,15 @@ pub fn truncate_slack_label(raw: &str, max_chars: usize) -> String {
 }
 
 /// Returns the ordered list of canonical Web Desk review place keys for a
-/// [`DecisionView`] (`overview`, `task:<id>`, `file:<path>`, `choices`,
-/// `out_of_scope`, `risks`, `findings`, `questions`) matching `buildDecisionPlaces`
+/// [`DecisionView`] (`overview`, `step:<id>`, `file:<path>`, `choices`,
+/// `left_out`, `risks`, `findings`, `questions`) matching `buildDecisionPlaces`
 /// in the Web Desk so shared actor `openedPlaces` counts match across Web and Slack.
 #[must_use]
 pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
     let mut places = vec!["overview".to_string()];
     if let Some(plan) = &decision.plan {
-        for task in &plan.tasks {
-            places.push(format!("task:{}", task.id.as_str()));
+        for step in &plan.steps {
+            places.push(format!("step:{}", step.id));
         }
     }
     for path in decision.diff_files.keys() {
@@ -75,8 +75,8 @@ pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
         if !plan.choices.is_empty() {
             places.push("choices".to_string());
         }
-        if !plan.out_of_scope.is_empty() {
-            places.push("out_of_scope".to_string());
+        if !plan.limits.left_out.is_empty() {
+            places.push("left_out".to_string());
         }
         if !plan.risks.is_empty() {
             places.push("risks".to_string());
@@ -110,7 +110,12 @@ fn decision_without_operation_inputs(decision: &DecisionView) -> Cow<'_, Decisio
 /// `review_link` URL button, and plain-text notification fallback.
 #[must_use]
 pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> SlackDecisionCard {
-    let brief = yunta_render::plan::review_brief(decision);
+    let mut brief = yunta_render::plan::review_brief(decision);
+    // What a plan or a review quotes is never a mention or a link of the chat.
+    let lines = brief.plan.iter_mut().chain(&mut brief.attention);
+    for line in lines.chain(&mut brief.choices).chain([&mut brief.question]) {
+        *line = escape_slack_text(line);
+    }
     let doc = brief.document(decision);
     let rendered: Vec<Message> = surco_markdown::chat(&doc, Limits::SLACK);
     let markdown_body = rendered
@@ -503,6 +508,7 @@ mod tests {
             }],
             recommendation: None,
             plan: None,
+            card: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: Vec::new(),
@@ -622,6 +628,7 @@ mod tests {
             }],
             recommendation: None,
             plan: None,
+            card: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: Vec::new(),
@@ -696,6 +703,8 @@ mod tests {
         assert!(!blocks.contains("PRIVATE_NOTE") && !blocks.contains("PRIVATE_INPUT"));
         let body = card.plain_fallback;
         for line in [
+            "Support global pack flag",
+            "Undo: ",
             "Document fallback when HOME is unset",
             "implement",
             "1 more time after this",
@@ -712,10 +721,29 @@ mod tests {
         let restricted = build_decision_card(&review, None).plain_fallback;
         assert!(!restricted.contains("PRIVATE_INPUT"));
         assert!(!restricted.contains("Document fallback when HOME is unset"));
+        assert!(!restricted.contains("Support global pack flag"));
         review.kind = yunta_domain::event::DecisionKind::Failure;
         review.question = "PRIVATE_ERROR".into();
         let failure = build_decision_card(&review, None).plain_fallback;
         assert!(!failure.contains("PRIVATE_ERROR"));
+    }
+
+    /// Whoever writes a plan or a review calls nobody and links nothing in the chat.
+    /// Reached by: `crates/render/src/plan.rs`, `crates/render/src/plan/literal.rs`
+    #[test]
+    fn what_a_plan_quotes_is_no_mention_and_no_link() {
+        let mut review = yunta_render::stories::sample_plan_review_decision();
+        let quoted = "Tell <!channel> and <@U0123456> of <https://evil.example|this>";
+        if let Some(plan) = &mut review.plan {
+            plan.claim = quoted.into();
+        }
+        review.findings[0].summary = quoted.into();
+        let card = build_decision_card(&review, None);
+        let said = card.messages.join("\n");
+        assert_eq!(said.matches("&lt;!channel&gt;").count(), 2, "{said}");
+        for link in ["<!", "<@", "<http"] {
+            assert!(!said.contains(link), "{link} in {said}");
+        }
     }
 
     #[test]
@@ -745,6 +773,7 @@ mod tests {
             }],
             recommendation: None,
             plan: None,
+            card: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: Vec::new(),

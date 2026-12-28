@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{KnownCli, RunConfig, RunnerConfig};
 use crate::document::{
     DocumentKind, FindingLocation, FindingSeverity, PackManifest, PacksLock, Part, Passage,
-    Receipt, RejudgmentReceipt, SpecDocument, TasksDocument, TokenTotals,
+    Receipt, RejudgmentReceipt, SpecDocument, TokenTotals,
 };
 use crate::id::{
     DecisionId, Digest, EnvName, FindingId, GateId, LeaseEpoch, LeaseId, NodePath, OptionId,
@@ -1258,7 +1258,7 @@ pub enum EventBody {
         passed: bool,
         #[serde(default)]
         commit: Option<String>,
-        /// Content digest of the accepted `TasksDocument` bound to this task closure.
+        /// Content digest of the accepted plan bound to this task closure.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_digest: Option<Digest>,
         /// Originating `DocumentAccepted` sequence of `plan_digest`.
@@ -1279,7 +1279,7 @@ pub enum EventBody {
         task: Option<TaskId>,
         criterion: String,
         reason: String,
-        /// Content digest of the bound `TasksDocument` when contesting a task/spec criterion.
+        /// Content digest of the bound plan when contesting a task/spec criterion.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_digest: Option<Digest>,
         /// Originating `DocumentAccepted` sequence of `plan_digest`.
@@ -1811,7 +1811,8 @@ pub fn public_schemas() -> Vec<(&'static str, serde_json::Value)> {
         ),
         (
             "tasks-document.schema.json",
-            serde_json::to_value(schemars::schema_for!(TasksDocument)).unwrap_or_default(),
+            serde_json::to_value(schemars::schema_for!(crate::plan::PlanDocument))
+                .unwrap_or_default(),
         ),
         (
             "spec-document.schema.json",

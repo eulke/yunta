@@ -30,6 +30,7 @@
 //! - `pull_request`: What became of a pull request after its run ended, by the forge's last word.
 //! - `recent`: What the views of a run read again and again, kept in memory up to a size.
 //! - `thread`: A run told from top to bottom, for `run.thread`: its rows, its words, and what is kept of them.
+//! - `working_time`: How long a run has been at work, with the time it waited or was stopped left out, and what the times of a plan count from.
 //! - `next_steps`: What a run goes on with after each answer to one of its gates.
 //! - `target`: Repository identity and write scope shared by preflight, launch and ingestion.
 //! - `refusal`: How an issue that stops a launch refuses a request, with the issue's own code, message and fix.
@@ -76,3 +77,4 @@ pub mod tools;
 pub mod trust;
 mod voice;
 pub mod workflows;
+mod working_time;

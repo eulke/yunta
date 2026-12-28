@@ -1086,20 +1086,38 @@ export function placeLabel(place: At): string {
       return `the whole decision${lines(" ")}`;
     case "plan":
       return `the plan${lines(" ")}`;
-    case "task":
-      return `task ${part.task}${lines(" ")}`;
+    case "claim":
+      return `the claim${lines(" ")}`;
+    case "why":
+      return `the reason${lines(" ")}`;
+    case "picture":
+      return `the picture${lines(" ")}`;
+    case "look_first":
+      return `look first${lines(" ")}`;
+    case "outcomes":
+      return `outcomes${lines(" ")}`;
+    case "how":
+      return `how it works${lines(" ")}`;
+    case "money":
+      return `the money${lines(" ")}`;
+    case "step":
+      return `task ${part.step}${lines(" ")}`;
     case "proof":
-      return `proof of ${part.task}${lines(" ")}`;
+      return `proof of ${part.step}${lines(" ")}`;
     case "shape":
       return `shape ${part.name}${lines(" ")}`;
     case "choices":
       return `the choices${lines(" ")}`;
     case "choice":
       return `choice ${part.id}${lines(" ")}`;
-    case "out_of_scope":
-      return `out of scope${lines(" ")}`;
     case "risks":
       return `risks${lines(" ")}`;
+    case "same":
+      return `what stays the same${lines(" ")}`;
+    case "left_out":
+      return `out of scope${lines(" ")}`;
+    case "unchecked":
+      return `not checked${lines(" ")}`;
     case "findings":
       return `the findings${lines(" ")}`;
     case "finding":
@@ -1128,11 +1146,11 @@ function referenceTo(place: Quoted, entries: readonly ThreadEntry[]): RunReferen
     const part = inner(place.part);
     const plan = place.document;
     switch (part.kind) {
-      case "task":
+      case "step":
       case "change":
       case "proof":
       case "proof_file":
-        return plan ? { kind: "task", document: plan, task: part.task } : null;
+        return plan ? { kind: "task", document: plan, task: part.step } : null;
       case "choice":
         return plan ? { kind: "choice", document: plan, choice: part.id } : null;
       case "finding":
@@ -1668,12 +1686,12 @@ class Desk {
     if (!view) return [];
     const plan = view.plan;
     const places: [string, string][] = [["overview", "The change"]];
-    for (const task of plan?.tasks ?? []) places.push([`task:${task.id}`, task.title]);
+    for (const step of plan?.steps ?? []) places.push([`step:${step.id}`, step.title]);
     for (const path of Object.keys(view.diff_files ?? {}).sort()) {
       places.push([`file:${path}`, path]);
     }
     if (plan?.choices?.length) places.push(["choices", "Choices made for you"]);
-    if (plan?.out_of_scope?.length) places.push(["out_of_scope", "Out of scope"]);
+    if (plan?.limits.left_out?.length) places.push(["left_out", "Out of scope"]);
     if (plan?.risks?.length) places.push(["risks", "Risks"]);
     if (view.findings?.length) places.push(["findings", "Findings"]);
     if (this.questions.length > 0) places.push(["questions", "Questions"]);
@@ -1710,18 +1728,18 @@ class Desk {
 function placeOf(part: Part): string {
   const at = inner(part);
   switch (at.kind) {
-    case "task":
+    case "step":
     case "change":
     case "proof":
     case "proof_file":
-      return `task:${at.task}`;
+      return `step:${at.step}`;
     case "changed_file":
       return `file:${at.path}`;
     case "choices":
     case "choice":
       return "choices";
-    case "out_of_scope":
-      return "out_of_scope";
+    case "left_out":
+      return "left_out";
     case "risks":
       return "risks";
     case "findings":
@@ -1776,7 +1794,7 @@ function budgetRisk(view: DecisionView, run: RunView): TonedLine[] {
   const work = accounts.filter(({ node, accounting }) => node === view.node && accounting.task);
   const started = new Set(work.map(({ accounting }) => accounting.task)).size;
   const spent = work.reduce((sum, { accounting }) => sum + accounting.tokens.weighted_tokens, 0);
-  const waiting = Math.max(0, view.plan.tasks.length - started);
+  const waiting = Math.max(0, view.plan.steps.length - started);
   if (started === 0 || waiting === 0) return [];
   const estimate = Math.ceil((spent * waiting) / started);
   if (estimate <= left) return [];

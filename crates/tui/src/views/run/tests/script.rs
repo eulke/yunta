@@ -35,9 +35,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use yunta_domain::document::{Part, TasksDocument};
+use yunta_domain::document::Part;
 use yunta_domain::id::{SessionId, TaskId, Timestamp};
 use yunta_domain::outline::TaskProof;
+use yunta_domain::plan::telling::{Around, Telling};
+use yunta_domain::plan::PlanDocument;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveResult, DecisionSubmission, ResumeSubmission, RunGrantResult,
     RunIdParams, RunResumeResult, RunStartResult, RunSyncParams, SideChatGetParams,
@@ -402,11 +404,22 @@ impl<'a> Driver<'a> {
     /// Answers what the terminal reads beside the thread.
     fn answer_beside(&mut self, call: RunCall) -> Outcome {
         let answer = match &call {
-            RunCall::Plan(_) => Ok(value(RunPlan {
-                plan: plan(self.script, &self.here).ok_or("no plan is there")?,
-                base_criteria: Vec::new(),
-                proof_files: BTreeMap::new(),
-            })),
+            RunCall::Plan(_) => {
+                let plan = plan(self.script, &self.here).ok_or("no plan is there")?;
+                let telling = Telling::alone(&plan);
+                let around = Around {
+                    in_base: &|_| true,
+                    planned_by: None,
+                };
+                let (card, panes) = (telling.card(), telling.panes(around));
+                Ok(value(RunPlan {
+                    card,
+                    panes,
+                    plan,
+                    base_criteria: Vec::new(),
+                    proof_files: BTreeMap::new(),
+                }))
+            }
             RunCall::Changes(_) => Ok(value(a_change())),
             _ => Err(refusal(ErrorCode::NotFound, "The script has none.")),
         };
@@ -942,7 +955,7 @@ impl<'a> Driver<'a> {
     /// Goes to `part` among the places the confirmation says nobody opened.
     fn walk_to_the_unopened(&mut self, part: &Part) -> Outcome {
         let place = match part {
-            Part::Task { task } => format!("task:{task}"),
+            Part::Step { step } => format!("step:{step}"),
             Part::ChangedFile { path } => format!("file:{path}"),
             _ => String::new(),
         };
@@ -959,7 +972,7 @@ impl<'a> Driver<'a> {
 
     fn walk_to_the_card(&mut self, part: &Part) -> Outcome {
         let is = |stop: &Stop| match (stop, part) {
-            (Stop::Task { task, .. }, Part::Task { task: sought }) => task == sought,
+            (Stop::Task { task, .. }, Part::Step { step: sought }) => task == sought,
             (Stop::File { path, .. }, Part::ChangedFile { path: sought }) => path == sought,
             _ => false,
         };
@@ -2194,7 +2207,7 @@ fn read_method(call: &Call) -> Option<&'static str> {
 }
 
 /// The plan of the script, which the decision about it holds while it is open.
-fn plan(script: &RunWindowScript, here: &Moment) -> Option<TasksDocument> {
+fn plan(script: &RunWindowScript, here: &Moment) -> Option<PlanDocument> {
     let of = |moment: &Moment| moment.decisions.iter().find_map(|open| open.plan.clone());
     of(here).or_else(|| of(&script.moment("plan_gate").ok()?))
 }
@@ -2207,7 +2220,7 @@ fn moment(script: &RunWindowScript, name: &str, changed: bool) -> Result<Moment,
         if let (ThreadEntryBody::Plan { tasks, choices, .. }, Some(plan)) = (&mut entry.body, &plan)
         {
             *choices = plan.choices.clone();
-            *tasks = plan.tasks.iter().map(proposed).collect();
+            *tasks = plan.steps.iter().map(proposed).collect();
         }
     }
     if changed {
@@ -2231,7 +2244,7 @@ fn moment(script: &RunWindowScript, name: &str, changed: bool) -> Result<Moment,
     Ok(here)
 }
 
-fn proposed(task: &yunta_domain::document::TaskItem) -> ThreadTask {
+fn proposed(task: &yunta_domain::plan::PlanStep) -> ThreadTask {
     let proof = if task.criteria.is_empty() {
         TaskProof::Missing
     } else {

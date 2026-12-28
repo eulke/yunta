@@ -161,7 +161,7 @@ impl Evidence {
                 path: path.to_string(),
             });
         }
-        if let Some(task) = place.strip_prefix("task:") {
+        if let Some(task) = place.strip_prefix("step:") {
             return Some(Self::Task {
                 document: document()?,
                 task: TaskId::parse(task).ok()?,
@@ -171,7 +171,7 @@ impl Evidence {
             return Some(Self::Finding { id: id.to_string() });
         }
         match place {
-            "out_of_scope" | "risks" => Some(Self::Plan {
+            "left_out" | "risks" => Some(Self::Plan {
                 document: document()?,
             }),
             "round" => Some(Self::RoundBefore {
@@ -184,9 +184,9 @@ impl Evidence {
     /// The parts it opens, which a decision that shows them notes as opened.
     pub(super) fn parts(&self) -> Vec<Part> {
         match self {
-            Self::Task { task, .. } => vec![Part::Task { task: task.clone() }],
+            Self::Task { task, .. } => vec![Part::Step { step: task.clone() }],
             Self::Choice { choice, .. } => vec![Part::Choice { id: choice.clone() }],
-            Self::Plan { .. } => vec![Part::OutOfScope, Part::Risks],
+            Self::Plan { .. } => vec![Part::LeftOut, Part::Risks],
             Self::File { path } => vec![Part::ChangedFile { path: path.clone() }],
             Self::Finding { .. } => vec![Part::Findings],
             Self::RoundBefore { .. } | Self::Record(_) => Vec::new(),

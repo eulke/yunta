@@ -17,7 +17,7 @@ use yunta_domain::check::{
     WalkOptions,
 };
 use yunta_domain::config::{parse_single_config, Config};
-use yunta_domain::document::{PackManifest, TasksDocument};
+use yunta_domain::document::PackManifest;
 use yunta_domain::event::{
     Actor, DeadlineKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
     RunStatus,
@@ -395,21 +395,19 @@ mod fragua_guided {
             .gate_answers
             .insert(("ship".into(), 1), OptionId::parse(delivery).unwrap());
         for (visit, &count) in (1..).zip(counts) {
-            let mut tasks = Vec::new();
+            let mut ids = Vec::new();
             let mut proofs = BTreeMap::new();
             for n in 1..=count {
                 let page = format!("docs/page-{n}.md");
                 let id = format!("page-{n}");
-                tasks.push(serde_json::json!({
-                    "id": id, "title": "Repair link", "scope": [page],
-                    "criteria": [{"gone": "broken-link", "in": page, "proves": "Old link removed"}]
-                }));
+                ids.push(id.clone());
                 proofs.insert(id, serde_json::json!({
                     "files": [],
                     "tests": [{"cmd": format!("grep -q fixed-link {page}"), "proves": "New link present"}]
                 }));
             }
-            let plan = serde_json::json!({"summary": "Fix broken links", "tasks": tasks});
+            // The event of a planner that finishes names the steps of its plan and holds no more.
+            let plan = serde_json::json!({"tasks": ids});
             let spec = serde_json::json!({"tasks": proofs});
             for (node, key, output) in [("plan", "tasks", plan), ("spec", "spec", spec)] {
                 script.node_outputs.insert(
@@ -1378,7 +1376,7 @@ proptest! {
 
     #[test]
     fn document_parser_never_panics_on_arbitrary_yaml(s in ".*") {
-        let _ = parse_typed_document::<TasksDocument>(&s);
+        let _ = parse_typed_document::<yunta_domain::plan::PlanDocument>(&s);
     }
 
     #[test]
@@ -1814,32 +1812,65 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
 
 #[test]
 fn a_plan_edit_invalidates_only_the_changed_contract_and_transitive_dependents() {
-    use yunta_domain::{document::TasksDocument, id::TaskId};
-    let mut old = TasksDocument::example();
+    use yunta_domain::{id::TaskId, plan::PlanDocument};
+    let mut old = PlanDocument::example();
     let id = |n| TaskId::parse(format!("part-{n}")).unwrap();
-    old.tasks = (1..=8)
+    old.steps = (1..=8)
         .map(|n| {
-            let mut t = old.tasks[0].clone();
-            t.id = id(n);
+            let mut step = old.steps[0].clone();
+            step.id = id(n);
             if n == 7 {
-                t.depends_on = vec![id(5)];
+                step.depends_on = vec![id(5)];
             }
             if n == 8 {
-                t.depends_on = vec![id(7)];
+                step.depends_on = vec![id(7)];
             }
-            t
+            step
         })
         .collect();
     old.shapes.clear();
     let mut changed = old.clone();
-    changed.tasks[4].criteria.clear();
+    changed.steps[4].criteria.clear();
+    assert_eq!(changed.changed_steps(&old), BTreeSet::from([id(5)]));
     assert_eq!(
-        changed.impacted_tasks(&old),
+        changed.impacted_steps(&old),
         BTreeSet::from([id(5), id(7), id(8)])
     );
-    assert!(old.impacted_tasks(&old).is_empty());
-    changed.design = None;
-    assert_eq!(changed.impacted_tasks(&old).len(), 8);
+    assert!(old.impacted_steps(&old).is_empty());
+    changed.how = None;
+    assert_eq!(changed.impacted_steps(&old).len(), 8);
+}
+
+/// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/prompt.rs`
+#[test]
+fn only_what_every_builder_reads_touches_the_steps_nobody_edited() {
+    use yunta_domain::plan::PlanDocument;
+    type Edit = fn(&mut PlanDocument);
+    let old = PlanDocument::example();
+    let impacted = |edit: Edit| {
+        let mut new = old.clone();
+        edit(&mut new);
+        assert_ne!(new, old);
+        new.impacted_steps(&old).len()
+    };
+    let for_the_person: [Edit; 9] = [
+        |plan| plan.claim.push('.'),
+        |plan| plan.why.reason.push('.'),
+        |plan| plan.picture = None,
+        |plan| plan.look_first.clear(),
+        |plan| plan.outcomes.clear(),
+        |plan| plan.work_cost = None,
+        |plan| plan.way_back = None,
+        |plan| plan.risks.clear(),
+        |plan| plan.sources.missed.clear(),
+    ];
+    assert_eq!(for_the_person.map(impacted), [0; 9]);
+    let for_every_builder: [Edit; 3] = [
+        |plan| plan.how = None,
+        |plan| plan.choices.clear(),
+        |plan| plan.limits.left_out.clear(),
+    ];
+    assert_eq!(for_every_builder.map(impacted), [1; 3]);
 }
 
 #[test]

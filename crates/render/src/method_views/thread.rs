@@ -1,14 +1,13 @@
 //! A run as a person reads it from top to bottom, for `yunta read`: every row of its thread as
 //! text. The daemon words each line, and this puts a heading on it and says when.
 
-use surco_core::{Block, Document, KeyValueRow, ListItem, RichText, TextRun};
+use surco_core::{Block, Document, KeyValueRow};
 use surco_tokens::Tone;
-use yunta_domain::document::PlanChoice;
 use yunta_domain::grant::Notation;
 use yunta_domain::id::Timestamp;
 use yunta_protocol::thread::{
-    ChangedFile, CheckFailure, ChecksState, DecisionState, FactTone, PlanStanding, RunThread,
-    StepState, ThreadEntry, ThreadEntryBody, ThreadTask, ThreadTaskState,
+    ChangedFile, CheckFailure, ChecksState, DecisionState, FactTone, RunThread, StepState,
+    ThreadEntry, ThreadEntryBody,
 };
 use yunta_protocol::views::{DeliveryView, FindingView};
 
@@ -18,14 +17,14 @@ use crate::blocks::{
     code_block, headline_doc, kv, kv_block, kv_code, list_block, note, prose, section,
     section_toned,
 };
+use crate::plan::card::{section_of, Reader, Reading};
 use crate::plan::finding_severity_label;
 use crate::run_window::evidence::short_commit;
 use crate::views::whose_change;
 
-/// Renders the thread of a run: where it is, every row in order, and who takes the reader's
-/// words.
+/// Renders the thread of a run: where it is, every row in order, and who takes the reader's words.
 #[must_use]
-pub fn render_run_thread(thread: &RunThread) -> Document {
+pub fn render_run_thread(thread: &RunThread, reading: Reading) -> Document {
     let title = format!("run {}", thread.run.short_id());
     let mut doc = headline_doc(Tone::Info, None, title, &thread.moment);
     if thread.outlook.text != thread.moment {
@@ -33,7 +32,8 @@ pub fn render_run_thread(thread: &RunThread) -> Document {
         let when = when.unwrap_or_default();
         doc = doc.with(prose(format!("{}{when}", thread.outlook.text)));
     }
-    doc = thread.entries.iter().map(row).fold(doc, Document::with);
+    let rows = thread.entries.iter().map(|entry| row(entry, reading));
+    doc = rows.fold(doc, Document::with);
     if thread.addressees.is_empty() {
         return doc;
     }
@@ -67,7 +67,7 @@ fn prose_of(text: &str) -> impl Iterator<Item = Block> + '_ {
         .map(prose)
 }
 
-fn row(entry: &ThreadEntry) -> Block {
+fn row(entry: &ThreadEntry, reading: Reading) -> Block {
     let at = time(entry.at);
     match &entry.body {
         ThreadEntryBody::Request { text, by, follows } => {
@@ -117,35 +117,12 @@ fn row(entry: &ThreadEntry) -> Block {
             says.push(note(line([interrupted, &at])));
             section(format!("{by} to {to}"), says)
         }
-        ThreadEntryBody::Plan {
-            round,
-            standing,
-            headline,
-            summary,
-            tasks,
-            choices,
-            ..
-        } => {
-            let title = match standing {
-                PlanStanding::Proposed => "Plan".to_owned(),
-                PlanStanding::Building => "Building the plan".to_owned(),
-                PlanStanding::Built => "Plan built".to_owned(),
-                PlanStanding::Replaced => format!("Plan, round {round}"),
-            };
-            let mut says = Vec::new();
-            if *standing != PlanStanding::Replaced {
-                says.extend(prose_of(summary));
-                says.push(tasks_list(tasks));
-                if !choices.is_empty() {
-                    let choices = choices.iter().map(choice).collect();
-                    says.push(section(
-                        "Choices made for you",
-                        vec![list_block(false, choices)],
-                    ));
-                }
+        ThreadEntryBody::Plan { card, .. } => {
+            let mut section = section_of(card, &Reader::only_reads(reading));
+            if let Block::Section { children, .. } = &mut section {
+                children.push(note(at));
             }
-            says.push(note(at));
-            section(line([&title, headline]), says)
+            section
         }
         ThreadEntryBody::Checks {
             commit,
@@ -244,45 +221,6 @@ fn finding(finding: &FindingView) -> String {
     format!("{severity}: {says}")
 }
 
-/// Two lines for each task: which it is and how it goes, then what proves it, who does it and the
-/// files it changes. A table would cut the second one short on a narrow screen.
-fn tasks_list(tasks: &[ThreadTask]) -> Block {
-    let items = tasks.iter().map(|task| {
-        let (word, tone) = match task.state {
-            ThreadTaskState::Proposed => ("proposed", Tone::Muted),
-            ThreadTaskState::Waiting => ("waiting", Tone::Muted),
-            ThreadTaskState::Working => ("working", Tone::Info),
-            ThreadTaskState::Done => ("done", Tone::Success),
-            ThreadTaskState::Failed => ("failed", Tone::Danger),
-        };
-        let says = RichText::new()
-            .push_run(TextRun::plain(task.id.as_str()).strong())
-            .push_plain(format!(" · {} · ", task.title))
-            .push_tone(tone, word);
-        let commit = task.commit.as_deref().map(short_commit);
-        ListItem::new(says).child(note(line([
-            task.proof.words(),
-            task.change.as_deref().unwrap_or_default(),
-            task.by.as_deref().unwrap_or_default(),
-            &commit.unwrap_or_default(),
-            &task.paths.join(", "),
-        ])))
-    });
-    Block::List {
-        ordered: false,
-        items: items.collect(),
-    }
-}
-
-fn choice(choice: &PlanChoice) -> String {
-    let mut said = format!("{} {}. {}", choice.question, choice.choice, choice.why);
-    if !choice.alternatives.is_empty() {
-        let others = choice.alternatives.join(", ");
-        said.push_str(&format!(" Alternatives considered: {others}."));
-    }
-    said
-}
-
 fn failure(failure: &CheckFailure) -> Block {
     let exit = failure.exit_code.map(|code| format!("exit {code}"));
     let title = line([&failure.name, exit.as_deref().unwrap_or_default()]);
@@ -374,6 +312,7 @@ fn outcome(body: &ThreadEntryBody) -> Vec<KeyValueRow> {
 mod tests {
     use surco_cli::{ColorDepth, GlyphSet, Terminal};
     use surco_tokens::Theme;
+    use yunta_domain::plan::card::{PlanBlockBody, StepRow};
     use yunta_testkit::run_thread::RecordedRun;
 
     use super::*;
@@ -402,24 +341,20 @@ mod tests {
                 words
             }
             ThreadEntryBody::Message { to, by, text, .. } => vec![to, by, text],
-            ThreadEntryBody::Plan {
-                headline,
-                summary,
-                tasks,
-                choices,
-                standing,
-                ..
-            } => {
-                let mut words = vec![headline.as_str()];
-                if *standing != PlanStanding::Replaced {
-                    words.push(summary);
-                    for task in tasks {
-                        words.extend([task.id.as_str(), &task.title, task.proof.words()]);
-                        words.extend(task.change.as_deref());
-                        words.extend(task.paths.iter().map(String::as_str));
-                    }
-                    for choice in choices {
-                        words.extend([choice.question.as_str(), &choice.choice, &choice.why]);
+            ThreadEntryBody::Plan { card, .. } => {
+                let mut words = vec![card.title.as_str()];
+                words.extend(card.says.as_deref());
+                for block in &card.blocks {
+                    words.extend(block.heading.as_deref());
+                    match &block.body {
+                        PlanBlockBody::Claim { text, .. } => words.push(text),
+                        PlanBlockBody::Steps(steps) => {
+                            words.extend(steps.rows.iter().filter_map(|row| match row {
+                                StepRow::Step(step) => Some(step.title.text.as_str()),
+                                _ => None,
+                            }));
+                        }
+                        _ => {}
                     }
                 }
                 words
@@ -493,7 +428,10 @@ mod tests {
         let recorded = RecordedRun::all().unwrap();
         assert!(!recorded.is_empty());
         for RecordedRun { state, thread, .. } in recorded {
-            let text = screen.draw(&render_run_thread(&thread));
+            let text = screen.draw(&render_run_thread(
+                &thread,
+                Reading::at(Timestamp::example()),
+            ));
             for said in [&thread.moment, &thread.outlook.text] {
                 assert!(text.contains(said), "{state}: {said:?} is missing:\n{text}");
             }

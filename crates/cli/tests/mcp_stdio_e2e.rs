@@ -499,7 +499,7 @@ nodes:
                 json!({
                     "run_id": run_id,
                     "decision_id": dec_id,
-                    "part": { "kind": "change", "task": "t1" },
+                    "part": { "kind": "change", "step": "t1" },
                     "text": "Partial change part missing path"
                 }),
                 "partial part missing path",
@@ -584,8 +584,8 @@ nodes:
                 json!({
                     "run_id": run_id,
                     "decision_id": dec_id,
-                    "part": { "kind": "task", "task": "nonexistent-task" },
-                    "text": "Unknown task part"
+                    "part": { "kind": "step", "step": "nonexistent-step" },
+                    "text": "Unknown step part"
                 }),
                 "unknown part",
             ),

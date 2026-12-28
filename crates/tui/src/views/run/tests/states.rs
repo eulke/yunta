@@ -156,7 +156,7 @@ fn words_of(entry: &ThreadEntryBody) -> Vec<String> {
                         .iter()
                         .flat_map(|task| [task.title.clone(), task.proof.words().to_string()]),
                 );
-                words.extend(choices.iter().map(|choice| choice.choice.clone()));
+                words.extend(choices.iter().map(|choice| choice.picked.name.clone()));
             }
         }
         ThreadEntryBody::Changes { files, .. } => {

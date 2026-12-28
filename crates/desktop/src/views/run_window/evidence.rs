@@ -130,7 +130,7 @@ pub(super) fn rows(
         },
         Evidence::Choice { .. } => match choice_in(entries, evidence) {
             Some((document, choice)) => {
-                tell.say("chose", 0., Voice::Strong, choice.choice.clone());
+                tell.say("chose", 0., Voice::Strong, choice.picked.name.clone());
                 super::thread::why(&mut tell, "choice", document, choice);
             }
             None => nowhere(&mut tell),
@@ -158,7 +158,7 @@ pub(super) fn entries(screen: &RunScreen) -> &[ThreadEntry] {
 fn choice_in<'a>(
     entries: &'a [ThreadEntry],
     evidence: &Evidence,
-) -> Option<(&'a Digest, &'a yunta_domain::document::PlanChoice)> {
+) -> Option<(&'a Digest, &'a yunta_domain::plan::PlanChoice)> {
     let Evidence::Choice { document, choice } = evidence else {
         return None;
     };

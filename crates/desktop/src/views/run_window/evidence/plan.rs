@@ -1,7 +1,8 @@
 //! What a plan says besides its tasks: how it works, what it leaves out, what can go wrong.
 
-use yunta_domain::document::{Part, Passage, PlanChoice, TasksDocument};
+use yunta_domain::document::{Part, Passage};
 use yunta_domain::id::Digest;
+use yunta_domain::plan::{PlanChoice, PlanDocument};
 use yunta_render::run_window::evidence::{prepared_by, prepared_says, proofs_say};
 use yunta_render::run_window::Quoted;
 
@@ -39,13 +40,15 @@ pub(super) fn rest(tell: &mut Telling, desk: &mut Desk, document: &Digest) {
         let name = format!("choice:{}", choice.id);
         tell.say(&name, 8., Voice::Soft, choice.question.clone());
         let chose = format!("{name}/chose");
-        tell.say(&chose, 2., Voice::Strong, choice.choice.clone());
+        tell.say(&chose, 2., Voice::Strong, choice.picked.name.clone());
         why(tell, &name, document, choice);
     }
-    let left = ("out_of_scope", "Out of scope", Part::OutOfScope);
-    listed(tell, document, left, &plan.out_of_scope);
+    let left = ("left_out", "Out of scope", Part::LeftOut);
+    let left_out = plan.limits.left_out.iter().map(|left| left.what.clone());
+    listed(tell, document, left, &left_out.collect::<Vec<_>>());
     let risks = ("risks", "Risks", Part::Risks);
-    listed(tell, document, risks, &plan.risks);
+    let what = plan.risks.iter().map(|risk| risk.what.clone());
+    listed(tell, document, risks, &what.collect::<Vec<_>>());
     tell.heading("proofs", SECTION, "Its proofs");
     tell.say("proofs/say", 4., Voice::Body, proofs_say(&held));
     if let Some(by) = prepared_by(entries(tell.screen), document) {
@@ -53,23 +56,19 @@ pub(super) fn rest(tell: &mut Telling, desk: &mut Desk, document: &Digest) {
     }
 }
 
-fn how_it_works(tell: &mut Telling, document: &Digest, plan: &TasksDocument) {
-    let texts = [&plan.description, &plan.design];
-    let texts: Vec<&String> = texts.into_iter().flatten().collect();
-    if texts.is_empty() {
+fn how_it_works(tell: &mut Telling, document: &Digest, plan: &PlanDocument) {
+    let Some(how) = plan.how.as_ref().and_then(|how| how.text.as_ref()) else {
         return;
-    }
+    };
     tell.heading("how", 0., "How it works");
-    for (at, text) in texts.iter().enumerate() {
-        tell.say(&format!("how/{at}"), 6., Voice::Body, (*text).clone());
-    }
+    tell.say("how/0", 6., Voice::Body, how.clone());
     tell.notes_on("how", 6., &Part::Plan, None);
     let whole = Quoted {
         part: Part::Plan,
         passage: None,
         document: Some(document.clone()),
         removed: false,
-        words: texts.last().map(|text| (*text).clone()).unwrap_or_default(),
+        words: how.clone(),
     };
     tell.acts("how/acts", 8., whole);
 }

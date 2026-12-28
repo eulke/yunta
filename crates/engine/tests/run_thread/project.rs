@@ -9,7 +9,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 use yunta_domain::config::{HostConfig, KnownCli};
-use yunta_domain::event::{Actor, Surface};
+use yunta_domain::event::{Actor, CriterionPhase, EventBody, Surface};
 use yunta_domain::fold::OpenDecision;
 use yunta_domain::id::{OptionId, ProviderId, RunId};
 use yunta_domain::model::{models, ListedModel, ProviderModels};
@@ -264,6 +264,30 @@ impl Project {
         .await;
     }
 
+    /// Waits until the engine ran the checks of `task` over the work of its agent, which is the
+    /// last thing it does with a task while others of the plan are still at work.
+    pub async fn is_checked(&self, run: &RunId, task: &str) {
+        let is_checked = |body: &EventBody| match body {
+            EventBody::CriteriaJudged {
+                task: Some(of),
+                results,
+                ..
+            } => {
+                let mut phases = results.iter().map(|result| result.phase);
+                of.as_str() == task && phases.any(|phase| phase == CriterionPhase::Head)
+            }
+            _ => false,
+        };
+        within(async {
+            while !(self.engine.events_for_run(run).unwrap().iter())
+                .any(|event| is_checked(&event.body))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+
     pub fn open(&self, run: &RunId) -> OpenDecision {
         let events = self.engine.events_for_run(run).unwrap();
         let state = events.iter().fold(
@@ -294,6 +318,17 @@ impl Project {
 
     /// Answers the first open decision, whatever else goes on in the run.
     pub fn signs(&self, run: &RunId, option: &str, and: impl FnOnce(&mut DecisionResolveParams)) {
+        self.signs_as(run, option, ana(), and);
+    }
+
+    /// Answers it as somebody else.
+    pub fn signs_as(
+        &self,
+        run: &RunId,
+        option: &str,
+        actor: Actor,
+        and: impl FnOnce(&mut DecisionResolveParams),
+    ) {
         let mut answer = DecisionResolveParams {
             run_id: run.clone(),
             decision_id: self.open(run).decision,
@@ -308,7 +343,7 @@ impl Project {
         and(&mut answer);
         let request = yunta_protocol::methods::DecisionSubmission::scoped(answer);
         self.engine
-            .commit_decision(&request, ana(), &[], None, false)
+            .commit_decision(&request, actor, &[], None, false)
             .unwrap();
     }
 
@@ -344,15 +379,19 @@ impl Project {
 
     /// The run as `name` reads it, who may do everything in it or nothing.
     pub fn read(&self, run: &RunId, name: &str, may: bool) -> RunThread {
-        let reader = RunReader {
-            actor: name.to_owned(),
-            names: BTreeSet::from([name.to_owned()]),
-            may_answer: may,
-            may_message: may,
-            may_start: may,
-            ..RunReader::default()
-        };
-        self.engine.run_thread(run, &reader).unwrap()
+        self.engine.run_thread(run, &reader(name, may)).unwrap()
+    }
+}
+
+/// `name`, who may do everything in a run or nothing.
+pub fn reader(name: &str, may: bool) -> RunReader {
+    RunReader {
+        actor: name.to_owned(),
+        names: BTreeSet::from([name.to_owned()]),
+        may_answer: may,
+        may_message: may,
+        may_start: may,
+        ..RunReader::default()
     }
 }
 
@@ -368,6 +407,7 @@ fn open(root: &TempDir, forge: &Arc<InMemoryForge>, cast: &Cast, hands: &Hands) 
         yunta_testkit::host::host_paths(root.path().join("home")),
     )
     .unwrap();
+    engine.set_time_zone(jiff::tz::TimeZone::UTC);
     let agents = cast.clone();
     engine.set_provider_factory(Arc::new(move |_| {
         Box::new(crate::cast::Actor(agents.clone()))

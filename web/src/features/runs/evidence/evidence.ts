@@ -3,8 +3,8 @@ import type { Passage, ReferenceTarget, RunThread, ThreadEntry } from "../../../
 export const RECORD_SECTIONS = ["events", "receipt", "usage", "steps", "details"] as const;
 export type RecordSection = (typeof RECORD_SECTIONS)[number];
 
-/** The parts of a plan that are no task, in the order its pane shows them. */
-const PLAN_SECTIONS = ["design", "choices", "out_of_scope", "risks"] as const;
+/** The parts of a plan that are no step, in the order its pane shows them. */
+const PLAN_SECTIONS = ["design", "choices", "left_out", "risks"] as const;
 export type PlanSection = (typeof PLAN_SECTIONS)[number];
 
 /**
@@ -71,7 +71,7 @@ export function searchOf(evidence: Evidence | null, chosen: Chosen | null = null
 function placeOf(evidence: Exclude<Evidence, { kind: "record" }>): string {
   switch (evidence.kind) {
     case "task":
-      return `task:${evidence.task}`;
+      return `step:${evidence.task}`;
     case "choice":
       return `choice:${evidence.choice}`;
     case "plan":
@@ -100,8 +100,8 @@ export function evidenceAt(search: EvidenceSearch): Evidence | null {
   const [kind, id] = [place.split(":", 1)[0], place.slice(place.indexOf(":") + 1)];
   if (place.includes(":") && id) {
     switch (kind) {
-      case "task":
-        return { kind, document, task: id };
+      case "step":
+        return { kind: "task", document, task: id };
       case "choice":
         return { kind, document, choice: id };
       case "file":

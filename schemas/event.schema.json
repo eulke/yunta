@@ -1842,7 +1842,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Content digest of the accepted `TasksDocument` bound to this task closure."
+              "description": "Content digest of the accepted plan bound to this task closure."
             },
             "plan_origin": {
               "description": "Originating `DocumentAccepted` sequence of `plan_digest`.",
@@ -1917,7 +1917,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Content digest of the bound `TasksDocument` when contesting a task/spec criterion."
+              "description": "Content digest of the bound plan when contesting a task/spec criterion."
             },
             "plan_origin": {
               "description": "Originating `DocumentAccepted` sequence of `plan_digest`.",
@@ -4633,18 +4633,104 @@
           "type": "object"
         },
         {
+          "description": "What the plan says is true when it is done.",
           "properties": {
             "kind": {
-              "const": "task",
+              "const": "claim",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "why",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "picture",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What the plan asks to look at first.",
+          "properties": {
+            "kind": {
+              "const": "look_first",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "outcomes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "how",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "money",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "step",
               "type": "string"
             },
-            "task": {
+            "step": {
               "$ref": "#/$defs/TaskId"
             }
           },
           "required": [
             "kind",
-            "task"
+            "step"
           ],
           "type": "object"
         },
@@ -4657,13 +4743,13 @@
             "path": {
               "type": "string"
             },
-            "task": {
+            "step": {
               "$ref": "#/$defs/TaskId"
             }
           },
           "required": [
             "kind",
-            "task",
+            "step",
             "path"
           ],
           "type": "object"
@@ -4690,13 +4776,13 @@
               "const": "proof",
               "type": "string"
             },
-            "task": {
+            "step": {
               "$ref": "#/$defs/TaskId"
             }
           },
           "required": [
             "kind",
-            "task"
+            "step"
           ],
           "type": "object"
         },
@@ -4709,13 +4795,13 @@
             "path": {
               "type": "string"
             },
-            "task": {
+            "step": {
               "$ref": "#/$defs/TaskId"
             }
           },
           "required": [
             "kind",
-            "task",
+            "step",
             "path"
           ],
           "type": "object"
@@ -4751,7 +4837,20 @@
         {
           "properties": {
             "kind": {
-              "const": "out_of_scope",
+              "const": "risks",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What stays as it is near what the plan changes.",
+          "properties": {
+            "kind": {
+              "const": "same",
               "type": "string"
             }
           },
@@ -4763,7 +4862,19 @@
         {
           "properties": {
             "kind": {
-              "const": "risks",
+              "const": "left_out",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "unchecked",
               "type": "string"
             }
           },
@@ -6674,7 +6785,7 @@
       "type": "string"
     },
     "TaskId": {
-      "description": "Identifier of a task inside a tasks document or choice inside a plan.",
+      "description": "Identifier of a step or a choice inside a plan, and of a task inside a spec.",
       "type": "string"
     },
     "TaskRepair": {

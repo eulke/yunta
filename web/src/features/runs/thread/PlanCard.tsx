@@ -138,7 +138,7 @@ function ChoiceRow({
         onClick={press}
       >
         <small>{choice.question}</small>
-        <strong>{choice.choice}</strong>
+        <strong>{choice.picked.name}</strong>
         <ChevronDown aria-hidden className="run-chevron" />
       </button>
       {open ? <ChoiceWords document={document} choice={choice} /> : null}

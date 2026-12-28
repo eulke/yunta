@@ -29,26 +29,24 @@ export const PlanEvidence = memo(function PlanEvidence({
     <Reading query={query} what="the plan">
       {(read) => {
         const { plan } = read;
-        const { design, description, shapes = [], risks = [], out_of_scope: left = [] } = plan;
+        const { shapes = [], risks = [] } = plan;
+        const how = plan.how?.text;
+        const left = plan.limits.left_out ?? [];
         const asked = (one: PlanSection) => one === section;
-        const items = (one: "risks" | "out_of_scope", all: readonly string[]) => (
+        const items = (one: "risks" | "left_out", all: readonly { readonly what: string }[]) => (
           <Items
             document={document}
             section={one}
-            items={all}
+            items={all.map(({ what }) => what)}
             chosen={section === one && !chosen?.block ? chosen : null}
           />
         );
         return (
           <>
-            <Section title="How it works" asked={asked("design")} empty={!design && !description}>
-              {[description, design].map((text) =>
-                text ? (
-                  <p key={text}>
-                    <PlainText text={text} />
-                  </p>
-                ) : null,
-              )}
+            <Section title="How it works" asked={asked("design")} empty={!how}>
+              <p>
+                <PlainText text={how ?? ""} />
+              </p>
               <NotesOn part={{ kind: "plan" }} />
               <PlaceActs
                 place={{
@@ -56,7 +54,7 @@ export const PlanEvidence = memo(function PlanEvidence({
                   passage: null,
                   document,
                   removed: false,
-                  words: design || description || plan.summary,
+                  words: how || plan.claim,
                 }}
               />
             </Section>
@@ -73,13 +71,13 @@ export const PlanEvidence = memo(function PlanEvidence({
               {choices.map((choice) => (
                 <div key={choice.id} className="run-choice-whole">
                   <small>{choice.question}</small>
-                  <strong>{choice.choice}</strong>
+                  <strong>{choice.picked.name}</strong>
                   <ChoiceWords document={document} choice={choice} />
                 </div>
               ))}
             </Section>
-            <Section title="Out of scope" asked={asked("out_of_scope")} empty={left.length === 0}>
-              {items("out_of_scope", left)}
+            <Section title="Out of scope" asked={asked("left_out")} empty={left.length === 0}>
+              {items("left_out", left)}
             </Section>
             <Section title="Risks" asked={asked("risks")} empty={risks.length === 0}>
               {items("risks", risks)}
@@ -127,7 +125,7 @@ function Items({
   chosen,
 }: {
   document: string;
-  section: "risks" | "out_of_scope";
+  section: "risks" | "left_out";
   items: readonly string[];
   chosen: Chosen | null;
 }) {

@@ -1415,11 +1415,6 @@ impl SqliteStore {
         since_ms: Option<i64>,
         until_ms: Option<i64>,
     ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
-        /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
-        const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
-        /// One million tokens scaling divisor for cost estimation.
-        const ONE_MILLION_TOKENS: u64 = 1_000_000;
-
         struct RunMetricsAgg {
             total_runs: i64,
             running_runs: i64,
@@ -1593,7 +1588,7 @@ impl SqliteStore {
         let estimated_cost_cents = if recorded_cost_u > 0 {
             recorded_cost_u
         } else {
-            weighted_u.saturating_mul(BASELINE_CENTS_PER_MILLION_TOKENS) / ONE_MILLION_TOKENS
+            yunta_domain::metrics::cents_of(weighted_u)
         };
         let clean_bps = delivered_u
             .saturating_mul(10_000)

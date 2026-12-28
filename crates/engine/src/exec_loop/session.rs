@@ -18,7 +18,7 @@ use yunta_contract::rules::{refusal, RuleId};
 use yunta_contract::tools::{tools_for_session, RunTool, SessionNodeKind, SessionToolContext};
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::{AskPolicy, Config, LoadsPolicy};
-use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
+use yunta_domain::document::{DocumentKind, SpecDocument};
 use yunta_domain::event::{
     Actor, CapKind, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
     StopReason as RunStopReason,
@@ -28,6 +28,7 @@ use yunta_domain::id::{
     Digest, GateId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
+use yunta_domain::plan::{PlanDocument, PlanStep};
 use yunta_domain::session_model::SessionModel;
 use yunta_domain::workflow::{Independence, NodeCriterion, NodeKind, OutputType, PermissionsMode};
 use yunta_exec::prompt::HandoverDigest;
@@ -1011,8 +1012,8 @@ pub(crate) struct SessionInvocation {
     pub(crate) decision_resolutions: Vec<String>,
     pub(crate) declared_outputs: BTreeMap<OutputName, OutputType>,
     pub(crate) plan_self: bool,
-    pub(crate) current_task: Option<TaskItem>,
-    pub(crate) accepted_plan: Option<TasksDocument>,
+    pub(crate) current_task: Option<PlanStep>,
+    pub(crate) accepted_plan: Option<PlanDocument>,
     pub(crate) accepted_plan_digest: Option<Digest>,
     pub(crate) accepted_plan_origin: Option<u64>,
     pub(crate) accepted_plan_session: Option<SessionId>,
@@ -3666,6 +3667,11 @@ async fn run_assigned_session(
                     .nodes
                     .values()
                     .any(|n| matches!(n.kind, NodeKind::Tasks(_))),
+                builds_a_plan: engine
+                    .checked_workflow_for_run(&inv.run_id)
+                    .as_ref()
+                    .unwrap_or(&inv.checked)
+                    .builds_a_plan(),
                 is_merge_repair: inv.state.merge_repair_item_id.is_some(),
                 gate_approvers: inv
                     .checked

@@ -82,11 +82,11 @@ pub(crate) fn generate_typescript_sdk(doc: &MethodsDocument) -> Result<String, S
     // 1. Collect all shared `$defs` entries deterministically across methods and notifications.
     let mut named_defs: BTreeMap<String, Value> = BTreeMap::new();
     for spec in &doc.methods {
-        collect_defs(&spec.params_schema, &mut named_defs);
-        collect_defs(&spec.result_schema, &mut named_defs);
+        collect_defs(&spec.params_schema, &mut named_defs)?;
+        collect_defs(&spec.result_schema, &mut named_defs)?;
     }
     for notif in &doc.notifications {
-        collect_defs(&notif.params_schema, &mut named_defs);
+        collect_defs(&notif.params_schema, &mut named_defs)?;
     }
 
     // Also hoist unique non-generic top-level titles (excluding generic `Page` and map wrappers).
@@ -280,18 +280,27 @@ pub(crate) fn generate_typescript_sdk(doc: &MethodsDocument) -> Result<String, S
     Ok(out)
 }
 
-fn collect_defs(schema: &Value, out: &mut BTreeMap<String, Value>) {
-    let Some(obj) = schema.as_object() else {
-        return;
-    };
-    for key in ["$defs", "definitions"] {
-        if let Some(defs) = obj.get(key).and_then(Value::as_object) {
-            for (name, def_schema) in defs {
-                out.entry(name.clone())
-                    .or_insert_with(|| strip_schema_meta(def_schema));
+/// Adds every named type of `schema` to `out`. The methods share their types by name, so a second
+/// type with the name of another is refused: a client would read it with the shape of the first.
+fn collect_defs(schema: &Value, out: &mut BTreeMap<String, Value>) -> Result<(), String> {
+    let defs = ["$defs", "definitions"]
+        .into_iter()
+        .filter_map(|key| schema.get(key)?.as_object());
+    for (name, def_schema) in defs.flatten() {
+        let body = strip_schema_meta(def_schema);
+        match out.get(name) {
+            None => {
+                out.insert(name.clone(), body);
+            }
+            Some(known) if *known == body => {}
+            Some(_) => {
+                return Err(format!(
+                    "two types of the protocol are called `{name}` and differ: rename one of them"
+                ));
             }
         }
     }
+    Ok(())
 }
 
 fn top_level_hoist_name(schema: &Value) -> Option<String> {
@@ -380,7 +389,12 @@ fn schema_object_to_ts(obj: &Map<String, Value>, indent: usize) -> String {
             .strip_prefix("#/$defs/")
             .or_else(|| ref_str.strip_prefix("#/definitions/"))
         {
-            return sanitize_type_name(name);
+            let name = sanitize_type_name(name);
+            // A variant that is a type of its own has the tag of its union beside the reference.
+            return match obj.contains_key("properties") {
+                true => format!("({name} & {})", object_schema_to_ts(obj, indent)),
+                false => name,
+            };
         }
     }
 
@@ -558,7 +572,34 @@ fn json_literal(val: &Value) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use yunta_protocol::methods::{methods_document, Method};
+
+    #[test]
+    fn a_variant_that_is_a_type_of_its_own_keeps_its_tag() {
+        let steps = json!({
+            "$ref": "#/$defs/StepsView",
+            "type": "object",
+            "properties": { "kind": { "type": "string", "const": "steps" } },
+            "required": ["kind"],
+        });
+        assert_eq!(
+            schema_to_ts(&steps, 0),
+            "(StepsView & {\n  kind: \"steps\";\n})"
+        );
+    }
+
+    #[test]
+    fn two_types_with_one_name_are_refused() {
+        let route =
+            |field: &str| json!({ "$defs": { "Route": { "properties": { field: true } } } });
+        let mut defs = BTreeMap::new();
+        for _ in 0..2 {
+            collect_defs(&route("nodes"), &mut defs).unwrap();
+        }
+        let refused = collect_defs(&route("places"), &mut defs).unwrap_err();
+        assert!(refused.contains("`Route`"), "{refused}");
+    }
 
     #[test]
     fn generated_sdk_is_deterministic_covers_all_methods_error_codes_and_notifications() {

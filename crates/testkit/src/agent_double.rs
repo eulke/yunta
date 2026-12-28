@@ -10,15 +10,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::plans;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Notify};
 use yunta_domain::document::{
     GateRecommendation, QuestionItem, QuestionType, QuestionsDocument, RecommendationDocument,
-    SpecDocument, TaskChange, TaskCriterion, TaskItem, TasksDocument,
+    SpecDocument, TaskCriterion,
 };
 use yunta_domain::id::{GateId, OptionId, TaskId};
 use yunta_domain::launch::SandboxBackend;
+use yunta_domain::plan::{How, PlanDocument, PlanStep, PlannedChange};
 use yunta_domain::session_model::RelayCause;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
@@ -54,7 +56,7 @@ pub enum ProtocolTestMode {
     /// Supply a guard whose verdict can change with the candidate checkout.
     AutoFulfillWithPlanGuard { command: String },
     /// Submit the supplied assignment through the same validation as a planner.
-    AutoFulfillWithPlan { plan: Box<TasksDocument> },
+    AutoFulfillWithPlan { plan: Box<PlanDocument> },
     /// Publish a distinct proposal, then patch only its description on a return visit.
     RevisePlan,
     /// Fulfill declared outputs like [`Self::AutoFulfill`] and report `model` as the
@@ -911,11 +913,11 @@ async fn fulfill_via_socket(
                 .find_map(|line| line.strip_prefix("Draft base digest: "));
             let request = if let (true, Some(digest)) = (revision, digest) {
                 json!({"name": "patch_submission", "arguments": {
-                    "output": name, "base_digest": digest, "path": "/description", "value": "Feedback addressed"
+                    "output": name, "base_digest": digest, "path": "/how/text", "value": "Feedback addressed"
                 }})
             } else {
                 if revision {
-                    let summary = value.get_mut("summary").ok_or("Missing task summary")?;
+                    let summary = value.get_mut("claim").ok_or("Missing plan claim")?;
                     *summary = json!("Independent revision");
                 }
                 json!({"name": "submit", "arguments": {"output": name, "value": value}})
@@ -1051,39 +1053,33 @@ fn build_output_value(
                 ProtocolTestMode::AutoFulfillWithPlanGuard { command } => command.as_str(),
                 _ => "true",
             };
-            let task_id = TaskId::parse("implement-change").unwrap_or_else(|_| TaskId::example());
-            let doc = TasksDocument {
-                summary: "Implement requested change cleanly.".to_string(),
-                description: Some(
-                    "Prepared plan with explicit scope and verification.".to_string(),
-                ),
-                design: Some("Keep edits minimal and verify all guards.".to_string()),
-                choices: Vec::new(),
-                shapes: Vec::new(),
-                risks: vec!["Verify edge cases cleanly.".to_string()],
-                out_of_scope: vec!["Unrelated refactors.".to_string()],
-                tasks: vec![TaskItem {
-                    id: task_id,
-                    title: "Apply requested change".to_string(),
-                    scope: vec!["**".to_string()],
-                    criteria: vec![TaskCriterion::Cmd {
-                        cmd: guard.to_string(),
-                        proves: "Baseline guard remains green".to_string(),
-                        proof: Vec::new(),
-                        guard: true,
-                        environment: None,
+            let doc = PlanDocument {
+                how: Some(How {
+                    text: Some("Keep edits minimal and verify all guards.".to_string()),
+                    ..Default::default()
+                }),
+                risks: vec![plans::risk("Verify edge cases cleanly.")],
+                limits: plans::leaving_out(&["Unrelated refactors."]),
+                ..plans::plan(
+                    "Implement requested change cleanly.",
+                    vec![PlanStep {
+                        scope: vec!["**".to_string()],
+                        criteria: vec![TaskCriterion::Cmd {
+                            cmd: guard.to_string(),
+                            proves: "Baseline guard remains green".to_string(),
+                            proof: Vec::new(),
+                            guard: true,
+                            environment: None,
+                        }],
+                        changes: vec![PlannedChange {
+                            at: first_existing_file(tree),
+                            what: "Update target file".to_string(),
+                            code: Some("// updated".to_string()),
+                        }],
+                        unproven: Some("verified by protocol integration double".to_string()),
+                        ..plans::step("implement-change", "Apply requested change")
                     }],
-                    changes: vec![TaskChange {
-                        at: first_existing_file(tree),
-                        what: "Update target file".to_string(),
-                        code: Some("// updated".to_string()),
-                    }],
-                    uses: Vec::new(),
-                    depends_on: Vec::new(),
-                    invariants: Vec::new(),
-                    notes: None,
-                    unproven: Some("verified by protocol integration double".to_string()),
-                }],
+                )
             };
             serde_json::to_value(doc).unwrap_or_else(|_| json!({}))
         }

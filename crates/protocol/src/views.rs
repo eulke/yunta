@@ -9,8 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use yunta_domain::config::{KnownCli, LoadsPolicy};
 use yunta_domain::document::{
-    FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TasksDocument,
-    TokenTotals,
+    FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TokenTotals,
 };
 use yunta_domain::event::{
     DecisionKind, FailureKind, RunFollows, RunOutcome, RunStatus, StopReason,
@@ -19,6 +18,8 @@ use yunta_domain::id::{
     DecisionId, Digest, NodePath, OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp,
 };
 use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
+use yunta_domain::plan::card::PlanCard;
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::relay::{SessionFacts, SessionRecord};
 use yunta_domain::session_model::{StandInView, TookOverView};
 
@@ -302,7 +303,12 @@ pub struct DecisionView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommendation: Option<RecommendationView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<TasksDocument>,
+    pub plan: Option<PlanDocument>,
+    /// `plan` as a person reads it, the same as in the thread of its run: proposed at the gate that
+    /// shows it, and as building it stands at any other decision. The engine gives one with every
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<PlanCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<QuestionsDocument>,
     #[serde(default)]

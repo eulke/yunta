@@ -141,21 +141,30 @@ export function partKey(part: Part): string {
   switch (part.kind) {
     case "decision":
     case "plan":
+    case "claim":
+    case "why":
+    case "picture":
+    case "look_first":
+    case "outcomes":
+    case "how":
+    case "money":
     case "choices":
-    case "out_of_scope":
     case "risks":
+    case "same":
+    case "left_out":
+    case "unchecked":
     case "findings":
       return part.kind;
-    case "task":
-      return `task:${part.task}`;
+    case "step":
+      return `step:${part.step}`;
     case "change":
-      return `change:${part.task}:${part.path}`;
+      return `change:${part.step}:${part.path}`;
     case "shape":
       return `shape:${part.name}`;
     case "proof":
-      return `proof:${part.task}`;
+      return `proof:${part.step}`;
     case "proof_file":
-      return `proof_file:${part.task}:${part.path}`;
+      return `proof_file:${part.step}:${part.path}`;
     case "choice":
       return `choice:${part.id}`;
     case "finding":

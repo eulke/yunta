@@ -251,7 +251,7 @@ pub fn render_run_status(run: &RunView) -> Document {
                 .map_or_else(|| "unlimited".to_string(), |n| n.to_string()),
         ),
         kv(
-            "tasks",
+            "steps",
             format!(
                 "{}/{} passed",
                 run.tasks.iter().filter(|t| t.status == "passed").count(),
@@ -1457,7 +1457,7 @@ pub fn render_receipt_pr_document(
             })
             .collect();
         doc = doc.with(section(
-            "Task Verification (base -> proof -> head -> delivered)",
+            "Step Verification (base -> proof -> head -> delivered)",
             vec![table_block(
                 vec![
                     col_left("Task"),

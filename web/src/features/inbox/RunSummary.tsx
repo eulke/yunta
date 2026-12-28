@@ -47,7 +47,7 @@ export function RunSummary({ run, decision }: { run: RunView; decision: Decision
     (f) => !f.settled && (f.severity === "major" || f.severity === "blocking"),
   );
   const title = caseTitle({ run, decision, key: decision.id });
-  const summary = review?.plan?.summary || review?.question;
+  const summary = review?.plan?.claim || review?.question;
   const params = { runId: run.id, decisionId: decision.id };
   const changeText = [
     changed.length ? `${changed.length} updated ${changed.length === 1 ? "item" : "items"}` : null,

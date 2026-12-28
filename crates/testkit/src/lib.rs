@@ -10,6 +10,7 @@
 //! - `new_run`: The [`new_run::NewRunScript`] every New run screen runs, step by step.
 //! - `parity`: Canonical event-log normalizer and byte-equality assertions for cross-surface parity tests.
 //! - `personal`: What a compiled double loads of the person's own content, from where the real CLI loads it.
+//! - `plans`: Seven plans about seven kinds of work, and the least a plan can say for a test about something else.
 //! - `run_thread`: A run in every state a person can find it in, as [`run_thread::RecordedRun`]s every screen draws.
 //! - `run_window`: The [`run_window::RunWindowScript`] every screen of a run runs, step by step.
 //! - `script`: Scripted [`script::DoubleScript`] and [`script::TurnAction`] scenarios plus `session-bridge` invocation helper.
@@ -22,6 +23,7 @@ pub mod models;
 pub mod new_run;
 pub mod parity;
 pub mod personal;
+pub mod plans;
 pub mod run_thread;
 pub mod run_window;
 pub mod script;

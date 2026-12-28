@@ -131,6 +131,31 @@ export type AdoptionStatusView = {
   project_id: string;
 };
 
+export type Amount = number;
+
+export type AmountBar = {
+  amount: string;
+  bar: Share;
+  steps: Array<StepRef>;
+  what: string;
+};
+
+export type AmountChange = {
+  after: string;
+  after_bar: Share;
+  steps: Array<StepRef>;
+  today: string;
+  today_bar: Share;
+  what: string;
+};
+
+export type AmountRow = {
+  after: Amount;
+  steps?: Array<TaskId> | undefined;
+  today: Amount;
+  what: string;
+};
+
 export type AnyValue = unknown;
 
 export type AppliedMigrationView = {
@@ -138,6 +163,13 @@ export type AppliedMigrationView = {
   detail: string;
   domain: MigrationDomain;
   id: string;
+};
+
+export type AskFirst = {
+  on?: string | null | undefined;
+  wait?: string | null | undefined;
+  what: string;
+  when?: string | null | undefined;
 };
 
 export type AskPolicy = "when_needed" | "always";
@@ -238,6 +270,12 @@ export type BoxRunResult = {
   stdout: string;
 };
 
+export type Branch = {
+  answer: string;
+  odd?: boolean | undefined;
+  then: string;
+};
+
 export type BranchNamingConfig = {
   collapse_empty_segments?: boolean | undefined;
   edit_template?: string | null | undefined;
@@ -250,6 +288,28 @@ export type BranchNamingConfig = {
   template: string;
 };
 
+export type BranchView = {
+  answer: string;
+  odd?: boolean | undefined;
+  then: string;
+};
+
+export type Budget = {
+  after?: string | null | undefined;
+  at_most?: Amount | null | undefined;
+  currency: string;
+  people?: number | null | undefined;
+  rows: Array<BudgetRow>;
+  title: string;
+  total: Amount;
+};
+
+export type BudgetRow = {
+  amount: Amount;
+  steps?: Array<TaskId> | undefined;
+  what: string;
+};
+
 export type ByteSize = number;
 
 export type CallInputDocument = {
@@ -260,6 +320,11 @@ export type CallInputDocument = {
 };
 
 export type CapKind = "tokens" | "session_tokens" | "wall_time" | "visits" | "memory" | "processes" | "disk";
+
+export type CapView = {
+  says: string;
+  used: Share;
+};
 
 export type Capability = "remote" | "web" | "schedules" | "webhooks" | "policy" | "gateway" | "cluster" | "merge_queue" | "environments" | "initiatives" | "metrics" | "learning" | "knowledge";
 
@@ -291,7 +356,21 @@ export type CheckFailure = {
   output: string;
 };
 
+export type Checked = {
+  how?: string | null | undefined;
+  step: TaskId;
+} | string;
+
 export type ChecksState = "working" | "passed" | "failed";
+
+export type ChoiceView = {
+  changed?: boolean | undefined;
+  compared_on: Array<string>;
+  options: Array<OptionView>;
+  place: PlanPlace;
+  question: string;
+  steps: Array<StepRef>;
+};
 
 export type CliGatewayResolution = {
   kind: "unique";
@@ -473,6 +552,12 @@ export type ConfigSourceView = {
 export type ContentTrust = "internal" | "external_untrusted";
 
 export type CostBasis = "recorded" | "weighted_tokens";
+
+export type CostPane = {
+  notes: Array<string>;
+  rows: Array<AmountBar>;
+  title: string;
+};
 
 export type CredentialSource = "cli_login" | "login_file" | "secrets" | "run_token";
 
@@ -657,6 +742,7 @@ export type DecisionSummaryView = {
 export type DecisionView = {
   about_the_checks?: boolean | undefined;
   base_criteria?: Array<BaseCriterionView> | undefined;
+  card?: PlanCard | null | undefined;
   config_drift?: ConfigDriftView | null | undefined;
   diff_files?: Record<string, Array<[number, string]>> | undefined;
   document_deliverers?: Record<string, DocumentDelivererView> | undefined;
@@ -669,7 +755,7 @@ export type DecisionView = {
   notes?: Array<NoteView> | undefined;
   open: boolean;
   operation_inputs?: Record<string, string> | undefined;
-  plan?: TasksDocument | null | undefined;
+  plan?: PlanDocument | null | undefined;
   previous_round?: RoundComparisonView | null | undefined;
   proof_files?: Record<string, string> | undefined;
   question: string;
@@ -681,6 +767,8 @@ export type DecisionView = {
   run: RunId;
   stopped_on?: StoppedSessionView | null | undefined;
 };
+
+export type Degrees = number;
 
 export type DelegatedActor = {
   external_account_id: string;
@@ -733,6 +821,13 @@ export type DiagnoseParams = {
 
 export type DiagnosisMode = "model_assisted" | "deterministic";
 
+export type DiffersRow = {
+  link: PlanLink;
+  step?: StepRef | null | undefined;
+  what: string;
+  why: string;
+};
+
 export type Digest = string;
 
 export type Distinct = "provider" | "model";
@@ -754,6 +849,54 @@ export type DocumentKind = "tasks" | "spec" | "findings" | "questions" | "recomm
 
 export type DocumentShapeParams = {
   kind?: string | null | undefined;
+};
+
+export type Drawing = {
+  kind: "words";
+  now: string;
+  was: string;
+} | {
+  after: Array<ScreenCase>;
+  kind: "screens";
+  today?: Screen | null | undefined;
+} | {
+  kind: "parts";
+  parts: Array<Piece>;
+} | {
+  kind: "stages";
+  places: Array<string>;
+  stages: Array<Stage>;
+  user: string;
+} | {
+  end: number;
+  kind: "lanes";
+  lanes: Array<Lane>;
+  ticks: Array<LaneTick>;
+} | {
+  kind: "calendar";
+} | {
+  days: Array<RouteDay>;
+  kind: "route";
+  places: Array<Place>;
+} | {
+  kind: "amounts";
+  rows: Array<AmountRow>;
+  sign?: string | undefined;
+  total: string;
+} | {
+  goal: string;
+  kind: "tree";
+  results: Array<TreeResult>;
+  today?: string | null | undefined;
+} | {
+  branches: Array<Branch>;
+  kind: "fork";
+  question: string;
+  step?: TaskId | null | undefined;
+} | {
+  kind: "image";
+  says: string;
+  svg: string;
 };
 
 export type DurationSpec = number;
@@ -1468,6 +1611,14 @@ export type FindingView = {
   summary: string;
 };
 
+export type FirstRow = {
+  changed?: boolean | undefined;
+  links: Array<PlanLink>;
+  place: PlanPlace;
+  what: string;
+  why: string;
+};
+
 export type FlakeClass = "infra_flake" | "preexisting_base_flake" | "new_criterion_flake";
 
 export type FlakyTestRecord = {
@@ -1480,6 +1631,12 @@ export type FlakyTestRecord = {
   total_runs: number;
 };
 
+export type Flow = {
+  does: string;
+  from: string;
+  to: string;
+};
+
 export type FlowMetrics = {
   delivered_runs: number;
   finished_runs: number;
@@ -1487,6 +1644,28 @@ export type FlowMetrics = {
   running_runs: number;
   total_runs: number;
   waiting_runs: number;
+};
+
+export type Follow = {
+  rows: Array<FollowRow>;
+  title: string;
+};
+
+export type FollowLine = {
+  at: string;
+  steps: Array<StepRef>;
+  what: string;
+};
+
+export type FollowRow = {
+  at: string;
+  steps?: Array<TaskId> | undefined;
+  what: string;
+};
+
+export type FollowView = {
+  rows: Array<FollowLine>;
+  title: string;
 };
 
 export type ForgeConfig = {
@@ -1584,6 +1763,17 @@ export type HooksConfig = {
   before?: Array<HookStep> | undefined;
   failed?: Array<HookStep> | undefined;
   finished?: Array<HookStep> | undefined;
+};
+
+export type How = {
+  follow?: Follow | null | undefined;
+  parts?: HowParts | null | undefined;
+  text?: string | null | undefined;
+};
+
+export type HowParts = {
+  parts: Array<Piece>;
+  title: string;
 };
 
 export type ImposedUrlDefect = {
@@ -1727,6 +1917,12 @@ export type InvalidConfigLayer = {
   remote: SanitizedConfigLayerError;
 };
 
+export type KeyDate = {
+  name: string;
+  on: string;
+  until?: string | null | undefined;
+};
+
 export type KnowledgeGetParams = {
   actor_groups?: Array<string> | undefined;
   max_lines?: number | null | undefined;
@@ -1825,6 +2021,55 @@ export type KnowledgeSyncResult = {
 };
 
 export type KnownCli = "claude" | "codex" | "antigravity";
+
+export type Lane = {
+  after?: boolean | undefined;
+  at: Array<number>;
+  gap?: LaneGap | null | undefined;
+  name: string;
+  says: string;
+  steps?: Array<TaskId> | undefined;
+};
+
+export type LaneBar = {
+  from: Share;
+  mark: LaneMark;
+  to: Share;
+};
+
+export type LaneGap = {
+  from: number;
+  says: string;
+  to: number;
+};
+
+export type LaneGapView = {
+  from: Share;
+  says: string;
+  to: Share;
+};
+
+export type LaneKey = {
+  mark: LaneMark;
+  says: string;
+};
+
+export type LaneMark = "done" | "working" | "failed" | "sets" | "loose" | "held" | "stopped" | "left" | "after" | "wait" | "spare" | "you";
+
+export type LaneTick = {
+  at: number;
+  label: string;
+};
+
+export type LaneView = {
+  after: boolean;
+  at: Array<Share>;
+  end: Share;
+  gap?: LaneGapView | null | undefined;
+  name: string;
+  says: string;
+  steps: Array<StepRef>;
+};
 
 export type LaunchGateway = {
   access: GatewayAccess;
@@ -1947,6 +2192,33 @@ export type LeaseEpoch = number;
 
 export type LeaseId = string;
 
+export type LeftOut = {
+  unprotected?: boolean | undefined;
+  what: string;
+  why: string;
+};
+
+export type LimitGroup = {
+  name: string;
+  rows: Array<LimitRow>;
+};
+
+export type LimitRow = {
+  changed?: boolean | undefined;
+  link?: PlanLink | null | undefined;
+  place: PlanPlace;
+  says: string;
+  step?: StepRef | null | undefined;
+  unprotected?: boolean | undefined;
+  what?: string | null | undefined;
+};
+
+export type Limits = {
+  left_out?: Array<LeftOut> | undefined;
+  same: Array<string>;
+  unchecked?: Array<Unchecked> | undefined;
+};
+
 export type LimitsConfig = {
   artifact_size: ByteSize;
   call_depth: number;
@@ -1974,6 +2246,11 @@ export type LimitsConfig = {
 };
 
 export type LoadsPolicy = "run" | "person";
+
+export type MapScale = {
+  says: string;
+  width: Share;
+};
 
 export type McpServerConfig = {
   command?: Array<string> | undefined;
@@ -2168,6 +2445,14 @@ export type ModelRule = {
   name: string;
 };
 
+export type MoneyView = {
+  cap?: CapView | null | undefined;
+  note?: string | null | undefined;
+  place: PlanPlace;
+  rows: Array<AmountBar>;
+  title: string;
+};
+
 export type NamingContext = {
   edit_id?: string | null | undefined;
   project_slug: string;
@@ -2270,6 +2555,14 @@ export type OperationContract = {
 
 export type OptionId = string;
 
+export type OptionView = {
+  link?: PlanLink | null | undefined;
+  name: string;
+  picked?: boolean | undefined;
+  says: string;
+  values: Array<string>;
+};
+
 export type OrgPolicy = {
   actor_attribution_ceiling?: ActorAttributionCeiling | undefined;
   adoption_max_level?: number | undefined;
@@ -2333,12 +2626,42 @@ export type OrganizationSaveParams = {
   organization: Organization;
 };
 
+export type Outcome = {
+  after: string;
+  checked: Checked;
+  today?: string | null | undefined;
+  what: string;
+  worse?: boolean | undefined;
+};
+
+export type OutcomeRow = {
+  after: Worded;
+  checked: string;
+  evidence?: PlanEvidence | null | undefined;
+  place: PlanPlace;
+  stands: OutcomeStands;
+  today: string;
+  what: string;
+  worse?: boolean | undefined;
+};
+
+export type OutcomeStands = "holds" | "fails" | "open" | "dropped";
+
 export type Outlook = {
   at?: Timestamp | null | undefined;
   text: string;
 };
 
 export type OutputName = string;
+
+export type Outside = {
+  count?: number | undefined;
+  note: string;
+  steps?: Array<TaskId> | undefined;
+  touch: Touch;
+  unit?: string | null | undefined;
+  what: string;
+};
 
 export type PackContents = {
   docs?: Array<string> | undefined;
@@ -2373,36 +2696,101 @@ export type PackSummary = {
   version: string;
 };
 
+export type Painted = {
+  kind: "words";
+  now: string;
+  was: string;
+} | {
+  after: Array<ScreenCaseView>;
+  choose?: string | null | undefined;
+  heads: Array<string>;
+  kind: "screens";
+  today?: ScreenView | null | undefined;
+} | {
+  kind: "parts";
+  parts: Array<PieceView>;
+} | {
+  flows: Array<string>;
+  kind: "stages";
+  stages: Array<StageView>;
+  user: string;
+} | {
+  kind: "lanes";
+  lanes: Array<LaneView>;
+  ticks: Array<Tick>;
+} | (StepsView & {
+  kind: "calendar";
+}) | (RouteMap & {
+  kind: "route";
+}) | {
+  heads: Array<string>;
+  kind: "amounts";
+  rows: Array<AmountChange>;
+  total: AmountChange;
+} | {
+  goal: string;
+  kind: "tree";
+  results: Array<TreeResultView>;
+  today?: string | null | undefined;
+} | {
+  branches: Array<BranchView>;
+  kind: "fork";
+  question: string;
+  step?: StepRef | null | undefined;
+} | {
+  kind: "image";
+  says: string;
+  svg: string;
+};
+
 export type Part = {
   kind: "decision";
 } | {
   kind: "plan";
 } | {
-  kind: "task";
-  task: TaskId;
+  kind: "claim";
+} | {
+  kind: "why";
+} | {
+  kind: "picture";
+} | {
+  kind: "look_first";
+} | {
+  kind: "outcomes";
+} | {
+  kind: "how";
+} | {
+  kind: "money";
+} | {
+  kind: "step";
+  step: TaskId;
 } | {
   kind: "change";
   path: string;
-  task: TaskId;
+  step: TaskId;
 } | {
   kind: "shape";
   name: string;
 } | {
   kind: "proof";
-  task: TaskId;
+  step: TaskId;
 } | {
   kind: "proof_file";
   path: string;
-  task: TaskId;
+  step: TaskId;
 } | {
   kind: "choices";
 } | {
   id: TaskId;
   kind: "choice";
 } | {
-  kind: "out_of_scope";
-} | {
   kind: "risks";
+} | {
+  kind: "same";
+} | {
+  kind: "left_out";
+} | {
+  kind: "unchecked";
 } | {
   kind: "findings";
 } | {
@@ -2468,13 +2856,200 @@ export type PickedModel = {
   step?: NodePath | null | undefined;
 };
 
+export type Picture = {
+  draw: Drawing;
+  note?: string | null | undefined;
+  title: string;
+};
+
+export type Piece = {
+  does: string;
+  is: PieceState;
+  name: string;
+  steps?: Array<TaskId> | undefined;
+};
+
+export type PieceLook = "new" | "changes" | "as_today";
+
+export type PieceState = "new" | "changes" | "as_today";
+
+export type PieceView = {
+  does: string;
+  is: PieceLook;
+  name: string;
+  says: string;
+  steps: Array<StepRef>;
+};
+
+export type Place = {
+  lat: Degrees;
+  lon: Degrees;
+  name: string;
+};
+
+export type PlaceView = {
+  name: string;
+  pins: Array<number>;
+  x: Share;
+  y: Share;
+};
+
+export type PlanBlock = {
+  body: PlanBlockBody;
+  heading?: string | null | undefined;
+  id: string;
+  index?: string | null | undefined;
+};
+
+export type PlanBlockBody = {
+  kind: "since";
+  rows: Array<SinceRow>;
+} | {
+  kind: "differs";
+  rows: Array<DiffersRow>;
+} | {
+  before?: string | null | undefined;
+  kind: "claim";
+  place: PlanPlace;
+  text: string;
+} | {
+  from: Array<string>;
+  kind: "why";
+  place: PlanPlace;
+  text: string;
+} | (StepsView & {
+  kind: "steps";
+}) | {
+  kind: "picture";
+  note?: string | null | undefined;
+  numbers?: string | null | undefined;
+  painted: Painted;
+  place: PlanPlace;
+} | {
+  facts: Array<PlanFact>;
+  kind: "facts";
+} | {
+  kind: "first";
+  rows: Array<FirstRow>;
+} | {
+  heads: Array<string>;
+  kind: "outcomes";
+  note?: string | null | undefined;
+  rows: Array<OutcomeRow>;
+} | {
+  changed?: boolean | undefined;
+  follow?: FollowView | null | undefined;
+  kind: "how";
+  parts?: TitledParts | null | undefined;
+  place: PlanPlace;
+  text?: string | null | undefined;
+} | (MoneyView & {
+  kind: "money";
+}) | {
+  kind: "choices";
+  rows: Array<ChoiceView>;
+} | {
+  heads: Array<string>;
+  kind: "risks";
+  rows: Array<RiskRow>;
+} | {
+  groups: Array<LimitGroup>;
+  kind: "limits";
+} | {
+  kind: "nothing";
+  text: string;
+} | {
+  kind: "source";
+  link: PlanLink;
+  missed?: string | null | undefined;
+  says: string;
+};
+
+export type PlanCard = {
+  blocks: Array<PlanBlock>;
+  replaced_by?: number | null | undefined;
+  says?: string | null | undefined;
+  title: string;
+};
+
 export type PlanChoice = {
-  alternatives?: Array<string> | undefined;
   answers?: Array<string> | undefined;
-  choice: string;
+  compared_on?: Array<string> | undefined;
   id: TaskId;
+  others: Array<PlanOption>;
+  picked: PlanOption;
   question: string;
-  why: string;
+  steps?: Array<TaskId> | undefined;
+};
+
+export type PlanDocument = {
+  choices?: Array<PlanChoice> | undefined;
+  claim: string;
+  date?: KeyDate | null | undefined;
+  how?: How | null | undefined;
+  limits: Limits;
+  look_first?: Array<Warning> | undefined;
+  meanwhile?: string | null | undefined;
+  money?: Budget | null | undefined;
+  outcomes?: Array<Outcome> | undefined;
+  outside?: Array<Outside> | undefined;
+  picture?: Picture | null | undefined;
+  risks?: Array<Risk> | undefined;
+  shapes?: Array<PlanShape> | undefined;
+  sources: PlanSources;
+  starts?: string | null | undefined;
+  steps: Array<PlanStep>;
+  way_back?: string | null | undefined;
+  why: Why;
+  work_cost?: Amount | null | undefined;
+};
+
+export type PlanEvidence = {
+  kind: "step";
+  step: TaskId;
+} | {
+  kind: "proofs";
+} | {
+  kind: "touches";
+} | {
+  kind: "cost";
+} | {
+  kind: "sources";
+} | {
+  kind: "change";
+  path: string;
+};
+
+export type PlanFact = {
+  changed?: boolean | undefined;
+  evidence?: PlanEvidence | null | undefined;
+  name: string;
+  small?: string | null | undefined;
+  undo?: UndoLook | null | undefined;
+  value: string;
+};
+
+export type PlanLink = {
+  label: string;
+  to: PlanTarget;
+};
+
+export type PlanOption = {
+  name: string;
+  says?: string | undefined;
+  values?: Array<string> | undefined;
+};
+
+export type PlanPanes = {
+  cost: CostPane;
+  sources: SourcesPane;
+  steps: Array<StepPane>;
+  touches: TouchesPane;
+};
+
+export type PlanPlace = {
+  part: Part;
+  passage?: Passage | null | undefined;
 };
 
 export type PlanShape = {
@@ -2484,7 +3059,55 @@ export type PlanShape = {
   owner: TaskId;
 };
 
+export type PlanSources = {
+  missed?: Array<string> | undefined;
+  read: Array<string>;
+};
+
 export type PlanStanding = "proposed" | "building" | "built" | "replaced";
+
+export type PlanStep = {
+  ask_first?: AskFirst | null | undefined;
+  changes?: Array<PlannedChange> | undefined;
+  criteria?: Array<TaskCriterion> | undefined;
+  depends_on?: Array<TaskId> | undefined;
+  does: string;
+  id: TaskId;
+  invariants?: Array<string> | undefined;
+  leaves?: string | null | undefined;
+  not_before?: string | null | undefined;
+  notes?: string | null | undefined;
+  phase?: string | null | undefined;
+  scope?: Array<string> | undefined;
+  takes: string;
+  title: string;
+  undo?: Undo | undefined;
+  unproven?: string | null | undefined;
+  uses?: Array<string> | undefined;
+  who?: string | null | undefined;
+  wording?: Wording | null | undefined;
+};
+
+export type PlanStepState = "waiting" | "working" | "done" | "failed" | "proposed" | "needs_you" | "stopped" | "left_out";
+
+export type PlanTarget = {
+  block: string;
+  kind: "block";
+  place?: PlanPlace | null | undefined;
+} | {
+  evidence: PlanEvidence;
+  kind: "evidence";
+} | {
+  kind: "note";
+  place: PlanPlace;
+  text: string;
+};
+
+export type PlannedChange = {
+  at: string;
+  code?: string | null | undefined;
+  what: string;
+};
 
 export type PolicySaveParams = {
   policy: OrgPolicy;
@@ -3028,6 +3651,22 @@ export type ResolvedWorkspaceNames = {
   worktree_rel_path: string;
 };
 
+export type Risk = {
+  shows: string;
+  steps?: Array<TaskId> | undefined;
+  then: string;
+  what: string;
+};
+
+export type RiskRow = {
+  changed?: boolean | undefined;
+  place: PlanPlace;
+  shows: string;
+  steps: Array<StepRef>;
+  then: string;
+  what: string;
+};
+
 export type Role = "viewer" | "runner" | "approver" | "admin" | "worker" | "bridge_relay" | "deployer";
 
 export type RoundComparisonView = {
@@ -3035,6 +3674,37 @@ export type RoundComparisonView = {
   notes: Array<NoteView>;
   option_taken: OptionId;
   part_changes: Record<string, PartDiffState>;
+};
+
+export type RouteDay = {
+  name: string;
+  path: Array<string>;
+  rows: Array<RouteRow>;
+};
+
+export type RouteDayView = {
+  name: string;
+  path: Array<number>;
+  rows: Array<RouteLine>;
+};
+
+export type RouteLine = {
+  at: string;
+  pin?: number | null | undefined;
+  what: string;
+};
+
+export type RouteMap = {
+  days: Array<RouteDayView>;
+  places: Array<PlaceView>;
+  scale: MapScale;
+  shape: number;
+};
+
+export type RouteRow = {
+  at: string;
+  place?: string | null | undefined;
+  what: string;
 };
 
 export type RouteStop = {
@@ -3170,7 +3840,9 @@ export type RunOutline = {
 
 export type RunPlan = {
   base_criteria: Array<BaseCriterionView>;
-  plan: TasksDocument;
+  card: PlanCard;
+  panes: PlanPanes;
+  plan: PlanDocument;
   proof_files: Record<string, string>;
 };
 
@@ -3458,6 +4130,40 @@ export type ScheduleSetParams = {
 
 export type ScopeRequestMode = "rules" | "ask" | "deny";
 
+export type Screen = {
+  items: Array<ScreenItem>;
+  name: string;
+};
+
+export type ScreenCase = {
+  screen: Screen;
+  when: string;
+};
+
+export type ScreenCaseView = {
+  screen: ScreenView;
+  when: string;
+};
+
+export type ScreenItem = {
+  is: ScreenItemKind;
+  says: Array<string>;
+  step?: TaskId | null | undefined;
+};
+
+export type ScreenItemKind = "text" | "button" | "link" | "row" | "field";
+
+export type ScreenItemView = {
+  is: ScreenItemKind;
+  says: Array<string>;
+  step?: StepRef | null | undefined;
+};
+
+export type ScreenView = {
+  items: Array<ScreenItemView>;
+  name: string;
+};
+
 export type SeatView = {
   cli?: KnownCli | null | undefined;
   model: string;
@@ -3584,6 +4290,8 @@ export type SessionView = {
   visit: number;
 };
 
+export type Share = number;
+
 export type SideChat = {
   answered_by?: string | null | undefined;
   exchanges: Array<SideChatExchange>;
@@ -3645,6 +4353,12 @@ export type SignedPolicyBundle = {
   signed_payload_json?: string | null | undefined;
 };
 
+export type SinceRow = {
+  says: string;
+  to?: PlanTarget | null | undefined;
+  what: string;
+};
+
 export type SkillName = string;
 
 export type SlackOrigin = {
@@ -3657,7 +4371,62 @@ export type SlackOrigin = {
 
 export type SourceId = string;
 
+export type SourcesPane = {
+  missed: Array<string>;
+  planned_by?: string | null | undefined;
+  read: Array<string>;
+};
+
+export type Stage = {
+  flows: Array<Flow>;
+  name: string;
+  says: string;
+  steps?: Array<TaskId> | undefined;
+  way_back?: StageBack | null | undefined;
+};
+
+export type StageBack = {
+  open: string;
+} | {
+  closed: string;
+};
+
+export type StageEnd = {
+  kind: "user";
+} | {
+  at: number;
+  kind: "place";
+};
+
+export type StageFlow = {
+  flow: number;
+  from: StageEnd;
+  to: StageEnd;
+};
+
+export type StagePlace = {
+  is: StagePlaceIs;
+  name: string;
+};
+
+export type StagePlaceIs = "absent" | "used" | "idle";
+
+export type StageView = {
+  flows: Array<StageFlow>;
+  name: string;
+  places: Array<StagePlace>;
+  says: string;
+  steps: Array<StepRef>;
+  way_back?: StageWay | null | undefined;
+};
+
 export type StageWaitFor = "merged" | "pr_opened";
+
+export type StageWay = {
+  covers: number;
+  says: string;
+  undo: UndoLook;
+};
 
 export type StaleApprovalPolicy = "sync_before_approval" | "require_reapproval";
 
@@ -3681,7 +4450,68 @@ export type StepDoes = "agent" | "command" | "pull_request";
 
 export type StepId = string;
 
+export type StepLine = {
+  also: Array<string>;
+  bars: Array<LaneBar>;
+  files: Array<string>;
+  place: PlanPlace;
+  says: Array<string>;
+  state: PlanStepState;
+  step: StepRef;
+  title: Worded;
+  when?: string | null | undefined;
+};
+
+export type StepPane = {
+  also: Array<UnplannedView>;
+  choices: Array<string>;
+  does: string;
+  leaves?: string | null | undefined;
+  left_out?: string | null | undefined;
+  risks: Array<string>;
+  says: Array<string>;
+  step: StepRef;
+  title: string;
+  undo: UndoSays;
+  wording?: Wording | null | undefined;
+};
+
+export type StepRef = {
+  id: TaskId;
+  number: number;
+};
+
+export type StepRow = {
+  kind: "phase";
+  name: string;
+} | (StepLine & {
+  kind: "step";
+}) | {
+  bars: Array<LaneBar>;
+  kind: "person";
+  past?: boolean | undefined;
+  until?: Timestamp | null | undefined;
+  what: string;
+  when?: string | null | undefined;
+  who: string;
+} | {
+  bars: Array<LaneBar>;
+  kind: "after";
+  says: string;
+} | {
+  kind: "line";
+  says: string;
+  undo: UndoLook;
+};
+
 export type StepState = "working" | "done" | "failed" | "stopped" | "waiting";
+
+export type StepsView = {
+  key: Array<LaneKey>;
+  now?: Share | null | undefined;
+  rows: Array<StepRow>;
+  ticks: Array<Tick>;
+};
 
 export type StopReason = {
   kind: "person";
@@ -3754,12 +4584,6 @@ export type SubscriptionEvent = {
 
 export type Surface = "cli" | "tui" | "mcp" | "web" | "desktop" | "bridge" | "engine";
 
-export type TaskChange = {
-  at: string;
-  code?: string | null | undefined;
-  what: string;
-};
-
 export type TaskCriterion = {
   cmd: string;
   environment?: EnvName | null | undefined;
@@ -3780,19 +4604,6 @@ export type TaskCriterion = {
 
 export type TaskId = string;
 
-export type TaskItem = {
-  changes?: Array<TaskChange> | undefined;
-  criteria: Array<TaskCriterion>;
-  depends_on?: Array<TaskId> | undefined;
-  id: TaskId;
-  invariants?: Array<string> | undefined;
-  notes?: string | null | undefined;
-  scope: Array<string>;
-  title: string;
-  unproven?: string | null | undefined;
-  uses?: Array<string> | undefined;
-};
-
 export type TaskProof = "no proof" | "proof passes" | "with a proof" | "proof fails today" | "proof fails";
 
 export type TaskRepair = {
@@ -3805,17 +4616,6 @@ export type TaskView = {
   id: string;
   status: string;
   title: string;
-};
-
-export type TasksDocument = {
-  choices?: Array<PlanChoice> | undefined;
-  description?: string | null | undefined;
-  design?: string | null | undefined;
-  out_of_scope?: Array<string> | undefined;
-  risks?: Array<string> | undefined;
-  shapes?: Array<PlanShape> | undefined;
-  summary: string;
-  tasks: Array<TaskItem>;
 };
 
 export type Team = {
@@ -3881,6 +4681,7 @@ export type ThreadEntryBody = {
   text: string;
   to: string;
 } | {
+  card: PlanCard;
   choices: Array<PlanChoice>;
   decision?: DecisionId | null | undefined;
   document: Digest;
@@ -3952,7 +4753,17 @@ export type ThreadTask = {
 
 export type ThreadTaskState = "proposed" | "waiting" | "working" | "done" | "failed";
 
+export type Tick = {
+  at: Share;
+  label: string;
+};
+
 export type Timestamp = number;
+
+export type TitledParts = {
+  parts: Array<PieceView>;
+  title: string;
+};
 
 export type TokenCreateParams = {
   expires_at_ms?: number | null | undefined;
@@ -4008,6 +4819,40 @@ export type ToolCallView = {
   result?: string | null | undefined;
 };
 
+export type Touch = "new" | "changes" | "reads";
+
+export type TouchRow = {
+  note?: string | null | undefined;
+  says: string;
+  steps: Array<StepRef>;
+  touch: Touch;
+  what: string;
+};
+
+export type TouchesPane = {
+  nothing_outside?: string | null | undefined;
+  outside: Array<TouchRow>;
+  rows: Array<TouchRow>;
+};
+
+export type TreeAction = {
+  step: StepRef;
+  what: string;
+  who: string;
+};
+
+export type TreeResult = {
+  measure: string;
+  steps: Array<TaskId>;
+  what: string;
+};
+
+export type TreeResultView = {
+  actions: Array<TreeAction>;
+  measure: string;
+  what: string;
+};
+
 export type TreeView = {
   holder: string;
   mode: string;
@@ -4053,6 +4898,33 @@ export type TurnMetrics = {
   unsettled?: boolean | undefined;
 };
 
+export type Unchecked = {
+  step?: TaskId | null | undefined;
+  what: string;
+  why: string;
+};
+
+export type Undo = "free" | {
+  costs: string;
+} | {
+  never: string;
+};
+
+export type UndoLook = "free" | "until" | "never";
+
+export type UndoSays = {
+  says: string;
+  undo: UndoLook;
+};
+
+export type UnplannedView = {
+  changed: boolean;
+  heading: string;
+  path: string;
+  review?: string | null | undefined;
+  why?: string | null | undefined;
+};
+
 export type UntrustedMode = "gate_before_any_agent" | "untrusted_safe_workflow";
 
 export type UpstreamNoChangesPolicy = "skip" | "fail" | "continue";
@@ -4085,6 +4957,13 @@ export type VoiceMessage = {
   turn?: number | null | undefined;
 };
 
+export type Warning = {
+  about?: string | null | undefined;
+  add?: string | null | undefined;
+  what: string;
+  why: string;
+};
+
 export type WebhookEntry = {
   failed_deliveries: number;
   name: string;
@@ -4099,6 +4978,22 @@ export type WebhookSetParams = {
   name: string;
   secret: string;
   url: string;
+};
+
+export type Why = {
+  from: Array<string>;
+  reason: string;
+};
+
+export type Worded = {
+  changed?: boolean | undefined;
+  text: string;
+  was?: string | null | undefined;
+};
+
+export type Wording = {
+  text: string;
+  title: string;
 };
 
 export type WorkAction = "select" | "start" | "accept" | "decline";

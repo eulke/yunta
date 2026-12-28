@@ -78,7 +78,7 @@ function wordsOf(body: ThreadEntryBody): (string | null | undefined)[] {
             body.headline,
             body.summary,
             ...body.tasks.flatMap(({ title, paths, proof }) => [title, ...paths, proof]),
-            ...body.choices.flatMap(({ question, choice }) => [question, choice]),
+            ...body.choices.flatMap(({ question, picked }) => [question, picked.name]),
           ];
     case "checks":
       return [body.label, ...body.failures.map(({ output }) => output)];

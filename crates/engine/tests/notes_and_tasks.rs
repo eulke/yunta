@@ -9,18 +9,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tempfile::TempDir;
-use yunta_domain::document::{Part, Passage, TaskChange, TaskCriterion, TaskItem, TasksDocument};
+use yunta_domain::document::{Part, Passage, TaskCriterion};
 use yunta_domain::event::NoteKey;
 use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
 use yunta_domain::id::{
     CommandName, DecisionId, NodePath, OptionId, RunId, Seq, SessionId, TaskId, Timestamp,
 };
+use yunta_domain::plan::{PlanDocument, PlanStep, PlannedChange};
 use yunta_domain::workflow::parse_workflow;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::notes::{
     compare_passage_across_rounds, derive_note_state, extract_passage, route_note_for_option,
     unanswered_notes_for_session, AnswerDraft,
 };
+use yunta_engine::thread::RunReader;
 use yunta_forge::port::{InMemoryForge, PullRequestState};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{DecisionNoteParams, DecisionResolveParams, PartNote, RunRequest};
@@ -30,61 +32,52 @@ use yunta_protocol::views::{
 use yunta_store::sqlite::SqliteStore;
 use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+use yunta_testkit::plans;
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
 }
 
-fn sample_plan_with_code() -> TasksDocument {
+fn sample_plan_with_code() -> PlanDocument {
     let code = (1..=8)
         .map(|i| format!("let line_{i} = {i};"))
         .collect::<Vec<_>>()
         .join("\n");
-    TasksDocument {
-        summary: "Three-task feature".into(),
-        description: Some("Build and integrate three tasks cleanly.".into()),
-        design: Some("Each task owns a distinct module.".into()),
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: vec!["Merge drift".into(), "Flaky test".into()],
-        out_of_scope: vec!["Docs rewrite".into()],
-        tasks: vec![
-            TaskItem {
-                id: TaskId::parse("t1").unwrap(),
-                title: "First task".into(),
-                scope: vec!["src/a.rs".into()],
-                criteria: vec![TaskCriterion::Run {
-                    run: CommandName::parse("test").unwrap(),
-                    proves: "first task works".into(),
-                    proof: vec!["tests/t1.rs".into()],
-                    guard: false,
-                    environment: None,
-                }],
-                changes: vec![TaskChange {
-                    at: "src/a.rs".into(),
-                    what: "Implement A".into(),
-                    code: Some(code),
-                }],
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
-            },
-            TaskItem {
-                id: TaskId::parse("t2").unwrap(),
-                title: "Second task".into(),
-                scope: vec!["src/b.rs".into()],
-                criteria: Vec::new(),
-                changes: Vec::new(),
-                uses: Vec::new(),
-                depends_on: vec![TaskId::parse("t1").unwrap()],
-                invariants: Vec::new(),
-                notes: None,
-                unproven: Some("covered by integration".into()),
-            },
-        ],
+    PlanDocument {
+        how: Some(yunta_domain::plan::How {
+            text: Some("Each task owns a distinct module.".into()),
+            ..Default::default()
+        }),
+        risks: vec![plans::risk("Merge drift"), plans::risk("Flaky test")],
+        limits: plans::leaving_out(&["Docs rewrite"]),
+        ..plans::plan(
+            "Three-task feature",
+            vec![
+                PlanStep {
+                    scope: vec!["src/a.rs".into()],
+                    criteria: vec![TaskCriterion::Run {
+                        run: CommandName::parse("test").unwrap(),
+                        proves: "first task works".into(),
+                        proof: vec!["tests/t1.rs".into()],
+                        guard: false,
+                        environment: None,
+                    }],
+                    changes: vec![PlannedChange {
+                        at: "src/a.rs".into(),
+                        what: "Implement A".into(),
+                        code: Some(code),
+                    }],
+                    ..plans::step("t1", "First task")
+                },
+                PlanStep {
+                    scope: vec!["src/b.rs".into()],
+                    depends_on: vec![TaskId::parse("t1").unwrap()],
+                    unproven: Some("covered by integration".into()),
+                    ..plans::step("t2", "Second task")
+                },
+            ],
+        )
     }
 }
 
@@ -106,7 +99,7 @@ fn notes_cover_all_routing_passage_round_and_answer_rules() {
     // Scenario 8: passage lines 4..6 extracted with exact 1-based numbers; past-end refused
     // with total line count; non-passage part refused; line outside diff refused.
     let change_part = Part::Change {
-        task: TaskId::parse("t1").unwrap(),
+        step: TaskId::parse("t1").unwrap(),
         path: "src/a.rs".into(),
     };
     let extracted = extract_passage(
@@ -220,7 +213,7 @@ nodes:
     let t1 = TaskId::parse("t1").unwrap();
     let unstarted: BTreeSet<TaskId> = BTreeSet::from([t1.clone()]);
     let proof_part = Part::ProofFile {
-        task: t1.clone(),
+        step: t1.clone(),
         path: "tests/t1.rs".into(),
     };
 
@@ -1085,7 +1078,7 @@ nodes:
     fn first_task(&self) -> TaskId {
         let gate = open_decision(&self.run);
         let shown = self.engine.get_decision(&self.run.id, &gate).unwrap();
-        shown.plan.unwrap().tasks[0].id.clone()
+        shown.plan.unwrap().steps[0].id.clone()
     }
 
     fn last_prompt(&self) -> String {
@@ -1207,7 +1200,7 @@ async fn notes_sent_with_an_answer_are_recorded_with_it_or_not_at_all() {
     let at = PlanAtItsGate::open().await;
     let task = at.first_task();
     let on_task = PartNote {
-        part: Part::Task { task: task.clone() },
+        part: Part::Step { step: task.clone() },
         passage: None,
         text: "Name the retry policy.".into(),
     };
@@ -1216,8 +1209,8 @@ async fn notes_sent_with_an_answer_are_recorded_with_it_or_not_at_all() {
 
     for (part, rule) in [
         (
-            Part::Task {
-                task: TaskId::parse("no-such-task").unwrap(),
+            Part::Step {
+                step: TaskId::parse("no-such-task").unwrap(),
             },
             "not_found",
         ),
@@ -1247,7 +1240,7 @@ async fn notes_sent_with_an_answer_are_recorded_with_it_or_not_at_all() {
         matches!(
             &recorded[before..before + 2],
             [
-                EventBody::DecisionNoted { part: Part::Task { .. }, .. },
+                EventBody::DecisionNoted { part: Part::Step { .. }, .. },
                 EventBody::DecisionResolved { checked_revision, .. },
             ] if *checked_revision == answer.expected_revision
         ),
@@ -1257,7 +1250,7 @@ async fn notes_sent_with_an_answer_are_recorded_with_it_or_not_at_all() {
     let prompt = at.last_prompt();
     let whole = prompt.find("- Note #1 on `decision`: Start from the tests.");
     let part = prompt.find(&format!(
-        "- Note #2 on `task:{task}`: Name the retry policy."
+        "- Note #2 on `step:{task}`: Name the retry policy."
     ));
     assert!(whole.is_some() && whole < part, "{prompt}");
 
@@ -1277,8 +1270,8 @@ async fn notes_sent_with_an_answer_are_recorded_with_it_or_not_at_all() {
 #[tokio::test]
 async fn an_answer_about_to_be_sent_says_where_each_note_goes() {
     let at = PlanAtItsGate::open().await;
-    let part = Part::Task {
-        task: at.first_task(),
+    let part = Part::Step {
+        step: at.first_task(),
     };
     let before = at.recorded().len();
     let draft = AnswerDraft {
@@ -1292,7 +1285,7 @@ async fn an_answer_about_to_be_sent_says_where_each_note_goes() {
     let decision = open_decision(&at.run);
     let shown = at
         .engine
-        .get_decision_for_reader(&at.run.id, &decision, &draft, false)
+        .get_decision_for_reader(&at.run.id, &decision, &draft, &RunReader::default())
         .unwrap();
     let destinations = |option: &str| -> Vec<(Part, String, Option<String>)> {
         let entry = shown.menu.iter().find(|e| e.option.as_str() == option);
@@ -1355,10 +1348,10 @@ async fn the_text_of_a_retry_reaches_every_task_of_the_step() {
     let outside = TempDir::new().unwrap();
     let ready = outside.path().join("ready");
     let mut plan = sample_plan_with_code();
-    plan.tasks.truncate(2);
+    plan.steps.truncate(2);
     let first_passes_once_ready = format!("test -e '{}'", ready.display());
     let checks = [first_passes_once_ready, "false".to_string()];
-    for (task, check) in plan.tasks.iter_mut().zip(checks) {
+    for (task, check) in plan.steps.iter_mut().zip(checks) {
         task.depends_on.clear();
         task.criteria = vec![TaskCriterion::Cmd {
             cmd: check,
@@ -1368,7 +1361,7 @@ async fn the_text_of_a_retry_reaches_every_task_of_the_step() {
             environment: None,
         }];
     }
-    let tasks: Vec<TaskId> = plan.tasks.iter().map(|task| task.id.clone()).collect();
+    let tasks: Vec<TaskId> = plan.steps.iter().map(|task| task.id.clone()).collect();
     let at = PlanAtItsGate::open_with(
         "built",
         ProtocolTestMode::AutoFulfillWithPlan {

@@ -320,7 +320,7 @@ describe("what an address opens", () => {
   });
 
   it.each([
-    ["place=task:cap", "Cap the delay at one minute"],
+    ["place=step:cap", "Cap the delay at one minute"],
     ["place=file:src/retry.rs&lines=8", "src/retry.rs"],
     ["place=choice:where", "Where does the cap live?"],
     ["record=usage", "Record"],
@@ -336,7 +336,7 @@ describe("what an address opens", () => {
     const app = await open("plan_gate");
     await app.user.click(button(/Cap the delay at one minute/));
     await settle();
-    expect(app.router.state.location.search).toMatchObject({ place: "task:cap" });
+    expect(app.router.state.location.search).toMatchObject({ place: "step:cap" });
     await app.user.click(within(evidence() as HTMLElement).getByRole("button", { name: "Close" }));
     await settle();
     expect(app.router.state.location.search).toEqual({});

@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 
 use yunta_domain::config::KnownCli;
 use yunta_domain::document::{
-    FindingSeverity, PackManifest, Part, Passage, PlanChoice, QuestionItem, QuestionType,
-    QuestionsDocument, TaskChange, TaskCriterion, TaskItem, TasksDocument, TokenTotals,
+    FindingSeverity, PackManifest, Part, Passage, QuestionItem, QuestionType, QuestionsDocument,
+    TaskCriterion, TokenTotals,
 };
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, TaskId};
@@ -30,6 +30,9 @@ use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView, QualityReworkMetrics,
 };
 use yunta_domain::outline::{BaseStatus, RouteStop, RouteStopKind, RouteStopMark};
+use yunta_domain::plan::{
+    How, LeftOut, Limits, PlanChoice, PlanDocument, PlanOption, PlanStep, PlannedChange, Risk,
+};
 use yunta_domain::routing::{
     AutomationConditions, AutomationRule, AutomationSource, WorkspaceWorkflowEntry,
 };
@@ -342,28 +345,50 @@ pub fn build_preview_dataset() -> PreviewDataset {
     };
 
     let choice_id = TaskId::parse("backoff-ceiling").unwrap_or_else(|_| TaskId::example());
-    let plan_doc = TasksDocument {
-        summary: "Prevent duplicate payment charges under timeout retries and repeated webhook deliveries.".to_string(),
-        description: Some("Replaces unchecked exponentiation with saturating backoff capped at 30s and deduplicates inbound webhook events by stripe_event_id.".to_string()),
-        design: Some("Backoff math stays pure in src/retry.rs; webhook idempotency uses an atomic upsert guard before dispatching ledger mutations.".to_string()),
+    let plan_doc = PlanDocument {
+        claim: "Prevent duplicate payment charges under timeout retries and repeated webhook deliveries.".to_string(),
+        how: Some(How {
+            text: Some("Replaces unchecked exponentiation with saturating backoff capped at 30s and deduplicates inbound webhook events by stripe_event_id. Backoff math stays pure in src/retry.rs; webhook idempotency uses an atomic upsert guard before dispatching ledger mutations.".to_string()),
+            ..How::default()
+        }),
         choices: vec![PlanChoice {
             id: choice_id,
             question: "What maximum retry backoff ceiling should apply?".to_string(),
-            choice: "30 seconds".to_string(),
-            alternatives: vec!["15 seconds".to_string(), "60 seconds".to_string()],
-            why: "Balances upstream Stripe recovery against checkout latency SLO.".to_string(),
+            picked: option(
+                "30 seconds",
+                "Balances upstream Stripe recovery against checkout latency SLO.",
+            ),
+            others: vec![
+                option("15 seconds", "Stripe takes longer than that to come back."),
+                option("60 seconds", "A checkout does not wait that long."),
+            ],
+            compared_on: Vec::new(),
+            steps: vec![task_retry.clone()],
             answers: Vec::new(),
         }],
-        shapes: Vec::new(),
-        out_of_scope: vec!["Async dead-letter replay UI".to_string()],
-        risks: vec!["Older clients retrying without Idempotency-Key header remain pass-through.".to_string()],
-        tasks: vec![
-            TaskItem {
+        limits: Limits {
+            same: vec!["The first retries.".to_string()],
+            left_out: vec![LeftOut {
+                what: "Async dead-letter replay UI".to_string(),
+                why: "Nobody asked for it.".to_string(),
+                unprotected: false,
+            }],
+            unchecked: Vec::new(),
+        },
+        risks: vec![Risk {
+            what: "Older clients retrying without Idempotency-Key header remain pass-through."
+                .to_string(),
+            shows: "A charge appears twice in the ledger.".to_string(),
+            then: "Refund it and ask the client for the header.".to_string(),
+            steps: vec![task_webhook.clone()],
+        }],
+        steps: vec![
+            PlanStep {
                 id: task_retry.clone(),
                 title: "Clamp exponential retry backoff".to_string(),
+                does: "Takes the smaller of the doubled wait and one constant.".to_string(),
                 scope: vec!["src/retry.rs".to_string(), "tests/retry_backoff.rs".to_string()],
-                depends_on: Vec::new(),
-                changes: vec![TaskChange {
+                changes: vec![PlannedChange {
                     at: "src/retry.rs".to_string(),
                     what: "Replace 2u64.pow(attempt) with saturating_pow capped at MAX_BACKOFF_SECS".to_string(),
                     code: None,
@@ -375,17 +400,15 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     guard: false,
                     environment: None,
                 }],
-                uses: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
+                ..PlanStep::example()
             },
-            TaskItem {
+            PlanStep {
                 id: task_webhook.clone(),
                 title: "Deduplicate Stripe webhooks".to_string(),
+                does: "Settles each Stripe event once.".to_string(),
                 scope: vec!["src/webhooks.rs".to_string(), "tests/retry_backoff.rs".to_string()],
                 depends_on: vec![task_retry.clone()],
-                changes: vec![TaskChange {
+                changes: vec![PlannedChange {
                     at: "src/webhooks.rs".to_string(),
                     what: "Insert stripe_event_id deduplication check inside transaction".to_string(),
                     code: None,
@@ -397,12 +420,13 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     guard: false,
                     environment: None,
                 }],
-                uses: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
+                ..PlanStep::example()
             },
         ],
+        picture: None,
+        look_first: Vec::new(),
+        outcomes: Vec::new(),
+        ..PlanDocument::example()
     };
 
     let q_backoff = TaskId::parse("backoff-cap").unwrap_or_else(|_| TaskId::example());
@@ -456,8 +480,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
     );
 
     let mut part_changes = BTreeMap::new();
-    part_changes.insert("task:webhook-dedupe".to_string(), PartDiffState::Changed);
-    part_changes.insert("summary".to_string(), PartDiffState::Stands);
+    part_changes.insert("step:webhook-dedupe".to_string(), PartDiffState::Changed);
+    part_changes.insert("claim".to_string(), PartDiffState::Stands);
 
     let mut diff_files = BTreeMap::new();
     diff_files.insert(
@@ -525,7 +549,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 next_task_count: Some(2),
                 settles_findings: BTreeMap::new(),
                 note_routing: vec![NoteDestination {
-                    part: Part::Task { task: task_retry },
+                    part: Part::Step { step: task_retry },
                     passage: Some(Passage { start: 42, end: 43 }),
                     target_kind: "task_session".to_string(),
                     target_name: Some("implement".to_string()),
@@ -557,6 +581,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     .to_string(),
         }),
         plan: Some(plan_doc),
+        card: None,
         questions: Some(questions_doc),
         document_deliverers: deliverers,
         base_criteria: vec![BaseCriterionView {
@@ -1325,6 +1350,14 @@ nodes:
         packs,
         providers: models::statuses(),
         migration_plan,
+    }
+}
+
+fn option(name: &str, says: &str) -> PlanOption {
+    PlanOption {
+        name: name.to_string(),
+        says: says.to_string(),
+        values: Vec::new(),
     }
 }
 

@@ -4,8 +4,9 @@ use gpui::{
     div, prelude::*, AnyElement, Context, Div, FontWeight, HighlightStyle, Hsla, Role,
     SharedString, Stateful, StyledText,
 };
-use yunta_domain::document::{Part, PlanChoice};
+use yunta_domain::document::Part;
 use yunta_domain::id::{DecisionId, Digest};
+use yunta_domain::plan::PlanChoice;
 use yunta_protocol::thread::{ChangedFile, ThreadTask, ThreadTaskState};
 use yunta_protocol::views::FindingView;
 use yunta_render::run_window::evidence::short_commit;
@@ -311,7 +312,7 @@ impl RunWindowView {
                 id: choice.id.clone(),
             },
         };
-        self.card_row(row, choice.choice.clone(), &opens, t, cx)
+        self.card_row(row, choice.picked.name.clone(), &opens, t, cx)
             .aria_description(choice.question.clone())
             .aria_expanded(open)
             .flex()
@@ -332,7 +333,7 @@ impl RunWindowView {
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.ink_primary())
-                            .child(SharedString::from(choice.choice.clone())),
+                            .child(SharedString::from(choice.picked.name.clone())),
                     ),
             )
             .child(chevron(open, t))

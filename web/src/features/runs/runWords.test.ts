@@ -14,11 +14,11 @@ import type {
   ChangedLine,
   DecisionView,
   Event,
+  PlanStep,
   RunPlan,
   RunTarget,
   RunThread,
   RunView,
-  TaskItem,
   ThreadEntry,
   ThreadTask,
 } from "../../protocol/generated";
@@ -40,7 +40,7 @@ interface Words {
   readonly tasks: readonly { readonly task: ThreadTask; readonly says: string }[];
   readonly judged: readonly { readonly criterion: BaseCriterionView; readonly says: string }[];
   readonly locations: {
-    readonly task: TaskItem;
+    readonly task: PlanStep;
     readonly at: readonly { readonly location: string; readonly is_of_it: boolean }[];
   };
   readonly rounds: readonly {
@@ -106,7 +106,7 @@ function planSays(plan: RunPlan, entries: readonly ThreadEntry[]) {
   return {
     rest: evidence.restSays(plan),
     proofs: evidence.proofsSay(plan),
-    tasks: plan.plan.tasks.map((task) => ({
+    tasks: plan.plan.steps.map((task) => ({
       task: task.id,
       criteria: evidence.provesOf(task, plan),
       proof_files: evidence.proofFilesOf(task, plan),

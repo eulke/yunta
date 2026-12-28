@@ -29,6 +29,7 @@ use yunta_protocol::views::{
 };
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
+use yunta_testkit::plans;
 use yunta_workspace::git::HermeticGit;
 
 /// Whether a refused `run.start` carries a launch report that finds its workflow broken, in
@@ -1927,7 +1928,7 @@ nodes:
     kind: call
     workflow: unaccepted-doc
     inputs:
-      plan: '{"summary":"Fake plan","tasks":[]}'
+      plan: '{"claim":"Fake plan","why":{"reason":"None","from":[]},"steps":[],"limits":{"same":[]},"sources":{"read":[]}}'
 "#;
     let computed_child = r#"version: 1
 description: Exports a computed integer output, boolean expression, and optional excluded branch output
@@ -3078,7 +3079,7 @@ nodes:
         json!({
             "run_id": paused.id,
             "decision_id": dec_id,
-            "part": { "kind": "task", "task": "implement-change" },
+            "part": { "kind": "step", "step": "implement-change" },
             "text": note_marker,
         }),
     )
@@ -3527,7 +3528,7 @@ nodes:
         json!({
             "run_id": paused.id,
             "decision_id": dec_id,
-            "part": { "kind": "qualified_shown", "index": 1, "inner": { "kind": "task", "task": "implement-change" } },
+            "part": { "kind": "qualified_shown", "index": 1, "inner": { "kind": "step", "step": "implement-change" } },
             "text": note_a,
         }),
     )
@@ -3539,7 +3540,7 @@ nodes:
         json!({
             "run_id": paused.id,
             "decision_id": dec_id,
-            "part": { "kind": "qualified_shown", "index": 2, "inner": { "kind": "task", "task": "implement-change" } },
+            "part": { "kind": "qualified_shown", "index": 2, "inner": { "kind": "step", "step": "implement-change" } },
             "text": note_b,
         }),
     )
@@ -4224,17 +4225,17 @@ nodes:
             Arc::clone(&prompts),
             Arc::new(|_tree, prompt| {
                 let make_plan = |tid: &str, code: &str| {
-                    json!({
-                        "summary": format!("Plan for {tid}"),
-                        "tasks": [{
+                    plans::filled(json!({
+                        "claim": format!("Plan for {tid}"),
+                        "steps": [{
                             "id": tid,
                             "title": format!("Work {tid}"),
                             "scope": ["**"],
                             "criteria": [{ "cmd": "true", "proves": "ok", "guard": true }],
                             "changes": [{ "at": "README.md", "what": "edit", "code": code }],
                             "unproven": "test guard"
-                        }]
-                    })
+                        }],
+                    }))
                 };
                 if prompt.contains("PLAN_ALPHA") {
                     vec![(
@@ -4280,7 +4281,7 @@ nodes:
         json!({
             "run_id": paused.id,
             "decision_id": dec_id,
-            "part": { "kind": "qualified_shown", "index": 1, "inner": { "kind": "task", "task": "beta" } },
+            "part": { "kind": "qualified_shown", "index": 1, "inner": { "kind": "step", "step": "beta" } },
             "text": "should fail",
         }),
     )
@@ -4301,7 +4302,7 @@ nodes:
             "part": {
                 "kind": "qualified_shown",
                 "index": 1,
-                "inner": { "kind": "change", "task": "alpha", "path": "README.md" }
+                "inner": { "kind": "change", "step": "alpha", "path": "README.md" }
             },
             "passage": { "start": 2, "end": 2 },
             "text": note_alpha,
@@ -4318,7 +4319,7 @@ nodes:
             "part": {
                 "kind": "qualified_shown",
                 "index": 2,
-                "inner": { "kind": "task", "task": "beta" }
+                "inner": { "kind": "step", "step": "beta" }
             },
             "text": note_beta,
         }),
@@ -4497,17 +4498,17 @@ nodes:
                     if prompt.contains("WRITE_SHARED_PLAN") {
                         vec![(
                             "tasks".into(),
-                            json!({
-                                "summary": "Shared plan",
-                                "tasks": [{
+                            plans::filled(json!({
+                                "claim": "Shared plan",
+                                "steps": [{
                                     "id": "edit",
                                     "title": "Edit marker",
                                     "scope": ["**"],
                                     "criteria": [{ "cmd": "true", "proves": "baseline", "guard": true }],
                                     "changes": [{ "at": "README.md", "what": "touch" }],
                                     "unproven": "covered by spec"
-                                }]
-                            }),
+                                }],
+                            })),
                         )]
                     } else if prompt.contains("WRITE_SPEC") {
                         vec![(
@@ -4565,7 +4566,7 @@ nodes:
                 "part": {
                     "kind": "qualified_shown",
                     "index": 1,
-                    "inner": { "kind": "proof_file", "task": "edit", "path": "tests/proof.txt" }
+                    "inner": { "kind": "proof_file", "step": "edit", "path": "tests/proof.txt" }
                 },
                 "passage": { "start": 1, "end": 1 },
                 "text": note_spec_a,
@@ -4582,7 +4583,7 @@ nodes:
                 "part": {
                     "kind": "qualified_shown",
                     "index": 2,
-                    "inner": { "kind": "proof_file", "task": "edit", "path": "tests/proof.txt" }
+                    "inner": { "kind": "proof_file", "step": "edit", "path": "tests/proof.txt" }
                 },
                 "passage": { "start": 2, "end": 2 },
                 "text": note_spec_b,
@@ -4713,17 +4714,17 @@ nodes:
                 if prompt.contains("WRITE_PLAN") {
                     vec![(
                         "tasks".into(),
-                        json!({
-                            "summary": "Plan",
-                            "tasks": [{
+                        plans::filled(json!({
+                            "claim": "Plan",
+                            "steps": [{
                                 "id": "edit",
                                 "title": "Edit",
                                 "scope": ["**"],
                                 "criteria": [{ "cmd": "true", "proves": "ok", "guard": true }],
                                 "changes": [{ "at": "README.md", "what": "touch" }],
                                 "unproven": "test"
-                            }]
-                        }),
+                            }],
+                        })),
                     )]
                 } else if prompt.contains("WRITE_SPEC") {
                     vec![(
@@ -4786,7 +4787,7 @@ nodes:
             "part": {
                 "kind": "qualified_shown",
                 "index": 1,
-                "inner": { "kind": "proof_file", "task": "edit", "path": "tests/proof.txt" }
+                "inner": { "kind": "proof_file", "step": "edit", "path": "tests/proof.txt" }
             },
             "text": note_a,
         }),
@@ -4802,7 +4803,7 @@ nodes:
             "part": {
                 "kind": "qualified_shown",
                 "index": 2,
-                "inner": { "kind": "proof_file", "task": "edit", "path": "tests/proof.txt" }
+                "inner": { "kind": "proof_file", "step": "edit", "path": "tests/proof.txt" }
             },
             "text": note_b,
         }),
@@ -4965,17 +4966,17 @@ nodes:
             Arc::clone(&prompts),
             Arc::new(|tree, prompt| {
                 let mk_plan = |tid: &str| {
-                    json!({
-                        "summary": format!("Plan {tid}"),
-                        "tasks": [{
+                    plans::filled(json!({
+                        "claim": format!("Plan {tid}"),
+                        "steps": [{
                             "id": tid,
                             "title": format!("Work {tid}"),
                             "scope": ["**"],
                             "criteria": [{ "cmd": "true", "proves": "baseline", "guard": true }],
                             "changes": [{ "at": "README.md", "what": "touch" }],
                             "unproven": "covered by spec"
-                        }]
-                    })
+                        }],
+                    }))
                 };
                 if prompt.contains("PLAN_ALPHA") {
                     vec![("tasks".into(), mk_plan("alpha"))]
@@ -5054,7 +5055,7 @@ nodes:
             "part": {
                 "kind": "qualified_shown",
                 "index": 1,
-                "inner": { "kind": "proof_file", "task": "alpha", "path": "tests/alpha.txt" }
+                "inner": { "kind": "proof_file", "step": "alpha", "path": "tests/alpha.txt" }
             },
             "text": note_a,
         }),
@@ -5070,7 +5071,7 @@ nodes:
             "part": {
                 "kind": "qualified_shown",
                 "index": 2,
-                "inner": { "kind": "proof_file", "task": "beta", "path": "tests/beta.txt" }
+                "inner": { "kind": "proof_file", "step": "beta", "path": "tests/beta.txt" }
             },
             "text": note_b,
         }),
@@ -5421,9 +5422,9 @@ nodes:
     let prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let on_turn: scripted_note_provider::TurnSubmitFn = Arc::new(|_tree, prompt| {
         if prompt.contains("TAG_PLAN") {
-            let doc = json!({
-                "summary": "two-task plan",
-                "tasks": [
+            let doc = plans::filled(json!({
+                "claim": "two-task plan",
+                "steps": [
                     {
                         "id": "alpha",
                         "title": "Alpha",
@@ -5438,8 +5439,8 @@ nodes:
                         "criteria": [{ "cmd": "true", "proves": "beta", "guard": true }],
                         "unproven": "test"
                     }
-                ]
-            });
+                ],
+            }));
             vec![("tasks".into(), doc)]
         } else if prompt.contains("TAG_WRITER_A") {
             let doc = json!({
@@ -5516,7 +5517,7 @@ nodes:
             "part": {
                 "kind": "qualified_shown",
                 "index": 1,
-                "inner": { "kind": "proof_file", "task": "alpha", "path": "tests/a.txt" }
+                "inner": { "kind": "proof_file", "step": "alpha", "path": "tests/a.txt" }
             },
             "passage": { "start": 2, "end": 2 },
             "text": note_a,
@@ -5533,7 +5534,7 @@ nodes:
             "part": {
                 "kind": "qualified_shown",
                 "index": 2,
-                "inner": { "kind": "proof_file", "task": "beta", "path": "tests/b.txt" }
+                "inner": { "kind": "proof_file", "step": "beta", "path": "tests/b.txt" }
             },
             "passage": { "start": 2, "end": 2 },
             "text": note_b,
@@ -5629,7 +5630,7 @@ nodes:
         json!({
             "run_id": paused_dual.id,
             "decision_id": dec_solo,
-            "part": { "kind": "proof_file", "task": "alpha", "path": "tests/a.txt" },
+            "part": { "kind": "proof_file", "step": "alpha", "path": "tests/a.txt" },
             "passage": { "start": 2, "end": 2 },
             "text": note_solo,
         }),
@@ -5740,7 +5741,7 @@ nodes:
       tasks: tasks
 "#;
     let root_wf = r#"version: 1
-description: Root gate revising dual-planner call with Risks, OutOfScope, and external-export notes
+description: Root gate revising dual-planner call with Risks, LeftOut, and external-export notes
 defaults:
   on_failure: { "*": ask }
 nodes:
@@ -5781,47 +5782,47 @@ nodes:
         if prompt.contains("TAG_EXT_PLANNER") {
             vec![(
                 "tasks".into(),
-                json!({
-                    "summary": "External Plan",
-                    "tasks": [{
+                plans::filled(json!({
+                    "claim": "External Plan",
+                    "risks": [plans::risk("GAMMA_EXTERNAL_RISK")],
+                    "steps": [{
                         "id": "gamma",
                         "title": "Gamma",
                         "scope": ["src/gamma.rs"],
                         "criteria": [{ "cmd": "true", "proves": "ok", "guard": true }],
                         "unproven": "test"
                     }],
-                    "risks": ["GAMMA_EXTERNAL_RISK"]
-                }),
+                })),
             )]
         } else if prompt.contains("TAG_PLANNER_A") {
             vec![(
                 "tasks".into(),
-                json!({
-                    "summary": "Plan A",
-                    "tasks": [{
+                plans::filled(json!({
+                    "claim": "Plan A",
+                    "risks": [plans::risk("ALPHA_RISK_LINE_1")],
+                    "steps": [{
                         "id": "alpha",
                         "title": "Alpha",
                         "scope": ["src/alpha.rs"],
                         "criteria": [{ "cmd": "true", "proves": "ok", "guard": true }],
                         "unproven": "test"
                     }],
-                    "risks": ["ALPHA_RISK_LINE_1"]
-                }),
+                })),
             )]
         } else if prompt.contains("TAG_PLANNER_B") {
             vec![(
                 "tasks".into(),
-                json!({
-                    "summary": "Plan B",
-                    "tasks": [{
+                plans::filled(json!({
+                    "claim": "Plan B",
+                    "limits": plans::leaving_out(&["BETA_OOS_LINE_1"]),
+                    "steps": [{
                         "id": "beta",
                         "title": "Beta",
                         "scope": ["src/beta.rs"],
                         "criteria": [{ "cmd": "true", "proves": "ok", "guard": true }],
                         "unproven": "test"
                     }],
-                    "out_of_scope": ["BETA_OOS_LINE_1"]
-                }),
+                })),
             )]
         } else {
             vec![]
@@ -5886,7 +5887,7 @@ nodes:
             "part": {
                 "kind": "qualified_shown",
                 "index": 2,
-                "inner": { "kind": "out_of_scope" }
+                "inner": { "kind": "left_out" }
             },
             "passage": { "start": 1, "end": 1 },
             "text": note_b,
@@ -5928,7 +5929,7 @@ nodes:
 
     // Verify decision projection advertises `no_session` for BOTH `shown:3#risks` and whole-doc
     // `shown:3` targeting the externally forwarded export `nodes.outer.ext-plan`, while keeping
-    // `target_kind: "node"` for the locally authored exports `shown:1#risks` and `shown:2#out_of_scope`.
+    // `target_kind: "node"` for the locally authored exports `shown:1#risks` and `shown:2#left_out`.
     let pre_resolve_view: yunta_protocol::views::DecisionView = rpc_ok(
         &disp,
         &admin,
@@ -5943,7 +5944,7 @@ nodes:
         .expect("revise menu entry");
     for (part_str, expected_kind) in [
         ("shown:1#risks", "node"),
-        ("shown:2#out_of_scope", "node"),
+        ("shown:2#left_out", "node"),
         ("shown:3#risks", "no_session"),
         ("shown:3", "no_session"),
     ] {
@@ -6035,7 +6036,7 @@ nodes:
             && !recorded[4].contains(note_a)
             && !recorded[4].contains(note_ext)
             && !recorded[4].contains(note_ext_whole),
-        "planner-b must receive ONLY slot 2 out_of_scope note and NOT mutated post-decision ext-plan notes:\n{}",
+        "planner-b must receive ONLY slot 2 left_out note and NOT mutated post-decision ext-plan notes:\n{}",
         recorded[4]
     );
 }

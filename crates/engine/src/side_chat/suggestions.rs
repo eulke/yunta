@@ -132,7 +132,7 @@ fn choice_to_ask_about(thread: &RunThread) -> Option<String> {
             } if open.contains(&decision) => Some(choices),
             _ => None,
         });
-    let choice = choices?.first()?.choice.trim().trim_end_matches('.');
+    let choice = choices?.first()?.picked.name.trim().trim_end_matches('.');
     let one_line = !choice.is_empty() && !choice.contains('\n');
     (one_line && choice.chars().count() <= LONGEST_CHOICE).then(|| choice.to_string())
 }
@@ -190,7 +190,7 @@ mod tests {
             let mut thread = thread("plan_gate");
             for entry in &mut thread.entries {
                 if let ThreadEntryBody::Plan { choices, .. } = &mut entry.body {
-                    choices.first_mut().unwrap().choice = words.to_string();
+                    choices.first_mut().unwrap().picked.name = words.to_string();
                 }
             }
             choice_to_ask_about(&thread)

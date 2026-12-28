@@ -313,6 +313,11 @@ pub fn format_decision_comment_with_run(
         "\n**Review** `{}`\n\n",
         brief.question.replace('`', "'")
     ));
+    if !brief.plan.is_empty() {
+        md.push_str("**The plan**\n\n");
+        md.push_str(&code_items(&brief.plan));
+        md.push_str("\n**Before you answer**\n\n");
+    }
     md.push_str(&code_items(&brief.attention));
     if !brief.choices.is_empty() {
         md.push_str("\n**What happens next**\n\n");
@@ -685,10 +690,10 @@ mod tests {
     fn parses_slash_commands_and_ignores_plain_comments() {
         assert_eq!(parse_bridge_command("Looks good to me!").unwrap(), None);
         assert_eq!(
-            parse_bridge_command("Hi\n/yunta note 4-6@task:t1:src/lib.rs Tighten scope\n").unwrap(),
+            parse_bridge_command("Hi\n/yunta note 4-6@step:t1:src/lib.rs Tighten scope\n").unwrap(),
             Some(BridgeCommand::Note {
                 part: Part::Change {
-                    task: yunta_domain::id::TaskId::parse("t1").unwrap(),
+                    step: yunta_domain::id::TaskId::parse("t1").unwrap(),
                     path: "src/lib.rs".into(),
                 },
                 passage: Some(Passage { start: 4, end: 6 }),

@@ -1,6 +1,6 @@
 //! Zero-phone-home organization metrics types, four-quadrant summaries
-//! (`flow`, `quality_rework`, `harness_health`, `economics`), and shared flaky
-//! test quarantine rules (`wasm32`-ready).
+//! (`flow`, `quality_rework`, `harness_health`, `economics`), what tokens cost
+//! ([`cents_of`]), and shared flaky test quarantine rules (`wasm32`-ready).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,30 @@ pub struct MetricsSummaryView {
     pub economics: Option<EconomicsMetrics>,
 }
 
+/// What a million weighted tokens cost, in cents: one round estimate for every model, because no
+/// provider's price list is kept here.
+pub const CENTS_PER_MILLION_TOKENS: u64 = 300;
+
+/// The tokens [`CENTS_PER_MILLION_TOKENS`] is the price of: providers write theirs by the million.
+const A_MILLION_TOKENS: u64 = 1_000_000;
+
+/// What `weighted_tokens` cost, in whole cents, where no provider said a price of its own. Every
+/// price Yunta says comes from here, so two screens never disagree about one run.
+#[must_use]
+pub const fn cents_of(weighted_tokens: u64) -> u64 {
+    weighted_tokens.saturating_mul(CENTS_PER_MILLION_TOKENS) / A_MILLION_TOKENS
+}
+
+/// Whether a policy that denies `denied_groups` lets a price show.
+#[must_use]
+pub fn shows_prices(denied_groups: &[String]) -> bool {
+    let priced = MetricsSummaryView {
+        economics: Some(EconomicsMetrics::default()),
+        ..MetricsSummaryView::default()
+    };
+    priced.apply_group_denies(denied_groups).economics.is_some()
+}
+
 impl MetricsSummaryView {
     /// Strips any quadrants listed in `denied_groups` so restricted metrics never reach clients.
     #[must_use]
@@ -186,5 +210,15 @@ mod tests {
         assert_eq!(qualifies_for_quarantine(2, 10), (false, 2000));
         assert_eq!(qualifies_for_quarantine(3, 100), (false, 300));
         assert_eq!(qualifies_for_quarantine(3, 50), (true, 600));
+    }
+
+    #[test]
+    fn a_price_shows_unless_the_policy_denies_what_things_cost() {
+        assert!(shows_prices(&[]));
+        assert!(shows_prices(&["flow".to_string()]));
+        assert!(!shows_prices(&[
+            "flow".to_string(),
+            "economics".to_string()
+        ]));
     }
 }

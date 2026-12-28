@@ -10,9 +10,7 @@ use serde_json::{json, Value};
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::{Config, RunConfig};
-use yunta_domain::document::{
-    FindingSeverity, SpecDocument, TaskCriterion, TaskItem, TasksDocument,
-};
+use yunta_domain::document::{FindingSeverity, SpecDocument, TaskCriterion};
 use yunta_domain::event::{
     Actor, CapKind, CriterionJudgment, CriterionPhase, CriterionVerdict, EventBody, Failure,
     NoteKey,
@@ -21,6 +19,7 @@ use yunta_domain::expr::{eval_expr, expr_calls_open, ExprValue};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{CommandName, NodePath, RunId, SessionId, StepId, StepKind};
 use yunta_domain::launch::LaunchIssue;
+use yunta_domain::plan::{PlanDocument, PlanStep};
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{NodeCriterion, PermissionsMode};
 use yunta_exec::command::{run_confined_command, ExecError};
@@ -304,13 +303,13 @@ pub(crate) fn effective_session_scope(
     plan_self: bool,
     scope_patterns: &[String],
     granted_scope: &[String],
-    accepted_plan_self: Option<&TasksDocument>,
+    accepted_plan_self: Option<&PlanDocument>,
     extra_scope: &[String],
     level0_test_paths: Option<&[String]>,
 ) -> Vec<String> {
     let mut effective_scope = if plan_self {
         if let Some(plan) = accepted_plan_self {
-            plan.tasks.iter().flat_map(|t| t.scope.clone()).collect()
+            plan.steps.iter().flat_map(|t| t.scope.clone()).collect()
         } else {
             scope_patterns.to_vec()
         }
@@ -511,7 +510,7 @@ pub(crate) async fn evaluate_closing_judgment(
             .ok()
             .and_then(|g| g.accepted_tasks.clone())
         {
-            for t in &plan.tasks {
+            for t in &plan.steps {
                 specs.extend(task_check_specs(
                     t,
                     &inv.state.config,
@@ -1404,7 +1403,7 @@ async fn audit_tree_against_policy(
     config: &RunConfig,
     scope: &[String],
     level0_test_paths: Option<&[String]>,
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
     accepted_spec: Option<&SpecDocument>,
     spec_protected_files: &[PathBuf],
     closed_tasks: &super::tasks::ClosedTasks,
@@ -1529,8 +1528,8 @@ pub(crate) async fn run_live_check(
     scope: &[String],
     level0_test_paths: Option<&[String]>,
     writes_tree: bool,
-    current_task: Option<&TaskItem>,
-    plan_self_tasks: Option<&TasksDocument>,
+    current_task: Option<&PlanStep>,
+    plan_self_tasks: Option<&PlanDocument>,
     accepted_spec: Option<&SpecDocument>,
     closed_task_guards: &super::tasks::ClosedTasks,
     spec_protected_files: &[PathBuf],
@@ -1547,7 +1546,7 @@ pub(crate) async fn run_live_check(
         specs.extend(task_check_specs(t, &config.run, accepted_spec));
         gone_checks.extend(task_gone_specs(t));
     } else if let Some(plan) = plan_self_tasks {
-        for t in &plan.tasks {
+        for t in &plan.steps {
             specs.extend(task_check_specs(t, &config.run, accepted_spec));
             gone_checks.extend(task_gone_specs(t));
         }
@@ -1953,7 +1952,7 @@ pub(crate) fn proof_checks<'a>(
 }
 
 pub(crate) fn task_check_specs(
-    task: &TaskItem,
+    task: &PlanStep,
     config: &RunConfig,
     accepted_spec: Option<&SpecDocument>,
 ) -> Vec<CheckSpec> {
@@ -1964,7 +1963,7 @@ pub(crate) fn task_check_specs(
 }
 
 fn task_proof_specs(
-    task: &TaskItem,
+    task: &PlanStep,
     config: &RunConfig,
     accepted_spec: Option<&SpecDocument>,
 ) -> Vec<(CheckSpec, Vec<String>)> {
@@ -1975,7 +1974,7 @@ fn task_proof_specs(
 }
 
 pub(super) fn task_checks_with_files(
-    task: &TaskItem,
+    task: &PlanStep,
     config: &RunConfig,
     accepted_spec: Option<&SpecDocument>,
 ) -> Vec<(CheckSpec, Vec<String>)> {
@@ -2044,7 +2043,7 @@ pub(super) fn task_checks_with_files(
 /// audits) and tampered or missing files (which must fail with `Failure::Protected`).
 async fn classify_spec_files(
     tree: &Path,
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
     accepted_spec: Option<&SpecDocument>,
 ) -> (BTreeSet<String>, Vec<String>) {
     let mut unchanged = BTreeSet::new();
@@ -2073,7 +2072,7 @@ async fn classify_spec_files(
     (unchanged, tampered)
 }
 
-pub(crate) fn task_gone_specs(task: &TaskItem) -> Vec<(String, String, String, String)> {
+pub(crate) fn task_gone_specs(task: &PlanStep) -> Vec<(String, String, String, String)> {
     let mut out = Vec::new();
     for (idx, c) in task.criteria.iter().enumerate() {
         if let TaskCriterion::Gone {

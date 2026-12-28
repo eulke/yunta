@@ -114,7 +114,7 @@ function Shown({
     return choice ? (
       <>
         <p>
-          <b>{choice.choice}</b>
+          <b>{choice.picked.name}</b>
         </p>
         <ChoiceWords document={plan.document} choice={choice} />
       </>

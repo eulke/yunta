@@ -766,13 +766,13 @@ nodes:
                 "Keep timeout budget explicit in risk mitigation",
             ),
             (
-                yunta_domain::document::Part::OutOfScope,
+                yunta_domain::document::Part::LeftOut,
                 Some(yunta_domain::document::Passage { start: 1, end: 1 }),
                 "Ensure unrelated refactors remain excluded",
             ),
             (
-                yunta_domain::document::Part::Task {
-                    task: yunta_domain::id::TaskId::parse("implement-change").unwrap(),
+                yunta_domain::document::Part::Step {
+                    step: yunta_domain::id::TaskId::parse("implement-change").unwrap(),
                 },
                 None,
                 "Verify task scope touches only target file",

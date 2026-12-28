@@ -227,17 +227,19 @@ impl Dispatcher {
         }
     }
 
-    /// A decision as whoever calls reads it: projected again from events redacted for somebody on
-    /// another machine.
+    /// A decision as whoever calls reads it. One with a plan says `your` where they wrote the note,
+    /// and one for somebody on another machine is projected again from events redacted for them.
     pub(super) fn decision_for_reader(
         &self,
+        c: &Catalog,
         auth: &AuthContext,
         eng: &Engine,
         mut view: DecisionView,
     ) -> Result<DecisionView, ProtocolError> {
-        if auth.remote {
+        if auth.remote || view.card.is_some() {
             let nothing_drafted = yunta_engine::notes::AnswerDraft::default();
-            view = eng.get_decision_for_reader(&view.run, &view.id, &nothing_drafted, true)?;
+            let reader = self.run_reader(c, auth, &view.run);
+            view = eng.get_decision_for_reader(&view.run, &view.id, &nothing_drafted, &reader)?;
         }
         self.mark_own_notes(auth, &mut view);
         Ok(view)

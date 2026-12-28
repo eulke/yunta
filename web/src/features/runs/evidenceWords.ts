@@ -14,8 +14,9 @@ import type {
   NoteView,
   PartDiffState,
   Passage,
+  PlanStep,
   RunPlan,
-  TaskItem,
+  TaskCriterion,
   ThreadEntry,
   ThreadEntryBody,
   ThreadTask,
@@ -57,18 +58,21 @@ export function preparedBy(entries: Entries, document: string): string | null {
 
 /** What a plan says besides its tasks, for the last row of its card. `null` when it says nothing. */
 export function restSays({ plan }: Pick<RunPlan, "plan">): string | null {
-  const { design, description, risks = [], out_of_scope: left = [] } = plan;
+  const { how, risks = [], limits } = plan;
+  const left = limits.left_out ?? [];
   const says = [
-    ...(design || description ? ["How it works"] : []),
+    ...(how?.text ? ["How it works"] : []),
     ...(risks.length > 0 ? [counted(risks.length, "risk", "risks")] : []),
     ...(left.length > 0 ? [`${left.length} left out`] : []),
   ];
   return says.length > 0 ? says.join(" · ") : null;
 }
 
-export function proofsSay({ plan: { tasks }, base_criteria: judged }: RunPlan): string {
-  const proven = tasks.filter(({ criteria, unproven }) => criteria.length > 0 && !unproven).length;
-  const says = `${proven} of ${counted(tasks.length, "task has", "tasks have")} a proof.`;
+export function proofsSay({ plan: { steps }, base_criteria: judged }: RunPlan): string {
+  const proven = steps.filter(
+    ({ criteria = [], unproven }) => criteria.length > 0 && !unproven,
+  ).length;
+  const says = `${proven} of ${counted(steps.length, "task has", "tasks have")} a proof.`;
   const known = [
     ["red", "fail before the work"],
     ["green", "pass before it"],
@@ -106,7 +110,7 @@ export interface Proves {
   readonly before: string | null;
 }
 
-export function provesOf({ id, criteria }: TaskItem, judged: Judged): readonly Proves[] {
+export function provesOf({ id, criteria = [] }: PlanStep, judged: Judged): readonly Proves[] {
   const ofTask = judged.base_criteria.filter(({ task_id }) => task_id === id);
   return criteria.map((criterion, at) => {
     // The engine numbers the criteria of a task from one, after the id of the plan and the task.
@@ -119,7 +123,7 @@ export function provesOf({ id, criteria }: TaskItem, judged: Judged): readonly P
   });
 }
 
-function howOf(criterion: TaskItem["criteria"][number]): string {
+function howOf(criterion: TaskCriterion): string {
   if ("cmd" in criterion) return criterion.cmd;
   if ("run" in criterion) return criterion.run;
   return `no ${criterion.gone} in ${criterion.in}`;
@@ -140,7 +144,7 @@ export function baseSays({ base_status: status, is_guard }: BaseCriterionView): 
 }
 
 /** The files that show the proof of `task`, once each, of the ones the run has. */
-export function proofFilesOf({ id, criteria }: TaskItem, judged: Judged): readonly string[] {
+export function proofFilesOf({ id, criteria = [] }: PlanStep, judged: Judged): readonly string[] {
   const paths = [
     ...criteria.flatMap((one) => ("proof" in one && one.proof) || []),
     ...judged.base_criteria.flatMap((one) => (one.task_id === id && one.proof_files) || []),
@@ -149,8 +153,8 @@ export function proofFilesOf({ id, criteria }: TaskItem, judged: Judged): readon
 }
 
 /** What `task` waits for, by the title its plan gives each. */
-export function waitsFor({ depends_on: waits = [] }: TaskItem, { plan }: Pick<RunPlan, "plan">) {
-  return waits.map((one) => plan.tasks.find(({ id }) => id === one)?.title ?? one);
+export function waitsFor({ depends_on: waits = [] }: PlanStep, { plan }: Pick<RunPlan, "plan">) {
+  return waits.map((one) => plan.steps.find(({ id }) => id === one)?.title ?? one);
 }
 
 // ---- What the reviewers found.
@@ -165,11 +169,11 @@ export function findingsOf(entries: Entries): readonly FindingView[] {
 /** Whether what is at `location` is of `task`: it names the task, or a file the task touches. */
 export function isAbout(
   location: string | null | undefined,
-  { id, changes = [], scope }: TaskItem,
+  { id, changes = [], scope = [] }: PlanStep,
 ): boolean {
   const at = location?.trim();
   if (!at) return false;
-  const [, named] = /^(?:task|proof|proof_file|change):([^:/]+)(?:[:/].*)?$/.exec(at) ?? [];
+  const [, named] = /^(?:step|proof|proof_file|change):([^:/]+)(?:[:/].*)?$/.exec(at) ?? [];
   if (named !== undefined) return named === id;
   const { path } = linesAt(at);
   return at === id || changes.some((change) => change.at === path) || scope.includes(path);
@@ -281,11 +285,17 @@ function noteBefore(note: NoteView): NoteBefore {
   };
 }
 
-/** `task:cap` by the title its card gives it, which the last plan that has it says. */
+/** `step:cap` by the title its card gives it, which the last plan that has it says. */
 function titleOf(part: string, entries: Entries): string {
   const plans = entries.toReversed().flatMap(({ body }) => (body.kind === "plan" ? [body] : []));
-  const named = plans.flatMap(({ tasks }) => tasks).find(({ id }) => part === `task:${id}`);
-  return named?.title ?? part.replace(":", " ").replaceAll("_", " ");
+  const named = plans.flatMap(({ tasks }) => tasks).find(({ id }) => part === `step:${id}`);
+  return (
+    named?.title ??
+    part
+      .replace(/^step:/, "task:")
+      .replace(":", " ")
+      .replaceAll("_", " ")
+  );
 }
 
 // ---- What a step and a file say.

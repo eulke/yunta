@@ -80,6 +80,7 @@ pub use deciding::{
 };
 pub use going_on::ModelAct;
 pub use listening::{LiveLine, Said, TalkLine, ToolGroup, ToolRow, SILENT_AFTER_MS};
+pub(crate) use saying::due;
 pub use saying::{
     changes_say, checks_say, decision_says, failure_says, files_say, followed_says, follows_say,
     lines_changed, message_says, moved_says, opened_says, outcome_rows, plan_says, reading_says,

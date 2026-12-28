@@ -140,9 +140,9 @@ impl Evidence {
     /// The parts of a decision that opening this shows.
     pub(crate) fn opens(&self) -> Vec<Part> {
         match &self.about {
-            About::Task { task, .. } => vec![Part::Task { task: task.clone() }],
+            About::Task { task, .. } => vec![Part::Step { step: task.clone() }],
             About::RestOfPlan { .. } => {
-                vec![Part::Plan, Part::Choices, Part::OutOfScope, Part::Risks]
+                vec![Part::Plan, Part::Choices, Part::LeftOut, Part::Risks]
             }
             About::File { path } => vec![Part::ChangedFile { path: path.clone() }],
             About::Findings => vec![Part::Findings],

@@ -868,7 +868,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "outbound GitHub comment must include bookmarkable OIDC decision URL without single-use query token: {first_comment}"
     );
 
-    // Redeem an anchored GateLink URL (`?t=...&place=task:auth&lines=12-24`) against remote HTTP server:
+    // Redeem an anchored GateLink URL (`?t=...&place=step:auth&lines=12-24`) against remote HTTP server:
     // strips `t`, preserves `?place=&lines=` across 303 See Other, and rejects second use with 401!
     let anchored_url = yunta_client::bridge::mint_gate_link_with_anchor(
         &raw_relay,
@@ -881,7 +881,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
             .decisions[0]
             .id,
         Some("default".into()),
-        Some("task:auth"),
+        Some("step:auth"),
         Some("12-24"),
     )
     .await
@@ -894,7 +894,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     assert!(
-        anchored_loc.contains("place=task%3Aauth")
+        anchored_loc.contains("place=step%3Aauth")
             && anchored_loc.contains("lines=12-24")
             && !anchored_loc.contains("t="),
         "GateLink 303 must preserve place and lines query params while stripping token: {anchored_loc}"

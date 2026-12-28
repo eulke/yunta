@@ -22,6 +22,7 @@ use yunta_protocol::views::{
     DaemonStatusView, MigrationPlanView, Page, RunChange, RunView, SubscriptionEvent, VoiceMessage,
 };
 use yunta_testkit::new_run::{NewRunScript, Verdict};
+use yunta_testkit::plans;
 use yunta_testkit::run_window::{Moment, RunWindowScript, SentWords};
 
 /// The daemon of the desk. It is a remote one, so a run has an address a person can copy.
@@ -659,8 +660,8 @@ fn choices() -> Value {
     json!([{
         "id": "where",
         "question": "Where does the cap live?",
-        "choice": "In a constant",
-        "why": "Every caller goes through one function.",
+        "picked": { "name": "In a constant", "says": "Every caller goes through one function." },
+        "others": [],
     }])
 }
 
@@ -697,10 +698,12 @@ fn thread_with_parts(thread: RunThread, at_the_task: Option<&SessionId>) -> Valu
 }
 
 fn plan() -> Value {
-    let tasks = TASKS.map(|(id, title, path)| {
+    let steps = TASKS.map(|(id, title, path)| {
         json!({
             "id": id,
             "title": title,
+            "does": title,
+            "takes": "9m",
             "scope": [path],
             "criteria": [{ "proves": title, "cmd": "cargo test cap", "proof": ["tests/retry.rs"] }],
             "changes": [{ "at": path, "what": title, "code": "const CAP: u64 = 60;" }],
@@ -708,12 +711,14 @@ fn plan() -> Value {
     });
     json!({
         "plan": {
-            "summary": "Caps the delay and stops the overflow.",
-            "design": "The wait is the smaller of the two.",
-            "risks": ["A customer who relies on longer waits."],
-            "out_of_scope": ["How many times it retries."],
+            "claim": "Caps the delay and stops the overflow.",
+            "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
+            "how": { "text": "The wait is the smaller of the two." },
+            "risks": [plans::risk("A customer who relies on longer waits.")],
+            "limits": plans::leaving_out(&["How many times it retries."]),
+            "sources": { "read": ["src/retry.rs"] },
             "choices": choices(),
-            "tasks": tasks,
+            "steps": steps,
         },
         "base_criteria": [],
         "proof_files": { "tests/retry.rs": "#[test]\nfn caps() {\n    assert!(true);\n}" },

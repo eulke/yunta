@@ -40,6 +40,8 @@ use yunta_domain::learning::{
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_domain::model::{name_of, Candidate, ExactModel, Fallback, ModelRule, RunModels};
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
+use yunta_domain::plan::telling::{Around, Stands, Telling};
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
@@ -107,6 +109,7 @@ use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::reach::{distinct, seats, Reach, ReachedSession, ReachedWorkflows, RecordedCalls};
 use crate::recent::Recent;
 use crate::thread::words::option_name;
+use crate::thread::RunReader;
 use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// What an answer to a decision applied to its run, in the words of a screen.
@@ -1787,6 +1790,8 @@ pub struct Engine {
     pub(crate) recent_diffs: Arc<crate::changes::RecentDiffs>,
     recent_blobs: Arc<Recent<Digest, Vec<u8>>>,
     pub(crate) threads: Arc<crate::thread::KeptThreads>,
+    /// Where the days of a plan begin. Absent for the zone of this machine.
+    time_zone: Arc<Mutex<Option<jiff::tz::TimeZone>>>,
 }
 
 enum SteeringTarget {
@@ -2013,6 +2018,7 @@ impl Engine {
             recent_diffs: Arc::new(crate::changes::recent_diffs()),
             recent_blobs: Arc::new(Recent::within(RECENT_BLOB_BYTES)),
             threads: Arc::default(),
+            time_zone: Arc::default(),
         })
     }
 
@@ -2123,6 +2129,7 @@ impl Engine {
             recent_diffs: Arc::clone(&self.recent_diffs),
             recent_blobs: Arc::clone(&self.recent_blobs),
             threads: Arc::clone(&self.threads),
+            time_zone: Arc::clone(&self.time_zone),
         })
     }
 
@@ -2409,6 +2416,25 @@ impl Engine {
     /// Returns the current clock timestamp.
     pub(crate) fn now(&self) -> Timestamp {
         (self.clock)()
+    }
+
+    /// The zone of this machine, read at each call because a laptop travels, or the one somebody
+    /// set.
+    pub(crate) fn time_zone(&self) -> jiff::tz::TimeZone {
+        let set = self.time_zone.lock().ok().and_then(|zone| zone.clone());
+        set.unwrap_or_else(jiff::tz::TimeZone::system)
+    }
+
+    /// Makes the days of a plan begin where `zone` is and not where this machine is.
+    pub fn set_time_zone(&self, zone: jiff::tz::TimeZone) {
+        if let Ok(mut set) = self.time_zone.lock() {
+            *set = Some(zone);
+        }
+    }
+
+    /// The branch the configuration names for the pull requests of the project.
+    pub(crate) fn project_base(&self) -> Option<String> {
+        load_explicit_project_base_for(&self.project_root, &self.person_root, &self.host_paths.home)
     }
 
     /// Returns the bound worktree path for `run_id`, rehydrating lazily from the durable
@@ -6620,11 +6646,7 @@ impl Engine {
                         spend_project: Some(spend_project.to_string()),
                         ..RunState::default()
                     };
-                    let project_base = load_explicit_project_base_for(
-                        &self.project_root,
-                        &self.person_root,
-                        &self.host_paths.home,
-                    );
+                    let project_base = self.project_base();
                     outline =
                         yunta_domain::outline::outline(&request, plan, project_base.as_deref());
                     if let Some((req, mut wf)) = asked_when_needed {
@@ -12562,23 +12584,25 @@ impl Engine {
         run_id: &RunId,
         decision_id: &DecisionId,
     ) -> Result<DecisionView, ProtocolError> {
-        self.get_decision_for_reader(run_id, decision_id, &AnswerDraft::default(), false)
+        let (drafted, reader) = (AnswerDraft::default(), RunReader::default());
+        self.get_decision_for_reader(run_id, decision_id, &drafted, &reader)
     }
 
     /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`. While the decision is
     /// open, its menu says where what `draft` holds would go, and what its text would do as the
-    /// amount of a grant. A `remote` reader's view is projected from events redacted for a remote
-    /// reader, so it holds no daemon-side detail of a launch, and why `rebind` is withheld reads
-    /// as a remote reader may read it. What an open decision offers that the configuration or the
-    /// organization decides is read now: the runner `rebind` applies, and the grant a cap decision
-    /// proposes.
+    /// amount of a grant. The view of a reader on another machine is projected from events redacted
+    /// for them, so it holds no daemon-side detail of a launch, and why `rebind` is withheld reads
+    /// as they may read it. What an open decision offers that the configuration or the organization
+    /// decides is read now: the runner `rebind` applies, and the grant a cap decision proposes.
+    /// A plan comes with its card, as it stands in the thread of the run.
     pub fn get_decision_for_reader(
         &self,
         run_id: &RunId,
         decision_id: &DecisionId,
         draft: &AnswerDraft,
-        remote: bool,
+        reader: &RunReader,
     ) -> Result<DecisionView, ProtocolError> {
+        let remote = reader.remote;
         let events = self.events_for_run(run_id)?;
         let state = events.iter().fold(RunState::default(), fold);
         let answered = AnswerDraft::default();
@@ -12597,7 +12621,7 @@ impl Engine {
             }
         }
         let wf = self.workflow_for_run(run_id);
-        let (mut view, _) = crate::projection::project_decision_view_with_slots(
+        let (mut view, read_from) = crate::projection::project_decision_view_with_slots(
             run_id,
             decision_id,
             &read,
@@ -12627,7 +12651,21 @@ impl Engine {
                 show_offered_grant(&mut view, offered, written);
             }
         }
+        if let Some((plan, document)) = view.plan.as_ref().zip(read_from.plan.as_ref()) {
+            let as_read = self.card_at(run_id, decision_id, document, reader);
+            view.card = Some(as_read.unwrap_or_else(|| self.alone(plan).card()));
+        }
         Ok(view)
+    }
+
+    /// A plan the thread of its run does not show: nobody asks about it, and nothing else is known
+    /// of it.
+    fn alone<'a>(&self, plan: &'a PlanDocument) -> Telling<'a> {
+        Telling {
+            stands: Stands::Settled,
+            prices: self.shows_prices(),
+            ..Telling::alone(plan)
+        }
     }
 
     /// Returns one paginated slice of recorded events for `run_id` strictly after `after_seq`.
@@ -12650,13 +12688,34 @@ impl Engine {
             .ok_or_else(|| ProtocolError::not_found("receipt", run_id.as_str()))
     }
 
-    pub fn run_plan(&self, run_id: &RunId, document: &Digest) -> Result<RunPlan, ProtocolError> {
+    /// The plan `document` holds, with its card and its panes as `reader` sees them in the thread of
+    /// the run.
+    pub fn run_plan(
+        &self,
+        run_id: &RunId,
+        document: &Digest,
+        reader: &RunReader,
+    ) -> Result<RunPlan, ProtocolError> {
         let events = self.events_for_run(run_id)?;
         if events.is_empty() {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
         }
-        project_run_plan(document, &events, &|digest| self.recent_blob(digest))
-            .ok_or_else(|| ProtocolError::not_found("plan", document.as_str()))
+        let files = self.files_at_base(run_id, &events);
+        // With no repository to ask, no file reads as new.
+        let in_base = |path: &str| files.as_ref().is_none_or(|files| files.contains(path));
+        let around = Around {
+            in_base: &in_base,
+            planned_by: None,
+        };
+        let read = |digest: &Digest| self.recent_blob(digest);
+        project_run_plan(document, &events, &read, |plan| {
+            let as_read = self.plan_as_read(run_id, document, reader, &in_base);
+            as_read.unwrap_or_else(|| {
+                let alone = self.alone(plan);
+                (alone.card(), alone.panes(around))
+            })
+        })
+        .ok_or_else(|| ProtocolError::not_found("plan", document.as_str()))
     }
 
     /// Verifies receipt integrity for `run_id`.
@@ -19042,13 +19101,11 @@ impl Engine {
         digest: &Digest,
         bytes: &[u8],
     ) -> serde_json::Value {
-        use yunta_domain::document::{
-            DocumentKind, FindingsDocument, RecommendationDocument, TasksDocument,
-        };
+        use yunta_domain::document::{DocumentKind, FindingsDocument, RecommendationDocument};
         match doc_kind {
-            DocumentKind::Tasks => serde_json::from_slice::<TasksDocument>(bytes)
+            DocumentKind::Tasks => serde_json::from_slice::<PlanDocument>(bytes)
                 .map(|doc| {
-                    let task_ids: Vec<&str> = doc.tasks.iter().map(|t| t.id.as_str()).collect();
+                    let task_ids: Vec<&str> = doc.steps.iter().map(|t| t.id.as_str()).collect();
                     serde_json::json!({ "digest": digest.as_str(), "tasks": task_ids })
                 })
                 .unwrap_or_else(|_| serde_json::json!(digest.as_str())),
@@ -20846,6 +20903,7 @@ mod tests {
     use yunta_domain::event::Surface;
     use yunta_forge::port::{InMemoryForge, PullRequestState};
     use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+    use yunta_testkit::plans;
 
     fn fixed_clock() -> Clock {
         Arc::new(Timestamp::example)
@@ -21011,7 +21069,7 @@ nodes:
             .plan
             .unwrap();
         let mut other = shown.clone();
-        other.summary = "Unpublished sibling proposal".into();
+        other.claim = "Unpublished sibling proposal".into();
         let index = log
             .iter()
             .position(|e| {
@@ -21762,7 +21820,7 @@ nodes:
     /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/tools/session_handler.rs`
     #[tokio::test]
     async fn a_proof_author_can_also_publish_a_plan_revision() {
-        use yunta_domain::document::{DocumentKind, TasksDocument};
+        use yunta_domain::document::DocumentKind;
         use yunta_testkit::agent_double::ProtocolTestMode;
         let root = "version: 1\nnodes:\n  sub: {kind: call, workflow: inner}\n";
         for outputs in ["draft: tasks, tests: spec", "revised: tasks, checks: spec"] {
@@ -21810,11 +21868,11 @@ nodes:
                         _ => None,
                     })
                     .unwrap();
-                let plan: TasksDocument =
+                let plan: PlanDocument =
                     serde_json::from_slice(&engine.blobs().get(digest).unwrap()).unwrap();
-                assert_eq!(plan.summary, "Independent revision", "{path} {outputs}");
+                assert_eq!(plan.claim, "Independent revision", "{path} {outputs}");
                 assert_eq!(
-                    plan.description.as_deref(),
+                    plan.how.and_then(|how| how.text).as_deref(),
                     Some("Feedback addressed"),
                     "{path} {outputs}"
                 );
@@ -22112,7 +22170,7 @@ nodes:
     /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/closing.rs`
     #[tokio::test]
     async fn an_approved_command_must_demonstrate_its_proof_on_the_base() {
-        use yunta_domain::document::{TaskCriterion, TasksDocument};
+        use yunta_domain::document::TaskCriterion;
         use yunta_testkit::agent_double::ProtocolTestMode;
         let workflow = r#"version: 1
 defaults: {runner: builder, on_failure: {"*": ask}}
@@ -22131,8 +22189,8 @@ nodes:
   publish: {kind: pull_request, after: [edit], title: Publish}
 "#;
         for (script, allowed) in [("exit 0", false), ("grep -q correct src/parse.rs", true)] {
-            let mut plan = TasksDocument::example();
-            let TaskCriterion::Cmd { cmd, .. } = &mut plan.tasks[0].criteria[0] else {
+            let mut plan = plans::parser();
+            let TaskCriterion::Cmd { cmd, .. } = &mut plan.steps[0].criteria[0] else {
                 panic!("expected shell command")
             };
             *cmd = "test -f tests/parse.rs && sh tests/parse.rs".into();

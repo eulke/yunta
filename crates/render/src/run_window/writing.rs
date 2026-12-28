@@ -81,12 +81,12 @@ impl Quoted {
             self.document.clone().map(|plan| target(plan, id.clone()))
         };
         let to = match inner(&self.part) {
-            Part::Task { task }
-            | Part::Change { task, .. }
-            | Part::Proof { task }
-            | Part::ProofFile { task, .. } => of_plan(
+            Part::Step { step }
+            | Part::Change { step, .. }
+            | Part::Proof { step }
+            | Part::ProofFile { step, .. } => of_plan(
                 |document, task| ReferenceTarget::Task { document, task },
-                task,
+                step,
             ),
             Part::Choice { id } => of_plan(
                 |document, choice| ReferenceTarget::Choice { document, choice },
@@ -145,13 +145,22 @@ pub(super) fn place_label(part: &Part, passage: Option<Passage>) -> String {
             let name = match named {
                 Part::Decision => "the whole decision".to_string(),
                 Part::Plan => "the plan".to_string(),
-                Part::Task { task } => format!("task {task}"),
-                Part::Proof { task } => format!("proof of {task}"),
+                Part::Claim => "the claim".to_string(),
+                Part::Why => "the reason".to_string(),
+                Part::Picture => "the picture".to_string(),
+                Part::LookFirst => "look first".to_string(),
+                Part::Outcomes => "outcomes".to_string(),
+                Part::How => "how it works".to_string(),
+                Part::Money => "the money".to_string(),
+                Part::Step { step } => format!("task {step}"),
+                Part::Proof { step } => format!("proof of {step}"),
                 Part::Shape { name } => format!("shape {name}"),
                 Part::Choices => "the choices".to_string(),
                 Part::Choice { id } => format!("choice {id}"),
-                Part::OutOfScope => "out of scope".to_string(),
                 Part::Risks => "risks".to_string(),
+                Part::Same => "what stays the same".to_string(),
+                Part::LeftOut => "out of scope".to_string(),
+                Part::Unchecked => "not checked".to_string(),
                 Part::Findings => "the findings".to_string(),
                 Part::Finding { id } => format!("finding {id}"),
                 Part::Shown { index } => format!("section {index}"),

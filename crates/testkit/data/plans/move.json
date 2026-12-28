@@ -1,0 +1,659 @@
+{
+  "claim": "Invoices get their own database, and customers can pay the whole time",
+  "why": {
+    "reason": "Invoices fill 71% of the main database, and its nightly backup takes 5 h 40 min. If nothing changes, in March the night is too short for it.",
+    "from": [
+      "ops/backup.log",
+      "pg_stat_user_tables"
+    ]
+  },
+  "picture": {
+    "title": "Both databases run together until nothing depends on the old one",
+    "draw": {
+      "kind": "stages",
+      "user": "Your site",
+      "places": [
+        "Main",
+        "New"
+      ],
+      "stages": [
+        {
+          "name": "Today",
+          "says": "One database does everything.",
+          "flows": [
+            {
+              "from": "Your site",
+              "to": "Main",
+              "does": "writes"
+            },
+            {
+              "from": "Main",
+              "to": "Your site",
+              "does": "reads"
+            }
+          ]
+        },
+        {
+          "name": "Write to both",
+          "says": "The old invoices are copied at night.",
+          "flows": [
+            {
+              "from": "Your site",
+              "to": "Main",
+              "does": "writes"
+            },
+            {
+              "from": "Your site",
+              "to": "New",
+              "does": "writes"
+            },
+            {
+              "from": "Main",
+              "to": "Your site",
+              "does": "reads"
+            },
+            {
+              "from": "Main",
+              "to": "New",
+              "does": "copies"
+            }
+          ],
+          "steps": [
+            "create",
+            "write-both",
+            "compare",
+            "copy"
+          ],
+          "way_back": {
+            "open": "One switch goes back, in a minute"
+          }
+        },
+        {
+          "name": "Read from the new one",
+          "says": "5% of customers first, then all.",
+          "flows": [
+            {
+              "from": "Your site",
+              "to": "Main",
+              "does": "writes"
+            },
+            {
+              "from": "Your site",
+              "to": "New",
+              "does": "writes"
+            },
+            {
+              "from": "New",
+              "to": "Your site",
+              "does": "reads"
+            }
+          ],
+          "steps": [
+            "read-new",
+            "report"
+          ],
+          "way_back": {
+            "open": "One switch goes back, in a minute"
+          }
+        },
+        {
+          "name": "After",
+          "says": "The old table is gone.",
+          "flows": [
+            {
+              "from": "Your site",
+              "to": "New",
+              "does": "writes"
+            },
+            {
+              "from": "New",
+              "to": "Your site",
+              "does": "reads"
+            }
+          ],
+          "steps": [
+            "stop-old",
+            "delete-old"
+          ],
+          "way_back": {
+            "closed": "No way back from step 7"
+          }
+        }
+      ]
+    }
+  },
+  "look_first": [
+    {
+      "what": "The way back ends at step 7. From then on the old table misses the newest invoices.",
+      "why": "You are asked again right before it. The way back was tried on the test database.",
+      "about": "step:stop-old"
+    },
+    {
+      "what": "No copy of the old table is kept after step 8.",
+      "why": "Keeping one for 90 days costs $14 a month. It is not in the plan.",
+      "add": "Keep a copy of the old table for 90 days"
+    }
+  ],
+  "outcomes": [
+    {
+      "what": "Nightly backup",
+      "today": "5 h 40 min",
+      "after": "about 1 h 50 min",
+      "checked": {
+        "step": "delete-old",
+        "how": "The first night after step 8 shows it"
+      }
+    },
+    {
+      "what": "Main database",
+      "today": "610 GB",
+      "after": "177 GB",
+      "checked": {
+        "step": "delete-old",
+        "how": "Step 8 shows it"
+      }
+    },
+    {
+      "what": "Payments that fail",
+      "today": "none",
+      "after": "none, also during the move",
+      "checked": "A check pays a test invoice every minute"
+    },
+    {
+      "what": "Bill for databases, a month",
+      "today": "$410",
+      "after": "$474",
+      "checked": "From the provider’s price list",
+      "worse": true
+    }
+  ],
+  "how": {
+    "follow": {
+      "title": "Follow one invoice, paid while the move is half done",
+      "rows": [
+        {
+          "at": "10:02:11",
+          "what": "A customer pays invoice 88,214."
+        },
+        {
+          "at": "10:02:11",
+          "what": "It is written to the old database, then to the new one.",
+          "steps": [
+            "write-both"
+          ]
+        },
+        {
+          "at": "10:02:12",
+          "what": "The page reads the old one. The customer sees it paid."
+        },
+        {
+          "at": "10:03:00",
+          "what": "The comparison finds it equal in both.",
+          "steps": [
+            "compare"
+          ]
+        },
+        {
+          "at": "If not",
+          "what": "The payment stands, and the next minute copies it again.",
+          "steps": [
+            "compare"
+          ]
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "create",
+      "title": "Create the new database and its tables",
+      "does": "Creates the database with the same columns, plus one index the monthly report needs.",
+      "takes": "8h",
+      "scope": [
+        "migrations/**",
+        "tests/schema.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "cargo test --test schema",
+          "proves": "Both databases have the same columns",
+          "proof": [
+            "tests/schema.rs"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "migrations/0081_invoices.sql",
+          "what": "Creates the database with the same columns, plus one index the monthly report needs.",
+          "code": "create table invoices (like main.invoices including all);\ncreate index on invoices (customer_id, issued_on);"
+        },
+        {
+          "at": "tests/schema.rs",
+          "what": "The test of this step",
+          "code": "assert_same_columns(\"main.invoices\", \"own.invoices\");"
+        }
+      ],
+      "phase": "Prepare"
+    },
+    {
+      "id": "write-both",
+      "title": "Write every new invoice to both",
+      "does": "Writes to the old one first. If the second write fails, the payment stands and step 3 reports it.",
+      "takes": "11h",
+      "scope": [
+        "src/invoices/store.rs",
+        "tests/invoices.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "cargo test --test invoices pays_when_the_new_one_is_down",
+          "proves": "A payment stands when the new database is down",
+          "proof": [
+            "tests/invoices.rs"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "src/invoices/store.rs",
+          "what": "Writes to the old one first. If the second write fails, the payment stands and step 3 reports it.",
+          "code": "self.main.insert(&invoice).await?;\nif let Err(problem) = self.own.insert(&invoice).await {\n    self.differences.report(invoice.id, problem);\n}"
+        },
+        {
+          "at": "tests/invoices.rs",
+          "what": "The test of this step",
+          "code": "own_db.stop();\nassert!(pay(invoice).await.is_ok());"
+        }
+      ],
+      "depends_on": [
+        "create"
+      ],
+      "phase": "Prepare"
+    },
+    {
+      "id": "compare",
+      "title": "Compare both every minute",
+      "does": "Counts and sums the invoices of the last hour in both, and lists the ones that differ.",
+      "takes": "8h",
+      "scope": [
+        "src/invoices/compare.rs",
+        "tests/compare.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "cargo test --test compare",
+          "proves": "An invoice that differs is copied again within a minute",
+          "proof": [
+            "tests/compare.rs"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "src/invoices/compare.rs",
+          "what": "Counts and sums the invoices of the last hour in both, and lists the ones that differ.",
+          "code": "let missing = main.since(hour_ago).except(own.since(hour_ago));\nif !missing.is_empty() { copy_again(missing).await?; }"
+        },
+        {
+          "at": "tests/compare.rs",
+          "what": "The test of this step",
+          "code": "assert_eq!(differences_after_one_minute(), []);"
+        }
+      ],
+      "depends_on": [
+        "create"
+      ],
+      "phase": "Prepare"
+    },
+    {
+      "id": "copy",
+      "title": "Copy the 4.2 million old invoices",
+      "does": "Runs at night in groups of 5,000 and pauses when the site slows down.",
+      "takes": "1d",
+      "scope": [
+        "jobs/copy_invoices.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "ops/checks/count-invoices",
+          "proves": "Both databases count the same invoices",
+          "proof": []
+        }
+      ],
+      "changes": [
+        {
+          "at": "jobs/copy_invoices.rs",
+          "what": "Runs at night in groups of 5,000 and pauses when the site slows down.",
+          "code": "for group in main.invoices().chunks(5_000) {\n    wait_while(site.p95() > Duration::from_millis(300)).await;\n    own.insert_all(group).await?;\n}"
+        }
+      ],
+      "depends_on": [
+        "write-both"
+      ],
+      "phase": "Move"
+    },
+    {
+      "id": "read-new",
+      "title": "Read from the new one, 5% of customers first",
+      "does": "One switch decides who reads from where. All customers move after a day without errors.",
+      "takes": "2d",
+      "scope": [
+        "src/invoices/read.rs",
+        "config/flags.toml",
+        "tests/read.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "cargo test --test read",
+          "proves": "The page shows the same from both databases",
+          "proof": [
+            "tests/read.rs"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "config/flags.toml",
+          "what": "One switch decides who reads from where. All customers move after a day without errors.",
+          "code": "[invoices_read_from_own_db]\ncustomers = \"5%\""
+        },
+        {
+          "at": "tests/read.rs",
+          "what": "The test of this step",
+          "code": "assert_eq!(read(id, Own), read(id, Main));"
+        }
+      ],
+      "depends_on": [
+        "compare",
+        "copy"
+      ],
+      "phase": "Switch",
+      "ask_first": {
+        "what": "Start reading from the new one",
+        "when": "after 24 hours with no difference",
+        "wait": "1d"
+      }
+    },
+    {
+      "id": "report",
+      "title": "Move the monthly report",
+      "does": "The report asks the new database. December is built from both and compared line by line.",
+      "takes": "14h",
+      "scope": [
+        "src/reports/monthly.rs",
+        "tests/reports.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "cargo test --test reports",
+          "proves": "December is identical from both databases",
+          "proof": [
+            "tests/reports.rs"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "src/reports/monthly.rs",
+          "what": "The report asks the new database. December is built from both and compared line by line.",
+          "code": "let invoices = db.own().invoices(month);"
+        },
+        {
+          "at": "tests/reports.rs",
+          "what": "The test of this step",
+          "code": "assert_eq!(december(Own), december(Main));"
+        }
+      ],
+      "depends_on": [
+        "read-new"
+      ],
+      "phase": "Switch"
+    },
+    {
+      "id": "stop-old",
+      "title": "Stop writing to the old one",
+      "does": "The old table stops getting new invoices. Going back would lose them.",
+      "takes": "7h",
+      "scope": [
+        "src/invoices/store.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "ops/checks/writes-to-old --for 1h",
+          "proves": "Nobody writes to the old table for an hour",
+          "proof": []
+        }
+      ],
+      "changes": [
+        {
+          "at": "src/invoices/store.rs",
+          "what": "The old table stops getting new invoices. Going back would lose them.",
+          "code": "self.own.insert(&invoice).await?;"
+        }
+      ],
+      "depends_on": [
+        "report"
+      ],
+      "phase": "Clean up",
+      "ask_first": {
+        "what": "Let go of the old table",
+        "when": "after 4 days with no difference",
+        "wait": "4d"
+      },
+      "undo": {
+        "never": "the old table misses the newest invoices"
+      }
+    },
+    {
+      "id": "delete-old",
+      "title": "Delete the old table",
+      "does": "Frees 433 GB of the main database.",
+      "takes": "8h",
+      "scope": [
+        "migrations/**"
+      ],
+      "criteria": [
+        {
+          "cmd": "ops/checks/backup-time --under 2h",
+          "proves": "The first backup after it takes less than 2 hours",
+          "proof": []
+        }
+      ],
+      "changes": [
+        {
+          "at": "migrations/0084_drop_invoices.sql",
+          "what": "Frees 433 GB of the main database.",
+          "code": ""
+        }
+      ],
+      "depends_on": [
+        "stop-old"
+      ],
+      "phase": "Clean up",
+      "undo": {
+        "never": "the old table is gone"
+      }
+    }
+  ],
+  "money": {
+    "currency": "$",
+    "title": "What the $11 pays for",
+    "rows": [
+      {
+        "what": "The agents’ work, eight steps",
+        "amount": 7
+      },
+      {
+        "what": "A bigger machine for the night of the copy",
+        "amount": 4,
+        "steps": [
+          "copy"
+        ]
+      }
+    ],
+    "total": 11,
+    "after": "$64 more a month"
+  },
+  "way_back": "one switch, in a minute",
+  "meanwhile": "The old database keeps serving everyone.",
+  "outside": [
+    {
+      "what": "The production database",
+      "note": "its invoices move out",
+      "touch": "changes",
+      "unit": "database",
+      "steps": [
+        "copy",
+        "delete-old"
+      ]
+    },
+    {
+      "what": "A new database at the provider",
+      "note": "where the invoices go",
+      "touch": "new",
+      "unit": "database",
+      "steps": [
+        "create"
+      ]
+    }
+  ],
+  "choices": [
+    {
+      "id": "how",
+      "question": "How to move without closing?",
+      "picked": {
+        "name": "Write to both, then switch",
+        "values": [
+          "never",
+          "a minute, until step 7",
+          "3 h over 10 days",
+          "$64 more"
+        ]
+      },
+      "others": [
+        {
+          "name": "Close for one night",
+          "values": [
+            "for 6 hours",
+            "restore the backup, 6 h",
+            "40 min",
+            "$64 more"
+          ]
+        },
+        {
+          "name": "The provider copies it",
+          "values": [
+            "for 5 minutes",
+            "build it again by hand",
+            "1 h",
+            "$210 more"
+          ]
+        }
+      ],
+      "compared_on": [
+        "Customers cannot pay",
+        "Way back",
+        "Work",
+        "Every month"
+      ],
+      "steps": [
+        "write-both",
+        "copy",
+        "read-new"
+      ]
+    },
+    {
+      "id": "who-first",
+      "question": "Who reads from the new one first?",
+      "picked": {
+        "name": "5% of customers, all after a day",
+        "says": "A mistake reaches few people and shows within hours."
+      },
+      "others": [
+        {
+          "name": "Everyone at once",
+          "says": "One day less. A mistake reaches all 18,000 customers."
+        },
+        {
+          "name": "Only our own accounts",
+          "says": "They have 12 invoices between them. That proves little."
+        }
+      ],
+      "steps": [
+        "read-new"
+      ]
+    }
+  ],
+  "risks": [
+    {
+      "what": "The two databases disagree",
+      "shows": "Step 3 lists every invoice that differs, each minute.",
+      "then": "Reads stay on the old one. The difference is fixed and the copy runs again.",
+      "steps": [
+        "compare",
+        "copy"
+      ]
+    },
+    {
+      "what": "The copy slows the site down",
+      "shows": "Pages take over 300 milliseconds.",
+      "then": "The copy pauses by itself and goes on when the site recovers. If one night is not enough, everything moves one day.",
+      "steps": [
+        "copy"
+      ]
+    },
+    {
+      "what": "The new database fails after the switch",
+      "shows": "The check that pays a test invoice fails twice in a row.",
+      "then": "The switch sends everyone back to the old one, in a minute.",
+      "steps": [
+        "read-new"
+      ]
+    },
+    {
+      "what": "Something we did not find still reads the old table",
+      "shows": "Step 5 counts those reads, and the count does not reach zero.",
+      "then": "Step 7 waits, and the old table stays, until somebody finds it.",
+      "steps": [
+        "read-new",
+        "stop-old"
+      ]
+    }
+  ],
+  "limits": {
+    "same": [
+      "How invoices look, their numbers, and every other table."
+    ],
+    "left_out": [
+      {
+        "what": "The payments table",
+        "why": "The same problem, but 9% of the space."
+      },
+      {
+        "what": "A copy of the old table after step 8",
+        "why": "It costs $14 a month for 90 days. Without it, step 8 is final.",
+        "unprotected": true
+      }
+    ],
+    "unchecked": [
+      {
+        "what": "That nothing else reads invoices",
+        "why": "214 files were searched. Two scripts on the finance server could not be opened. Step 5 would show it, because it counts who still reads the old table.",
+        "step": "read-new"
+      }
+    ]
+  },
+  "sources": {
+    "read": [
+      "src/invoices (14 files)",
+      "src/reports (3 files)",
+      "ops/backup.log",
+      "the sizes of the main database",
+      "the provider’s price list"
+    ],
+    "missed": [
+      "Two scripts on the finance server"
+    ]
+  }
+}

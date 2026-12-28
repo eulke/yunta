@@ -149,7 +149,7 @@ fn plan_says(read: &RunPlan, entries: &[ThreadEntry]) -> Value {
         .into_iter()
         .filter(|finding| !finding.settled)
         .collect();
-    let tasks = read.plan.tasks.iter().map(|task| {
+    let tasks = read.plan.steps.iter().map(|task| {
         let proves = evidence::proves_of(task, read).into_iter();
         let files = evidence::proof_files_of(task, read).into_iter();
         let about = open
@@ -320,7 +320,7 @@ fn judged() -> Value {
 
 fn locations() -> Value {
     let plan = recorded("ship").plan.unwrap();
-    let mut task = plan.plan.tasks.into_iter().next().unwrap();
+    let mut task = plan.plan.steps.into_iter().next().unwrap();
     task.id = TaskId::parse("cap").unwrap();
     task.changes.truncate(1);
     task.changes[0].at = "src/retry.rs".to_string();
@@ -329,10 +329,10 @@ fn locations() -> Value {
         "cap",
         "cap:c1",
         "capped",
-        "task:cap",
-        "task:cap:c1",
-        "task:cap/title",
-        "task:capped",
+        "step:cap",
+        "step:cap:c1",
+        "step:cap/title",
+        "step:capped",
         "proof:cap:1",
         "proof_file:cap:tests/retry.sh",
         "change:cap:src/retry.rs",
@@ -369,7 +369,7 @@ fn rounds() -> Value {
     let round = before.previous_round.as_mut().unwrap();
     round.answer_text = Some("Keep the first waits as they are.".to_string());
     let part = |path: &str| Part::ProofFile {
-        task: TaskId::parse("cap").unwrap(),
+        step: TaskId::parse("cap").unwrap(),
         path: path.to_string(),
     };
     let answer = round.notes[0].answers[0].clone();
@@ -393,10 +393,10 @@ fn rounds() -> Value {
     round.notes[1].answers.clear();
     round.notes[1].passage_status = Some(PartDiffState::Gone);
     round.part_changes = [
-        ("task:cap", PartDiffState::Stands),
-        ("task:docs", PartDiffState::Gone),
-        ("task:overflow", PartDiffState::Changed),
-        ("task:one_nobody_names", PartDiffState::New),
+        ("step:cap", PartDiffState::Stands),
+        ("step:docs", PartDiffState::Gone),
+        ("step:overflow", PartDiffState::Changed),
+        ("step:one_nobody_names", PartDiffState::New),
     ]
     .map(|(part, state)| (part.to_string(), state))
     .into();

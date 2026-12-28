@@ -1061,6 +1061,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         }],
         recommendation: None,
         plan: None,
+        card: None,
         questions: None,
         document_deliverers: BTreeMap::new(),
         base_criteria: Vec::new(),

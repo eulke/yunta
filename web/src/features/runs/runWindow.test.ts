@@ -968,15 +968,15 @@ describe("the window of a run, by its script", () => {
 const PLAN = "01J0000000000000000000P1AN";
 const ASKS = "01J0000000000000000000ASKS";
 const CAP = {
-  part: { kind: "task", task: "cap" },
+  part: { kind: "step", step: "cap" },
   words: "Cap the delay at one minute",
 } as const;
 const DROPPED = "Not sent. The connection dropped before Yunta answered.";
 
 /** A person sends the plan back with words, and the page goes before the daemon answers. */
 const SENT_BACK: readonly Step[] = [
-  { step: "open_place", part: { kind: "task", task: "cap" } },
-  { step: "open_place", part: { kind: "task", task: "overflow" } },
+  { step: "open_place", part: { kind: "step", step: "cap" } },
+  { step: "open_place", part: { kind: "step", step: "overflow" } },
   { step: "open_place", part: { kind: "choice", id: "where" } },
   { step: "write", text: "Prove attempt 64." },
   { step: "press", button: "Adjust plan with this note" },

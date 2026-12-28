@@ -10,10 +10,11 @@
 //! recorded run is in `crates/testkit/data/run_words.json`.
 
 use yunta_domain::code_folds::{self, Fold, LineKind};
-use yunta_domain::document::{Part, Passage, PlanChoice, TaskCriterion, TaskItem, TasksDocument};
+use yunta_domain::document::{Part, Passage, TaskCriterion};
 use yunta_domain::event::FailureKind;
 use yunta_domain::id::{Digest, NodePath};
 use yunta_domain::outline::{BaseStatus, TaskProof};
+use yunta_domain::plan::{PlanChoice, PlanDocument, PlanStep};
 use yunta_protocol::thread::{
     ChangedLine, ChangedLineKind, DecisionState, RunPlan, StepDoes, StepState, ThreadEntry,
     ThreadEntryBody, ThreadTask,
@@ -41,6 +42,39 @@ pub const NO_LINES: &str = "It has no lines to show: only its name, its mode or 
 pub const CHOOSE_A_LINE: &str = "Choose a line to quote it or to ask about it.";
 /// Where the output of a command that ended would be.
 pub const PRINTED_NOTHING: &str = "It printed nothing.";
+
+/// What stands over each thing a plan opens beside its card, and over each part of a step.
+///
+/// Every screen and every text takes these, so a person who goes from one to another finds what
+/// they look for under the same name.
+pub mod heading {
+    pub const PROOFS: &str = "How each change is checked";
+    pub const TOUCHES: &str = "What it touches";
+    pub const SOURCES: &str = "Where this plan comes from";
+    pub const FINDINGS: &str = "Findings";
+    pub const ROUND: &str = "The round before";
+
+    // One step.
+    pub const CHANGES: &str = "What it changes";
+    pub const LEAVES: &str = "What it leaves";
+    pub const RISKS: &str = "What could go wrong here";
+    pub const CHOICES: &str = "Decided for this step";
+    pub const PROOF: &str = "Its proof";
+    pub const INVARIANTS: &str = "What it keeps true";
+    pub const SCOPE: &str = "Where it may write";
+    pub const USES: &str = "What it is built on";
+    pub const SHAPES: &str = "Shapes";
+    pub const NOTES: &str = "For its agent";
+    pub const TALK: &str = "What its agent said";
+
+    /// Over what a plan touches that is no file of the project.
+    pub const OUTSIDE: &str = "Outside";
+
+    // What the planner read, and who it was.
+    pub const READ: &str = "Read";
+    pub const MISSED: &str = "Could not read";
+    pub const PLANNED_BY: &str = "Planned by";
+}
 
 /// The letters of a commit a person tells it by.
 const SHORT_COMMIT: usize = 7;
@@ -79,9 +113,9 @@ pub fn prepared_says(by: &str) -> String {
 /// questions its choice answers.
 #[must_use]
 pub fn choice_adds(choice: &PlanChoice) -> Vec<String> {
-    let alternatives = choice.alternatives.join(" · ");
+    let others: Vec<&str> = choice.others.iter().map(|one| one.name.as_str()).collect();
     let others =
-        (!alternatives.is_empty()).then(|| format!("Alternatives considered: {alternatives}"));
+        (!others.is_empty()).then(|| format!("Alternatives considered: {}", others.join(" · ")));
     let answers = choice.answers.join(", ");
     let answers = (!answers.is_empty()).then(|| format!("Answers {answers}"));
     others.into_iter().chain(answers).collect()
@@ -90,9 +124,9 @@ pub fn choice_adds(choice: &PlanChoice) -> Vec<String> {
 /// What a plan says besides its tasks: `How it works · 2 risks · 1 left out`. `None` when it says
 /// nothing else.
 #[must_use]
-pub fn rest_says(plan: &TasksDocument) -> Option<String> {
-    let explains = plan.design.is_some() || plan.description.is_some();
-    let (risks, left) = (plan.risks.len(), plan.out_of_scope.len());
+pub fn rest_says(plan: &PlanDocument) -> Option<String> {
+    let explains = plan.how.as_ref().is_some_and(|how| how.text.is_some());
+    let (risks, left) = (plan.risks.len(), plan.limits.left_out.len());
     let says = [
         explains.then(|| "How it works".to_string()),
         (risks > 0).then(|| counted(risks, "risk", "risks")),
@@ -106,7 +140,7 @@ pub fn rest_says(plan: &TasksDocument) -> Option<String> {
 /// the work.`
 #[must_use]
 pub fn proofs_say(read: &RunPlan) -> String {
-    let tasks = &read.plan.tasks;
+    let tasks = &read.plan.steps;
     let proven = tasks.iter();
     let proven = proven.filter(|task| !task.criteria.is_empty() && task.unproven.is_none());
     let proven = proven.count();
@@ -166,7 +200,7 @@ pub struct Proves {
 }
 
 #[must_use]
-pub fn proves_of(task: &TaskItem, read: &RunPlan) -> Vec<Proves> {
+pub fn proves_of(task: &PlanStep, read: &RunPlan) -> Vec<Proves> {
     let criteria = task.criteria.iter().enumerate();
     let proves = criteria.map(|(at, criterion)| {
         // The engine numbers the criteria of a task from one, after the plan and the task.
@@ -192,7 +226,7 @@ pub fn proves_of(task: &TaskItem, read: &RunPlan) -> Vec<Proves> {
 }
 
 fn judged_of<'a>(
-    task: &'a TaskItem,
+    task: &'a PlanStep,
     read: &'a RunPlan,
 ) -> impl Iterator<Item = &'a BaseCriterionView> {
     let judged = read.base_criteria.iter();
@@ -219,7 +253,7 @@ pub fn base_says(judged: &BaseCriterionView) -> String {
 /// The files that show the proof of `task`, path and text, once each: the ones its criteria name
 /// and then the ones that were judged.
 #[must_use]
-pub fn proof_files_of<'a>(task: &TaskItem, read: &'a RunPlan) -> Vec<(&'a str, &'a str)> {
+pub fn proof_files_of<'a>(task: &PlanStep, read: &'a RunPlan) -> Vec<(&'a str, &'a str)> {
     let named = task.criteria.iter().flat_map(|criterion| match criterion {
         TaskCriterion::Cmd { proof, .. } | TaskCriterion::Run { proof, .. } => proof.as_slice(),
         TaskCriterion::Gone { .. } => &[],
@@ -239,9 +273,9 @@ pub fn proof_files_of<'a>(task: &TaskItem, read: &'a RunPlan) -> Vec<(&'a str, &
 
 /// What `task` waits for, by the title its plan gives each.
 #[must_use]
-pub fn waits_for(task: &TaskItem, read: &RunPlan) -> Vec<String> {
+pub fn waits_for(task: &PlanStep, read: &RunPlan) -> Vec<String> {
     let waits = task.depends_on.iter().map(|id| {
-        let mut tasks = read.plan.tasks.iter();
+        let mut tasks = read.plan.steps.iter();
         let named = tasks.find(|task| task.id == *id);
         named.map_or_else(|| id.to_string(), |task| task.title.clone())
     });
@@ -273,7 +307,7 @@ pub fn findings_of(entries: &[ThreadEntry]) -> Vec<&FindingView> {
 /// Whether `finding` is about `task`: it names the task, or a file the task changes or may write.
 /// One that names another task is never about this one, whatever file it is in.
 #[must_use]
-pub fn finding_is_about(finding: &FindingView, task: &TaskItem) -> bool {
+pub fn finding_is_about(finding: &FindingView, task: &PlanStep) -> bool {
     let Some(at) = finding.location.as_deref().map(str::trim) else {
         return false;
     };
@@ -282,7 +316,7 @@ pub fn finding_is_about(finding: &FindingView, task: &TaskItem) -> bool {
         let rest = named.strip_prefix(id);
         rest.is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
     };
-    let kinds = ["task:", "proof:", "proof_file:", "change:"];
+    let kinds = ["step:", "proof:", "proof_file:", "change:"];
     if let Some(named) = kinds.iter().find_map(|kind| at.strip_prefix(kind)) {
         return is_it(named);
     }
@@ -442,9 +476,9 @@ const fn came_of_it(state: PartDiffState) -> &'static str {
     }
 }
 
-/// `task:cap` by the title its card gives it, which the last plan that has it says.
+/// `step:cap` by the title its card gives it, which the last plan that has it says.
 fn name_of_a_part(part: &str, entries: &[ThreadEntry]) -> String {
-    let task = part.strip_prefix("task:");
+    let task = part.strip_prefix("step:");
     let plans = entries.iter().rev().filter_map(|entry| match &entry.body {
         ThreadEntryBody::Plan { tasks, .. } => Some(tasks),
         _ => None,
@@ -453,7 +487,10 @@ fn name_of_a_part(part: &str, entries: &[ThreadEntry]) -> String {
         .flatten()
         .find(|held| Some(held.id.as_str()) == task)
         .map(|held| held.title.clone());
-    named.unwrap_or_else(|| part.replacen(':', " ", 1).replace('_', " "))
+    named.unwrap_or_else(|| {
+        let said = task.map_or_else(|| part.replacen(':', " ", 1), |task| format!("task {task}"));
+        said.replace('_', " ")
+    })
 }
 
 // What a step and a file say.
@@ -533,6 +570,7 @@ pub fn recovery_says(entry: &ThreadEntryBody) -> &'static [&'static str] {
 #[cfg(unix)]
 #[cfg(test)]
 mod tests {
+    use yunta_domain::plan::PlanOption;
     use yunta_testkit::run_thread::RecordedRun;
 
     use super::*;
@@ -590,10 +628,16 @@ mod tests {
         let recorded = RecordedRun::in_state("plan_gate").unwrap();
         let plan = recorded.plan.unwrap().plan;
         let mut choice = plan.choices[0].clone();
-        choice.alternatives.clear();
+        choice.others.clear();
         choice.answers.clear();
         assert_eq!(choice_adds(&choice), [""; 0]);
-        choice.alternatives = vec!["Read it".to_string(), "Skip it".to_string()];
+        choice.others = ["Read it", "Skip it"]
+            .map(|name| PlanOption {
+                name: name.to_string(),
+                says: String::new(),
+                values: Vec::new(),
+            })
+            .to_vec();
         choice.answers = vec!["wait".to_string()];
         let adds = ["Alternatives considered: Read it · Skip it", "Answers wait"];
         assert_eq!(choice_adds(&choice), adds);

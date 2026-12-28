@@ -2450,8 +2450,8 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
     let first_task_place = dec_view_b
         .plan
         .as_ref()
-        .and_then(|p| p.tasks.first())
-        .map(|t| format!("task:{}", t.id))
+        .and_then(|p| p.steps.first())
+        .map(|t| format!("step:{}", t.id))
         .unwrap_or_else(|| "overview".into());
 
     let http = reqwest::Client::builder()

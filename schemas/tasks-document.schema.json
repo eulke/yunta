@@ -1,58 +1,1049 @@
 {
   "$defs": {
+    "Amount": {
+      "multipleOf": 0.01,
+      "type": "number"
+    },
+    "AmountRow": {
+      "additionalProperties": false,
+      "description": "An amount, today and after.",
+      "properties": {
+        "after": {
+          "$ref": "#/$defs/Amount"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "today": {
+          "$ref": "#/$defs/Amount"
+        },
+        "what": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "what",
+        "today",
+        "after"
+      ],
+      "type": "object"
+    },
+    "AskFirst": {
+      "additionalProperties": false,
+      "description": "What a person decides before a step starts.",
+      "properties": {
+        "on": {
+          "description": "The day it is asked. What it waits for is done by then.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wait": {
+          "description": "How long passes between the steps before it and the question.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "what": {
+          "description": "What the person does, as an order: `Let go of the old table`.",
+          "type": "string"
+        },
+        "when": {
+          "description": "What has to be so for it to be asked: `after 4 days with no difference`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "what"
+      ],
+      "type": "object"
+    },
+    "Branch": {
+      "additionalProperties": false,
+      "description": "An answer and what is done with it.",
+      "properties": {
+        "answer": {
+          "type": "string"
+        },
+        "odd": {
+          "description": "Not an answer anybody looks for: a tie, or none at all.",
+          "type": "boolean"
+        },
+        "then": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "answer",
+        "then"
+      ],
+      "type": "object"
+    },
+    "Budget": {
+      "additionalProperties": false,
+      "description": "What a plan pays for, besides the work of the agents.",
+      "properties": {
+        "after": {
+          "description": "What it goes on costing after the plan is done: `$64 more a month`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "at_most": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Amount"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The most it may cost, for everybody."
+        },
+        "currency": {
+          "description": "The sign of the currency: `$`, `€`.",
+          "type": "string"
+        },
+        "people": {
+          "description": "How many people share it, when it is told for each one. The rows and the total are then for\none of them.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "rows": {
+          "items": {
+            "$ref": "#/$defs/BudgetRow"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "`Where the $48,300 goes`.",
+          "type": "string"
+        },
+        "total": {
+          "$ref": "#/$defs/Amount",
+          "description": "What the rows add up to."
+        }
+      },
+      "required": [
+        "title",
+        "currency",
+        "rows",
+        "total"
+      ],
+      "type": "object"
+    },
+    "BudgetRow": {
+      "additionalProperties": false,
+      "description": "One thing a plan pays for.",
+      "properties": {
+        "amount": {
+          "$ref": "#/$defs/Amount"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "what": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "what",
+        "amount"
+      ],
+      "type": "object"
+    },
+    "Checked": {
+      "anyOf": [
+        {
+          "description": "A step brings it. Its criteria prove it, unless `how` says how it is known once the step is\nover: `Measured the first night after step 8`.",
+          "properties": {
+            "how": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "step": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "step"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "No step brings it on its own and nothing the engine runs proves it, so it says how to know:\n`Worked out, not tested`, `You look at it`.",
+          "type": "string"
+        }
+      ],
+      "description": "How somebody can tell that an outcome came true."
+    },
     "CommandName": {
       "description": "Identifier of a configured project command.",
       "type": "string"
+    },
+    "Degrees": {
+      "maximum": 180,
+      "minimum": -180,
+      "type": "number"
+    },
+    "Drawing": {
+      "description": "The drawings a plan can have.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A text that changes.",
+          "properties": {
+            "kind": {
+              "const": "words",
+              "type": "string"
+            },
+            "now": {
+              "type": "string"
+            },
+            "was": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "was",
+            "now"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What somebody sees on a screen, today and after.",
+          "properties": {
+            "after": {
+              "description": "The screen after, once for each case a person can find it in. The first is the usual one.",
+              "items": {
+                "$ref": "#/$defs/ScreenCase"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "screens",
+              "type": "string"
+            },
+            "today": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Screen"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Absent when there is no such screen today."
+            }
+          },
+          "required": [
+            "kind",
+            "after"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The parts something goes through, in order.",
+          "properties": {
+            "kind": {
+              "const": "parts",
+              "type": "string"
+            },
+            "parts": {
+              "items": {
+                "$ref": "#/$defs/Piece"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "parts"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The same places in the moments of a move.",
+          "properties": {
+            "kind": {
+              "const": "stages",
+              "type": "string"
+            },
+            "places": {
+              "description": "Where things are, from left to right.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "stages": {
+              "items": {
+                "$ref": "#/$defs/Stage"
+              },
+              "type": "array"
+            },
+            "user": {
+              "description": "Who uses the places: `Your site`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "user",
+            "places",
+            "stages"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What happens along a stretch of time, today and after.",
+          "properties": {
+            "end": {
+              "description": "Where the line ends, in the unit its author counts in.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "lanes",
+              "type": "string"
+            },
+            "lanes": {
+              "items": {
+                "$ref": "#/$defs/Lane"
+              },
+              "type": "array"
+            },
+            "ticks": {
+              "items": {
+                "$ref": "#/$defs/LaneTick"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "end",
+            "ticks",
+            "lanes"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The steps over their dates.",
+          "properties": {
+            "kind": {
+              "const": "calendar",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Places on a map, day by day.",
+          "properties": {
+            "days": {
+              "items": {
+                "$ref": "#/$defs/RouteDay"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "route",
+              "type": "string"
+            },
+            "places": {
+              "items": {
+                "$ref": "#/$defs/Place"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "places",
+            "days"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Amounts that go up or down.",
+          "properties": {
+            "kind": {
+              "const": "amounts",
+              "type": "string"
+            },
+            "rows": {
+              "items": {
+                "$ref": "#/$defs/AmountRow"
+              },
+              "type": "array"
+            },
+            "sign": {
+              "description": "The sign that goes before each one: `$`. Empty for what is not money.",
+              "type": "string"
+            },
+            "total": {
+              "description": "What the sum is: `A month`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "rows",
+            "total"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A goal, what has to be true for it, and who does what.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "tree",
+              "type": "string"
+            },
+            "results": {
+              "items": {
+                "$ref": "#/$defs/TreeResult"
+              },
+              "type": "array"
+            },
+            "today": {
+              "description": "Where it stands today: `12 a month now`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "goal",
+            "results"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A question and what each answer leads to.",
+          "properties": {
+            "branches": {
+              "items": {
+                "$ref": "#/$defs/Branch"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "fork",
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            },
+            "step": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The step that answers it."
+            }
+          },
+          "required": [
+            "kind",
+            "question",
+            "branches"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What none of the others can tell.",
+          "properties": {
+            "kind": {
+              "const": "image",
+              "type": "string"
+            },
+            "says": {
+              "description": "What it shows, for whoever cannot see it and for the terminal.",
+              "type": "string"
+            },
+            "svg": {
+              "description": "The drawing, as SVG.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "svg",
+            "says"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "EnvName": {
       "description": "Identifier of an ephemeral environment stack.",
       "type": "string"
     },
+    "Flow": {
+      "additionalProperties": false,
+      "description": "Something that goes from one place to another.",
+      "properties": {
+        "does": {
+          "description": "What it does: `writes`, `reads`, `copies`. The drawing has a key for each.",
+          "type": "string"
+        },
+        "from": {
+          "description": "The user, or one of the places.",
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "does"
+      ],
+      "type": "object"
+    },
+    "Follow": {
+      "additionalProperties": false,
+      "description": "One real case, followed from end to end: an invoice, a download, a person.",
+      "properties": {
+        "rows": {
+          "items": {
+            "$ref": "#/$defs/FollowRow"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "FollowRow": {
+      "additionalProperties": false,
+      "description": "One moment of the case that is followed.",
+      "properties": {
+        "at": {
+          "description": "`10:02:11`, `30 s`, `If not`.",
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "what": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "what"
+      ],
+      "type": "object"
+    },
+    "How": {
+      "additionalProperties": false,
+      "description": "How it works, for somebody who does not know the subject.",
+      "properties": {
+        "follow": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Follow"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HowParts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HowParts": {
+      "additionalProperties": false,
+      "description": "The parts it is made of, in the order the thing goes through them.",
+      "properties": {
+        "parts": {
+          "items": {
+            "$ref": "#/$defs/Piece"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "parts"
+      ],
+      "type": "object"
+    },
+    "KeyDate": {
+      "additionalProperties": false,
+      "description": "The date a plan is about.",
+      "properties": {
+        "name": {
+          "description": "What happens then, in one word: `Opens`, `When`.",
+          "type": "string"
+        },
+        "on": {
+          "type": "string"
+        },
+        "until": {
+          "description": "The last day, when it lasts more than one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "on"
+      ],
+      "type": "object"
+    },
+    "Lane": {
+      "additionalProperties": false,
+      "description": "What happens along the line in one of the cases that are compared.",
+      "properties": {
+        "after": {
+          "description": "It shows them when the plan is done, not as they are.",
+          "type": "boolean"
+        },
+        "at": {
+          "description": "Every moment something happens.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "gap": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaneGap"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The empty stretch worth naming."
+        },
+        "name": {
+          "type": "string"
+        },
+        "says": {
+          "description": "What it adds up to: `10 tries`.",
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "says",
+        "at"
+      ],
+      "type": "object"
+    },
+    "LaneGap": {
+      "additionalProperties": false,
+      "description": "A stretch where nothing happens.",
+      "properties": {
+        "from": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "says": {
+          "description": "How long it is: `8 min 32 s`.",
+          "type": "string"
+        },
+        "to": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "says"
+      ],
+      "type": "object"
+    },
+    "LaneTick": {
+      "additionalProperties": false,
+      "description": "A mark under the lanes: `5 min`.",
+      "properties": {
+        "at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "label"
+      ],
+      "type": "object"
+    },
+    "LeftOut": {
+      "additionalProperties": false,
+      "description": "Something somebody could expect from the plan and does not get.",
+      "properties": {
+        "unprotected": {
+          "description": "Leaving it out leaves something without protection.",
+          "type": "boolean"
+        },
+        "what": {
+          "type": "string"
+        },
+        "why": {
+          "description": "Why it is out, and what adding it would cost.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "what",
+        "why"
+      ],
+      "type": "object"
+    },
+    "Limits": {
+      "additionalProperties": false,
+      "description": "Where a plan ends.",
+      "properties": {
+        "left_out": {
+          "items": {
+            "$ref": "#/$defs/LeftOut"
+          },
+          "type": "array"
+        },
+        "same": {
+          "description": "What stays as it is, near what changes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "unchecked": {
+          "items": {
+            "$ref": "#/$defs/Unchecked"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "same"
+      ],
+      "type": "object"
+    },
+    "Outcome": {
+      "additionalProperties": false,
+      "description": "One thing as it is today and as the plan leaves it.",
+      "properties": {
+        "after": {
+          "type": "string"
+        },
+        "checked": {
+          "$ref": "#/$defs/Checked"
+        },
+        "today": {
+          "description": "Absent when there is nothing like it today.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "what": {
+          "type": "string"
+        },
+        "worse": {
+          "description": "It gets worse than it is, and the plan accepts that.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "what",
+        "after",
+        "checked"
+      ],
+      "type": "object"
+    },
+    "Outside": {
+      "additionalProperties": false,
+      "description": "Something a plan touches that is not a file.",
+      "properties": {
+        "count": {
+          "description": "How many there are of `unit`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "note": {
+          "description": "What happens with it: `a lease for 3 years`.",
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "touch": {
+          "$ref": "#/$defs/Touch"
+        },
+        "unit": {
+          "description": "What it is counted as, one of them: `person`, `contract`. Absent for what is not counted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "what": {
+          "description": "`The owner of 812 Defensa`, `The production database`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "what",
+        "note",
+        "touch"
+      ],
+      "type": "object"
+    },
+    "Picture": {
+      "additionalProperties": false,
+      "description": "A drawing, with the conclusion it shows as its title.",
+      "properties": {
+        "draw": {
+          "$ref": "#/$defs/Drawing"
+        },
+        "note": {
+          "description": "What the drawing leaves out, in one line.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "What the reader should see in it: `10 tries today, 38 after`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "draw"
+      ],
+      "type": "object"
+    },
+    "Piece": {
+      "additionalProperties": false,
+      "description": "One part of something, and what the plan does with it.",
+      "properties": {
+        "does": {
+          "description": "What it does here, in a few words.",
+          "type": "string"
+        },
+        "is": {
+          "$ref": "#/$defs/PieceState"
+        },
+        "name": {
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "is",
+        "does"
+      ],
+      "type": "object"
+    },
+    "PieceState": {
+      "description": "What a plan does with a part.",
+      "enum": [
+        "new",
+        "changes",
+        "as_today"
+      ],
+      "type": "string"
+    },
+    "Place": {
+      "additionalProperties": false,
+      "description": "A place on the map.",
+      "properties": {
+        "lat": {
+          "$ref": "#/$defs/Degrees"
+        },
+        "lon": {
+          "$ref": "#/$defs/Degrees"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "lat",
+        "lon"
+      ],
+      "type": "object"
+    },
     "PlanChoice": {
       "additionalProperties": false,
-      "description": "A design choice documented by the planner. Not an engine `Decision`.",
+      "description": "What an agent decided for the person, with what it passed over. Not an engine `Decision`, which\nsomebody answers.",
       "properties": {
-        "alternatives": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
         "answers": {
-          "default": [],
+          "description": "The questions somebody asked that it answers.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
-        "choice": {
-          "type": "string"
+        "compared_on": {
+          "description": "What the options are compared on: `Rent a month`, `Way back`. Each option then gives one\nvalue for each, in this order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "id": {
           "$ref": "#/$defs/TaskId"
         },
+        "others": {
+          "items": {
+            "$ref": "#/$defs/PlanOption"
+          },
+          "type": "array"
+        },
+        "picked": {
+          "$ref": "#/$defs/PlanOption"
+        },
         "question": {
           "type": "string"
         },
-        "why": {
-          "type": "string"
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
         }
       },
       "required": [
         "id",
         "question",
-        "choice",
-        "why"
+        "picked",
+        "others"
+      ],
+      "type": "object"
+    },
+    "PlanOption": {
+      "additionalProperties": false,
+      "description": "One way to settle a choice.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "says": {
+          "description": "Why it was taken, or what it would cost to take it.",
+          "type": "string"
+        },
+        "values": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
       ],
       "type": "object"
     },
     "PlanShape": {
       "additionalProperties": false,
-      "description": "Shared type or interface signature owned by one task and consumed by others via `uses`.",
+      "description": "A type or a signature one step owns and others are built on, through their `uses`.",
       "properties": {
         "code": {
-          "default": null,
           "type": [
             "string",
             "null"
@@ -75,15 +1066,169 @@
       ],
       "type": "object"
     },
-    "TaskChange": {
+    "PlanSources": {
       "additionalProperties": false,
-      "description": "Planned edit within a [`TaskItem`].",
+      "description": "What its author read to write it.",
+      "properties": {
+        "missed": {
+          "description": "What it could not read, and why: `The dashboard: it asks for a sign-in`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "read": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "read"
+      ],
+      "type": "object"
+    },
+    "PlanStep": {
+      "additionalProperties": false,
+      "description": "One piece of a plan: what somebody does, how it is proven and how far it can go back. Not a\nstep of the workflow, which writes, approves or builds the whole plan.",
+      "properties": {
+        "ask_first": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AskFirst"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What a person decides right before it starts."
+        },
+        "changes": {
+          "items": {
+            "$ref": "#/$defs/PlannedChange"
+          },
+          "type": "array"
+        },
+        "criteria": {
+          "items": {
+            "$ref": "#/$defs/TaskCriterion"
+          },
+          "type": "array"
+        },
+        "depends_on": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "does": {
+          "description": "What it does, in one or two sentences anybody understands.",
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "invariants": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "leaves": {
+          "description": "What it leaves in somebody's hands: `The permit, on the wall`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "not_before": {
+          "description": "The first day it can start, when something outside the plan sets it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "description": "The stretch of the plan it belongs to: `Prepare`, `Switch`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "description": "Where an agent may write to build it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "takes": {
+          "description": "How long it takes by its author's guess: `9m`, `2h`, `5d`.",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "undo": {
+          "$ref": "#/$defs/Undo"
+        },
+        "unproven": {
+          "description": "Why nothing of its own fails before the work, when that is so.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uses": {
+          "description": "The shapes of other steps it is built on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "who": {
+          "description": "Who does it, when no agent builds it from this plan: a person, a company, an agent of\nanother step of the workflow.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wording": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Wording"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What it sends or what somebody signs. A yes to the step is a yes to this text."
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "does",
+        "takes"
+      ],
+      "type": "object"
+    },
+    "PlannedChange": {
+      "additionalProperties": false,
+      "description": "An edit planned inside a step.",
       "properties": {
         "at": {
+          "description": "The file.",
           "type": "string"
         },
         "code": {
-          "default": null,
           "type": [
             "string",
             "null"
@@ -98,6 +1243,251 @@
         "what"
       ],
       "type": "object"
+    },
+    "Risk": {
+      "additionalProperties": false,
+      "description": "Something that can go wrong. All three are written: a risk nobody would notice, or that nobody\nknows how to answer, is not yet thought through.",
+      "properties": {
+        "shows": {
+          "description": "How somebody would notice.",
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "then": {
+          "description": "What is done then.",
+          "type": "string"
+        },
+        "what": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "what",
+        "shows",
+        "then"
+      ],
+      "type": "object"
+    },
+    "RouteDay": {
+      "additionalProperties": false,
+      "description": "One day of a route.",
+      "properties": {
+        "name": {
+          "description": "`Wed 14`.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The places it goes through, by name.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rows": {
+          "items": {
+            "$ref": "#/$defs/RouteRow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "RouteRow": {
+      "additionalProperties": false,
+      "description": "One thing of a day.",
+      "properties": {
+        "at": {
+          "description": "`11:40`.",
+          "type": "string"
+        },
+        "place": {
+          "description": "Where it happens, when the map marks it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "what": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "what"
+      ],
+      "type": "object"
+    },
+    "Screen": {
+      "additionalProperties": false,
+      "description": "What a screen shows, from top to bottom.",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/ScreenItem"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "items"
+      ],
+      "type": "object"
+    },
+    "ScreenCase": {
+      "additionalProperties": false,
+      "description": "A screen in one of the cases it can be in.",
+      "properties": {
+        "screen": {
+          "$ref": "#/$defs/Screen"
+        },
+        "when": {
+          "description": "`the file is ready`, `it fails`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "when",
+        "screen"
+      ],
+      "type": "object"
+    },
+    "ScreenItem": {
+      "additionalProperties": false,
+      "description": "One line of a screen.",
+      "properties": {
+        "is": {
+          "$ref": "#/$defs/ScreenItemKind"
+        },
+        "says": {
+          "description": "What it says. A row of a table has one text for each cell, and the others have one.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "step": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The step that puts it there."
+        }
+      },
+      "required": [
+        "is",
+        "says"
+      ],
+      "type": "object"
+    },
+    "ScreenItemKind": {
+      "description": "What a line of a screen is.",
+      "oneOf": [
+        {
+          "enum": [
+            "text",
+            "button",
+            "link",
+            "row"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "field",
+          "description": "Somewhere to write or to choose: what it asks and what it holds.",
+          "type": "string"
+        }
+      ]
+    },
+    "Stage": {
+      "additionalProperties": false,
+      "description": "One moment of a move.",
+      "properties": {
+        "flows": {
+          "description": "What goes between the user and the places in this moment.",
+          "items": {
+            "$ref": "#/$defs/Flow"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "says": {
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "way_back": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StageBack"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How far there is a way back from here. Absent for the moment before any change."
+        }
+      },
+      "required": [
+        "name",
+        "says",
+        "flows"
+      ],
+      "type": "object"
+    },
+    "StageBack": {
+      "description": "The way back from one moment of a move.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "`Back in a minute`.",
+          "properties": {
+            "open": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "open"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`No way back from step 7`.",
+          "properties": {
+            "closed": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "closed"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "TaskCriterion": {
       "anyOf": [
@@ -115,11 +1505,9 @@
                 {
                   "type": "null"
                 }
-              ],
-              "default": null
+              ]
             },
             "guard": {
-              "default": false,
               "type": "boolean"
             },
             "proof": {
@@ -150,11 +1538,9 @@
                 {
                   "type": "null"
                 }
-              ],
-              "default": null
+              ]
             },
             "guard": {
-              "default": false,
               "type": "boolean"
             },
             "proof": {
@@ -198,146 +1584,327 @@
           "type": "object"
         }
       ],
-      "description": "Closed set of criterion forms accepted inside a [`TaskItem`] or review finding."
+      "description": "Closed set of criterion forms of a [`PlanStep`](crate::plan::PlanStep) or a review finding."
     },
     "TaskId": {
-      "description": "Identifier of a task inside a tasks document or choice inside a plan.",
+      "description": "Identifier of a step or a choice inside a plan, and of a task inside a spec.",
       "type": "string"
     },
-    "TaskItem": {
+    "Touch": {
+      "description": "What a plan does with something it touches.",
+      "enum": [
+        "new",
+        "changes",
+        "reads"
+      ],
+      "type": "string"
+    },
+    "TreeResult": {
       "additionalProperties": false,
-      "description": "Single task inside a [`TasksDocument`].",
+      "description": "Something that has to be true for the goal.",
       "properties": {
-        "changes": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/TaskChange"
-          },
-          "type": "array"
+        "measure": {
+          "type": "string"
         },
-        "criteria": {
-          "items": {
-            "$ref": "#/$defs/TaskCriterion"
-          },
-          "type": "array"
-        },
-        "depends_on": {
-          "default": [],
+        "steps": {
+          "description": "The steps that bring it about.",
           "items": {
             "$ref": "#/$defs/TaskId"
           },
           "type": "array"
         },
-        "id": {
-          "$ref": "#/$defs/TaskId"
-        },
-        "invariants": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "notes": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "scope": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "title": {
+        "what": {
           "type": "string"
-        },
-        "unproven": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "uses": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         }
       },
       "required": [
-        "id",
+        "what",
+        "measure",
+        "steps"
+      ],
+      "type": "object"
+    },
+    "Unchecked": {
+      "additionalProperties": false,
+      "description": "Something the plan takes for true and nobody checked.",
+      "properties": {
+        "step": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The step that finds out."
+        },
+        "what": {
+          "description": "`That the building has power for the oven`.",
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "what",
+        "why"
+      ],
+      "type": "object"
+    },
+    "Undo": {
+      "description": "How a step goes back.",
+      "oneOf": [
+        {
+          "const": "free",
+          "description": "It goes back at no cost.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Going back costs something, which it says: `the hotel keeps $558`.",
+          "properties": {
+            "costs": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "costs"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Nothing takes it back, and it says why: `the old table misses the newest invoices`.",
+          "properties": {
+            "never": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "never"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Warning": {
+      "additionalProperties": false,
+      "description": "Something to look at before saying yes.",
+      "properties": {
+        "about": {
+          "description": "The part of the plan that says more: `choice:dead-address`, `step:switch`, `2@risks`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "add": {
+          "description": "What the person can add to the plan with one press: `Keep a copy for 90 days`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "what": {
+          "type": "string"
+        },
+        "why": {
+          "description": "What the person has to weigh, or what the plan did about it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "what",
+        "why"
+      ],
+      "type": "object"
+    },
+    "Why": {
+      "additionalProperties": false,
+      "description": "Why it is worth doing now.",
+      "properties": {
+        "from": {
+          "description": "Where the reason comes from: a file with its line, a ticket, a message.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "from"
+      ],
+      "type": "object"
+    },
+    "Wording": {
+      "additionalProperties": false,
+      "description": "A text that goes out word for word: an email, the terms of a contract. One paragraph a line.",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "title": {
+          "description": "What it is: `The email`, `What you sign`.",
+          "type": "string"
+        }
+      },
+      "required": [
         "title",
-        "scope",
-        "criteria"
+        "text"
       ],
       "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Plan document submitted by a planning node or a `plan: self` session.",
+  "description": "What an agent proposes to do. Not the plan as a person reads it, which the daemon words from\nthis one.",
   "properties": {
     "choices": {
-      "default": [],
       "items": {
         "$ref": "#/$defs/PlanChoice"
       },
       "type": "array"
     },
-    "description": {
-      "default": null,
-      "type": [
-        "string",
-        "null"
+    "claim": {
+      "description": "What is true when it is done, in one sentence somebody can check later.",
+      "type": "string"
+    },
+    "date": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/KeyDate"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The date the plan is about: an opening, a trip."
+    },
+    "how": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/How"
+        },
+        {
+          "type": "null"
+        }
       ]
     },
-    "design": {
-      "default": null,
-      "type": [
-        "string",
-        "null"
-      ]
+    "limits": {
+      "$ref": "#/$defs/Limits"
     },
-    "out_of_scope": {
-      "default": [],
+    "look_first": {
+      "description": "What deserves a look before the yes, three at most: what has no way back, what stays\nunprotected, what only the person can know.",
       "items": {
-        "type": "string"
+        "$ref": "#/$defs/Warning"
       },
       "type": "array"
     },
-    "risks": {
-      "default": [],
+    "meanwhile": {
+      "description": "What stays true from the yes until the next question: `The old database keeps serving\neveryone.`, `Nothing is signed or paid yet.`",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "money": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Budget"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What is paid besides the work of the agents."
+    },
+    "outcomes": {
       "items": {
-        "type": "string"
+        "$ref": "#/$defs/Outcome"
+      },
+      "type": "array"
+    },
+    "outside": {
+      "description": "What it touches that is not a file of the repository: people, companies, services.",
+      "items": {
+        "$ref": "#/$defs/Outside"
+      },
+      "type": "array"
+    },
+    "picture": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Picture"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "risks": {
+      "items": {
+        "$ref": "#/$defs/Risk"
       },
       "type": "array"
     },
     "shapes": {
-      "default": [],
+      "description": "The types and signatures one step leaves to others.",
       "items": {
         "$ref": "#/$defs/PlanShape"
       },
       "type": "array"
     },
-    "summary": {
-      "type": "string"
+    "sources": {
+      "$ref": "#/$defs/PlanSources"
     },
-    "tasks": {
+    "starts": {
+      "description": "The day the first step can start. Only a plan that happens on dates has one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "steps": {
       "items": {
-        "$ref": "#/$defs/TaskItem"
+        "$ref": "#/$defs/PlanStep"
       },
       "type": "array"
+    },
+    "way_back": {
+      "description": "How all of it goes back while it still can: `one revert`, `one switch, in a minute`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "why": {
+      "$ref": "#/$defs/Why"
+    },
+    "work_cost": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Amount"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What the agents' work may cost, as its author guesses it. Earlier runs say it better, and\nthen nobody reads this one."
     }
   },
   "required": [
-    "summary",
-    "tasks"
+    "claim",
+    "why",
+    "steps",
+    "limits",
+    "sources"
   ],
-  "title": "TasksDocument",
+  "title": "PlanDocument",
   "type": "object"
 }

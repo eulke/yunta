@@ -172,6 +172,7 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
         menu: vec![option("retry", "Retry step"), option("stop", "Stop run")],
         recommendation: None,
         plan: None,
+        card: None,
         questions: None,
         document_deliverers: BTreeMap::new(),
         base_criteria: Vec::new(),

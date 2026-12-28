@@ -400,7 +400,7 @@ class Driver {
   /** Opens the evidence of `part`, or what the thread shows of it. */
   private async open({ part, passage, removed }: ScriptPlace) {
     switch (part.kind) {
-      case "task":
+      case "step":
         await this.uncover();
         await this.click(this.inTheThread(part));
         return;
@@ -433,13 +433,13 @@ class Driver {
     }
   }
 
-  private inTheThread(part: Extract<Part, { kind: "task" | "choice" }>): HTMLElement {
+  private inTheThread(part: Extract<Part, { kind: "step" | "choice" }>): HTMLElement {
     const title = {
       cap: "Cap the delay at one minute",
       overflow: "Stop the overflow at attempt 64",
     };
     const says =
-      part.kind === "task" ? title[part.task as keyof typeof title] : "Where does the cap live?";
+      part.kind === "step" ? title[part.step as keyof typeof title] : "Where does the cap live?";
     const rows = all(".run-card button.run-row");
     return found(
       rows.find((row) => words(row).includes(says)),

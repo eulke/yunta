@@ -1,0 +1,653 @@
+{
+  "claim": "A customer downloads any months of invoices in one file",
+  "why": {
+    "reason": "Support sends these files by hand: 212 requests in November, about 9 hours of work. Customers wait a day for each one.",
+    "from": [
+      "help desk, November",
+      "web/src/invoices/List.tsx"
+    ]
+  },
+  "picture": {
+    "title": "The invoices page gets one button and one small panel",
+    "draw": {
+      "kind": "screens",
+      "today": {
+        "name": "Invoices",
+        "items": [
+          {
+            "is": "field",
+            "says": [
+              "All, 2026"
+            ]
+          },
+          {
+            "is": "row",
+            "says": [
+              "No. 4,412",
+              "29 Dec",
+              "$180.00"
+            ]
+          },
+          {
+            "is": "row",
+            "says": [
+              "No. 4,409",
+              "24 Dec",
+              "$64.00"
+            ]
+          },
+          {
+            "is": "row",
+            "says": [
+              "No. 4,398",
+              "21 Dec",
+              "$180.00"
+            ]
+          },
+          {
+            "is": "row",
+            "says": [
+              "No. 4,391",
+              "17 Dec",
+              "$92.50"
+            ]
+          },
+          {
+            "is": "row",
+            "says": [
+              "No. 4,377",
+              "14 Dec",
+              "$180.00"
+            ]
+          },
+          {
+            "is": "row",
+            "says": [
+              "No. 4,370",
+              "10 Dec",
+              "$64.00"
+            ]
+          }
+        ]
+      },
+      "after": [
+        {
+          "when": "the file is ready",
+          "screen": {
+            "name": "Invoices",
+            "items": [
+              {
+                "is": "button",
+                "says": [
+                  "Download"
+                ],
+                "step": "panel"
+              },
+              {
+                "is": "field",
+                "says": [
+                  "From October to December"
+                ]
+              },
+              {
+                "is": "button",
+                "says": [
+                  "Make the file"
+                ],
+                "step": "build"
+              },
+              {
+                "is": "link",
+                "says": [
+                  "invoices.pdf, 41 invoices"
+                ],
+                "step": "build"
+              },
+              {
+                "is": "text",
+                "says": [
+                  "The link works for 7 days."
+                ],
+                "step": "clean"
+              },
+              {
+                "is": "row",
+                "says": [
+                  "No. 4,412",
+                  "29 Dec",
+                  "$180.00"
+                ]
+              },
+              {
+                "is": "row",
+                "says": [
+                  "No. 4,409",
+                  "24 Dec",
+                  "$64.00"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "when": "there is nothing in those months",
+          "screen": {
+            "name": "Invoices",
+            "items": [
+              {
+                "is": "button",
+                "says": [
+                  "Download"
+                ],
+                "step": "panel"
+              },
+              {
+                "is": "field",
+                "says": [
+                  "From October to December"
+                ]
+              },
+              {
+                "is": "button",
+                "says": [
+                  "Make the file"
+                ],
+                "step": "build"
+              },
+              {
+                "is": "text",
+                "says": [
+                  "There are no invoices from October to December. Your first one is from 3 May."
+                ],
+                "step": "panel"
+              },
+              {
+                "is": "row",
+                "says": [
+                  "No. 4,412",
+                  "29 Dec",
+                  "$180.00"
+                ]
+              },
+              {
+                "is": "row",
+                "says": [
+                  "No. 4,409",
+                  "24 Dec",
+                  "$64.00"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "when": "it takes long",
+          "screen": {
+            "name": "Invoices",
+            "items": [
+              {
+                "is": "button",
+                "says": [
+                  "Download"
+                ],
+                "step": "panel"
+              },
+              {
+                "is": "field",
+                "says": [
+                  "From October to December"
+                ]
+              },
+              {
+                "is": "button",
+                "says": [
+                  "Make the file"
+                ],
+                "step": "build"
+              },
+              {
+                "is": "text",
+                "says": [
+                  "Still working on it. You can close this page: the link goes to your email."
+                ],
+                "step": "email"
+              },
+              {
+                "is": "row",
+                "says": [
+                  "No. 4,412",
+                  "29 Dec",
+                  "$180.00"
+                ]
+              },
+              {
+                "is": "row",
+                "says": [
+                  "No. 4,409",
+                  "24 Dec",
+                  "$64.00"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "when": "it fails",
+          "screen": {
+            "name": "Invoices",
+            "items": [
+              {
+                "is": "button",
+                "says": [
+                  "Download"
+                ],
+                "step": "panel"
+              },
+              {
+                "is": "field",
+                "says": [
+                  "From October to December"
+                ]
+              },
+              {
+                "is": "button",
+                "says": [
+                  "Make the file"
+                ],
+                "step": "build"
+              },
+              {
+                "is": "text",
+                "says": [
+                  "We could not make the file. Nothing was lost. Try again, or write to support."
+                ],
+                "step": "panel"
+              },
+              {
+                "is": "row",
+                "says": [
+                  "No. 4,412",
+                  "29 Dec",
+                  "$180.00"
+                ]
+              },
+              {
+                "is": "row",
+                "says": [
+                  "No. 4,409",
+                  "24 Dec",
+                  "$64.00"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "look_first": [
+    {
+      "what": "Anyone who has the link can open the file, for 7 days.",
+      "why": "Customers forward it to their accountant, who has no account here. You decide if that is fine.",
+      "about": "choice:link"
+    }
+  ],
+  "outcomes": [
+    {
+      "what": "Getting three months of invoices",
+      "today": "write to support, wait a day",
+      "after": "about 8 seconds",
+      "checked": {
+        "step": "build"
+      }
+    },
+    {
+      "what": "Support time",
+      "today": "9 hours a month",
+      "after": "close to none",
+      "checked": "Counted again in February"
+    },
+    {
+      "what": "The panel on a phone",
+      "after": "one hand, no zoom",
+      "checked": "You look at it"
+    }
+  ],
+  "how": {
+    "parts": {
+      "title": "Three new parts work beside the page, so the page never waits",
+      "parts": [
+        {
+          "name": "Invoices page",
+          "is": "changes",
+          "does": "asks for the months",
+          "steps": [
+            "panel"
+          ]
+        },
+        {
+          "name": "Queue",
+          "is": "new",
+          "does": "holds each request",
+          "steps": [
+            "build"
+          ]
+        },
+        {
+          "name": "Builder",
+          "is": "new",
+          "does": "joins the invoices into one PDF",
+          "steps": [
+            "build"
+          ]
+        },
+        {
+          "name": "File store",
+          "is": "as_today",
+          "does": "keeps it for 7 days",
+          "steps": [
+            "clean"
+          ]
+        },
+        {
+          "name": "Email",
+          "is": "new",
+          "does": "only after 30 seconds",
+          "steps": [
+            "email"
+          ]
+        }
+      ]
+    },
+    "follow": {
+      "title": "Follow one download",
+      "rows": [
+        {
+          "at": "Ana",
+          "what": "needs October to December for their accountant and presses Download.",
+          "steps": [
+            "panel"
+          ]
+        },
+        {
+          "at": "0 s",
+          "what": "The panel already shows the last three months. Ana presses Make the file.",
+          "steps": [
+            "panel"
+          ]
+        },
+        {
+          "at": "8 s",
+          "what": "41 invoices become one PDF, one page each. The link appears in the panel.",
+          "steps": [
+            "build"
+          ]
+        },
+        {
+          "at": "30 s",
+          "what": "If it takes longer, Ana can leave: the link arrives by email.",
+          "steps": [
+            "email"
+          ]
+        },
+        {
+          "at": "7 days",
+          "what": "The link stops working and the file is deleted.",
+          "steps": [
+            "clean"
+          ]
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "panel",
+      "title": "Add the button and its panel",
+      "does": "A button over the list opens a panel with two months to choose. It also draws the three cases that go wrong.",
+      "takes": "16m",
+      "scope": [
+        "web/src/invoices/**"
+      ],
+      "criteria": [
+        {
+          "cmd": "npx vitest run Download",
+          "proves": "The panel gives a link to the file",
+          "proof": [
+            "web/src/invoices/Download.test.tsx"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "web/src/invoices/List.tsx",
+          "what": "A button over the list opens a panel with two months to choose. It also draws the three cases that go wrong.",
+          "code": "<Filters />\n<Download months={lastThree} />"
+        },
+        {
+          "at": "web/src/invoices/Download.test.tsx",
+          "what": "The test of this step",
+          "code": "await press(\"Download\"); await press(\"Make the file\");\nexpect(screen.getByRole(\"link\")).toHaveText(\"invoices.pdf\")"
+        }
+      ]
+    },
+    {
+      "id": "build",
+      "title": "Build the file in the background",
+      "does": "Puts the request in a queue and joins the invoices into one PDF. The page never waits for it.",
+      "takes": "20m",
+      "scope": [
+        "src/exports/**",
+        "tests/exports.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "cargo test --test exports builds_41_pages",
+          "proves": "41 invoices become 41 pages",
+          "proof": [
+            "tests/exports.rs"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "src/exports/build.rs",
+          "what": "Puts the request in a queue and joins the invoices into one PDF. The page never waits for it.",
+          "code": "for invoice in store.of(customer).between(from, to) {\n    pdf.append(invoice.page()?);\n}"
+        },
+        {
+          "at": "tests/exports.rs",
+          "what": "The test of this step",
+          "code": "assert_eq!(pages_of(file), 41);"
+        }
+      ]
+    },
+    {
+      "id": "email",
+      "title": "Send the link by email when it takes long",
+      "does": "After 30 seconds the panel says so, and the link goes by email.",
+      "takes": "9m",
+      "scope": [
+        "src/mail/export_ready.rs",
+        "tests/exports.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "cargo test --test exports emails_after_30_seconds",
+          "proves": "One email goes out when it takes over 30 seconds",
+          "proof": [
+            "tests/exports.rs"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "src/mail/export_ready.rs",
+          "what": "After 30 seconds the panel says so, and the link goes by email.",
+          "code": "if started.elapsed() > PATIENCE { mail.send(link)?; }"
+        },
+        {
+          "at": "tests/exports.rs",
+          "what": "The test of this step",
+          "code": "assert_eq!(mails_sent_after(31), 1);"
+        }
+      ],
+      "depends_on": [
+        "build"
+      ]
+    },
+    {
+      "id": "clean",
+      "title": "Delete each file after 7 days",
+      "does": "A daily job deletes the files older than 7 days, and their links with them.",
+      "takes": "6m",
+      "scope": [
+        "jobs/clean_exports.rs",
+        "tests/exports.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "cargo test --test exports link_ends_after_7_days",
+          "proves": "A link from 8 days ago no longer opens",
+          "proof": [
+            "tests/exports.rs"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "jobs/clean_exports.rs",
+          "what": "A daily job deletes the files older than 7 days, and their links with them.",
+          "code": "exports.older_than(days(7)).delete().await?;"
+        },
+        {
+          "at": "tests/exports.rs",
+          "what": "The test of this step",
+          "code": "assert!(open(link_from(8.days_ago())).is_gone());"
+        }
+      ],
+      "depends_on": [
+        "build"
+      ]
+    }
+  ],
+  "work_cost": 3,
+  "way_back": "one revert, and the links already sent stop working",
+  "meanwhile": "Customers see nothing until you ship.",
+  "outside": [
+    {
+      "what": "The invoices page",
+      "note": "one button and one panel",
+      "touch": "changes",
+      "unit": "screen",
+      "steps": [
+        "panel"
+      ]
+    },
+    {
+      "what": "An email to the customer",
+      "note": "only when the file takes long",
+      "touch": "new",
+      "steps": [
+        "email"
+      ]
+    }
+  ],
+  "choices": [
+    {
+      "id": "link",
+      "question": "Who can open the link?",
+      "picked": {
+        "name": "Anyone who has it, for 7 days",
+        "says": "Accountants get it forwarded and have no account here."
+      },
+      "others": [
+        {
+          "name": "Only after signing in",
+          "says": "Safest. Accountants would keep writing to support."
+        },
+        {
+          "name": "Anyone, with a code",
+          "says": "The customer tells their accountant the code. Safer, and one more thing to lose."
+        }
+      ],
+      "steps": [
+        "build",
+        "clean"
+      ]
+    },
+    {
+      "id": "file",
+      "question": "What kind of file?",
+      "picked": {
+        "name": "One PDF, a page per invoice",
+        "says": "It opens on any phone and prints in order."
+      },
+      "others": [
+        {
+          "name": "A folder with one PDF each",
+          "says": "Phones open it badly."
+        },
+        {
+          "name": "A spreadsheet",
+          "says": "Accountants asked for the invoices, not the numbers."
+        }
+      ],
+      "steps": [
+        "build"
+      ]
+    }
+  ],
+  "risks": [
+    {
+      "what": "The file holds an invoice of another customer",
+      "shows": "A test builds the files of two customers at once and reads every page.",
+      "then": "The button is turned off in a minute, and the files made that day are deleted.",
+      "steps": [
+        "build"
+      ]
+    },
+    {
+      "what": "Thousands of invoices take too long",
+      "shows": "A file takes over 5 minutes.",
+      "then": "It is cut by year, and the email brings one link for each.",
+      "steps": [
+        "build",
+        "email"
+      ]
+    }
+  ],
+  "limits": {
+    "same": [
+      "The list, its filters, and what each invoice says."
+    ],
+    "left_out": [
+      {
+        "what": "The phone app",
+        "why": "It has 3% of the visits. It can use the same file later."
+      },
+      {
+        "what": "A limit on how many files one person asks for",
+        "why": "It adds about 5 minutes. Without it, nothing stops a thousand requests in a row.",
+        "unprotected": true
+      }
+    ],
+    "unchecked": [
+      {
+        "what": "That invoices before 2021 have a PDF",
+        "why": "That store could not be read from here. The file lists on its first page the ones it could not find.",
+        "step": "build"
+      }
+    ]
+  },
+  "sources": {
+    "read": [
+      "web/src/invoices (9 files)",
+      "src/exports",
+      "the help desk, November"
+    ],
+    "missed": [
+      "The invoices from before 2021"
+    ]
+  }
+}

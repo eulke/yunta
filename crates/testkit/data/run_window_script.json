@@ -137,6 +137,7 @@
         "decision": "01J0000000000000000000P1AN",
         "headline": "2 tasks",
         "summary": "Caps the delay and stops the overflow.",
+        "card": { "title": "Plan", "blocks": [] },
         "tasks": [],
         "choices": []
       }
@@ -626,6 +627,7 @@
         "standing": "replaced",
         "headline": "2 tasks",
         "summary": "",
+        "card": { "title": "Plan, round 1", "says": "replaced by round 2", "blocks": [] },
         "tasks": [],
         "choices": []
       }
@@ -641,6 +643,7 @@
         "standing": "building",
         "headline": "2 tasks",
         "summary": "",
+        "card": { "title": "Building the plan", "blocks": [] },
         "tasks": [],
         "choices": []
       }
@@ -656,6 +659,7 @@
         "standing": "built",
         "headline": "2 tasks",
         "summary": "",
+        "card": { "title": "Plan built", "blocks": [] },
         "tasks": [],
         "choices": []
       }
@@ -973,31 +977,36 @@
       ],
       "recommendation": { "by": "review", "option": "approve", "reason": "It covers the request." },
       "plan": {
-        "summary": "Caps the delay and stops the overflow.",
-        "choices": [
-          {
-            "id": "where",
-            "question": "Where does the limit live?",
-            "choice": "In a constant",
-            "alternatives": ["In a setting"],
-            "why": "Nobody asked to change it."
-          }
-        ],
-        "tasks": [
+        "claim": "Caps the delay and stops the overflow.",
+        "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
+        "steps": [
           {
             "id": "cap",
             "title": "Cap the delay at one minute",
+            "does": "Takes the smaller of the doubled delay and one constant.",
+            "takes": "9m",
             "scope": ["src/retry.rs"],
             "criteria": [{ "cmd": "cargo test cap", "proves": "no delay is over a minute" }]
           },
           {
             "id": "overflow",
             "title": "Stop the overflow at attempt 64",
+            "does": "Checks the doubling.",
+            "takes": "8m",
             "scope": ["src/retry.rs"],
-            "criteria": [],
             "unproven": "It is not covered."
           }
-        ]
+        ],
+        "choices": [
+          {
+            "id": "where",
+            "question": "Where does the limit live?",
+            "picked": { "name": "In a constant", "says": "Nobody asked to change it." },
+            "others": [{ "name": "In a setting", "says": "It adds a screen." }]
+          }
+        ],
+        "limits": { "same": ["The first delays."] },
+        "sources": { "read": ["src/retry.rs"] }
       }
     },
     "plan_noted": {
@@ -1017,7 +1026,7 @@
           "next_task_count": 2,
           "note_routing": [
             {
-              "part": { "kind": "task", "task": "cap" },
+              "part": { "kind": "step", "step": "cap" },
               "target_kind": "task",
               "target_name": "cap",
               "builder_cannot_edit_proof": false
@@ -1034,7 +1043,7 @@
           "max_rounds": 3,
           "note_routing": [
             {
-              "part": { "kind": "task", "task": "cap" },
+              "part": { "kind": "step", "step": "cap" },
               "target_kind": "node",
               "target_name": "plan",
               "builder_cannot_edit_proof": false
@@ -1044,38 +1053,43 @@
       ],
       "recommendation": { "by": "review", "option": "approve", "reason": "It covers the request." },
       "plan": {
-        "summary": "Caps the delay and stops the overflow.",
-        "choices": [
-          {
-            "id": "where",
-            "question": "Where does the limit live?",
-            "choice": "In a constant",
-            "alternatives": ["In a setting"],
-            "why": "Nobody asked to change it."
-          }
-        ],
-        "tasks": [
+        "claim": "Caps the delay and stops the overflow.",
+        "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
+        "steps": [
           {
             "id": "cap",
             "title": "Cap the delay at one minute",
+            "does": "Takes the smaller of the doubled delay and one constant.",
+            "takes": "9m",
             "scope": ["src/retry.rs"],
             "criteria": [{ "cmd": "cargo test cap", "proves": "no delay is over a minute" }]
           },
           {
             "id": "overflow",
             "title": "Stop the overflow at attempt 64",
+            "does": "Checks the doubling.",
+            "takes": "8m",
             "scope": ["src/retry.rs"],
-            "criteria": [],
             "unproven": "It is not covered."
           }
-        ]
+        ],
+        "choices": [
+          {
+            "id": "where",
+            "question": "Where does the limit live?",
+            "picked": { "name": "In a constant", "says": "Nobody asked to change it." },
+            "others": [{ "name": "In a setting", "says": "It adds a screen." }]
+          }
+        ],
+        "limits": { "same": ["The first delays."] },
+        "sources": { "read": ["src/retry.rs"] }
       },
       "notes": [
         {
           "index": 0,
           "author": "ana",
           "mine": true,
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant.",
           "state": "pending"
         }
@@ -1098,7 +1112,7 @@
           "next_task_count": 2,
           "note_routing": [
             {
-              "part": { "kind": "task", "task": "cap" },
+              "part": { "kind": "step", "step": "cap" },
               "target_kind": "task",
               "target_name": "cap",
               "builder_cannot_edit_proof": false
@@ -1114,7 +1128,7 @@
           "next_round": 1,
           "note_routing": [
             {
-              "part": { "kind": "task", "task": "cap" },
+              "part": { "kind": "step", "step": "cap" },
               "target_kind": "node",
               "target_name": "plan",
               "builder_cannot_edit_proof": false
@@ -1124,37 +1138,42 @@
       ],
       "recommendation": { "by": "review", "option": "approve", "reason": "It covers the request." },
       "plan": {
-        "summary": "Caps the delay and stops the overflow.",
-        "choices": [
-          {
-            "id": "where",
-            "question": "Where does the limit live?",
-            "choice": "In a constant",
-            "alternatives": ["In a setting"],
-            "why": "Nobody asked to change it."
-          }
-        ],
-        "tasks": [
+        "claim": "Caps the delay and stops the overflow.",
+        "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
+        "steps": [
           {
             "id": "cap",
             "title": "Cap the delay at one minute",
+            "does": "Takes the smaller of the doubled delay and one constant.",
+            "takes": "9m",
             "scope": ["src/retry.rs"],
             "criteria": [{ "cmd": "cargo test cap", "proves": "no delay is over a minute" }]
           },
           {
             "id": "overflow",
             "title": "Stop the overflow at attempt 64",
+            "does": "Checks the doubling.",
+            "takes": "8m",
             "scope": ["src/retry.rs"],
-            "criteria": [],
             "unproven": "It is not covered."
           }
-        ]
+        ],
+        "choices": [
+          {
+            "id": "where",
+            "question": "Where does the limit live?",
+            "picked": { "name": "In a constant", "says": "Nobody asked to change it." },
+            "others": [{ "name": "In a setting", "says": "It adds a screen." }]
+          }
+        ],
+        "limits": { "same": ["The first delays."] },
+        "sources": { "read": ["src/retry.rs"] }
       },
       "notes": [
         {
           "index": 0,
           "author": "leo",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Keep attempts 0 to 4 as they are.",
           "state": "pending"
         }
@@ -1555,31 +1574,36 @@
         { "option": "deny", "offered": true, "recommended": false, "label": "Keep it out" }
       ],
       "plan": {
-        "summary": "Caps the delay and stops the overflow.",
-        "choices": [
-          {
-            "id": "where",
-            "question": "Where does the limit live?",
-            "choice": "In a constant",
-            "alternatives": ["In a setting"],
-            "why": "Nobody asked to change it."
-          }
-        ],
-        "tasks": [
+        "claim": "Caps the delay and stops the overflow.",
+        "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
+        "steps": [
           {
             "id": "cap",
             "title": "Cap the delay at one minute",
+            "does": "Takes the smaller of the doubled delay and one constant.",
+            "takes": "9m",
             "scope": ["src/retry.rs"],
             "criteria": [{ "cmd": "cargo test cap", "proves": "no delay is over a minute" }]
           },
           {
             "id": "overflow",
             "title": "Stop the overflow at attempt 64",
+            "does": "Checks the doubling.",
+            "takes": "8m",
             "scope": ["src/retry.rs"],
-            "criteria": [],
             "unproven": "It is not covered."
           }
-        ]
+        ],
+        "choices": [
+          {
+            "id": "where",
+            "question": "Where does the limit live?",
+            "picked": { "name": "In a constant", "says": "Nobody asked to change it." },
+            "others": [{ "name": "In a setting", "says": "It adds a screen." }]
+          }
+        ],
+        "limits": { "same": ["The first delays."] },
+        "sources": { "read": ["src/retry.rs"] }
       }
     },
     "refund": {
@@ -4438,20 +4462,20 @@
         },
         {
           "step": "quote_offers",
-          "part": { "kind": "task", "task": "overflow" },
+          "part": { "kind": "step", "step": "overflow" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Stop the overflow at attempt 64",
           "says": "Quote in note"
         },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "overflow" },
+          "part": { "kind": "step", "step": "overflow" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Stop the overflow at attempt 64"
         },
         {
           "step": "quote_offers",
-          "part": { "kind": "task", "task": "overflow" },
+          "part": { "kind": "step", "step": "overflow" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Stop the overflow at attempt 64",
           "says": "Quoted in note"
@@ -4473,8 +4497,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -4593,7 +4617,7 @@
           "accepted": false,
           "blocked": "Open the places left, or say that you go on without them."
         },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
         {
           "step": "confirmation_shows",
           "unopened": ["Stop the overflow at attempt 64", "Choices made for you"]
@@ -4611,7 +4635,7 @@
         },
         { "step": "answered", "to": "building" },
         { "step": "box_shows", "to": "To cap · builder" },
-        { "step": "marked_opened", "places": ["overview", "task:cap"] }
+        { "step": "marked_opened", "places": ["overview", "step:cap"] }
       ]
     },
     {
@@ -4620,8 +4644,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -4658,12 +4682,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -4671,7 +4695,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "hold_reads" },
@@ -4710,12 +4734,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -4723,7 +4747,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "hold_reads" },
@@ -4753,12 +4777,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -4766,7 +4790,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "press", "button": "Adjust plan" },
@@ -4807,11 +4831,11 @@
       "at": "plan_gate_noted",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "remove_note", "place": "task cap", "words": "Name the constant." },
-        { "step": "note_sent", "part": { "kind": "task", "task": "cap" }, "text": "" },
+        { "step": "note_sent", "part": { "kind": "step", "step": "cap" }, "text": "" },
         { "step": "press", "button": "Adjust plan" },
         {
           "step": "confirmation_shows",
@@ -4837,7 +4861,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -4845,7 +4869,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "go_to", "decision": "01J00000000000000000REFVND" },
@@ -4873,12 +4897,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -4886,7 +4910,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "press", "button": "Adjust plan" },
@@ -4916,12 +4940,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -4929,7 +4953,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "press", "button": "Adjust plan" },
@@ -4951,12 +4975,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -4964,7 +4988,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "hold_reads" },
@@ -4995,12 +5019,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -5008,7 +5032,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "hold_reads" },
@@ -5033,8 +5057,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "hold_reads" },
         { "step": "press", "button": "Approve plan" },
@@ -5076,8 +5100,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "hold_reads" },
         { "step": "press", "button": "Approve plan" },
@@ -5106,8 +5130,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "hold_reads" },
         { "step": "press", "button": "Approve plan" },
@@ -5162,8 +5186,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -5203,8 +5227,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -5255,8 +5279,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -5319,8 +5343,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -5344,8 +5368,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -5372,8 +5396,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -5407,8 +5431,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -5451,8 +5475,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -5482,8 +5506,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -5520,8 +5544,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -5570,8 +5594,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -5886,7 +5910,7 @@
         { "step": "write", "text": "Make it a setting." },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -5960,7 +5984,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -5968,7 +5992,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         {
@@ -5991,7 +6015,7 @@
         { "step": "drop_quote" },
         { "step": "box_shows", "quote": "", "text": "Name the constant." },
         { "step": "remove_note", "place": "task cap", "words": "Name the constant." },
-        { "step": "note_sent", "part": { "kind": "task", "task": "cap" }, "text": "" },
+        { "step": "note_sent", "part": { "kind": "step", "step": "cap" }, "text": "" },
         { "step": "note_kept", "to": "plan_gate_without_the_note" },
         { "step": "box_shows", "notes": [] }
       ]
@@ -6008,7 +6032,7 @@
         { "step": "reads_sent", "methods": ["run.get", "run.thread", "decision.get"] },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -6016,7 +6040,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "note_kept", "to": "plan_gate_noted" },
@@ -6032,7 +6056,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -6040,7 +6064,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "refuse", "code": "refused", "fix": "Shorten it." },
@@ -6062,7 +6086,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -6070,7 +6094,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "link", "state": "offline" },
@@ -6097,7 +6121,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -6105,7 +6129,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "run_moves", "to": "building" },
@@ -6155,12 +6179,12 @@
       "at": "plan_gate_noted_by_leo",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -6168,14 +6192,14 @@
         { "step": "press", "button": "Adjust plan with this note" },
         {
           "step": "words_read",
-          "notes": [{ "part": { "kind": "task", "task": "cap" }, "text": "Name the constant." }]
+          "notes": [{ "part": { "kind": "step", "step": "cap" }, "text": "Name the constant." }]
         },
         {
           "step": "words_would_go",
           "by_option": {
             "adjust": [
               {
-                "part": { "kind": "task", "task": "cap" },
+                "part": { "kind": "step", "step": "cap" },
                 "target_kind": "node",
                 "target_name": "plan",
                 "builder_cannot_edit_proof": false
@@ -6201,7 +6225,7 @@
           "step": "answer_sent",
           "decision": "01J0000000000000000000P1AN",
           "option": "adjust",
-          "notes": [{ "part": { "kind": "task", "task": "cap" }, "text": "Name the constant." }],
+          "notes": [{ "part": { "kind": "step", "step": "cap" }, "text": "Name the constant." }],
           "revision": 11
         }
       ]
@@ -6212,12 +6236,12 @@
       "at": "plan_gate_noted",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -6226,7 +6250,7 @@
         {
           "step": "words_read",
           "notes": [
-            { "part": { "kind": "task", "task": "cap" }, "text": "Name the constant MAX_ATTEMPTS." }
+            { "part": { "kind": "step", "step": "cap" }, "text": "Name the constant MAX_ATTEMPTS." }
           ]
         },
         {
@@ -6234,7 +6258,7 @@
           "by_option": {
             "adjust": [
               {
-                "part": { "kind": "task", "task": "cap" },
+                "part": { "kind": "step", "step": "cap" },
                 "target_kind": "node",
                 "target_name": "plan",
                 "builder_cannot_edit_proof": false
@@ -6260,7 +6284,7 @@
           "decision": "01J0000000000000000000P1AN",
           "option": "adjust",
           "notes": [
-            { "part": { "kind": "task", "task": "cap" }, "text": "Name the constant MAX_ATTEMPTS." }
+            { "part": { "kind": "step", "step": "cap" }, "text": "Name the constant MAX_ATTEMPTS." }
           ],
           "revision": 11
         }
@@ -6274,7 +6298,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -6282,13 +6306,13 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "refuse", "code": "refused", "fix": "Shorten it." },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -6296,7 +6320,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Prove attempt 64."
         },
         { "step": "refuse", "code": "refused", "fix": "Shorten it." },
@@ -6394,12 +6418,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -6496,14 +6520,14 @@
         { "step": "confirmation_shows", "confirm": "Approve plan" },
         {
           "step": "quote_offers",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute",
           "says": "Quote in note"
         },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -6519,14 +6543,14 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
         { "step": "press", "button": "Adjust plan with this note" },
         {
           "step": "words_read",
-          "notes": [{ "part": { "kind": "task", "task": "cap" }, "text": "See the quoted line." }]
+          "notes": [{ "part": { "kind": "step", "step": "cap" }, "text": "See the quoted line." }]
         }
       ]
     },
@@ -9000,8 +9024,8 @@
         },
         { "step": "go_to", "decision": "01J0000000000000000000P1AN" },
         { "step": "box_shows", "to": "Answer plan-gate", "heading": "Approve the plan?" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         {

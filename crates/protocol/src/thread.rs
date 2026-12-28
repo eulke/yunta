@@ -12,9 +12,10 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use yunta_domain::document::{PlanChoice, TasksDocument};
 use yunta_domain::event::{DecisionKind, RunFollows};
 use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
+use yunta_domain::plan::card::{PlanCard, PlanPanes};
+use yunta_domain::plan::{PlanChoice, PlanDocument};
 
 pub use yunta_domain::outline::{Outlook, TaskProof};
 
@@ -118,6 +119,8 @@ pub enum ThreadEntryBody {
         summary: String,
         tasks: Vec<ThreadTask>,
         choices: Vec<PlanChoice>,
+        /// The plan as a person reads it, worded for who reads this thread.
+        card: PlanCard,
     },
     /// The run's own checks over one commit: its invariants and the plan's proofs, run again from
     /// a clean copy.
@@ -348,7 +351,11 @@ pub enum AddresseeKind {
 /// A plan a step of the run wrote, with what its proofs said before the work began.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunPlan {
-    pub plan: TasksDocument,
+    pub plan: PlanDocument,
+    /// The plan as a person reads it, the same as in the thread of its run.
+    pub card: PlanCard,
+    /// What opens beside the card.
+    pub panes: PlanPanes,
     pub base_criteria: Vec<BaseCriterionView>,
     /// The files that prove the plan, by path.
     pub proof_files: BTreeMap<String, String>,

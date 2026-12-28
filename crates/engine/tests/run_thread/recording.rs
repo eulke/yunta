@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use yunta_domain::event::EventBody;
 use yunta_domain::id::{Digest, RunId, SessionId, Timestamp};
+use yunta_engine::notes::AnswerDraft;
 use yunta_protocol::methods::RunVoiceParams;
 use yunta_protocol::thread::{RunChanges, RunThread, ThreadEntryBody};
 use yunta_testkit::run_thread::RecordedRun;
 
-use crate::project::Project;
+use crate::project::{reader, Project};
 use crate::stories::{small, webhooks, REQUEST, SMALL, SMALL_REQUEST, WEBHOOKS};
 
 /// How far apart two things an agent does are in the recording, in milliseconds: about as long as
@@ -39,7 +40,11 @@ impl Project {
         let order = sessions(&thread);
         (view.sessions).sort_by_key(|session| order.iter().position(|named| **named == session.id));
         let open = view.decisions.iter().find(|decision| decision.open);
-        let decision = open.map(|open| self.engine.get_decision(run, &open.id).unwrap());
+        let (ana, nothing) = (reader("ana", true), AnswerDraft::default());
+        let decision = open.map(|open| {
+            let as_ana = (self.engine).get_decision_for_reader(run, &open.id, &nothing, &ana);
+            as_ana.unwrap()
+        });
         let entries = || thread.entries.iter().rev().map(|entry| &entry.body);
         let plan = entries().find_map(|body| match body {
             ThreadEntryBody::Plan { document, .. } => Some(document),
@@ -64,7 +69,7 @@ impl Project {
         RecordedRun {
             state: state.to_owned(),
             decision,
-            plan: plan.map(|plan| self.engine.run_plan(run, plan).unwrap()),
+            plan: plan.map(|plan| self.engine.run_plan(run, plan, &ana).unwrap()),
             changes: shows_changes.then(|| self.changes(run)),
             voice: voice.collect(),
             run: view,
@@ -175,6 +180,7 @@ async fn records_the_story() -> Vec<Value> {
     states.push(at.record("building", &run));
 
     at.cast.let_go("overflow");
+    at.is_checked(&run, "overflow").await;
     at.cast.let_go("docs");
     at.settles().await;
     states.push(at.record("checks_failed", &run));

@@ -12,6 +12,7 @@ use yunta_domain::config::ReadMode;
 use yunta_domain::document::{AcceptedDeviation, Receipt};
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::grant::grouped;
+use yunta_domain::metrics::{cents_of, CENTS_PER_MILLION_TOKENS};
 use yunta_domain::relay::{Conversation, Figure};
 use yunta_protocol::thread::{DecisionState, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{
@@ -36,13 +37,6 @@ pub const VERIFYING: &str =
 pub const NO_RECEIPT: &str = "No receipt yet";
 pub const RECEIPT_COMES: &str = "The run issues one when it delivers.";
 pub const NO_EVENTS: &str = "No events match these filters.";
-
-/// What a million weighted tokens is said to cost, in cents: the price the workspace's metrics
-/// count with.
-const CENTS_PER_MILLION: u64 = 300;
-
-/// The tokens that price is for.
-const A_MILLION: u64 = 1_000_000;
 
 /// The cents of a dollar.
 const A_DOLLAR: u64 = 100;
@@ -107,12 +101,12 @@ pub fn cost_says(prices: Option<bool>, tokens: u64) -> String {
         Some(false) => "Not shown on this machine".to_string(),
         Some(true) if tokens == 0 => "Nothing spent yet".to_string(),
         Some(true) => {
-            let cents = tokens.saturating_mul(CENTS_PER_MILLION) / A_MILLION;
+            let cents = cents_of(tokens);
             format!(
                 "About ${}.{:02}, at ${} per million weighted tokens",
                 grouped(cents / A_DOLLAR),
                 cents % A_DOLLAR,
-                CENTS_PER_MILLION / A_DOLLAR,
+                CENTS_PER_MILLION_TOKENS / A_DOLLAR,
             )
         }
     }

@@ -1,9 +1,9 @@
 import { memo } from "react";
 import type {
   FindingView,
+  PlannedChange,
+  PlanStep,
   RunPlan,
-  TaskChange,
-  TaskItem,
   ThreadTask,
 } from "../../../protocol/generated";
 import { useRunPlan } from "../../../protocol/queries";
@@ -33,8 +33,8 @@ export const TaskEvidence = memo(function TaskEvidence({
 }) {
   const { live } = useRunScreen();
   const query = useRunPlan(live.model.id, document, proofs);
-  const part = { kind: "task", task: task.id } as const;
-  const planned = query.data?.plan.tasks.find(({ id }) => id === task.id);
+  const part = { kind: "step", step: task.id } as const;
+  const planned = query.data?.plan.steps.find(({ id }) => id === task.id);
   return (
     <>
       <p>{proofSays(task)}</p>
@@ -74,12 +74,12 @@ function Planned({
   findings,
 }: {
   document: string;
-  task: TaskItem;
+  task: PlanStep;
   plan: RunPlan;
   chosen: Chosen | null;
   findings: readonly FindingView[];
 }) {
-  const { id, changes = [], invariants = [], uses = [] } = task;
+  const { id, changes = [], invariants = [], scope = [], uses = [] } = task;
   const proves = provesOf(task, plan);
   const proved = proofFilesOf(task, plan);
   const blocks = [
@@ -109,7 +109,7 @@ function Planned({
           {proved.map((path) => (
             <CodeOf
               key={path}
-              part={{ kind: "proof_file", task: id, path }}
+              part={{ kind: "proof_file", step: id, path }}
               text={plan.proof_files[path] ?? ""}
               document={document}
               chosen={chosenIn(blockOf("proof_file", path))}
@@ -121,7 +121,7 @@ function Planned({
         <section>
           <h3>What it changes</h3>
           {changes.map((change) => (
-            <PlannedChange
+            <ChangeOf
               key={change.at}
               task={id}
               change={change}
@@ -140,7 +140,7 @@ function Planned({
         </section>
       ) : null}
       <Items title="What it keeps true" items={invariants} />
-      <Items title="Where it may write" items={task.scope} code />
+      <Items title="Where it may write" items={scope} code />
       <Items title="What it waits for" items={waitsFor(task, plan)} />
       <Items title="What it uses" items={uses} code />
       {task.notes ? (
@@ -155,14 +155,14 @@ function Planned({
   );
 }
 
-function PlannedChange({
+function ChangeOf({
   task,
   change: { at, code, what },
   document,
   chosen,
 }: {
   task: string;
-  change: TaskChange;
+  change: PlannedChange;
   document: string;
   chosen: Chosen | null;
 }) {
@@ -178,7 +178,7 @@ function PlannedChange({
         </p>
       ) : null}
       <CodeOf
-        part={{ kind: "change", task, path: at }}
+        part={{ kind: "change", step: task, path: at }}
         text={code || what}
         document={document}
         chosen={chosen}
@@ -193,7 +193,7 @@ function CodeOf({
   document,
   chosen,
 }: {
-  part: { kind: "change" | "proof_file"; task: string; path: string };
+  part: { kind: "change" | "proof_file"; step: string; path: string };
   text: string;
   document: string;
   chosen: Chosen | null;

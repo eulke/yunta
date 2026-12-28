@@ -31,6 +31,7 @@ use yunta_providers::port::{
     ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
     SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, Usage,
 };
+use yunta_testkit::plans;
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -245,9 +246,9 @@ impl ProviderRuntime for QuestionsTestDriver {
                                         "name": "submit",
                                         "arguments": {
                                             "output": "plan",
-                                            "value": {
-                                                "summary": "Prepared initial task plan",
-                                                "tasks": [{
+                                            "value": plans::filled(json!({
+                                                "claim": "Prepared initial task plan",
+                                                "steps": [{
                                                     "id": "t1",
                                                     "title": "Finish edit after answer",
                                                     "scope": ["src/**"],
@@ -257,7 +258,7 @@ impl ProviderRuntime for QuestionsTestDriver {
                                                         "proof": []
                                                     }]
                                                 }]
-                                            }
+                                            }))
                                         }
                                     }),
                                 )
@@ -449,9 +450,9 @@ nodes:
         let opens = Arc::new(AtomicUsize::new(0));
         let driver = QuestionsTestDriver {
             mode: ResumeMode::ContestBase { regress },
-            tool_payload: json!({
-                "summary": "Validate generated reference",
-                "tasks": [
+            tool_payload: plans::filled(json!({
+                "claim": "Validate generated reference",
+                "steps": [
                     {
                         "id": "cli-reference", "title": "Generate reference", "scope": ["src/**"],
                         "criteria": [
@@ -467,8 +468,8 @@ nodes:
                              "proof": ["src/pre_park.txt"]}
                         ]
                     }
-                ]
-            }),
+                ],
+            })),
             open_calls: Arc::clone(&opens),
             recorded: Arc::new(Mutex::new(Vec::new())),
         };

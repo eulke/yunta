@@ -948,11 +948,13 @@ pub fn input_value_for_parts(
             .parse()
             .map(ExprValue::Int)
             .map_err(|_| "an integer"),
-        InputType::Document(DocumentKind::Tasks) => serde_json::from_str::<
-            crate::document::TasksDocument,
-        >(raw)
-        .map(|doc| ExprValue::DocumentCount(i64::try_from(doc.tasks.len()).unwrap_or(i64::MAX)))
-        .map_err(|_| "a tasks document in JSON"),
+        InputType::Document(DocumentKind::Tasks) => {
+            serde_json::from_str::<crate::plan::PlanDocument>(raw)
+                .map(|doc| {
+                    ExprValue::DocumentCount(i64::try_from(doc.steps.len()).unwrap_or(i64::MAX))
+                })
+                .map_err(|_| "a tasks document in JSON")
+        }
         InputType::Document(DocumentKind::Findings) => serde_json::from_str::<
             crate::document::FindingsDocument,
         >(raw)
@@ -3800,9 +3802,10 @@ nodes:
         state
             .inputs
             .insert("issues".into(), r#"{"findings":[]}"#.into());
-        state
-            .inputs
-            .insert("work".into(), r#"{"summary":"No work","tasks":[]}"#.into());
+        state.inputs.insert(
+            "work".into(),
+            r#"{"claim":"No work","why":{"reason":"Nothing asks for it","from":[]},"steps":[],"limits":{"same":[]},"sources":{"read":[]}}"#.into(),
+        );
         for (enabled, count, expected) in [
             ("", "", true),
             ("true", "2", true),

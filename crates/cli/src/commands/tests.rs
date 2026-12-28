@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 use surco_cli::ColorWhen;
 use yunta_domain::event::RunStatus;
-use yunta_domain::id::{NodePath, RunId};
+use yunta_domain::id::{NodePath, RunId, Timestamp};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{
@@ -173,12 +173,16 @@ fn every_non_internal_protocol_method_has_cli_and_mcp_mapping() {
     }
 }
 
+fn typed_page(method: Method, val: &Value) -> Option<surco_core::Document> {
+    yunta_render::method_views::render_method_typed(method, val, Reading::at(Timestamp::example()))
+}
+
 #[test]
 fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
     let ack = json!({ "ok": true, "detail": "done" });
-    assert!(yunta_render::method_views::render_method_typed(Method::DaemonStop, &ack).is_some());
+    assert!(typed_page(Method::DaemonStop, &ack).is_some());
     assert!(
-        yunta_render::method_views::render_method_typed(Method::ProjectInit, &ack).is_none(),
+        typed_page(Method::ProjectInit, &ack).is_none(),
         "AckResult must not decode as ProjectInitView"
     );
     let init_view = serde_json::to_value(yunta_protocol::views::ProjectInitView {
@@ -196,16 +200,14 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         detail: Some("preview".into()),
     })
     .unwrap();
+    assert!(typed_page(Method::ProjectInit, &init_view).is_some());
     assert!(
-        yunta_render::method_views::render_method_typed(Method::ProjectInit, &init_view).is_some()
-    );
-    assert!(
-        yunta_render::method_views::render_method_typed(Method::RunGet, &json!({})).is_none(),
+        typed_page(Method::RunGet, &json!({})).is_none(),
         "empty object must not pretend to match RunView in typed dispatch"
     );
 
     let run = serde_json::to_value(sample_run_view(RunStatus::Waiting)).unwrap();
-    assert!(yunta_render::method_views::render_method_typed(Method::RunGet, &run).is_some());
+    assert!(typed_page(Method::RunGet, &run).is_some());
 
     let daemon = serde_json::to_value(DaemonStatusView {
         version: "0.1.0".into(),
@@ -226,22 +228,20 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         notices: Vec::new(),
     })
     .unwrap();
-    assert!(
-        yunta_render::method_views::render_method_typed(Method::DaemonStatus, &daemon).is_some()
-    );
+    assert!(typed_page(Method::DaemonStatus, &daemon).is_some());
 }
 
 #[test]
 fn parses_note_address_with_and_without_passage() {
     let (part, passage) =
-        parse_note_address("4-6@task:global-flag:crates/cli/src/pack.rs").unwrap();
-    assert_eq!(part.to_string(), "task:global-flag:crates/cli/src/pack.rs");
+        parse_note_address("4-6@step:global-flag:crates/cli/src/pack.rs").unwrap();
+    assert_eq!(part.to_string(), "step:global-flag:crates/cli/src/pack.rs");
     let p = passage.unwrap();
     assert_eq!(p.start, 4);
     assert_eq!(p.end, 6);
 
-    let (plain_part, no_passage) = parse_note_address("task:global-flag").unwrap();
-    assert_eq!(plain_part.to_string(), "task:global-flag");
+    let (plain_part, no_passage) = parse_note_address("step:global-flag").unwrap();
+    assert_eq!(plain_part.to_string(), "step:global-flag");
     assert!(no_passage.is_none());
 }
 
@@ -1050,6 +1050,54 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
         let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
         assert_eq!(out.exit_code, 1);
         assert!(out.stderr.contains(why), "{}", out.stderr);
+    }
+}
+
+/// A person who reads a plan in a terminal has all of it, whatever the width: no sentence and no
+/// drawing is cut, and each part shows the address a note on it takes. A line of the code it
+/// changes is one line, and cut when it does not fit.
+///
+/// Reached by: `crates/render/src/plan.rs`, `crates/render/src/plan/card.rs`, `crates/render/src/columns.rs`, `crates/testkit/data/plan_cards.json`
+#[tokio::test]
+async fn a_plan_prints_whole_in_a_terminal() {
+    let cards = include_str!("../../../testkit/data/plan_cards.json");
+    let cards: Value = serde_json::from_str(cards).unwrap();
+    let plan = include_str!("../../../testkit/data/plans/move.json");
+    let shown = json!({
+        "plan": serde_json::from_str::<Value>(plan).unwrap(),
+        "card": cards["cards"]["move/proposed"]["card"],
+        "panes": cards["cards"]["move/proposed"]["panes"],
+        "base_criteria": [], "proof_files": {},
+    });
+    let accepted = json!({ "items": [{
+        "run": RunId::example(), "seq": 1, "at": 1, "actor": yunta_domain::event::Actor::engine(),
+        "body": {
+            "kind": "document_accepted", "node": "plan", "visit": 1, "output": "tasks",
+            "doc_kind": "tasks", "digest": yunta_domain::id::Digest::of_bytes(b"plan"),
+        },
+    }]});
+    for columns in [36, 60, 80, 120] {
+        let responses = vec![Ok(accepted.clone()), Ok(shown.clone())];
+        let tx = RecordingTransport::with_responses(responses);
+        let stream = StreamContext {
+            measured_columns: Some(columns),
+            ..StreamContext::non_tty()
+        };
+        let args = argv(&["read", RunId::example().as_str(), "--plan"]);
+        let out = run_cli_with_context(&args, &tx, stream).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        for cut in out.stdout.lines().filter(|line| line.contains('…')) {
+            let code = cut.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ');
+            let code = json!(code.trim_end_matches('…')).to_string();
+            assert!(
+                plan.contains(code.trim_matches('"')),
+                "{cut}\n{}",
+                out.stdout
+            );
+        }
+        for address in ["claim", "1@look_first", "2@risks", "step:"] {
+            assert!(out.stdout.contains(address), "{address}:\n{}", out.stdout);
+        }
     }
 }
 
@@ -2534,7 +2582,7 @@ fn determine_auto_open_tui_respects_tty_env_and_non_interactive_flags() {
     );
     assert_eq!(
         determine_auto_open_tui(
-            &parse(&["decide", "VWXY01", "--note", "task:a", "fix"]),
+            &parse(&["decide", "VWXY01", "--note", "step:a", "fix"]),
             true,
             true,
             clean_env
@@ -3512,6 +3560,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
             }],
             recommendation: None,
             plan: None,
+            card: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: vec![],

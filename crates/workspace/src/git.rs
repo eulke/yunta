@@ -517,6 +517,15 @@ impl HermeticGit {
         self.listed(tree, &["--cached", "--others"])
     }
 
+    /// Lists every file `commit` holds.
+    pub fn files_at(&self, repo: &Path, commit: &str) -> Result<Vec<String>, WorkspaceError> {
+        validate_git_rev_arg(commit)?;
+        let args = ["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit];
+        let out = self.run(repo, &args)?;
+        let paths = out.stdout.split('\0').filter(|path| !path.is_empty());
+        Ok(paths.map(ToString::to_string).collect())
+    }
+
     fn listed(&self, repo: &Path, which: &[&str]) -> Result<Vec<String>, WorkspaceError> {
         let args = [&["ls-files"], which, &["--exclude-standard", "-z"]].concat();
         let out = self.run(repo, &args)?;

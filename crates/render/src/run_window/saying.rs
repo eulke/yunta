@@ -52,7 +52,7 @@ fn about(ms: u64) -> String {
 }
 
 /// When something that is to come comes: `in 3 h`, or `any moment` once its time is past.
-pub(super) fn due(at: Timestamp, now: Timestamp) -> String {
+pub(crate) fn due(at: Timestamp, now: Timestamp) -> String {
     match u64::try_from(at.as_millis().saturating_sub(now.as_millis())) {
         Ok(left) if left > 0 => format!("in {}", about(left)),
         _ => "any moment".to_string(),

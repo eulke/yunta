@@ -1291,7 +1291,7 @@ nodes:
                     "plan",
                     "Valid first note",
                     "--note",
-                    "task:nonexistent",
+                    "step:nonexistent",
                     "Invalid anchor on second note",
                 ],
                 &[],

@@ -65,8 +65,8 @@ const CHOICES = [
   {
     id: "where",
     question: "Where does the cap live?",
-    choice: "In a constant",
-    why: "Every caller goes through one function.",
+    picked: { name: "In a constant", says: "Every caller goes through one function." },
+    others: [],
   },
 ];
 
@@ -380,15 +380,29 @@ function withParts(moment: Moment): Moment {
 function plan() {
   return {
     plan: {
-      summary: "Caps the delay and stops the overflow.",
-      design: "The wait is the smaller of the two.",
-      risks: ["A customer who relies on longer waits."],
-      out_of_scope: ["How many times it retries."],
+      claim: "Caps the delay and stops the overflow.",
+      why: { reason: "Each delay doubles with no limit.", from: ["The request"] },
+      how: { text: "The wait is the smaller of the two." },
+      risks: [
+        {
+          what: "A customer who relies on longer waits.",
+          shows: "They write to support.",
+          // biome-ignore lint/suspicious/noThenProperty: the protocol names what is done then
+          then: "Raise the constant.",
+        },
+      ],
+      limits: {
+        same: ["The first delays."],
+        left_out: [{ what: "How many times it retries.", why: "Nobody asked for it." }],
+      },
+      sources: { read: ["src/retry.rs"] },
       choices: CHOICES,
       shapes: [],
-      tasks: TASKS.map(({ id, title, path }) => ({
+      steps: TASKS.map(({ id, title, path }) => ({
         id,
         title,
+        does: title,
+        takes: "9m",
         scope: [path],
         criteria: [{ proves: title, run: "cargo test cap", proof: ["tests/retry.rs"] }],
         changes: [{ at: path, what: title, code: "const CAP: u64 = 60;" }],

@@ -3573,11 +3573,11 @@ async fn a_delivery_judgment_that_cannot_launch_fails_into_its_failure_decision(
 /// Reached by: `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/judge.rs`
 #[tokio::test]
 async fn a_proof_that_cannot_launch_fails_into_its_failure_decision() {
-    use yunta_domain::document::{TaskCriterion, TasksDocument};
+    use yunta_domain::document::TaskCriterion;
     use yunta_domain::id::CommandName;
 
-    let mut plan = TasksDocument::example();
-    plan.tasks[0].criteria = vec![TaskCriterion::Run {
+    let mut plan = yunta_testkit::plans::parser();
+    plan.steps[0].criteria = vec![TaskCriterion::Run {
         run: CommandName::parse("check").unwrap(),
         proves: "the parser is correct".into(),
         proof: vec!["tests/parse.rs".into()],
@@ -4320,12 +4320,11 @@ async fn a_close_refused_by_a_stopping_daemon_still_records_the_replaced_login()
 
 /// A task of a parallel wave titled `marker` that writes it to `path` and is proven by finding
 /// it there.
-fn wave_task(id: &str, path: &str, marker: &str) -> yunta_domain::document::TaskItem {
-    use yunta_domain::document::{TaskChange, TaskCriterion, TaskItem};
+fn wave_task(id: &str, path: &str, marker: &str) -> yunta_domain::plan::PlanStep {
+    use yunta_domain::document::TaskCriterion;
+    use yunta_domain::plan::{PlanStep, PlannedChange};
 
-    TaskItem {
-        id: yunta_domain::id::TaskId::parse(id).unwrap(),
-        title: marker.into(),
+    PlanStep {
         scope: vec![path.into()],
         criteria: vec![TaskCriterion::Cmd {
             cmd: format!("grep -q {marker} {path}"),
@@ -4334,16 +4333,12 @@ fn wave_task(id: &str, path: &str, marker: &str) -> yunta_domain::document::Task
             guard: false,
             environment: None,
         }],
-        changes: vec![TaskChange {
+        changes: vec![PlannedChange {
             at: path.into(),
             what: format!("write {marker}"),
             code: None,
         }],
-        uses: Vec::new(),
-        depends_on: Vec::new(),
-        invariants: Vec::new(),
-        notes: None,
-        unproven: None,
+        ..yunta_testkit::plans::step(id, marker)
     }
 }
 
@@ -4371,24 +4366,13 @@ fn wave_repo(runner: &str) -> LaunchRepo {
     )
 }
 
-/// A plan of `tasks` and nothing else.
-fn wave_plan(
-    tasks: Vec<yunta_domain::document::TaskItem>,
-) -> yunta_domain::document::TasksDocument {
-    yunta_domain::document::TasksDocument {
-        summary: "Two tasks at once".into(),
-        description: None,
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks,
-    }
+/// A plan of `steps` and nothing else.
+fn wave_plan(steps: Vec<yunta_domain::plan::PlanStep>) -> yunta_domain::plan::PlanDocument {
+    yunta_testkit::plans::plan("Two tasks at once", steps)
 }
 
 /// Two tasks that write different files, so they integrate without a conflict.
-fn separate_tasks() -> yunta_domain::document::TasksDocument {
+fn separate_tasks() -> yunta_domain::plan::PlanDocument {
     wave_plan(vec![
         wave_task("t1", "src/one.txt", "marker-1"),
         wave_task("t2", "src/two.txt", "marker-2"),
@@ -4397,7 +4381,7 @@ fn separate_tasks() -> yunta_domain::document::TasksDocument {
 
 /// Two tasks that write the same file, so integrating `t2` conflicts and its session gets a
 /// repair turn.
-fn colliding_tasks() -> yunta_domain::document::TasksDocument {
+fn colliding_tasks() -> yunta_domain::plan::PlanDocument {
     wave_plan(vec![
         wave_task("t1", "src/shared.txt", "marker-1"),
         wave_task("t2", "src/shared.txt", "marker-2"),
@@ -4409,6 +4393,8 @@ fn colliding_tasks() -> yunta_domain::document::TasksDocument {
 enum WaveTwist {
     /// Nothing: every turn does its work.
     None,
+    /// Nothing either, with a plan the engine refuses.
+    PlanRefused,
     /// The first turn of `t1` writes `login` over the login file, once every session of the
     /// wave has opened, so each read the person's account before.
     LoginInFirstTurn { login: String },
@@ -4438,6 +4424,8 @@ struct WaveTrace {
     /// Wakes a turn that waits for `opened` to reach a count.
     opened_changed: tokio::sync::Notify,
     repairs: std::sync::atomic::AtomicUsize,
+    /// What the engine says of a plan it refuses.
+    refusal: std::sync::OnceLock<serde_json::Value>,
     /// The engine and the run the sessions belong to, so a turn can wait on what the run records.
     run: std::sync::OnceLock<(std::sync::Weak<Engine>, RunId)>,
 }
@@ -4487,7 +4475,7 @@ impl WaveTrace {
 #[derive(Clone)]
 struct WaveDouble {
     kind: yunta_providers::declaration::ProviderKind,
-    plan: yunta_domain::document::TasksDocument,
+    plan: yunta_domain::plan::PlanDocument,
     twist: WaveTwist,
     person_login: Option<String>,
     trace: Arc<WaveTrace>,
@@ -4495,7 +4483,7 @@ struct WaveDouble {
 
 impl WaveDouble {
     fn factory(
-        plan: yunta_domain::document::TasksDocument,
+        plan: yunta_domain::plan::PlanDocument,
         twist: WaveTwist,
         person_login: Option<String>,
         trace: Arc<WaveTrace>,
@@ -4596,7 +4584,13 @@ impl yunta_providers::port::ProviderRuntime for WaveDouble {
                     let prompt = turn.prompt.clone();
                     let mut stop = StopReason::EndTurn;
                     if prompt.contains("`tasks`: tasks") {
-                        submit_plan(&spec, &double.plan).await;
+                        let answer = submit_plan(&spec, &double.plan).await;
+                        let refused = matches!(double.twist, WaveTwist::PlanRefused);
+                        assert_eq!(answer["result"]["isError"], refused, "{answer}");
+                        if refused {
+                            let says = &answer["result"]["structuredContent"]["refused"];
+                            let _ = double.trace.refusal.set(says.clone());
+                        }
                     } else if prompt.contains("Integration failed") {
                         double.trace.repairs.fetch_add(1, Ordering::SeqCst);
                         match &double.twist {
@@ -4619,7 +4613,7 @@ impl yunta_providers::port::ProviderRuntime for WaveDouble {
                         }
                     } else if let Some(task) = double
                         .plan
-                        .tasks
+                        .steps
                         .iter()
                         .find(|task| prompt.contains(&format!("`{}`", task.id.as_str())))
                     {
@@ -4684,11 +4678,12 @@ impl yunta_providers::port::ProviderRuntime for WaveDouble {
     }
 }
 
-/// Submits `plan` as the planner's `tasks` output through the session's tool socket.
+/// Submits `plan` as the planner's `tasks` output through the session's tool socket, and returns
+/// what the engine answers.
 async fn submit_plan(
     spec: &yunta_providers::port::SessionSpec,
-    plan: &yunta_domain::document::TasksDocument,
-) {
+    plan: &yunta_domain::plan::PlanDocument,
+) -> serde_json::Value {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let stream = tokio::net::UnixStream::connect(spec.mcp_socket.as_ref().unwrap())
@@ -4728,8 +4723,7 @@ async fn submit_plan(
     write.write_all(submit.as_bytes()).await.unwrap();
     answer.clear();
     read.read_line(&mut answer).await.unwrap();
-    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
-    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    serde_json::from_str(&answer).unwrap()
 }
 
 /// Starts the wave of `fx` with sessions from `factory`, tells `trace` the run, and passes its
@@ -4770,6 +4764,48 @@ fn codex_wave() -> (LaunchRepo, String) {
     std::fs::create_dir_all(login.parent().unwrap()).unwrap();
     std::fs::write(&login, &person).unwrap();
     (fx, person)
+}
+
+/// A workflow that builds its plan sends one with a step of a person back to its planner, and no
+/// agent starts to build around that step.
+#[tokio::test]
+async fn a_plan_with_a_step_of_a_person_is_refused_where_agents_build_it() {
+    use yunta_domain::event::EventBody;
+
+    let (fx, person) = codex_wave();
+    let plan = wave_plan(vec![
+        wave_task("t1", "src/one.txt", "marker-1"),
+        yunta_domain::plan::PlanStep {
+            who: Some("Ana".into()),
+            leaves: Some("The new key, in the vault".into()),
+            ..yunta_testkit::plans::step("key", "Ask for the new key")
+        },
+    ]);
+    let trace = Arc::new(WaveTrace::default());
+    let (engine, run_id) = run_wave(
+        &fx,
+        WaveDouble::factory(
+            plan,
+            WaveTwist::PlanRefused,
+            Some(person),
+            Arc::clone(&trace),
+        ),
+        &trace,
+    )
+    .await;
+
+    let refusal = trace.refusal.get().expect("the plan comes back");
+    assert_eq!(refusal["rule"], "criteria-present", "{refusal}");
+    let why = refusal["why"].as_str().unwrap();
+    assert!(why.starts_with("/steps/1/who: "), "{why}");
+    let events = engine.events_for_run(&run_id).unwrap();
+    assert!(
+        !events.iter().any(|ev| matches!(
+            ev.body,
+            EventBody::DocumentAccepted { .. } | EventBody::TaskStarted { .. }
+        )),
+        "{events:#?}"
+    );
 }
 
 /// A task session that stays open for integration and replaces the login's account in its

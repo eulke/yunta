@@ -79,7 +79,8 @@ A `kind: call` node executes another workflow (`workflow: <name>`) inside the sa
 
 | Situation | Engine behavior | What to declare or pass |
 | --- | --- | --- |
-| Revising a prior plan | Patches the prior plan output while keeping active proofs until a replacement publishes. Rejected draft edits in the same session patch the latest draft. | Call `patch_submission` with `base_digest` and either a JSON pointer or task ID. |
+| Revising a prior plan | Patches the prior plan output while keeping active proofs until a replacement publishes. Rejected draft edits in the same session patch the latest draft. | Call `patch_submission` with `base_digest` and either a JSON pointer or the id of a step. |
+| A plan leaves out what a person needs | Refuses it with everything that is missing at once, each thing with its field. The agent mends it in the same session, before anybody is asked to read it. | Nothing. An agent with a `tasks` output receives how to write a plan along with the shape of its output. |
 | Gate shows a plan or proof | Advancing locks the shown document's checks for delivery and merge-queue verification—even if a command performs the edits or entry conditions later change. | List documents in `shows:` (for example `shows: [nodes.plan.tasks, nodes.spec.spec]`). |
 | Routing back for changes | Withdraws prior approval at that gate; a replacement plan requires its own approval. What the reviewer writes with the answer is the first note the agent of `<node>` must answer. | Add a gate option with `to: <node>` and `max`. |
 | Supplying external proofs | Checks proofs against plan task scopes before writing files; shared proof files must have identical contents across tasks (paths normalize `./tests//check.sh` to `tests/check.sh`). | Use `spec: inputs.proofs?` with a separate planner so scopes are known before editing (`plan: self` never inherits a spec through `after`). |

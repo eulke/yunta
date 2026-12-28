@@ -622,7 +622,7 @@
       "type": "object"
     },
     "TaskId": {
-      "description": "Identifier of a task inside a tasks document or choice inside a plan.",
+      "description": "Identifier of a step or a choice inside a plan, and of a task inside a spec.",
       "type": "string"
     },
     "Timestamp": {

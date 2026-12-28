@@ -3,7 +3,7 @@
 //! Every document type carries a deterministic `example()` constructor and
 //! derives `JsonSchema` so `cargo xtask schema` emits its public contract.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -31,189 +31,7 @@ pub enum DocumentKind {
     Text,
 }
 
-/// Plan document submitted by a planning node or a `plan: self` session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TasksDocument {
-    pub summary: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub design: Option<String>,
-    #[serde(default)]
-    pub choices: Vec<PlanChoice>,
-    #[serde(default)]
-    pub shapes: Vec<PlanShape>,
-    #[serde(default)]
-    pub risks: Vec<String>,
-    #[serde(default)]
-    pub out_of_scope: Vec<String>,
-    pub tasks: Vec<TaskItem>,
-}
-
-impl TasksDocument {
-    /// The tasks that are not in `before` as they are here. Not [`Self::impacted_tasks`], which
-    /// adds the ones that stayed as they were and depend on them.
-    #[must_use]
-    pub fn changed_tasks(&self, before: &Self) -> BTreeSet<TaskId> {
-        let changed = self
-            .tasks
-            .iter()
-            .filter(|task| !before.tasks.contains(task));
-        changed.map(|task| task.id.clone()).collect()
-    }
-
-    /// Contracts to judge again after a plan edit. Shared instructions or a new
-    /// integration order affect everyone. Local edits propagate along dependencies.
-    pub fn impacted_tasks(&self, before: &Self) -> BTreeSet<TaskId> {
-        let mut here = self.clone();
-        let mut there = before.clone();
-        let current = std::mem::take(&mut here.tasks);
-        let previous = std::mem::take(&mut there.tasks);
-        if here != there
-            || current
-                .iter()
-                .map(|t| &t.id)
-                .ne(previous.iter().map(|t| &t.id))
-        {
-            return current.into_iter().map(|t| t.id).collect();
-        }
-        let mut changed: BTreeSet<_> = current
-            .iter()
-            .zip(previous)
-            .filter_map(|(new, old)| (*new != old).then(|| new.id.clone()))
-            .collect();
-        loop {
-            let count = changed.len();
-            for t in &current {
-                if t.depends_on.iter().any(|id| changed.contains(id))
-                    || self
-                        .shapes
-                        .iter()
-                        .any(|s| t.uses.contains(&s.name) && changed.contains(&s.owner))
-                {
-                    changed.insert(t.id.clone());
-                }
-            }
-            if count == changed.len() {
-                return changed;
-            }
-        }
-    }
-
-    /// Deterministic example `tasks` document for schemas and tests.
-    pub fn example() -> Self {
-        Self {
-            summary: "Fix off-by-one bug in parser".to_string(),
-            description: Some("Corrects slice bounds on empty input.".to_string()),
-            design: Some("Guard empty slices before indexing.".to_string()),
-            choices: vec![PlanChoice {
-                id: TaskId::example(),
-                question: "How should empty input behave?".to_string(),
-                choice: "Return typed ParseError::Empty".to_string(),
-                alternatives: vec!["Return default value".to_string()],
-                why: "Callers distinguish missing from empty input.".to_string(),
-                answers: Vec::new(),
-            }],
-            shapes: vec![PlanShape {
-                name: "ParseError".to_string(),
-                owner: TaskId::example(),
-                file: "src/parse.rs".to_string(),
-                code: Some("pub enum ParseError { Empty }".to_string()),
-            }],
-            risks: vec!["Existing callers expecting default may need updating.".to_string()],
-            out_of_scope: vec!["Streaming parser support.".to_string()],
-            tasks: vec![TaskItem {
-                id: TaskId::example(),
-                title: "Handle empty slice cleanly".to_string(),
-                scope: vec!["src/parse.rs".to_string(), "tests/parse.rs".to_string()],
-                criteria: vec![TaskCriterion::Cmd {
-                    cmd: "cargo test empty_slice".to_string(),
-                    proves: "Empty input returns ParseError::Empty".to_string(),
-                    proof: vec!["tests/parse.rs".to_string()],
-                    guard: false,
-                    environment: None,
-                }],
-                changes: vec![TaskChange {
-                    at: "src/parse.rs".to_string(),
-                    what: "Return Err(ParseError::Empty) when input is empty".to_string(),
-                    code: None,
-                }],
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
-            }],
-        }
-    }
-}
-
-/// A design choice documented by the planner. Not an engine `Decision`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PlanChoice {
-    pub id: TaskId,
-    pub question: String,
-    pub choice: String,
-    #[serde(default)]
-    pub alternatives: Vec<String>,
-    pub why: String,
-    #[serde(default)]
-    pub answers: Vec<String>,
-}
-
-/// Shared type or interface signature owned by one task and consumed by others via `uses`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PlanShape {
-    pub name: String,
-    pub owner: TaskId,
-    pub file: String,
-    #[serde(default)]
-    pub code: Option<String>,
-}
-
-/// Single task inside a [`TasksDocument`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TaskItem {
-    pub id: TaskId,
-    pub title: String,
-    pub scope: Vec<String>,
-    pub criteria: Vec<TaskCriterion>,
-    #[serde(default)]
-    pub changes: Vec<TaskChange>,
-    #[serde(default)]
-    pub uses: Vec<String>,
-    #[serde(default)]
-    pub depends_on: Vec<TaskId>,
-    #[serde(default)]
-    pub invariants: Vec<String>,
-    #[serde(default)]
-    pub notes: Option<String>,
-    #[serde(default)]
-    pub unproven: Option<String>,
-}
-
-impl TaskItem {
-    /// Paths named by `changes[].at`, exposed to expressions as `task.files`.
-    pub fn files(&self) -> Vec<String> {
-        self.changes.iter().map(|c| c.at.clone()).collect()
-    }
-}
-
-/// Planned edit within a [`TaskItem`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TaskChange {
-    pub at: String,
-    pub what: String,
-    #[serde(default)]
-    pub code: Option<String>,
-}
-
-/// Closed set of criterion forms accepted inside a [`TaskItem`] or review finding.
+/// Closed set of criterion forms of a [`PlanStep`](crate::plan::PlanStep) or a review finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum TaskCriterion {
@@ -223,9 +41,9 @@ pub enum TaskCriterion {
         proves: String,
         #[serde(default)]
         proof: Vec<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         guard: bool,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         environment: Option<EnvName>,
     },
     /// Named project command criterion (`commands.<name>`).
@@ -234,9 +52,9 @@ pub enum TaskCriterion {
         proves: String,
         #[serde(default)]
         proof: Vec<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         guard: bool,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         environment: Option<EnvName>,
     },
     /// Deletion proof: text exists in base and is absent in head.
@@ -345,7 +163,7 @@ pub enum FindingLocation {
     },
 }
 
-/// As a person writes it: `src/parse.rs:42`, or the address of a passage, `4-6@task:parser`.
+/// As a person writes it: `src/parse.rs:42`, or the address of a passage, `4-6@step:parser:src/parse.rs`.
 impl fmt::Display for FindingLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -528,29 +346,41 @@ pub enum Part {
     /// comes first, so an agent meets it before the notes on single parts.
     Decision,
     Plan,
-    Task {
-        task: TaskId,
+    /// What the plan says is true when it is done.
+    Claim,
+    Why,
+    Picture,
+    /// What the plan asks to look at first.
+    LookFirst,
+    Outcomes,
+    How,
+    Money,
+    Step {
+        step: TaskId,
     },
     Change {
-        task: TaskId,
+        step: TaskId,
         path: String,
     },
     Shape {
         name: String,
     },
     Proof {
-        task: TaskId,
+        step: TaskId,
     },
     ProofFile {
-        task: TaskId,
+        step: TaskId,
         path: String,
     },
     Choices,
     Choice {
         id: TaskId,
     },
-    OutOfScope,
     Risks,
+    /// What stays as it is near what the plan changes.
+    Same,
+    LeftOut,
+    Unchecked,
     Findings,
     Finding {
         id: FindingId,
@@ -580,7 +410,7 @@ pub enum PartError {
 }
 
 impl Part {
-    /// Parses the canonical written form (`plan`, `task:<id>`, `task:<id>:<path>`, `shown:2#task:<id>`, etc.).
+    /// Parses the canonical written form (`plan`, `step:<id>`, `step:<id>:<path>`, `shown:2#step:<id>`, etc.).
     pub fn parse(raw: &str) -> Result<Self, PartError> {
         if let Some((prefix, rest)) = raw.split_once('#') {
             let Some(num_str) = prefix.strip_prefix("shown:") else {
@@ -607,9 +437,18 @@ impl Part {
         match raw {
             "decision" => return Ok(Self::Decision),
             "plan" => return Ok(Self::Plan),
+            "claim" => return Ok(Self::Claim),
+            "why" => return Ok(Self::Why),
+            "picture" => return Ok(Self::Picture),
+            "look_first" => return Ok(Self::LookFirst),
+            "outcomes" => return Ok(Self::Outcomes),
+            "how" => return Ok(Self::How),
+            "money" => return Ok(Self::Money),
             "choices" => return Ok(Self::Choices),
-            "out_of_scope" => return Ok(Self::OutOfScope),
             "risks" => return Ok(Self::Risks),
+            "same" => return Ok(Self::Same),
+            "left_out" => return Ok(Self::LeftOut),
+            "unchecked" => return Ok(Self::Unchecked),
             "findings" => return Ok(Self::Findings),
             _ => {}
         }
@@ -620,8 +459,8 @@ impl Part {
             ));
         };
         match head {
-            "task" => {
-                if let Some((task_s, path)) = tail.split_once(':') {
+            "step" => {
+                if let Some((step, path)) = tail.split_once(':') {
                     if path.is_empty() {
                         return Err(PartError::InvalidPart(
                             raw.to_string(),
@@ -629,12 +468,12 @@ impl Part {
                         ));
                     }
                     Ok(Self::Change {
-                        task: TaskId::parse(task_s)?,
+                        step: TaskId::parse(step)?,
                         path: path.to_string(),
                     })
                 } else {
-                    Ok(Self::Task {
-                        task: TaskId::parse(tail)?,
+                    Ok(Self::Step {
+                        step: TaskId::parse(tail)?,
                     })
                 }
             }
@@ -650,7 +489,7 @@ impl Part {
                 })
             }
             "proof" => {
-                if let Some((task_s, path)) = tail.split_once(':') {
+                if let Some((step, path)) = tail.split_once(':') {
                     if path.is_empty() {
                         return Err(PartError::InvalidPart(
                             raw.to_string(),
@@ -658,12 +497,12 @@ impl Part {
                         ));
                     }
                     Ok(Self::ProofFile {
-                        task: TaskId::parse(task_s)?,
+                        step: TaskId::parse(step)?,
                         path: path.to_string(),
                     })
                 } else {
                     Ok(Self::Proof {
-                        task: TaskId::parse(tail)?,
+                        step: TaskId::parse(tail)?,
                     })
                 }
             }
@@ -710,14 +549,23 @@ impl Part {
             | Self::Shape { .. }
             | Self::ProofFile { .. }
             | Self::Proof { .. }
-            | Self::OutOfScope
+            | Self::LookFirst
+            | Self::Outcomes
             | Self::Risks
+            | Self::Same
+            | Self::LeftOut
+            | Self::Unchecked
             | Self::ChangedFile { .. }
             | Self::Shown { .. } => true,
             Self::QualifiedShown { inner, .. } => inner.accepts_passage(),
             Self::Decision
             | Self::Plan
-            | Self::Task { .. }
+            | Self::Claim
+            | Self::Why
+            | Self::Picture
+            | Self::How
+            | Self::Money
+            | Self::Step { .. }
             | Self::Choices
             | Self::Choice { .. }
             | Self::Findings
@@ -731,15 +579,24 @@ impl fmt::Display for Part {
         match self {
             Self::Decision => f.write_str("decision"),
             Self::Plan => f.write_str("plan"),
-            Self::Task { task } => write!(f, "task:{task}"),
-            Self::Change { task, path } => write!(f, "task:{task}:{path}"),
+            Self::Claim => f.write_str("claim"),
+            Self::Why => f.write_str("why"),
+            Self::Picture => f.write_str("picture"),
+            Self::LookFirst => f.write_str("look_first"),
+            Self::Outcomes => f.write_str("outcomes"),
+            Self::How => f.write_str("how"),
+            Self::Money => f.write_str("money"),
+            Self::Step { step } => write!(f, "step:{step}"),
+            Self::Change { step, path } => write!(f, "step:{step}:{path}"),
             Self::Shape { name } => write!(f, "shape:{name}"),
-            Self::Proof { task } => write!(f, "proof:{task}"),
-            Self::ProofFile { task, path } => write!(f, "proof:{task}:{path}"),
+            Self::Proof { step } => write!(f, "proof:{step}"),
+            Self::ProofFile { step, path } => write!(f, "proof:{step}:{path}"),
             Self::Choices => f.write_str("choices"),
             Self::Choice { id } => write!(f, "choice:{id}"),
-            Self::OutOfScope => f.write_str("out_of_scope"),
             Self::Risks => f.write_str("risks"),
+            Self::Same => f.write_str("same"),
+            Self::LeftOut => f.write_str("left_out"),
+            Self::Unchecked => f.write_str("unchecked"),
             Self::Findings => f.write_str("findings"),
             Self::Finding { id } => write!(f, "finding:{id}"),
             Self::ChangedFile { path } => write!(f, "changes:{path}"),
@@ -1173,9 +1030,9 @@ mod tests {
 
     #[test]
     fn part_and_passage_roundtrip_and_rules() {
-        let (passage, part) = Passage::parse_address("4-6@task:add-parser:src/parse.rs").unwrap();
+        let (passage, part) = Passage::parse_address("4-6@step:add-parser:src/parse.rs").unwrap();
         assert_eq!(passage, Some(Passage { start: 4, end: 6 }));
-        assert_eq!(part.to_string(), "task:add-parser:src/parse.rs");
+        assert_eq!(part.to_string(), "step:add-parser:src/parse.rs");
 
         assert!(Passage::parse_address("2@risks").is_ok());
         assert!(Passage::parse_address("1@plan").is_err());
@@ -1184,8 +1041,8 @@ mod tests {
         assert!(Passage::parse_address("1@decision").is_err());
         assert!(Part::Decision < Part::Plan);
 
-        let qualified = Part::parse("shown:2#task:add-parser").unwrap();
-        assert_eq!(qualified.to_string(), "shown:2#task:add-parser");
+        let qualified = Part::parse("shown:2#step:add-parser").unwrap();
+        assert_eq!(qualified.to_string(), "shown:2#step:add-parser");
     }
 
     #[test]

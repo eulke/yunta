@@ -6682,6 +6682,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "surco-term"
+version = "1.0.0"
+source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+dependencies = [
+ "surco-core",
+ "surco-tokens",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
 name = "surco-tokens"
 version = "1.0.0"
 source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
@@ -8835,6 +8846,7 @@ dependencies = [
  "globset",
  "indexmap 2.15.0",
  "ipnet",
+ "jiff 1.1.1",
  "oci-spec",
  "quick-xml 0.42.0",
  "regex",
@@ -8906,6 +8918,7 @@ dependencies = [
  "serde",
  "serde_json",
  "surco-core",
+ "surco-term",
  "surco-tokens",
  "yunta-domain",
  "yunta-protocol",

@@ -6,10 +6,11 @@
 //! when it opened stands in for it, if the run committed nothing after. What an agent edits and
 //! has not committed is not a change of the run yet.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use yunta_domain::event::Event;
+use yunta_domain::event::{Event, EventBody};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::RunId;
 use yunta_protocol::error::ProtocolError;
@@ -75,6 +76,35 @@ impl Engine {
         })
     }
 
+    /// Every file the run found when it started. `None` when no repository here holds that commit.
+    pub(crate) fn files_at_base(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+    ) -> Option<BTreeSet<String>> {
+        let base = events.iter().find_map(|event| match &event.body {
+            EventBody::RunCreated { base_sha, .. } => Some(base_sha.as_str()),
+            _ => None,
+        })?;
+        let tree = self.tree_that_holds(run_id, &[base])?;
+        let files = self.workspace().git().files_at(&tree, base).ok()?;
+        Some(files.into_iter().collect())
+    }
+
+    /// The worktree of the run, or its project, when git reads every one of `commits` there.
+    fn tree_that_holds(&self, run_id: &RunId, commits: &[&str]) -> Option<PathBuf> {
+        let git = self.workspace().git();
+        let trees = [
+            self.run_worktree_path(run_id),
+            Some(self.project_root().to_path_buf()),
+        ];
+        // A repository git cannot read holds none.
+        trees.into_iter().flatten().find(|tree| {
+            let mut commits = commits.iter();
+            commits.all(|commit| git.commit_exists(tree, commit).unwrap_or(false))
+        })
+    }
+
     pub(crate) fn run_diff(
         &self,
         run_id: &RunId,
@@ -100,20 +130,9 @@ impl Engine {
         events: &[Event],
     ) -> Result<String, Unread> {
         let git = self.workspace().git();
-        let worktree = self.run_worktree_path(run_id);
-        // A repository git cannot read holds neither.
-        let holds = |tree: &&Path| {
-            [base, head]
-                .iter()
-                .all(|commit| git.commit_exists(tree, commit).unwrap_or(false))
-        };
-        if let Some(tree) = [worktree.as_deref(), Some(self.project_root())]
-            .into_iter()
-            .flatten()
-            .find(holds)
-        {
+        if let Some(tree) = self.tree_that_holds(run_id, &[base, head]) {
             return git
-                .diff_unified(tree, base, Some(head))
+                .diff_unified(&tree, base, Some(head))
                 .map_err(|err| Unread::Failed(ProtocolError::internal(err.to_string())));
         }
         gate_diffs(events)
@@ -163,7 +182,7 @@ fn changed_line(line: &DiffLine) -> ChangedLine {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::path::PathBuf;
+    use std::path::Path;
 
     use serde_json::json;
     use tempfile::TempDir;

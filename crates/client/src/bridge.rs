@@ -77,8 +77,8 @@ pub fn http_status_for_error(code: yunta_protocol::error::ErrorCode) -> axum::ht
     }
 }
 
-/// Parses a `--note` or `/yunta note` address such as `task:global-flag` or
-/// `4-6@task:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`
+/// Parses a `--note` or `/yunta note` address such as `step:global-flag` or
+/// `4-6@step:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`
 /// using the canonical domain parser [`Passage::parse_address`].
 pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), ProtocolError> {
     let (passage, part) = Passage::parse_address(raw).map_err(|e| {
@@ -850,21 +850,31 @@ fn is_about_the_command(refused: &ProtocolError) -> bool {
 }
 
 /// Maps a domain [`Part`] to the canonical web Desk `place` identifier
-/// (`overview`, `task:<id>`, `file:<path>`, `choices`, `out_of_scope`, `risks`, `findings`)
+/// (`overview`, `step:<id>`, `file:<path>`, `choices`, `left_out`, `risks`, `findings`)
 /// so GateLink deep-links and bridge `openedPlaces` tracking match the Web Desk 1:1.
 #[must_use]
 pub fn canonical_place_id_for_part(part: &Part) -> String {
     match part {
-        Part::Decision | Part::Plan | Part::Shape { .. } | Part::Shown { .. } => {
-            "overview".to_string()
-        }
-        Part::Task { task }
-        | Part::Change { task, .. }
-        | Part::Proof { task }
-        | Part::ProofFile { task, .. } => format!("task:{}", task.as_str()),
+        Part::Decision
+        | Part::Plan
+        | Part::Claim
+        | Part::Why
+        | Part::Picture
+        | Part::LookFirst
+        | Part::Outcomes
+        | Part::How
+        | Part::Money
+        | Part::Shape { .. }
+        | Part::Same
+        | Part::Unchecked
+        | Part::Shown { .. } => "overview".to_string(),
+        Part::Step { step }
+        | Part::Change { step, .. }
+        | Part::Proof { step }
+        | Part::ProofFile { step, .. } => format!("step:{step}"),
         Part::ChangedFile { path } => format!("file:{path}"),
         Part::Choices | Part::Choice { .. } => "choices".to_string(),
-        Part::OutOfScope => "out_of_scope".to_string(),
+        Part::LeftOut => "left_out".to_string(),
         Part::Risks => "risks".to_string(),
         Part::Findings | Part::Finding { .. } => "findings".to_string(),
         Part::QualifiedShown { inner, .. } => canonical_place_id_for_part(inner),
@@ -1327,11 +1337,11 @@ mod tests {
             );
         }
         assert_eq!(
-            parse_bridge_command("/yunta note 4-6@task:t1:src/lib.rs tighten error handling")
+            parse_bridge_command("/yunta note 4-6@step:t1:src/lib.rs tighten error handling")
                 .unwrap(),
             Some(BridgeCommand::Note {
                 part: Part::Change {
-                    task: yunta_domain::id::TaskId::parse("t1").unwrap(),
+                    step: yunta_domain::id::TaskId::parse("t1").unwrap(),
                     path: "src/lib.rs".into(),
                 },
                 passage: Some(Passage { start: 4, end: 6 }),
@@ -1423,10 +1433,10 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_bridge_command("/yunta note 4-6@task:t1:src/lib.rs \"\"").unwrap(),
+            parse_bridge_command("/yunta note 4-6@step:t1:src/lib.rs \"\"").unwrap(),
             Some(BridgeCommand::Note {
                 part: Part::Change {
-                    task: yunta_domain::id::TaskId::parse("t1").unwrap(),
+                    step: yunta_domain::id::TaskId::parse("t1").unwrap(),
                     path: "src/lib.rs".into(),
                 },
                 passage: Some(Passage { start: 4, end: 6 }),

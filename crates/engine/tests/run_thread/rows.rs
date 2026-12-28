@@ -10,6 +10,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::thread::{AddresseeKind, RunThread, ThreadEntryBody};
 use yunta_providers::port::SessionFailureCause;
+use yunta_testkit::plans;
 
 use crate::cast::{answers_notes, says, stays_in, submits, writes, Act, Scene, Script};
 use crate::project::{ana, asks, ids, lines, takes, within, Project};
@@ -209,11 +210,13 @@ fn two_tasks(files: [&str; 2]) -> Value {
             "changes": [{ "at": file, "what": format!("Say {word}") }],
         })
     };
-    json!({
-        "summary": "The limit is in the code and in the guide.", "description": "", "design": "",
-        "choices": [], "shapes": [], "risks": [], "out_of_scope": [],
-        "tasks": [task("code", "Say it in the code", files[0], "thirty"), task("text", "Say it in the text", files[1], "seconds")],
-    })
+    plans::filled(json!({
+        "claim": "The limit is in the code and in the guide.",
+        "steps": [
+            task("code", "Say it in the code", files[0], "thirty"),
+            task("text", "Say it in the text", files[1], "seconds"),
+        ],
+    }))
 }
 
 fn plays(scene: &Scene<'_>) -> Vec<Act> {
@@ -279,14 +282,14 @@ fn plays(scene: &Scene<'_>) -> Vec<Act> {
     if scene.is_told("Plan what nothing proves") {
         let mut plan = two_tasks(["src/retry.rs", "docs/webhooks.md"]);
         // A check that passes before the work and after it proves nothing of the work.
-        plan["tasks"][1]["criteria"][0] = json!({
+        plan["steps"][1]["criteria"][0] = json!({
             "cmd": "grep -q 'Retries' docs/webhooks.md", "guard": true,
             "proves": "The guide keeps its section", "proof": [],
         });
-        plan["tasks"][1]["unproven"] = json!("Nobody tests a guide.");
+        plan["steps"][1]["unproven"] = json!("Nobody tests a guide.");
         let answers = answers_notes(scene, "Its first check counts the seconds.");
         if !answers.is_empty() {
-            plan["tasks"][0]["title"] = json!("Say how many seconds in the code");
+            plan["steps"][0]["title"] = json!("Say how many seconds in the code");
         }
         let mut acts = vec![submits("tasks", plan)];
         acts.extend(answers);

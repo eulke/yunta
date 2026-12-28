@@ -201,7 +201,7 @@ it("opens in the evidence of a task and in the thread apart", async () => {
   const { daemon, user } = await opened(
     "capping_on_opus_4_8",
     "approver",
-    `${RUN_ADDRESS}?place=task:cap`,
+    `${RUN_ADDRESS}?place=step:cap`,
   );
   await daemon.tells(1, "The limit lives in one place.", FLAGGED);
   const pane = screen.getByRole("complementary");

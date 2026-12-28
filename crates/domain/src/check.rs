@@ -152,6 +152,8 @@ pub struct CheckedWorkflow {
     writing_calls: BTreeSet<NodeId>,
     /// Calls whose workflow has a gate a person may have to answer, also in a nested call.
     asking_calls: BTreeSet<NodeId>,
+    /// Calls whose workflow has a step that builds a plan, also in a nested call.
+    building_calls: BTreeSet<NodeId>,
     scalar_outputs: BTreeSet<OutputName>,
 }
 
@@ -175,6 +177,18 @@ impl CheckedWorkflow {
 
     pub(crate) fn may_ask_inside(&self, call: &NodeId) -> bool {
         self.asking_calls.contains(call)
+    }
+
+    /// Whether a workflow `call` runs has a step that builds a plan.
+    #[cfg(feature = "full")]
+    pub(crate) fn builds_a_plan_inside(&self, call: &NodeId) -> bool {
+        self.building_calls.contains(call)
+    }
+
+    /// Whether agents build a plan in this workflow or in one it calls.
+    pub fn builds_a_plan(&self) -> bool {
+        let mut kinds = self.workflow.nodes.values().map(|node| &node.kind);
+        !self.building_calls.is_empty() || kinds.any(|kind| matches!(kind, NodeKind::Tasks(_)))
     }
 
     /// Returns declared outputs for `node`, including resolved outputs of `NodeKind::Call` nodes.
@@ -318,6 +332,7 @@ fn check_workflow_with_callees<const WITH_CALLEES: bool>(
 struct WorkflowAnalysis {
     writing_calls: BTreeSet<NodeId>,
     asking_calls: BTreeSet<NodeId>,
+    building_calls: BTreeSet<NodeId>,
     forward_deps: IndexMap<NodeId, BTreeSet<NodeId>>,
     topo_order: Vec<NodeId>,
     invariants: Vec<NodeId>,
@@ -339,6 +354,7 @@ impl WorkflowAnalysis {
             call_outputs: self.call_outputs,
             writing_calls: self.writing_calls,
             asking_calls: self.asking_calls,
+            building_calls: self.building_calls,
             scalar_outputs: self.scalar_outputs,
         }
     }
@@ -425,6 +441,7 @@ fn call_memo_key(path: Option<&NodePath>, target: &str, depth: u32) -> String {
 struct CachedCallCheck {
     can_edit: bool,
     can_ask: bool,
+    can_build: bool,
     non_scalar_outputs: BTreeSet<OutputName>,
     reachable: BTreeSet<String>,
     required_ancestors: BTreeSet<String>,
@@ -664,6 +681,7 @@ fn workflow_graph<'a, const WITH_CALLEES: bool>(
     let analysis = WorkflowAnalysis {
         writing_calls: BTreeSet::new(),
         asking_calls: BTreeSet::new(),
+        building_calls: BTreeSet::new(),
         forward_deps,
         topo_order,
         invariants,
@@ -2413,6 +2431,9 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     if cached.can_ask {
                         checked.asking_calls.insert(id.clone());
                     }
+                    if cached.can_build {
+                        checked.building_calls.insert(id.clone());
+                    }
                     if !cached.non_scalar_outputs.is_empty() {
                         checked
                             .call_non_scalar_outputs
@@ -2475,6 +2496,15 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 if can_ask {
                     checked.asking_calls.insert(id.clone());
                 }
+                let can_build = child_res.as_ref().is_ok_and(|child| {
+                    callee.nodes.iter().any(|(name, step)| {
+                        matches!(step.kind, NodeKind::Tasks(_))
+                            || child.building_calls.contains(name)
+                    })
+                });
+                if can_build {
+                    checked.building_calls.insert(id.clone());
+                }
                 let non_scalar_outputs: BTreeSet<OutputName> = child_res
                     .as_ref()
                     .map(|child| {
@@ -2511,6 +2541,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                         entries.push(CachedCallCheck {
                             can_edit,
                             can_ask,
+                            can_build,
                             non_scalar_outputs,
                             reachable: child_reachable,
                             required_ancestors,
@@ -4893,7 +4924,7 @@ nodes:
     kind: call
     workflow: child
     inputs:
-      plan: '{"summary":"x","tasks":[{}]}'
+      plan: '{"claim":"x","why":{"reason":"y","from":[]},"steps":[{}],"limits":{"same":[]},"sources":{"read":[]}}'
       findings: '{"findings":[{}]}'
 "#,
         )
@@ -4914,6 +4945,48 @@ nodes:
                 .any(|d| d.rule == CheckRule::ExprType && d.message.contains("findings")),
             "expected ExprType diagnostic for malformed findings literal, got: {diags:?}"
         );
+    }
+
+    /// A planner in a called workflow writes for whoever builds the plan, so every workflow of the
+    /// run counts, however deep the call.
+    #[test]
+    fn a_workflow_builds_a_plan_when_one_it_calls_does() {
+        let calls = |name: &str| {
+            crate::workflow::parse_workflow(&format!(
+                "version: 1\ndescription: Calls\ndefaults:\n  on_failure: {{ \"*\": ask }}\nnodes:\n  go:\n    kind: call\n    workflow: {name}\n"
+            ))
+            .unwrap()
+        };
+        let runs = |nodes: &str| {
+            crate::workflow::parse_workflow(&format!(
+                "version: 1\ndescription: Runs\ndefaults:\n  runner: r\n  on_failure: {{ \"*\": ask }}\nnodes:\n{nodes}"
+            ))
+            .unwrap()
+        };
+        let plans =
+            "  plan:\n    kind: agent\n    prompt: Plan it\n    outputs:\n      tasks: tasks\n";
+        let builds = format!(
+            "{plans}  work:\n    kind: tasks\n    plan: nodes.plan.tasks\n    prompt: Build it\n"
+        );
+        let mut config = Config::default();
+        config.run.runners.insert(
+            crate::id::RunnerName::parse("r").unwrap(),
+            crate::config::RunnerConfig {
+                provider: crate::id::ProviderId::parse("claude").unwrap(),
+                model: Some("claude-sonnet-4-6".into()),
+                effort: None,
+                fallback: Vec::new(),
+            },
+        );
+        for (leaf, expected) in [(builds.as_str(), true), (plans, false)] {
+            let mut ctx = CheckContext::default();
+            ctx.called_workflows.insert("leaf".into(), runs(leaf));
+            ctx.called_workflows.insert("middle".into(), calls("leaf"));
+            for workflow in [runs(leaf), calls("leaf"), calls("middle")] {
+                let checked = check_workflow(workflow, &config, &ctx).unwrap();
+                assert_eq!(checked.builds_a_plan(), expected, "{:?}", checked.workflow);
+            }
+        }
     }
 
     #[test]

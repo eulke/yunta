@@ -127,7 +127,7 @@ pub struct DecideArgs {
         action = clap::ArgAction::Append
     )]
     pub notes: Vec<String>,
-    /// Record that a review place (`overview`, `task:<id>`, `file:<path>`, `findings`) was opened.
+    /// Record that a review place (`overview`, `step:<id>`, `file:<path>`, `findings`) was opened.
     #[arg(long = "mark-opened", value_name = "PLACE")]
     pub mark_opened: Option<String>,
 }

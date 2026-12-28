@@ -15,8 +15,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use surco_tokens::Tone;
 use yunta_domain::code_folds::{self, Fold, LineKind};
-use yunta_domain::document::{split_lines, Part, TaskItem};
+use yunta_domain::document::{split_lines, Part};
 use yunta_domain::id::{DecisionId, Digest, FindingId, TaskId};
+use yunta_domain::plan::PlanStep;
 use yunta_protocol::thread::{
     ChangedLine, ChangedLineKind, RunPlan, ThreadEntryBody, ThreadTask, ThreadTaskState,
 };
@@ -482,7 +483,7 @@ impl<'a> Tells<'a> {
         let held = self.screen.reads.plans.get(document);
         let here = held.and_then(|held| held.here.as_ref());
         let planned = here.and_then(|plan| planned(plan, id));
-        let part = Part::Task { task: id.clone() };
+        let part = Part::Step { step: id.clone() };
         let mark = Mark {
             part: part.clone(),
             document: Some(document.clone()),
@@ -516,7 +517,7 @@ impl<'a> Tells<'a> {
         }
     }
 
-    fn planned_task(&mut self, document: &Digest, plan: &'a RunPlan, task: &'a TaskItem) {
+    fn planned_task(&mut self, document: &Digest, plan: &'a RunPlan, task: &'a PlanStep) {
         self.what_proves_it(document, plan, task);
         for (at, change) in task.changes.iter().enumerate() {
             if at == 0 {
@@ -525,7 +526,7 @@ impl<'a> Tells<'a> {
                 self.space();
             }
             let part = Part::Change {
-                task: task.id.clone(),
+                step: task.id.clone(),
                 path: change.at.clone(),
             };
             let named = self.pen.verbatim(&change.at, self.pen.theme.primary());
@@ -572,9 +573,9 @@ impl<'a> Tells<'a> {
         }
     }
 
-    fn what_proves_it(&mut self, document: &Digest, plan: &'a RunPlan, task: &'a TaskItem) {
+    fn what_proves_it(&mut self, document: &Digest, plan: &'a RunPlan, task: &'a PlanStep) {
         let part = Part::Proof {
-            task: task.id.clone(),
+            step: task.id.clone(),
         };
         for (at, criterion) in proves_of(task, plan).into_iter().enumerate() {
             if at == 0 {
@@ -613,7 +614,7 @@ impl<'a> Tells<'a> {
             self.space();
             self.lines(self.pen.verbatim(path, self.pen.theme.primary()), None);
             let part = Part::ProofFile {
-                task: task.id.clone(),
+                step: task.id.clone(),
                 path: path.to_string(),
             };
             self.proof_file(path, source, &part, document);
@@ -628,23 +629,18 @@ impl<'a> Tells<'a> {
             return;
         };
         let plan = &read.plan;
-        let texts: Vec<&String> = [&plan.description, &plan.design]
-            .into_iter()
-            .flatten()
-            .collect();
-        if let Some(whole) = texts.last() {
+        let how = plan.how.as_ref().and_then(|how| how.text.as_ref());
+        if let Some(how) = how {
             self.heading("How it works");
             let mark = Mark {
                 part: Part::Plan,
                 document: Some(document.clone()),
                 line: None,
                 removed: false,
-                words: (*whole).clone(),
+                words: how.clone(),
             };
-            for text in &texts {
-                self.space();
-                self.lines(self.pen.body(text), Some(&mark));
-            }
+            self.space();
+            self.lines(self.pen.body(how), Some(&mark));
         }
         self.notes(&Part::Plan, None);
         for (at, shape) in plan.shapes.iter().enumerate() {
@@ -673,19 +669,18 @@ impl<'a> Tells<'a> {
                 document: Some(document.clone()),
                 line: None,
                 removed: false,
-                words: choice.choice.clone(),
+                words: choice.picked.name.clone(),
             };
             self.lines(self.pen.muted(&choice.question), None);
-            self.lines(self.pen.bold(&choice.choice), Some(&mark));
+            self.lines(self.pen.bold(&choice.picked.name), Some(&mark));
             self.lines(choice_words(self.pen, choice), Some(&mark));
             self.notes(&part, None);
         }
-        self.list(
-            "Out of scope",
-            &plan.out_of_scope,
-            Some((&Part::OutOfScope, document)),
-        );
-        self.list("Risks", &plan.risks, Some((&Part::Risks, document)));
+        let left_out = plan.limits.left_out.iter().map(|left| left.what.clone());
+        let left_out: Vec<String> = left_out.collect();
+        self.list("Out of scope", &left_out, Some((&Part::LeftOut, document)));
+        let risks: Vec<String> = plan.risks.iter().map(|risk| risk.what.clone()).collect();
+        self.list("Risks", &risks, Some((&Part::Risks, document)));
         self.heading("Its proofs");
         self.say(&proofs_say(read));
         if let Some(by) = prepared_by(self.screen.entries(), document) {
@@ -817,8 +812,8 @@ impl<'a> Tells<'a> {
     }
 }
 
-fn planned<'a>(plan: &'a RunPlan, task: &TaskId) -> Option<&'a TaskItem> {
-    plan.plan.tasks.iter().find(|held| held.id == *task)
+fn planned<'a>(plan: &'a RunPlan, task: &TaskId) -> Option<&'a PlanStep> {
+    plan.plan.steps.iter().find(|held| held.id == *task)
 }
 
 /// The evidence that shows where `finding` is, when the run changed that file.

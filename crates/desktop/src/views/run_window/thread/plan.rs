@@ -1,8 +1,9 @@
 //! A plan with the state of its tasks. One that another round replaced is a line.
 
 use gpui::SharedString;
-use yunta_domain::document::{Part, PlanChoice};
+use yunta_domain::document::Part;
 use yunta_domain::id::Digest;
+use yunta_domain::plan::PlanChoice;
 use yunta_protocol::thread::{PlanStanding, ThreadEntryBody};
 use yunta_render::run_window::evidence::{choice_adds, rest_says};
 use yunta_render::run_window::{plan_says, Quoted};
@@ -100,7 +101,10 @@ pub(in crate::views::run_window) fn why(
     let part = Part::Choice {
         id: choice.id.clone(),
     };
-    tell.say(&format!("{name}/why"), 4., Voice::Body, choice.why.clone());
+    let says = &choice.picked.says;
+    if !says.is_empty() {
+        tell.say(&format!("{name}/why"), 4., Voice::Body, says.clone());
+    }
     for (at, says) in choice_adds(choice).into_iter().enumerate() {
         tell.say(&format!("{name}/adds:{at}"), 4., Voice::Soft, says);
     }
@@ -110,7 +114,7 @@ pub(in crate::views::run_window) fn why(
         passage: None,
         document: Some(document.clone()),
         removed: false,
-        words: choice.choice.clone(),
+        words: choice.picked.name.clone(),
     };
     tell.acts(&format!("{name}/acts"), 8., place);
 }

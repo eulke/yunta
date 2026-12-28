@@ -536,7 +536,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "prompt": "Prompt 5,418 bytes: context 2,596, plan 2,592"
           }
         ]
       },
@@ -1032,7 +1032,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "prompt": "Prompt 5,418 bytes: context 2,596, plan 2,592"
           },
           {
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
@@ -1093,7 +1093,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 3,174 bytes: plan 2,378"
+            "prompt": "Prompt 3,388 bytes: plan 2,592"
           },
           {
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
@@ -1154,7 +1154,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            "prompt": "Prompt 5,804 bytes: context 2,789, plan 2,785"
           }
         ]
       },
@@ -1628,7 +1628,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "prompt": "Prompt 5,418 bytes: context 2,596, plan 2,592"
           },
           {
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
@@ -1689,7 +1689,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 3,174 bytes: plan 2,378"
+            "prompt": "Prompt 3,388 bytes: plan 2,592"
           },
           {
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
@@ -1750,7 +1750,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            "prompt": "Prompt 5,804 bytes: context 2,789, plan 2,785"
           },
           {
             "session": "01KZDTMM80138JWTVPS16HTQQC",
@@ -1811,7 +1811,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            "prompt": "Prompt 2,206 bytes: assignment 626, plan 1,256"
           },
           {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
@@ -2423,7 +2423,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "prompt": "Prompt 5,418 bytes: context 2,596, plan 2,592"
           },
           {
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
@@ -2484,7 +2484,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 3,174 bytes: plan 2,378"
+            "prompt": "Prompt 3,388 bytes: plan 2,592"
           },
           {
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
@@ -2545,7 +2545,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            "prompt": "Prompt 5,804 bytes: context 2,789, plan 2,785"
           },
           {
             "session": "01KZDTMM80138JWTVPS16HTQQC",
@@ -2606,7 +2606,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            "prompt": "Prompt 2,206 bytes: assignment 626, plan 1,256"
           },
           {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
@@ -2667,7 +2667,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 2,487 bytes: assignment 415, plan 1,739"
+            "prompt": "Prompt 2,585 bytes: assignment 370, plan 1,882"
           },
           {
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
@@ -2728,7 +2728,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
+            "prompt": "Prompt 2,586 bytes: assignment 378, plan 1,882"
           },
           {
             "session": "01KZDTMM80AE2584KV15J9KAA4",
@@ -2791,7 +2791,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "prompt": "Prompt 5,035 bytes: context 2,096, plan 2,785"
           },
           {
             "session": "01KZDTMM80Y6XWVJZTAFGAZ770",
@@ -2854,7 +2854,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "prompt": "Prompt 5,035 bytes: context 2,096, plan 2,785"
           }
         ]
       },
@@ -3340,7 +3340,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "prompt": "Prompt 5,418 bytes: context 2,596, plan 2,592"
           },
           {
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
@@ -3401,7 +3401,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 3,174 bytes: plan 2,378"
+            "prompt": "Prompt 3,388 bytes: plan 2,592"
           },
           {
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
@@ -3462,7 +3462,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            "prompt": "Prompt 5,804 bytes: context 2,789, plan 2,785"
           },
           {
             "session": "01KZDTMM80138JWTVPS16HTQQC",
@@ -3523,7 +3523,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            "prompt": "Prompt 2,206 bytes: assignment 626, plan 1,256"
           },
           {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
@@ -3584,7 +3584,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 2,487 bytes: assignment 415, plan 1,739"
+            "prompt": "Prompt 2,585 bytes: assignment 370, plan 1,882"
           },
           {
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
@@ -3645,7 +3645,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
+            "prompt": "Prompt 2,586 bytes: assignment 378, plan 1,882"
           },
           {
             "session": "01KZDTMM80AE2584KV15J9KAA4",
@@ -3708,7 +3708,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "prompt": "Prompt 5,035 bytes: context 2,096, plan 2,785"
           },
           {
             "session": "01KZDTMM80Y6XWVJZTAFGAZ770",
@@ -3771,7 +3771,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "prompt": "Prompt 5,035 bytes: context 2,096, plan 2,785"
           }
         ]
       },
@@ -4259,7 +4259,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "prompt": "Prompt 5,418 bytes: context 2,596, plan 2,592"
           },
           {
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
@@ -4320,7 +4320,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 3,174 bytes: plan 2,378"
+            "prompt": "Prompt 3,388 bytes: plan 2,592"
           },
           {
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
@@ -4381,7 +4381,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            "prompt": "Prompt 5,804 bytes: context 2,789, plan 2,785"
           },
           {
             "session": "01KZDTMM80138JWTVPS16HTQQC",
@@ -4442,7 +4442,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            "prompt": "Prompt 2,206 bytes: assignment 626, plan 1,256"
           },
           {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
@@ -4503,7 +4503,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 2,487 bytes: assignment 415, plan 1,739"
+            "prompt": "Prompt 2,585 bytes: assignment 370, plan 1,882"
           },
           {
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
@@ -4564,7 +4564,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
+            "prompt": "Prompt 2,586 bytes: assignment 378, plan 1,882"
           },
           {
             "session": "01KZDTMM80AE2584KV15J9KAA4",
@@ -4627,7 +4627,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "prompt": "Prompt 5,035 bytes: context 2,096, plan 2,785"
           },
           {
             "session": "01KZDTMM80Y6XWVJZTAFGAZ770",
@@ -4690,7 +4690,7 @@
                 "value": 0
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "prompt": "Prompt 5,035 bytes: context 2,096, plan 2,785"
           }
         ]
       },
@@ -7226,6 +7226,8 @@
     "task": {
       "id": "cap",
       "title": "Cap the delay at 30 seconds",
+      "does": "Cap the delay at 30 seconds",
+      "takes": "5m",
       "scope": [
         "src/retry.rs",
         "docs/retry.md"
@@ -7234,16 +7236,13 @@
         {
           "cmd": "grep -q 'min(MAX_RETRY_DELAY_MS)' src/retry.rs",
           "proves": "Attempt 9 waits 30 seconds, not 512",
-          "proof": [],
-          "guard": false,
-          "environment": null
+          "proof": []
         },
         {
           "cmd": "grep -q 'attempt.factor()' src/retry.rs",
           "proves": "Attempts 0 to 4 keep the waits they have today",
           "proof": [],
-          "guard": true,
-          "environment": null
+          "guard": true
         }
       ],
       "changes": [
@@ -7253,11 +7252,7 @@
           "code": "const MAX_RETRY_DELAY_MS: u64 = 30_000;"
         }
       ],
-      "uses": [],
-      "depends_on": [],
-      "invariants": [],
-      "notes": "Attempts 0 to 4 stay at 1, 2, 4, 8 and 16 seconds.",
-      "unproven": null
+      "notes": "Attempts 0 to 4 stay at 1, 2, 4, 8 and 16 seconds."
     },
     "at": [
       {
@@ -7273,19 +7268,19 @@
         "is_of_it": false
       },
       {
-        "location": "task:cap",
+        "location": "step:cap",
         "is_of_it": true
       },
       {
-        "location": "task:cap:c1",
+        "location": "step:cap:c1",
         "is_of_it": true
       },
       {
-        "location": "task:cap/title",
+        "location": "step:cap/title",
         "is_of_it": true
       },
       {
-        "location": "task:capped",
+        "location": "step:capped",
         "is_of_it": false
       },
       {
@@ -7374,44 +7369,22 @@
           }
         ],
         "plan": {
-          "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-          "description": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift.",
-          "design": "`retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
-          "choices": [
-            {
-              "id": "where",
-              "question": "Where does the cap live?",
-              "choice": "One constant in src/retry.rs",
-              "alternatives": [
-                "A setting per customer",
-                "An environment variable"
-              ],
-              "why": "Every caller goes through retry_delay_ms, so one place covers them all.",
-              "answers": []
-            },
-            {
-              "id": "past-64",
-              "question": "What happens from attempt 64 on?",
-              "choice": "It keeps waiting 30 seconds",
-              "alternatives": [
-                "Stop retrying",
-                "Return an error"
-              ],
-              "why": "The delivery queue already decides when to give up.",
-              "answers": []
-            }
-          ],
-          "shapes": [],
-          "risks": [
-            "A customer that relies on waits above 30 seconds sees more requests."
-          ],
-          "out_of_scope": [
-            "Jitter between customers"
-          ],
-          "tasks": [
+          "claim": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+          "why": {
+            "reason": "Somebody asked for it",
+            "from": [
+              "The request"
+            ]
+          },
+          "how": {
+            "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check."
+          },
+          "steps": [
             {
               "id": "cap",
               "title": "Cap the delay at 30 seconds",
+              "does": "Cap the delay at 30 seconds",
+              "takes": "5m",
               "scope": [
                 "src/retry.rs",
                 "tests/caps_at_thirty_seconds.sh"
@@ -7420,16 +7393,13 @@
                 {
                   "cmd": "grep -q 'min(MAX_RETRY_DELAY_MS)' src/retry.rs",
                   "proves": "Attempt 9 waits 30 seconds, not 512",
-                  "proof": [],
-                  "guard": false,
-                  "environment": null
+                  "proof": []
                 },
                 {
                   "cmd": "grep -q 'attempt.factor()' src/retry.rs",
                   "proves": "Attempts 0 to 4 keep the waits they have today",
                   "proof": [],
-                  "guard": true,
-                  "environment": null
+                  "guard": true
                 }
               ],
               "changes": [
@@ -7439,15 +7409,13 @@
                   "code": "const MAX_RETRY_DELAY_MS: u64 = 30_000;"
                 }
               ],
-              "uses": [],
-              "depends_on": [],
-              "invariants": [],
-              "notes": "Attempts 0 to 4 stay at 1, 2, 4, 8 and 16 seconds.",
-              "unproven": null
+              "notes": "Attempts 0 to 4 stay at 1, 2, 4, 8 and 16 seconds."
             },
             {
               "id": "overflow",
               "title": "Stop attempt 64 from overflowing",
+              "does": "Stop attempt 64 from overflowing",
+              "takes": "5m",
               "scope": [
                 "src/attempt.rs",
                 "tests/attempt_64_stays_bounded.sh"
@@ -7456,29 +7424,24 @@
                 {
                   "cmd": "grep -q 'checked_shl' src/attempt.rs",
                   "proves": "Attempt 64 stays bounded",
-                  "proof": [],
-                  "guard": false,
-                  "environment": null
+                  "proof": []
                 }
               ],
               "changes": [
                 {
                   "at": "src/attempt.rs",
-                  "what": "Shift with a check",
-                  "code": null
+                  "what": "Shift with a check"
                 }
               ],
-              "uses": [],
               "depends_on": [
                 "cap"
-              ],
-              "invariants": [],
-              "notes": null,
-              "unproven": null
+              ]
             },
             {
               "id": "docs",
               "title": "State the cap in the webhook guide",
+              "does": "State the cap in the webhook guide",
+              "takes": "5m",
               "scope": [
                 "docs/webhooks.md",
                 "tests/guide_names_the_cap.sh"
@@ -7487,25 +7450,555 @@
                 {
                   "cmd": "grep -q 'up to 30 seconds' docs/webhooks.md",
                   "proves": "The guide names the cap",
-                  "proof": [],
-                  "guard": false,
-                  "environment": null
+                  "proof": []
                 }
               ],
               "changes": [
                 {
                   "at": "docs/webhooks.md",
-                  "what": "Name the longest wait",
-                  "code": null
+                  "what": "Name the longest wait"
                 }
               ],
-              "uses": [],
               "depends_on": [
                 "cap"
-              ],
-              "invariants": [],
-              "notes": null,
-              "unproven": null
+              ]
+            }
+          ],
+          "choices": [
+            {
+              "id": "where",
+              "question": "Where does the cap live?",
+              "picked": {
+                "name": "One constant in src/retry.rs",
+                "says": "Every caller goes through retry_delay_ms, so one place covers them all."
+              },
+              "others": [
+                {
+                  "name": "A setting per customer",
+                  "says": "Nobody asked for it"
+                },
+                {
+                  "name": "An environment variable",
+                  "says": "Nobody asked for it"
+                }
+              ]
+            },
+            {
+              "id": "past-64",
+              "question": "What happens from attempt 64 on?",
+              "picked": {
+                "name": "It keeps waiting 30 seconds",
+                "says": "The delivery queue already decides when to give up."
+              },
+              "others": [
+                {
+                  "name": "Stop retrying",
+                  "says": "Nobody asked for it"
+                },
+                {
+                  "name": "Return an error",
+                  "says": "Nobody asked for it"
+                }
+              ]
+            }
+          ],
+          "risks": [
+            {
+              "what": "A customer that relies on waits above 30 seconds sees more requests.",
+              "shows": "A test fails",
+              "then": "Somebody mends it"
+            }
+          ],
+          "limits": {
+            "same": [
+              "Everything the steps do not name"
+            ],
+            "left_out": [
+              {
+                "what": "Jitter between customers",
+                "why": "Nobody asked for it"
+              }
+            ]
+          },
+          "sources": {
+            "read": [
+              "The request"
+            ]
+          }
+        },
+        "card": {
+          "title": "Plan",
+          "says": "round 2",
+          "blocks": [
+            {
+              "id": "since",
+              "heading": "What your notes changed",
+              "body": {
+                "kind": "since",
+                "rows": [
+                  {
+                    "what": "Step 1",
+                    "says": "how it is proven",
+                    "to": {
+                      "kind": "block",
+                      "block": "steps",
+                      "place": {
+                        "part": {
+                          "kind": "step",
+                          "step": "cap"
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "claim",
+              "index": "What changes",
+              "body": {
+                "kind": "claim",
+                "text": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+                "place": {
+                  "part": {
+                    "kind": "claim"
+                  }
+                }
+              }
+            },
+            {
+              "id": "why",
+              "body": {
+                "kind": "why",
+                "text": "Somebody asked for it",
+                "from": [
+                  "The request"
+                ],
+                "place": {
+                  "part": {
+                    "kind": "why"
+                  }
+                }
+              }
+            },
+            {
+              "id": "facts",
+              "body": {
+                "kind": "facts",
+                "facts": [
+                  {
+                    "name": "Time",
+                    "value": "about 10 min",
+                    "small": "estimated"
+                  },
+                  {
+                    "name": "Cost",
+                    "value": "not known yet",
+                    "small": "too few past runs"
+                  },
+                  {
+                    "name": "Touches",
+                    "value": "3 files",
+                    "small": "and their tests",
+                    "evidence": {
+                      "kind": "touches"
+                    }
+                  },
+                  {
+                    "name": "Undo",
+                    "value": "All of it",
+                    "small": "until you ship",
+                    "undo": "free"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "how",
+              "index": "How",
+              "heading": "How it works",
+              "body": {
+                "kind": "how",
+                "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
+                "place": {
+                  "part": {
+                    "kind": "how"
+                  }
+                }
+              }
+            },
+            {
+              "id": "steps",
+              "index": "Steps",
+              "heading": "Steps",
+              "body": {
+                "kind": "steps",
+                "key": [
+                  {
+                    "mark": "sets",
+                    "says": "when it happens"
+                  },
+                  {
+                    "mark": "you",
+                    "says": "needs you"
+                  }
+                ],
+                "ticks": [
+                  {
+                    "at": 0,
+                    "label": "0"
+                  },
+                  {
+                    "at": 4285,
+                    "label": "5"
+                  },
+                  {
+                    "at": 8571,
+                    "label": "10 min"
+                  }
+                ],
+                "rows": [
+                  {
+                    "kind": "step",
+                    "step": {
+                      "id": "cap",
+                      "number": 1
+                    },
+                    "place": {
+                      "part": {
+                        "kind": "step",
+                        "step": "cap"
+                      }
+                    },
+                    "title": {
+                      "text": "Cap the delay at 30 seconds",
+                      "changed": true
+                    },
+                    "state": "proposed",
+                    "files": [
+                      "src/retry.rs"
+                    ],
+                    "says": [],
+                    "when": "5 min",
+                    "also": [],
+                    "bars": [
+                      {
+                        "from": 0,
+                        "to": 4285,
+                        "mark": "sets"
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "step",
+                    "step": {
+                      "id": "overflow",
+                      "number": 2
+                    },
+                    "place": {
+                      "part": {
+                        "kind": "step",
+                        "step": "overflow"
+                      }
+                    },
+                    "title": {
+                      "text": "Stop attempt 64 from overflowing"
+                    },
+                    "state": "proposed",
+                    "files": [
+                      "src/attempt.rs"
+                    ],
+                    "says": [
+                      "after 1"
+                    ],
+                    "when": "5 min",
+                    "also": [],
+                    "bars": [
+                      {
+                        "from": 4285,
+                        "to": 8571,
+                        "mark": "sets"
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "step",
+                    "step": {
+                      "id": "docs",
+                      "number": 3
+                    },
+                    "place": {
+                      "part": {
+                        "kind": "step",
+                        "step": "docs"
+                      }
+                    },
+                    "title": {
+                      "text": "State the cap in the webhook guide"
+                    },
+                    "state": "proposed",
+                    "files": [
+                      "docs/webhooks.md"
+                    ],
+                    "says": [
+                      "after 1"
+                    ],
+                    "when": "5 min",
+                    "also": [],
+                    "bars": [
+                      {
+                        "from": 4285,
+                        "to": 8571,
+                        "mark": "sets"
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "after",
+                    "says": "Then review and tests",
+                    "bars": []
+                  },
+                  {
+                    "kind": "person",
+                    "who": "You",
+                    "what": "approve the change before opening a PR to main",
+                    "bars": [
+                      {
+                        "from": 10000,
+                        "to": 10000,
+                        "mark": "you"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "id": "choices",
+              "index": "Choices",
+              "heading": "Choices made for you",
+              "body": {
+                "kind": "choices",
+                "rows": [
+                  {
+                    "question": "Where does the cap live?",
+                    "steps": [],
+                    "compared_on": [],
+                    "options": [
+                      {
+                        "name": "One constant in src/retry.rs",
+                        "says": "Every caller goes through retry_delay_ms, so one place covers them all.",
+                        "values": [],
+                        "picked": true
+                      },
+                      {
+                        "name": "A setting per customer",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "where"
+                              }
+                            },
+                            "text": "Prefer: A setting per customer"
+                          }
+                        }
+                      },
+                      {
+                        "name": "An environment variable",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "where"
+                              }
+                            },
+                            "text": "Prefer: An environment variable"
+                          }
+                        }
+                      }
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "choice",
+                        "id": "where"
+                      }
+                    }
+                  },
+                  {
+                    "question": "What happens from attempt 64 on?",
+                    "steps": [],
+                    "compared_on": [],
+                    "options": [
+                      {
+                        "name": "It keeps waiting 30 seconds",
+                        "says": "The delivery queue already decides when to give up.",
+                        "values": [],
+                        "picked": true
+                      },
+                      {
+                        "name": "Stop retrying",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "past-64"
+                              }
+                            },
+                            "text": "Prefer: Stop retrying"
+                          }
+                        }
+                      },
+                      {
+                        "name": "Return an error",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "past-64"
+                              }
+                            },
+                            "text": "Prefer: Return an error"
+                          }
+                        }
+                      }
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "choice",
+                        "id": "past-64"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "risks",
+              "index": "Risks",
+              "heading": "What could go wrong",
+              "body": {
+                "kind": "risks",
+                "heads": [
+                  "What happens",
+                  "How it shows",
+                  "What is done then"
+                ],
+                "rows": [
+                  {
+                    "what": "A customer that relies on waits above 30 seconds sees more requests.",
+                    "shows": "A test fails",
+                    "then": "Somebody mends it",
+                    "steps": [],
+                    "place": {
+                      "part": {
+                        "kind": "risks"
+                      },
+                      "passage": {
+                        "start": 1,
+                        "end": 1
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "limits",
+              "index": "Limits",
+              "heading": "Limits",
+              "body": {
+                "kind": "limits",
+                "groups": [
+                  {
+                    "name": "Stays the same",
+                    "rows": [
+                      {
+                        "says": "Everything the steps do not name",
+                        "place": {
+                          "part": {
+                            "kind": "same"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "name": "Left out",
+                    "rows": [
+                      {
+                        "what": "Jitter between customers",
+                        "says": "Nobody asked for it",
+                        "link": {
+                          "label": "Add it",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "left_out"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            },
+                            "text": "Add: Jitter between customers"
+                          }
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "left_out"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "id": "source",
+              "body": {
+                "kind": "source",
+                "says": "Read 1 source",
+                "link": {
+                  "label": "Where this comes from",
+                  "to": {
+                    "kind": "evidence",
+                    "evidence": {
+                      "kind": "sources"
+                    }
+                  }
+                }
+              }
             }
           ]
         },
@@ -7617,26 +8110,403 @@
               {
                 "id": "where",
                 "question": "Where does the cap live?",
-                "choice": "One constant in src/retry.rs",
-                "alternatives": [
-                  "A setting per customer",
-                  "An environment variable"
-                ],
-                "why": "Every caller goes through retry_delay_ms, so one place covers them all.",
-                "answers": []
+                "picked": {
+                  "name": "One constant in src/retry.rs",
+                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
+                },
+                "others": [
+                  {
+                    "name": "A setting per customer",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "An environment variable",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               },
               {
                 "id": "past-64",
                 "question": "What happens from attempt 64 on?",
-                "choice": "It keeps waiting 30 seconds",
-                "alternatives": [
-                  "Stop retrying",
-                  "Return an error"
-                ],
-                "why": "The delivery queue already decides when to give up.",
-                "answers": []
+                "picked": {
+                  "name": "It keeps waiting 30 seconds",
+                  "says": "The delivery queue already decides when to give up."
+                },
+                "others": [
+                  {
+                    "name": "Stop retrying",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "Return an error",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               }
-            ]
+            ],
+            "card": {
+              "title": "Plan, round 1",
+              "says": "replaced by round 2",
+              "replaced_by": 2,
+              "blocks": [
+                {
+                  "id": "claim",
+                  "index": "What changes",
+                  "body": {
+                    "kind": "claim",
+                    "text": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+                    "place": {
+                      "part": {
+                        "kind": "claim"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "why",
+                  "body": {
+                    "kind": "why",
+                    "text": "Somebody asked for it",
+                    "from": [
+                      "The request"
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "why"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "facts",
+                  "body": {
+                    "kind": "facts",
+                    "facts": [
+                      {
+                        "name": "Time",
+                        "value": "about 10 min",
+                        "small": "estimated"
+                      },
+                      {
+                        "name": "Cost",
+                        "value": "not known yet",
+                        "small": "too few past runs"
+                      },
+                      {
+                        "name": "Touches",
+                        "value": "3 files",
+                        "small": "and their tests",
+                        "evidence": {
+                          "kind": "touches"
+                        }
+                      },
+                      {
+                        "name": "Undo",
+                        "value": "All of it",
+                        "undo": "free"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "how",
+                  "index": "How",
+                  "heading": "How it works",
+                  "body": {
+                    "kind": "how",
+                    "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
+                    "place": {
+                      "part": {
+                        "kind": "how"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "steps",
+                  "index": "Steps",
+                  "heading": "Steps",
+                  "body": {
+                    "kind": "steps",
+                    "key": [
+                      {
+                        "mark": "sets",
+                        "says": "when it happens"
+                      }
+                    ],
+                    "ticks": [
+                      {
+                        "at": 0,
+                        "label": "0"
+                      },
+                      {
+                        "at": 5000,
+                        "label": "5"
+                      },
+                      {
+                        "at": 10000,
+                        "label": "10 min"
+                      }
+                    ],
+                    "rows": [
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "cap",
+                          "number": 1
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "cap"
+                          }
+                        },
+                        "title": {
+                          "text": "Cap the delay at 30 seconds"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/retry.rs"
+                        ],
+                        "says": [],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 0,
+                            "to": 5000,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "overflow",
+                          "number": 2
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "overflow"
+                          }
+                        },
+                        "title": {
+                          "text": "Stop attempt 64 from overflowing"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/attempt.rs"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 5000,
+                            "to": 10000,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "docs",
+                          "number": 3
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "docs"
+                          }
+                        },
+                        "title": {
+                          "text": "State the cap in the webhook guide"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "docs/webhooks.md"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 5000,
+                            "to": 10000,
+                            "mark": "sets"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "choices",
+                  "index": "Choices",
+                  "heading": "Choices made for you",
+                  "body": {
+                    "kind": "choices",
+                    "rows": [
+                      {
+                        "question": "Where does the cap live?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "One constant in src/retry.rs",
+                            "says": "Every caller goes through retry_delay_ms, so one place covers them all.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "A setting per customer",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          },
+                          {
+                            "name": "An environment variable",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "where"
+                          }
+                        }
+                      },
+                      {
+                        "question": "What happens from attempt 64 on?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "It keeps waiting 30 seconds",
+                            "says": "The delivery queue already decides when to give up.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "Stop retrying",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          },
+                          {
+                            "name": "Return an error",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "past-64"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "risks",
+                  "index": "Risks",
+                  "heading": "What could go wrong",
+                  "body": {
+                    "kind": "risks",
+                    "heads": [
+                      "What happens",
+                      "How it shows",
+                      "What is done then"
+                    ],
+                    "rows": [
+                      {
+                        "what": "A customer that relies on waits above 30 seconds sees more requests.",
+                        "shows": "A test fails",
+                        "then": "Somebody mends it",
+                        "steps": [],
+                        "place": {
+                          "part": {
+                            "kind": "risks"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "limits",
+                  "index": "Limits",
+                  "heading": "Limits",
+                  "body": {
+                    "kind": "limits",
+                    "groups": [
+                      {
+                        "name": "Stays the same",
+                        "rows": [
+                          {
+                            "says": "Everything the steps do not name",
+                            "place": {
+                              "part": {
+                                "kind": "same"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "name": "Left out",
+                        "rows": [
+                          {
+                            "what": "Jitter between customers",
+                            "says": "Nobody asked for it",
+                            "place": {
+                              "part": {
+                                "kind": "left_out"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "source",
+                  "body": {
+                    "kind": "source",
+                    "says": "Read 1 source",
+                    "link": {
+                      "label": "Where this comes from",
+                      "to": {
+                        "kind": "evidence",
+                        "evidence": {
+                          "kind": "sources"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
           }
         },
         {
@@ -7688,26 +8558,516 @@
               {
                 "id": "where",
                 "question": "Where does the cap live?",
-                "choice": "One constant in src/retry.rs",
-                "alternatives": [
-                  "A setting per customer",
-                  "An environment variable"
-                ],
-                "why": "Every caller goes through retry_delay_ms, so one place covers them all.",
-                "answers": []
+                "picked": {
+                  "name": "One constant in src/retry.rs",
+                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
+                },
+                "others": [
+                  {
+                    "name": "A setting per customer",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "An environment variable",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               },
               {
                 "id": "past-64",
                 "question": "What happens from attempt 64 on?",
-                "choice": "It keeps waiting 30 seconds",
-                "alternatives": [
-                  "Stop retrying",
-                  "Return an error"
-                ],
-                "why": "The delivery queue already decides when to give up.",
-                "answers": []
+                "picked": {
+                  "name": "It keeps waiting 30 seconds",
+                  "says": "The delivery queue already decides when to give up."
+                },
+                "others": [
+                  {
+                    "name": "Stop retrying",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "Return an error",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               }
-            ]
+            ],
+            "card": {
+              "title": "Plan",
+              "says": "round 2",
+              "blocks": [
+                {
+                  "id": "since",
+                  "heading": "What your notes changed",
+                  "body": {
+                    "kind": "since",
+                    "rows": [
+                      {
+                        "what": "Step 1",
+                        "says": "how it is proven",
+                        "to": {
+                          "kind": "block",
+                          "block": "steps",
+                          "place": {
+                            "part": {
+                              "kind": "step",
+                              "step": "cap"
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "claim",
+                  "index": "What changes",
+                  "body": {
+                    "kind": "claim",
+                    "text": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+                    "place": {
+                      "part": {
+                        "kind": "claim"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "why",
+                  "body": {
+                    "kind": "why",
+                    "text": "Somebody asked for it",
+                    "from": [
+                      "The request"
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "why"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "facts",
+                  "body": {
+                    "kind": "facts",
+                    "facts": [
+                      {
+                        "name": "Time",
+                        "value": "about 10 min",
+                        "small": "estimated"
+                      },
+                      {
+                        "name": "Cost",
+                        "value": "not known yet",
+                        "small": "too few past runs"
+                      },
+                      {
+                        "name": "Touches",
+                        "value": "3 files",
+                        "small": "and their tests",
+                        "evidence": {
+                          "kind": "touches"
+                        }
+                      },
+                      {
+                        "name": "Undo",
+                        "value": "All of it",
+                        "small": "until you ship",
+                        "undo": "free"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "how",
+                  "index": "How",
+                  "heading": "How it works",
+                  "body": {
+                    "kind": "how",
+                    "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
+                    "place": {
+                      "part": {
+                        "kind": "how"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "steps",
+                  "index": "Steps",
+                  "heading": "Steps",
+                  "body": {
+                    "kind": "steps",
+                    "key": [
+                      {
+                        "mark": "sets",
+                        "says": "when it happens"
+                      },
+                      {
+                        "mark": "you",
+                        "says": "needs you"
+                      }
+                    ],
+                    "ticks": [
+                      {
+                        "at": 0,
+                        "label": "0"
+                      },
+                      {
+                        "at": 4285,
+                        "label": "5"
+                      },
+                      {
+                        "at": 8571,
+                        "label": "10 min"
+                      }
+                    ],
+                    "rows": [
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "cap",
+                          "number": 1
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "cap"
+                          }
+                        },
+                        "title": {
+                          "text": "Cap the delay at 30 seconds",
+                          "changed": true
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/retry.rs"
+                        ],
+                        "says": [],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 0,
+                            "to": 4285,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "overflow",
+                          "number": 2
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "overflow"
+                          }
+                        },
+                        "title": {
+                          "text": "Stop attempt 64 from overflowing"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/attempt.rs"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 4285,
+                            "to": 8571,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "docs",
+                          "number": 3
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "docs"
+                          }
+                        },
+                        "title": {
+                          "text": "State the cap in the webhook guide"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "docs/webhooks.md"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 4285,
+                            "to": 8571,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "after",
+                        "says": "Then review and tests",
+                        "bars": []
+                      },
+                      {
+                        "kind": "person",
+                        "who": "You",
+                        "what": "approve the change before opening a PR to main",
+                        "bars": [
+                          {
+                            "from": 10000,
+                            "to": 10000,
+                            "mark": "you"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "choices",
+                  "index": "Choices",
+                  "heading": "Choices made for you",
+                  "body": {
+                    "kind": "choices",
+                    "rows": [
+                      {
+                        "question": "Where does the cap live?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "One constant in src/retry.rs",
+                            "says": "Every caller goes through retry_delay_ms, so one place covers them all.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "A setting per customer",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "where"
+                                  }
+                                },
+                                "text": "Prefer: A setting per customer"
+                              }
+                            }
+                          },
+                          {
+                            "name": "An environment variable",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "where"
+                                  }
+                                },
+                                "text": "Prefer: An environment variable"
+                              }
+                            }
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "where"
+                          }
+                        }
+                      },
+                      {
+                        "question": "What happens from attempt 64 on?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "It keeps waiting 30 seconds",
+                            "says": "The delivery queue already decides when to give up.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "Stop retrying",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "past-64"
+                                  }
+                                },
+                                "text": "Prefer: Stop retrying"
+                              }
+                            }
+                          },
+                          {
+                            "name": "Return an error",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "past-64"
+                                  }
+                                },
+                                "text": "Prefer: Return an error"
+                              }
+                            }
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "past-64"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "risks",
+                  "index": "Risks",
+                  "heading": "What could go wrong",
+                  "body": {
+                    "kind": "risks",
+                    "heads": [
+                      "What happens",
+                      "How it shows",
+                      "What is done then"
+                    ],
+                    "rows": [
+                      {
+                        "what": "A customer that relies on waits above 30 seconds sees more requests.",
+                        "shows": "A test fails",
+                        "then": "Somebody mends it",
+                        "steps": [],
+                        "place": {
+                          "part": {
+                            "kind": "risks"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "limits",
+                  "index": "Limits",
+                  "heading": "Limits",
+                  "body": {
+                    "kind": "limits",
+                    "groups": [
+                      {
+                        "name": "Stays the same",
+                        "rows": [
+                          {
+                            "says": "Everything the steps do not name",
+                            "place": {
+                              "part": {
+                                "kind": "same"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "name": "Left out",
+                        "rows": [
+                          {
+                            "what": "Jitter between customers",
+                            "says": "Nobody asked for it",
+                            "link": {
+                              "label": "Add it",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "left_out"
+                                  },
+                                  "passage": {
+                                    "start": 1,
+                                    "end": 1
+                                  }
+                                },
+                                "text": "Add: Jitter between customers"
+                              }
+                            },
+                            "place": {
+                              "part": {
+                                "kind": "left_out"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "source",
+                  "body": {
+                    "kind": "source",
+                    "says": "Read 1 source",
+                    "link": {
+                      "label": "Where this comes from",
+                      "to": {
+                        "kind": "evidence",
+                        "evidence": {
+                          "kind": "sources"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
           }
         }
       ],
@@ -7748,44 +9108,22 @@
           }
         ],
         "plan": {
-          "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-          "description": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift.",
-          "design": "`retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
-          "choices": [
-            {
-              "id": "where",
-              "question": "Where does the cap live?",
-              "choice": "One constant in src/retry.rs",
-              "alternatives": [
-                "A setting per customer",
-                "An environment variable"
-              ],
-              "why": "Every caller goes through retry_delay_ms, so one place covers them all.",
-              "answers": []
-            },
-            {
-              "id": "past-64",
-              "question": "What happens from attempt 64 on?",
-              "choice": "It keeps waiting 30 seconds",
-              "alternatives": [
-                "Stop retrying",
-                "Return an error"
-              ],
-              "why": "The delivery queue already decides when to give up.",
-              "answers": []
-            }
-          ],
-          "shapes": [],
-          "risks": [
-            "A customer that relies on waits above 30 seconds sees more requests."
-          ],
-          "out_of_scope": [
-            "Jitter between customers"
-          ],
-          "tasks": [
+          "claim": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+          "why": {
+            "reason": "Somebody asked for it",
+            "from": [
+              "The request"
+            ]
+          },
+          "how": {
+            "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check."
+          },
+          "steps": [
             {
               "id": "cap",
               "title": "Cap the delay at 30 seconds",
+              "does": "Cap the delay at 30 seconds",
+              "takes": "5m",
               "scope": [
                 "src/retry.rs",
                 "tests/caps_at_thirty_seconds.sh"
@@ -7794,16 +9132,13 @@
                 {
                   "cmd": "grep -q 'min(MAX_RETRY_DELAY_MS)' src/retry.rs",
                   "proves": "Attempt 9 waits 30 seconds, not 512",
-                  "proof": [],
-                  "guard": false,
-                  "environment": null
+                  "proof": []
                 },
                 {
                   "cmd": "grep -q 'attempt.factor()' src/retry.rs",
                   "proves": "Attempts 0 to 4 keep the waits they have today",
                   "proof": [],
-                  "guard": true,
-                  "environment": null
+                  "guard": true
                 }
               ],
               "changes": [
@@ -7813,15 +9148,13 @@
                   "code": "const MAX_RETRY_DELAY_MS: u64 = 30_000;"
                 }
               ],
-              "uses": [],
-              "depends_on": [],
-              "invariants": [],
-              "notes": "Attempts 0 to 4 stay at 1, 2, 4, 8 and 16 seconds.",
-              "unproven": null
+              "notes": "Attempts 0 to 4 stay at 1, 2, 4, 8 and 16 seconds."
             },
             {
               "id": "overflow",
               "title": "Stop attempt 64 from overflowing",
+              "does": "Stop attempt 64 from overflowing",
+              "takes": "5m",
               "scope": [
                 "src/attempt.rs",
                 "tests/attempt_64_stays_bounded.sh"
@@ -7830,29 +9163,24 @@
                 {
                   "cmd": "grep -q 'checked_shl' src/attempt.rs",
                   "proves": "Attempt 64 stays bounded",
-                  "proof": [],
-                  "guard": false,
-                  "environment": null
+                  "proof": []
                 }
               ],
               "changes": [
                 {
                   "at": "src/attempt.rs",
-                  "what": "Shift with a check",
-                  "code": null
+                  "what": "Shift with a check"
                 }
               ],
-              "uses": [],
               "depends_on": [
                 "cap"
-              ],
-              "invariants": [],
-              "notes": null,
-              "unproven": null
+              ]
             },
             {
               "id": "docs",
               "title": "State the cap in the webhook guide",
+              "does": "State the cap in the webhook guide",
+              "takes": "5m",
               "scope": [
                 "docs/webhooks.md",
                 "tests/guide_names_the_cap.sh"
@@ -7861,25 +9189,555 @@
                 {
                   "cmd": "grep -q 'up to 30 seconds' docs/webhooks.md",
                   "proves": "The guide names the cap",
-                  "proof": [],
-                  "guard": false,
-                  "environment": null
+                  "proof": []
                 }
               ],
               "changes": [
                 {
                   "at": "docs/webhooks.md",
-                  "what": "Name the longest wait",
-                  "code": null
+                  "what": "Name the longest wait"
                 }
               ],
-              "uses": [],
               "depends_on": [
                 "cap"
-              ],
-              "invariants": [],
-              "notes": null,
-              "unproven": null
+              ]
+            }
+          ],
+          "choices": [
+            {
+              "id": "where",
+              "question": "Where does the cap live?",
+              "picked": {
+                "name": "One constant in src/retry.rs",
+                "says": "Every caller goes through retry_delay_ms, so one place covers them all."
+              },
+              "others": [
+                {
+                  "name": "A setting per customer",
+                  "says": "Nobody asked for it"
+                },
+                {
+                  "name": "An environment variable",
+                  "says": "Nobody asked for it"
+                }
+              ]
+            },
+            {
+              "id": "past-64",
+              "question": "What happens from attempt 64 on?",
+              "picked": {
+                "name": "It keeps waiting 30 seconds",
+                "says": "The delivery queue already decides when to give up."
+              },
+              "others": [
+                {
+                  "name": "Stop retrying",
+                  "says": "Nobody asked for it"
+                },
+                {
+                  "name": "Return an error",
+                  "says": "Nobody asked for it"
+                }
+              ]
+            }
+          ],
+          "risks": [
+            {
+              "what": "A customer that relies on waits above 30 seconds sees more requests.",
+              "shows": "A test fails",
+              "then": "Somebody mends it"
+            }
+          ],
+          "limits": {
+            "same": [
+              "Everything the steps do not name"
+            ],
+            "left_out": [
+              {
+                "what": "Jitter between customers",
+                "why": "Nobody asked for it"
+              }
+            ]
+          },
+          "sources": {
+            "read": [
+              "The request"
+            ]
+          }
+        },
+        "card": {
+          "title": "Plan",
+          "says": "round 2",
+          "blocks": [
+            {
+              "id": "since",
+              "heading": "What your notes changed",
+              "body": {
+                "kind": "since",
+                "rows": [
+                  {
+                    "what": "Step 1",
+                    "says": "how it is proven",
+                    "to": {
+                      "kind": "block",
+                      "block": "steps",
+                      "place": {
+                        "part": {
+                          "kind": "step",
+                          "step": "cap"
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "claim",
+              "index": "What changes",
+              "body": {
+                "kind": "claim",
+                "text": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+                "place": {
+                  "part": {
+                    "kind": "claim"
+                  }
+                }
+              }
+            },
+            {
+              "id": "why",
+              "body": {
+                "kind": "why",
+                "text": "Somebody asked for it",
+                "from": [
+                  "The request"
+                ],
+                "place": {
+                  "part": {
+                    "kind": "why"
+                  }
+                }
+              }
+            },
+            {
+              "id": "facts",
+              "body": {
+                "kind": "facts",
+                "facts": [
+                  {
+                    "name": "Time",
+                    "value": "about 10 min",
+                    "small": "estimated"
+                  },
+                  {
+                    "name": "Cost",
+                    "value": "not known yet",
+                    "small": "too few past runs"
+                  },
+                  {
+                    "name": "Touches",
+                    "value": "3 files",
+                    "small": "and their tests",
+                    "evidence": {
+                      "kind": "touches"
+                    }
+                  },
+                  {
+                    "name": "Undo",
+                    "value": "All of it",
+                    "small": "until you ship",
+                    "undo": "free"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "how",
+              "index": "How",
+              "heading": "How it works",
+              "body": {
+                "kind": "how",
+                "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
+                "place": {
+                  "part": {
+                    "kind": "how"
+                  }
+                }
+              }
+            },
+            {
+              "id": "steps",
+              "index": "Steps",
+              "heading": "Steps",
+              "body": {
+                "kind": "steps",
+                "key": [
+                  {
+                    "mark": "sets",
+                    "says": "when it happens"
+                  },
+                  {
+                    "mark": "you",
+                    "says": "needs you"
+                  }
+                ],
+                "ticks": [
+                  {
+                    "at": 0,
+                    "label": "0"
+                  },
+                  {
+                    "at": 4285,
+                    "label": "5"
+                  },
+                  {
+                    "at": 8571,
+                    "label": "10 min"
+                  }
+                ],
+                "rows": [
+                  {
+                    "kind": "step",
+                    "step": {
+                      "id": "cap",
+                      "number": 1
+                    },
+                    "place": {
+                      "part": {
+                        "kind": "step",
+                        "step": "cap"
+                      }
+                    },
+                    "title": {
+                      "text": "Cap the delay at 30 seconds",
+                      "changed": true
+                    },
+                    "state": "proposed",
+                    "files": [
+                      "src/retry.rs"
+                    ],
+                    "says": [],
+                    "when": "5 min",
+                    "also": [],
+                    "bars": [
+                      {
+                        "from": 0,
+                        "to": 4285,
+                        "mark": "sets"
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "step",
+                    "step": {
+                      "id": "overflow",
+                      "number": 2
+                    },
+                    "place": {
+                      "part": {
+                        "kind": "step",
+                        "step": "overflow"
+                      }
+                    },
+                    "title": {
+                      "text": "Stop attempt 64 from overflowing"
+                    },
+                    "state": "proposed",
+                    "files": [
+                      "src/attempt.rs"
+                    ],
+                    "says": [
+                      "after 1"
+                    ],
+                    "when": "5 min",
+                    "also": [],
+                    "bars": [
+                      {
+                        "from": 4285,
+                        "to": 8571,
+                        "mark": "sets"
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "step",
+                    "step": {
+                      "id": "docs",
+                      "number": 3
+                    },
+                    "place": {
+                      "part": {
+                        "kind": "step",
+                        "step": "docs"
+                      }
+                    },
+                    "title": {
+                      "text": "State the cap in the webhook guide"
+                    },
+                    "state": "proposed",
+                    "files": [
+                      "docs/webhooks.md"
+                    ],
+                    "says": [
+                      "after 1"
+                    ],
+                    "when": "5 min",
+                    "also": [],
+                    "bars": [
+                      {
+                        "from": 4285,
+                        "to": 8571,
+                        "mark": "sets"
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "after",
+                    "says": "Then review and tests",
+                    "bars": []
+                  },
+                  {
+                    "kind": "person",
+                    "who": "You",
+                    "what": "approve the change before opening a PR to main",
+                    "bars": [
+                      {
+                        "from": 10000,
+                        "to": 10000,
+                        "mark": "you"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "id": "choices",
+              "index": "Choices",
+              "heading": "Choices made for you",
+              "body": {
+                "kind": "choices",
+                "rows": [
+                  {
+                    "question": "Where does the cap live?",
+                    "steps": [],
+                    "compared_on": [],
+                    "options": [
+                      {
+                        "name": "One constant in src/retry.rs",
+                        "says": "Every caller goes through retry_delay_ms, so one place covers them all.",
+                        "values": [],
+                        "picked": true
+                      },
+                      {
+                        "name": "A setting per customer",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "where"
+                              }
+                            },
+                            "text": "Prefer: A setting per customer"
+                          }
+                        }
+                      },
+                      {
+                        "name": "An environment variable",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "where"
+                              }
+                            },
+                            "text": "Prefer: An environment variable"
+                          }
+                        }
+                      }
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "choice",
+                        "id": "where"
+                      }
+                    }
+                  },
+                  {
+                    "question": "What happens from attempt 64 on?",
+                    "steps": [],
+                    "compared_on": [],
+                    "options": [
+                      {
+                        "name": "It keeps waiting 30 seconds",
+                        "says": "The delivery queue already decides when to give up.",
+                        "values": [],
+                        "picked": true
+                      },
+                      {
+                        "name": "Stop retrying",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "past-64"
+                              }
+                            },
+                            "text": "Prefer: Stop retrying"
+                          }
+                        }
+                      },
+                      {
+                        "name": "Return an error",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "past-64"
+                              }
+                            },
+                            "text": "Prefer: Return an error"
+                          }
+                        }
+                      }
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "choice",
+                        "id": "past-64"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "risks",
+              "index": "Risks",
+              "heading": "What could go wrong",
+              "body": {
+                "kind": "risks",
+                "heads": [
+                  "What happens",
+                  "How it shows",
+                  "What is done then"
+                ],
+                "rows": [
+                  {
+                    "what": "A customer that relies on waits above 30 seconds sees more requests.",
+                    "shows": "A test fails",
+                    "then": "Somebody mends it",
+                    "steps": [],
+                    "place": {
+                      "part": {
+                        "kind": "risks"
+                      },
+                      "passage": {
+                        "start": 1,
+                        "end": 1
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "limits",
+              "index": "Limits",
+              "heading": "Limits",
+              "body": {
+                "kind": "limits",
+                "groups": [
+                  {
+                    "name": "Stays the same",
+                    "rows": [
+                      {
+                        "says": "Everything the steps do not name",
+                        "place": {
+                          "part": {
+                            "kind": "same"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "name": "Left out",
+                    "rows": [
+                      {
+                        "what": "Jitter between customers",
+                        "says": "Nobody asked for it",
+                        "link": {
+                          "label": "Add it",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "left_out"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            },
+                            "text": "Add: Jitter between customers"
+                          }
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "left_out"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "id": "source",
+              "body": {
+                "kind": "source",
+                "says": "Read 1 source",
+                "link": {
+                  "label": "Where this comes from",
+                  "to": {
+                    "kind": "evidence",
+                    "evidence": {
+                      "kind": "sources"
+                    }
+                  }
+                }
+              }
             }
           ]
         },
@@ -7987,9 +9845,9 @@
             }
           ],
           "part_changes": {
-            "task:cap": "changed",
-            "task:docs": "stands",
-            "task:overflow": "stands"
+            "step:cap": "changed",
+            "step:docs": "stands",
+            "step:overflow": "stands"
           }
         }
       },
@@ -8042,26 +9900,403 @@
               {
                 "id": "where",
                 "question": "Where does the cap live?",
-                "choice": "One constant in src/retry.rs",
-                "alternatives": [
-                  "A setting per customer",
-                  "An environment variable"
-                ],
-                "why": "Every caller goes through retry_delay_ms, so one place covers them all.",
-                "answers": []
+                "picked": {
+                  "name": "One constant in src/retry.rs",
+                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
+                },
+                "others": [
+                  {
+                    "name": "A setting per customer",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "An environment variable",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               },
               {
                 "id": "past-64",
                 "question": "What happens from attempt 64 on?",
-                "choice": "It keeps waiting 30 seconds",
-                "alternatives": [
-                  "Stop retrying",
-                  "Return an error"
-                ],
-                "why": "The delivery queue already decides when to give up.",
-                "answers": []
+                "picked": {
+                  "name": "It keeps waiting 30 seconds",
+                  "says": "The delivery queue already decides when to give up."
+                },
+                "others": [
+                  {
+                    "name": "Stop retrying",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "Return an error",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               }
-            ]
+            ],
+            "card": {
+              "title": "Plan, round 1",
+              "says": "replaced by round 2",
+              "replaced_by": 2,
+              "blocks": [
+                {
+                  "id": "claim",
+                  "index": "What changes",
+                  "body": {
+                    "kind": "claim",
+                    "text": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+                    "place": {
+                      "part": {
+                        "kind": "claim"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "why",
+                  "body": {
+                    "kind": "why",
+                    "text": "Somebody asked for it",
+                    "from": [
+                      "The request"
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "why"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "facts",
+                  "body": {
+                    "kind": "facts",
+                    "facts": [
+                      {
+                        "name": "Time",
+                        "value": "about 10 min",
+                        "small": "estimated"
+                      },
+                      {
+                        "name": "Cost",
+                        "value": "not known yet",
+                        "small": "too few past runs"
+                      },
+                      {
+                        "name": "Touches",
+                        "value": "3 files",
+                        "small": "and their tests",
+                        "evidence": {
+                          "kind": "touches"
+                        }
+                      },
+                      {
+                        "name": "Undo",
+                        "value": "All of it",
+                        "undo": "free"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "how",
+                  "index": "How",
+                  "heading": "How it works",
+                  "body": {
+                    "kind": "how",
+                    "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
+                    "place": {
+                      "part": {
+                        "kind": "how"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "steps",
+                  "index": "Steps",
+                  "heading": "Steps",
+                  "body": {
+                    "kind": "steps",
+                    "key": [
+                      {
+                        "mark": "sets",
+                        "says": "when it happens"
+                      }
+                    ],
+                    "ticks": [
+                      {
+                        "at": 0,
+                        "label": "0"
+                      },
+                      {
+                        "at": 5000,
+                        "label": "5"
+                      },
+                      {
+                        "at": 10000,
+                        "label": "10 min"
+                      }
+                    ],
+                    "rows": [
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "cap",
+                          "number": 1
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "cap"
+                          }
+                        },
+                        "title": {
+                          "text": "Cap the delay at 30 seconds"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/retry.rs"
+                        ],
+                        "says": [],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 0,
+                            "to": 5000,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "overflow",
+                          "number": 2
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "overflow"
+                          }
+                        },
+                        "title": {
+                          "text": "Stop attempt 64 from overflowing"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/attempt.rs"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 5000,
+                            "to": 10000,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "docs",
+                          "number": 3
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "docs"
+                          }
+                        },
+                        "title": {
+                          "text": "State the cap in the webhook guide"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "docs/webhooks.md"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 5000,
+                            "to": 10000,
+                            "mark": "sets"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "choices",
+                  "index": "Choices",
+                  "heading": "Choices made for you",
+                  "body": {
+                    "kind": "choices",
+                    "rows": [
+                      {
+                        "question": "Where does the cap live?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "One constant in src/retry.rs",
+                            "says": "Every caller goes through retry_delay_ms, so one place covers them all.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "A setting per customer",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          },
+                          {
+                            "name": "An environment variable",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "where"
+                          }
+                        }
+                      },
+                      {
+                        "question": "What happens from attempt 64 on?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "It keeps waiting 30 seconds",
+                            "says": "The delivery queue already decides when to give up.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "Stop retrying",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          },
+                          {
+                            "name": "Return an error",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "past-64"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "risks",
+                  "index": "Risks",
+                  "heading": "What could go wrong",
+                  "body": {
+                    "kind": "risks",
+                    "heads": [
+                      "What happens",
+                      "How it shows",
+                      "What is done then"
+                    ],
+                    "rows": [
+                      {
+                        "what": "A customer that relies on waits above 30 seconds sees more requests.",
+                        "shows": "A test fails",
+                        "then": "Somebody mends it",
+                        "steps": [],
+                        "place": {
+                          "part": {
+                            "kind": "risks"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "limits",
+                  "index": "Limits",
+                  "heading": "Limits",
+                  "body": {
+                    "kind": "limits",
+                    "groups": [
+                      {
+                        "name": "Stays the same",
+                        "rows": [
+                          {
+                            "says": "Everything the steps do not name",
+                            "place": {
+                              "part": {
+                                "kind": "same"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "name": "Left out",
+                        "rows": [
+                          {
+                            "what": "Jitter between customers",
+                            "says": "Nobody asked for it",
+                            "place": {
+                              "part": {
+                                "kind": "left_out"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "source",
+                  "body": {
+                    "kind": "source",
+                    "says": "Read 1 source",
+                    "link": {
+                      "label": "Where this comes from",
+                      "to": {
+                        "kind": "evidence",
+                        "evidence": {
+                          "kind": "sources"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
           }
         },
         {
@@ -8113,26 +10348,516 @@
               {
                 "id": "where",
                 "question": "Where does the cap live?",
-                "choice": "One constant in src/retry.rs",
-                "alternatives": [
-                  "A setting per customer",
-                  "An environment variable"
-                ],
-                "why": "Every caller goes through retry_delay_ms, so one place covers them all.",
-                "answers": []
+                "picked": {
+                  "name": "One constant in src/retry.rs",
+                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
+                },
+                "others": [
+                  {
+                    "name": "A setting per customer",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "An environment variable",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               },
               {
                 "id": "past-64",
                 "question": "What happens from attempt 64 on?",
-                "choice": "It keeps waiting 30 seconds",
-                "alternatives": [
-                  "Stop retrying",
-                  "Return an error"
-                ],
-                "why": "The delivery queue already decides when to give up.",
-                "answers": []
+                "picked": {
+                  "name": "It keeps waiting 30 seconds",
+                  "says": "The delivery queue already decides when to give up."
+                },
+                "others": [
+                  {
+                    "name": "Stop retrying",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "Return an error",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               }
-            ]
+            ],
+            "card": {
+              "title": "Plan",
+              "says": "round 2",
+              "blocks": [
+                {
+                  "id": "since",
+                  "heading": "What your notes changed",
+                  "body": {
+                    "kind": "since",
+                    "rows": [
+                      {
+                        "what": "Step 1",
+                        "says": "how it is proven",
+                        "to": {
+                          "kind": "block",
+                          "block": "steps",
+                          "place": {
+                            "part": {
+                              "kind": "step",
+                              "step": "cap"
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "claim",
+                  "index": "What changes",
+                  "body": {
+                    "kind": "claim",
+                    "text": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+                    "place": {
+                      "part": {
+                        "kind": "claim"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "why",
+                  "body": {
+                    "kind": "why",
+                    "text": "Somebody asked for it",
+                    "from": [
+                      "The request"
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "why"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "facts",
+                  "body": {
+                    "kind": "facts",
+                    "facts": [
+                      {
+                        "name": "Time",
+                        "value": "about 10 min",
+                        "small": "estimated"
+                      },
+                      {
+                        "name": "Cost",
+                        "value": "not known yet",
+                        "small": "too few past runs"
+                      },
+                      {
+                        "name": "Touches",
+                        "value": "3 files",
+                        "small": "and their tests",
+                        "evidence": {
+                          "kind": "touches"
+                        }
+                      },
+                      {
+                        "name": "Undo",
+                        "value": "All of it",
+                        "small": "until you ship",
+                        "undo": "free"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "how",
+                  "index": "How",
+                  "heading": "How it works",
+                  "body": {
+                    "kind": "how",
+                    "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
+                    "place": {
+                      "part": {
+                        "kind": "how"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "steps",
+                  "index": "Steps",
+                  "heading": "Steps",
+                  "body": {
+                    "kind": "steps",
+                    "key": [
+                      {
+                        "mark": "sets",
+                        "says": "when it happens"
+                      },
+                      {
+                        "mark": "you",
+                        "says": "needs you"
+                      }
+                    ],
+                    "ticks": [
+                      {
+                        "at": 0,
+                        "label": "0"
+                      },
+                      {
+                        "at": 4285,
+                        "label": "5"
+                      },
+                      {
+                        "at": 8571,
+                        "label": "10 min"
+                      }
+                    ],
+                    "rows": [
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "cap",
+                          "number": 1
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "cap"
+                          }
+                        },
+                        "title": {
+                          "text": "Cap the delay at 30 seconds",
+                          "changed": true
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/retry.rs"
+                        ],
+                        "says": [],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 0,
+                            "to": 4285,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "overflow",
+                          "number": 2
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "overflow"
+                          }
+                        },
+                        "title": {
+                          "text": "Stop attempt 64 from overflowing"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/attempt.rs"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 4285,
+                            "to": 8571,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "docs",
+                          "number": 3
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "docs"
+                          }
+                        },
+                        "title": {
+                          "text": "State the cap in the webhook guide"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "docs/webhooks.md"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 4285,
+                            "to": 8571,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "after",
+                        "says": "Then review and tests",
+                        "bars": []
+                      },
+                      {
+                        "kind": "person",
+                        "who": "You",
+                        "what": "approve the change before opening a PR to main",
+                        "bars": [
+                          {
+                            "from": 10000,
+                            "to": 10000,
+                            "mark": "you"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "choices",
+                  "index": "Choices",
+                  "heading": "Choices made for you",
+                  "body": {
+                    "kind": "choices",
+                    "rows": [
+                      {
+                        "question": "Where does the cap live?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "One constant in src/retry.rs",
+                            "says": "Every caller goes through retry_delay_ms, so one place covers them all.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "A setting per customer",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "where"
+                                  }
+                                },
+                                "text": "Prefer: A setting per customer"
+                              }
+                            }
+                          },
+                          {
+                            "name": "An environment variable",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "where"
+                                  }
+                                },
+                                "text": "Prefer: An environment variable"
+                              }
+                            }
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "where"
+                          }
+                        }
+                      },
+                      {
+                        "question": "What happens from attempt 64 on?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "It keeps waiting 30 seconds",
+                            "says": "The delivery queue already decides when to give up.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "Stop retrying",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "past-64"
+                                  }
+                                },
+                                "text": "Prefer: Stop retrying"
+                              }
+                            }
+                          },
+                          {
+                            "name": "Return an error",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "past-64"
+                                  }
+                                },
+                                "text": "Prefer: Return an error"
+                              }
+                            }
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "past-64"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "risks",
+                  "index": "Risks",
+                  "heading": "What could go wrong",
+                  "body": {
+                    "kind": "risks",
+                    "heads": [
+                      "What happens",
+                      "How it shows",
+                      "What is done then"
+                    ],
+                    "rows": [
+                      {
+                        "what": "A customer that relies on waits above 30 seconds sees more requests.",
+                        "shows": "A test fails",
+                        "then": "Somebody mends it",
+                        "steps": [],
+                        "place": {
+                          "part": {
+                            "kind": "risks"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "limits",
+                  "index": "Limits",
+                  "heading": "Limits",
+                  "body": {
+                    "kind": "limits",
+                    "groups": [
+                      {
+                        "name": "Stays the same",
+                        "rows": [
+                          {
+                            "says": "Everything the steps do not name",
+                            "place": {
+                              "part": {
+                                "kind": "same"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "name": "Left out",
+                        "rows": [
+                          {
+                            "what": "Jitter between customers",
+                            "says": "Nobody asked for it",
+                            "link": {
+                              "label": "Add it",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "left_out"
+                                  },
+                                  "passage": {
+                                    "start": 1,
+                                    "end": 1
+                                  }
+                                },
+                                "text": "Add: Jitter between customers"
+                              }
+                            },
+                            "place": {
+                              "part": {
+                                "kind": "left_out"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "source",
+                  "body": {
+                    "kind": "source",
+                    "says": "Read 1 source",
+                    "link": {
+                      "label": "Where this comes from",
+                      "to": {
+                        "kind": "evidence",
+                        "evidence": {
+                          "kind": "sources"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
           }
         }
       ],
@@ -8204,44 +10929,22 @@
           }
         ],
         "plan": {
-          "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-          "description": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift.",
-          "design": "`retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
-          "choices": [
-            {
-              "id": "where",
-              "question": "Where does the cap live?",
-              "choice": "One constant in src/retry.rs",
-              "alternatives": [
-                "A setting per customer",
-                "An environment variable"
-              ],
-              "why": "Every caller goes through retry_delay_ms, so one place covers them all.",
-              "answers": []
-            },
-            {
-              "id": "past-64",
-              "question": "What happens from attempt 64 on?",
-              "choice": "It keeps waiting 30 seconds",
-              "alternatives": [
-                "Stop retrying",
-                "Return an error"
-              ],
-              "why": "The delivery queue already decides when to give up.",
-              "answers": []
-            }
-          ],
-          "shapes": [],
-          "risks": [
-            "A customer that relies on waits above 30 seconds sees more requests."
-          ],
-          "out_of_scope": [
-            "Jitter between customers"
-          ],
-          "tasks": [
+          "claim": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+          "why": {
+            "reason": "Somebody asked for it",
+            "from": [
+              "The request"
+            ]
+          },
+          "how": {
+            "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check."
+          },
+          "steps": [
             {
               "id": "cap",
               "title": "Cap the delay at 30 seconds",
+              "does": "Cap the delay at 30 seconds",
+              "takes": "5m",
               "scope": [
                 "src/retry.rs",
                 "tests/caps_at_thirty_seconds.sh"
@@ -8250,16 +10953,13 @@
                 {
                   "cmd": "grep -q 'min(MAX_RETRY_DELAY_MS)' src/retry.rs",
                   "proves": "Attempt 9 waits 30 seconds, not 512",
-                  "proof": [],
-                  "guard": false,
-                  "environment": null
+                  "proof": []
                 },
                 {
                   "cmd": "grep -q 'attempt.factor()' src/retry.rs",
                   "proves": "Attempts 0 to 4 keep the waits they have today",
                   "proof": [],
-                  "guard": true,
-                  "environment": null
+                  "guard": true
                 }
               ],
               "changes": [
@@ -8269,15 +10969,13 @@
                   "code": "const MAX_RETRY_DELAY_MS: u64 = 30_000;"
                 }
               ],
-              "uses": [],
-              "depends_on": [],
-              "invariants": [],
-              "notes": "Attempts 0 to 4 stay at 1, 2, 4, 8 and 16 seconds.",
-              "unproven": null
+              "notes": "Attempts 0 to 4 stay at 1, 2, 4, 8 and 16 seconds."
             },
             {
               "id": "overflow",
               "title": "Stop attempt 64 from overflowing",
+              "does": "Stop attempt 64 from overflowing",
+              "takes": "5m",
               "scope": [
                 "src/attempt.rs",
                 "tests/attempt_64_stays_bounded.sh"
@@ -8286,29 +10984,24 @@
                 {
                   "cmd": "grep -q 'checked_shl' src/attempt.rs",
                   "proves": "Attempt 64 stays bounded",
-                  "proof": [],
-                  "guard": false,
-                  "environment": null
+                  "proof": []
                 }
               ],
               "changes": [
                 {
                   "at": "src/attempt.rs",
-                  "what": "Shift with a check",
-                  "code": null
+                  "what": "Shift with a check"
                 }
               ],
-              "uses": [],
               "depends_on": [
                 "cap"
-              ],
-              "invariants": [],
-              "notes": null,
-              "unproven": null
+              ]
             },
             {
               "id": "docs",
               "title": "State the cap in the webhook guide",
+              "does": "State the cap in the webhook guide",
+              "takes": "5m",
               "scope": [
                 "docs/webhooks.md",
                 "tests/guide_names_the_cap.sh"
@@ -8317,25 +11010,555 @@
                 {
                   "cmd": "grep -q 'up to 30 seconds' docs/webhooks.md",
                   "proves": "The guide names the cap",
-                  "proof": [],
-                  "guard": false,
-                  "environment": null
+                  "proof": []
                 }
               ],
               "changes": [
                 {
                   "at": "docs/webhooks.md",
-                  "what": "Name the longest wait",
-                  "code": null
+                  "what": "Name the longest wait"
                 }
               ],
-              "uses": [],
               "depends_on": [
                 "cap"
-              ],
-              "invariants": [],
-              "notes": null,
-              "unproven": null
+              ]
+            }
+          ],
+          "choices": [
+            {
+              "id": "where",
+              "question": "Where does the cap live?",
+              "picked": {
+                "name": "One constant in src/retry.rs",
+                "says": "Every caller goes through retry_delay_ms, so one place covers them all."
+              },
+              "others": [
+                {
+                  "name": "A setting per customer",
+                  "says": "Nobody asked for it"
+                },
+                {
+                  "name": "An environment variable",
+                  "says": "Nobody asked for it"
+                }
+              ]
+            },
+            {
+              "id": "past-64",
+              "question": "What happens from attempt 64 on?",
+              "picked": {
+                "name": "It keeps waiting 30 seconds",
+                "says": "The delivery queue already decides when to give up."
+              },
+              "others": [
+                {
+                  "name": "Stop retrying",
+                  "says": "Nobody asked for it"
+                },
+                {
+                  "name": "Return an error",
+                  "says": "Nobody asked for it"
+                }
+              ]
+            }
+          ],
+          "risks": [
+            {
+              "what": "A customer that relies on waits above 30 seconds sees more requests.",
+              "shows": "A test fails",
+              "then": "Somebody mends it"
+            }
+          ],
+          "limits": {
+            "same": [
+              "Everything the steps do not name"
+            ],
+            "left_out": [
+              {
+                "what": "Jitter between customers",
+                "why": "Nobody asked for it"
+              }
+            ]
+          },
+          "sources": {
+            "read": [
+              "The request"
+            ]
+          }
+        },
+        "card": {
+          "title": "Plan",
+          "says": "round 2",
+          "blocks": [
+            {
+              "id": "since",
+              "heading": "What your notes changed",
+              "body": {
+                "kind": "since",
+                "rows": [
+                  {
+                    "what": "Step 1",
+                    "says": "how it is proven",
+                    "to": {
+                      "kind": "block",
+                      "block": "steps",
+                      "place": {
+                        "part": {
+                          "kind": "step",
+                          "step": "cap"
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "claim",
+              "index": "What changes",
+              "body": {
+                "kind": "claim",
+                "text": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+                "place": {
+                  "part": {
+                    "kind": "claim"
+                  }
+                }
+              }
+            },
+            {
+              "id": "why",
+              "body": {
+                "kind": "why",
+                "text": "Somebody asked for it",
+                "from": [
+                  "The request"
+                ],
+                "place": {
+                  "part": {
+                    "kind": "why"
+                  }
+                }
+              }
+            },
+            {
+              "id": "facts",
+              "body": {
+                "kind": "facts",
+                "facts": [
+                  {
+                    "name": "Time",
+                    "value": "about 10 min",
+                    "small": "estimated"
+                  },
+                  {
+                    "name": "Cost",
+                    "value": "not known yet",
+                    "small": "too few past runs"
+                  },
+                  {
+                    "name": "Touches",
+                    "value": "3 files",
+                    "small": "and their tests",
+                    "evidence": {
+                      "kind": "touches"
+                    }
+                  },
+                  {
+                    "name": "Undo",
+                    "value": "All of it",
+                    "small": "until you ship",
+                    "undo": "free"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "how",
+              "index": "How",
+              "heading": "How it works",
+              "body": {
+                "kind": "how",
+                "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
+                "place": {
+                  "part": {
+                    "kind": "how"
+                  }
+                }
+              }
+            },
+            {
+              "id": "steps",
+              "index": "Steps",
+              "heading": "Steps",
+              "body": {
+                "kind": "steps",
+                "key": [
+                  {
+                    "mark": "sets",
+                    "says": "when it happens"
+                  },
+                  {
+                    "mark": "you",
+                    "says": "needs you"
+                  }
+                ],
+                "ticks": [
+                  {
+                    "at": 0,
+                    "label": "0"
+                  },
+                  {
+                    "at": 4285,
+                    "label": "5"
+                  },
+                  {
+                    "at": 8571,
+                    "label": "10 min"
+                  }
+                ],
+                "rows": [
+                  {
+                    "kind": "step",
+                    "step": {
+                      "id": "cap",
+                      "number": 1
+                    },
+                    "place": {
+                      "part": {
+                        "kind": "step",
+                        "step": "cap"
+                      }
+                    },
+                    "title": {
+                      "text": "Cap the delay at 30 seconds",
+                      "changed": true
+                    },
+                    "state": "proposed",
+                    "files": [
+                      "src/retry.rs"
+                    ],
+                    "says": [],
+                    "when": "5 min",
+                    "also": [],
+                    "bars": [
+                      {
+                        "from": 0,
+                        "to": 4285,
+                        "mark": "sets"
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "step",
+                    "step": {
+                      "id": "overflow",
+                      "number": 2
+                    },
+                    "place": {
+                      "part": {
+                        "kind": "step",
+                        "step": "overflow"
+                      }
+                    },
+                    "title": {
+                      "text": "Stop attempt 64 from overflowing"
+                    },
+                    "state": "proposed",
+                    "files": [
+                      "src/attempt.rs"
+                    ],
+                    "says": [
+                      "after 1"
+                    ],
+                    "when": "5 min",
+                    "also": [],
+                    "bars": [
+                      {
+                        "from": 4285,
+                        "to": 8571,
+                        "mark": "sets"
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "step",
+                    "step": {
+                      "id": "docs",
+                      "number": 3
+                    },
+                    "place": {
+                      "part": {
+                        "kind": "step",
+                        "step": "docs"
+                      }
+                    },
+                    "title": {
+                      "text": "State the cap in the webhook guide"
+                    },
+                    "state": "proposed",
+                    "files": [
+                      "docs/webhooks.md"
+                    ],
+                    "says": [
+                      "after 1"
+                    ],
+                    "when": "5 min",
+                    "also": [],
+                    "bars": [
+                      {
+                        "from": 4285,
+                        "to": 8571,
+                        "mark": "sets"
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "after",
+                    "says": "Then review and tests",
+                    "bars": []
+                  },
+                  {
+                    "kind": "person",
+                    "who": "You",
+                    "what": "approve the change before opening a PR to main",
+                    "bars": [
+                      {
+                        "from": 10000,
+                        "to": 10000,
+                        "mark": "you"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "id": "choices",
+              "index": "Choices",
+              "heading": "Choices made for you",
+              "body": {
+                "kind": "choices",
+                "rows": [
+                  {
+                    "question": "Where does the cap live?",
+                    "steps": [],
+                    "compared_on": [],
+                    "options": [
+                      {
+                        "name": "One constant in src/retry.rs",
+                        "says": "Every caller goes through retry_delay_ms, so one place covers them all.",
+                        "values": [],
+                        "picked": true
+                      },
+                      {
+                        "name": "A setting per customer",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "where"
+                              }
+                            },
+                            "text": "Prefer: A setting per customer"
+                          }
+                        }
+                      },
+                      {
+                        "name": "An environment variable",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "where"
+                              }
+                            },
+                            "text": "Prefer: An environment variable"
+                          }
+                        }
+                      }
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "choice",
+                        "id": "where"
+                      }
+                    }
+                  },
+                  {
+                    "question": "What happens from attempt 64 on?",
+                    "steps": [],
+                    "compared_on": [],
+                    "options": [
+                      {
+                        "name": "It keeps waiting 30 seconds",
+                        "says": "The delivery queue already decides when to give up.",
+                        "values": [],
+                        "picked": true
+                      },
+                      {
+                        "name": "Stop retrying",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "past-64"
+                              }
+                            },
+                            "text": "Prefer: Stop retrying"
+                          }
+                        }
+                      },
+                      {
+                        "name": "Return an error",
+                        "says": "Nobody asked for it",
+                        "values": [],
+                        "link": {
+                          "label": "Prefer this",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "choice",
+                                "id": "past-64"
+                              }
+                            },
+                            "text": "Prefer: Return an error"
+                          }
+                        }
+                      }
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "choice",
+                        "id": "past-64"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "risks",
+              "index": "Risks",
+              "heading": "What could go wrong",
+              "body": {
+                "kind": "risks",
+                "heads": [
+                  "What happens",
+                  "How it shows",
+                  "What is done then"
+                ],
+                "rows": [
+                  {
+                    "what": "A customer that relies on waits above 30 seconds sees more requests.",
+                    "shows": "A test fails",
+                    "then": "Somebody mends it",
+                    "steps": [],
+                    "place": {
+                      "part": {
+                        "kind": "risks"
+                      },
+                      "passage": {
+                        "start": 1,
+                        "end": 1
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "limits",
+              "index": "Limits",
+              "heading": "Limits",
+              "body": {
+                "kind": "limits",
+                "groups": [
+                  {
+                    "name": "Stays the same",
+                    "rows": [
+                      {
+                        "says": "Everything the steps do not name",
+                        "place": {
+                          "part": {
+                            "kind": "same"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "name": "Left out",
+                    "rows": [
+                      {
+                        "what": "Jitter between customers",
+                        "says": "Nobody asked for it",
+                        "link": {
+                          "label": "Add it",
+                          "to": {
+                            "kind": "note",
+                            "place": {
+                              "part": {
+                                "kind": "left_out"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            },
+                            "text": "Add: Jitter between customers"
+                          }
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "left_out"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "id": "source",
+              "body": {
+                "kind": "source",
+                "says": "Read 1 source",
+                "link": {
+                  "label": "Where this comes from",
+                  "to": {
+                    "kind": "evidence",
+                    "evidence": {
+                      "kind": "sources"
+                    }
+                  }
+                }
+              }
             }
           ]
         },
@@ -8407,7 +11630,7 @@
               "mine": false,
               "part": {
                 "kind": "proof_file",
-                "task": "cap",
+                "step": "cap",
                 "path": "tests/caps.sh"
               },
               "passage": {
@@ -8450,10 +11673,10 @@
             }
           ],
           "part_changes": {
-            "task:cap": "stands",
-            "task:docs": "gone",
-            "task:one_nobody_names": "new",
-            "task:overflow": "changed"
+            "step:cap": "stands",
+            "step:docs": "gone",
+            "step:one_nobody_names": "new",
+            "step:overflow": "changed"
           }
         }
       },
@@ -8506,26 +11729,403 @@
               {
                 "id": "where",
                 "question": "Where does the cap live?",
-                "choice": "One constant in src/retry.rs",
-                "alternatives": [
-                  "A setting per customer",
-                  "An environment variable"
-                ],
-                "why": "Every caller goes through retry_delay_ms, so one place covers them all.",
-                "answers": []
+                "picked": {
+                  "name": "One constant in src/retry.rs",
+                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
+                },
+                "others": [
+                  {
+                    "name": "A setting per customer",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "An environment variable",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               },
               {
                 "id": "past-64",
                 "question": "What happens from attempt 64 on?",
-                "choice": "It keeps waiting 30 seconds",
-                "alternatives": [
-                  "Stop retrying",
-                  "Return an error"
-                ],
-                "why": "The delivery queue already decides when to give up.",
-                "answers": []
+                "picked": {
+                  "name": "It keeps waiting 30 seconds",
+                  "says": "The delivery queue already decides when to give up."
+                },
+                "others": [
+                  {
+                    "name": "Stop retrying",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "Return an error",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               }
-            ]
+            ],
+            "card": {
+              "title": "Plan, round 1",
+              "says": "replaced by round 2",
+              "replaced_by": 2,
+              "blocks": [
+                {
+                  "id": "claim",
+                  "index": "What changes",
+                  "body": {
+                    "kind": "claim",
+                    "text": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+                    "place": {
+                      "part": {
+                        "kind": "claim"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "why",
+                  "body": {
+                    "kind": "why",
+                    "text": "Somebody asked for it",
+                    "from": [
+                      "The request"
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "why"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "facts",
+                  "body": {
+                    "kind": "facts",
+                    "facts": [
+                      {
+                        "name": "Time",
+                        "value": "about 10 min",
+                        "small": "estimated"
+                      },
+                      {
+                        "name": "Cost",
+                        "value": "not known yet",
+                        "small": "too few past runs"
+                      },
+                      {
+                        "name": "Touches",
+                        "value": "3 files",
+                        "small": "and their tests",
+                        "evidence": {
+                          "kind": "touches"
+                        }
+                      },
+                      {
+                        "name": "Undo",
+                        "value": "All of it",
+                        "undo": "free"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "how",
+                  "index": "How",
+                  "heading": "How it works",
+                  "body": {
+                    "kind": "how",
+                    "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
+                    "place": {
+                      "part": {
+                        "kind": "how"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "steps",
+                  "index": "Steps",
+                  "heading": "Steps",
+                  "body": {
+                    "kind": "steps",
+                    "key": [
+                      {
+                        "mark": "sets",
+                        "says": "when it happens"
+                      }
+                    ],
+                    "ticks": [
+                      {
+                        "at": 0,
+                        "label": "0"
+                      },
+                      {
+                        "at": 5000,
+                        "label": "5"
+                      },
+                      {
+                        "at": 10000,
+                        "label": "10 min"
+                      }
+                    ],
+                    "rows": [
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "cap",
+                          "number": 1
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "cap"
+                          }
+                        },
+                        "title": {
+                          "text": "Cap the delay at 30 seconds"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/retry.rs"
+                        ],
+                        "says": [],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 0,
+                            "to": 5000,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "overflow",
+                          "number": 2
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "overflow"
+                          }
+                        },
+                        "title": {
+                          "text": "Stop attempt 64 from overflowing"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/attempt.rs"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 5000,
+                            "to": 10000,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "docs",
+                          "number": 3
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "docs"
+                          }
+                        },
+                        "title": {
+                          "text": "State the cap in the webhook guide"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "docs/webhooks.md"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 5000,
+                            "to": 10000,
+                            "mark": "sets"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "choices",
+                  "index": "Choices",
+                  "heading": "Choices made for you",
+                  "body": {
+                    "kind": "choices",
+                    "rows": [
+                      {
+                        "question": "Where does the cap live?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "One constant in src/retry.rs",
+                            "says": "Every caller goes through retry_delay_ms, so one place covers them all.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "A setting per customer",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          },
+                          {
+                            "name": "An environment variable",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "where"
+                          }
+                        }
+                      },
+                      {
+                        "question": "What happens from attempt 64 on?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "It keeps waiting 30 seconds",
+                            "says": "The delivery queue already decides when to give up.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "Stop retrying",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          },
+                          {
+                            "name": "Return an error",
+                            "says": "Nobody asked for it",
+                            "values": []
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "past-64"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "risks",
+                  "index": "Risks",
+                  "heading": "What could go wrong",
+                  "body": {
+                    "kind": "risks",
+                    "heads": [
+                      "What happens",
+                      "How it shows",
+                      "What is done then"
+                    ],
+                    "rows": [
+                      {
+                        "what": "A customer that relies on waits above 30 seconds sees more requests.",
+                        "shows": "A test fails",
+                        "then": "Somebody mends it",
+                        "steps": [],
+                        "place": {
+                          "part": {
+                            "kind": "risks"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "limits",
+                  "index": "Limits",
+                  "heading": "Limits",
+                  "body": {
+                    "kind": "limits",
+                    "groups": [
+                      {
+                        "name": "Stays the same",
+                        "rows": [
+                          {
+                            "says": "Everything the steps do not name",
+                            "place": {
+                              "part": {
+                                "kind": "same"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "name": "Left out",
+                        "rows": [
+                          {
+                            "what": "Jitter between customers",
+                            "says": "Nobody asked for it",
+                            "place": {
+                              "part": {
+                                "kind": "left_out"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "source",
+                  "body": {
+                    "kind": "source",
+                    "says": "Read 1 source",
+                    "link": {
+                      "label": "Where this comes from",
+                      "to": {
+                        "kind": "evidence",
+                        "evidence": {
+                          "kind": "sources"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
           }
         },
         {
@@ -8577,26 +12177,516 @@
               {
                 "id": "where",
                 "question": "Where does the cap live?",
-                "choice": "One constant in src/retry.rs",
-                "alternatives": [
-                  "A setting per customer",
-                  "An environment variable"
-                ],
-                "why": "Every caller goes through retry_delay_ms, so one place covers them all.",
-                "answers": []
+                "picked": {
+                  "name": "One constant in src/retry.rs",
+                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
+                },
+                "others": [
+                  {
+                    "name": "A setting per customer",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "An environment variable",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               },
               {
                 "id": "past-64",
                 "question": "What happens from attempt 64 on?",
-                "choice": "It keeps waiting 30 seconds",
-                "alternatives": [
-                  "Stop retrying",
-                  "Return an error"
-                ],
-                "why": "The delivery queue already decides when to give up.",
-                "answers": []
+                "picked": {
+                  "name": "It keeps waiting 30 seconds",
+                  "says": "The delivery queue already decides when to give up."
+                },
+                "others": [
+                  {
+                    "name": "Stop retrying",
+                    "says": "Nobody asked for it"
+                  },
+                  {
+                    "name": "Return an error",
+                    "says": "Nobody asked for it"
+                  }
+                ]
               }
-            ]
+            ],
+            "card": {
+              "title": "Plan",
+              "says": "round 2",
+              "blocks": [
+                {
+                  "id": "since",
+                  "heading": "What your notes changed",
+                  "body": {
+                    "kind": "since",
+                    "rows": [
+                      {
+                        "what": "Step 1",
+                        "says": "how it is proven",
+                        "to": {
+                          "kind": "block",
+                          "block": "steps",
+                          "place": {
+                            "part": {
+                              "kind": "step",
+                              "step": "cap"
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "claim",
+                  "index": "What changes",
+                  "body": {
+                    "kind": "claim",
+                    "text": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+                    "place": {
+                      "part": {
+                        "kind": "claim"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "why",
+                  "body": {
+                    "kind": "why",
+                    "text": "Somebody asked for it",
+                    "from": [
+                      "The request"
+                    ],
+                    "place": {
+                      "part": {
+                        "kind": "why"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "facts",
+                  "body": {
+                    "kind": "facts",
+                    "facts": [
+                      {
+                        "name": "Time",
+                        "value": "about 10 min",
+                        "small": "estimated"
+                      },
+                      {
+                        "name": "Cost",
+                        "value": "not known yet",
+                        "small": "too few past runs"
+                      },
+                      {
+                        "name": "Touches",
+                        "value": "3 files",
+                        "small": "and their tests",
+                        "evidence": {
+                          "kind": "touches"
+                        }
+                      },
+                      {
+                        "name": "Undo",
+                        "value": "All of it",
+                        "small": "until you ship",
+                        "undo": "free"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "how",
+                  "index": "How",
+                  "heading": "How it works",
+                  "body": {
+                    "kind": "how",
+                    "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
+                    "place": {
+                      "part": {
+                        "kind": "how"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "steps",
+                  "index": "Steps",
+                  "heading": "Steps",
+                  "body": {
+                    "kind": "steps",
+                    "key": [
+                      {
+                        "mark": "sets",
+                        "says": "when it happens"
+                      },
+                      {
+                        "mark": "you",
+                        "says": "needs you"
+                      }
+                    ],
+                    "ticks": [
+                      {
+                        "at": 0,
+                        "label": "0"
+                      },
+                      {
+                        "at": 4285,
+                        "label": "5"
+                      },
+                      {
+                        "at": 8571,
+                        "label": "10 min"
+                      }
+                    ],
+                    "rows": [
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "cap",
+                          "number": 1
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "cap"
+                          }
+                        },
+                        "title": {
+                          "text": "Cap the delay at 30 seconds",
+                          "changed": true
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/retry.rs"
+                        ],
+                        "says": [],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 0,
+                            "to": 4285,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "overflow",
+                          "number": 2
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "overflow"
+                          }
+                        },
+                        "title": {
+                          "text": "Stop attempt 64 from overflowing"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "src/attempt.rs"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 4285,
+                            "to": 8571,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "step",
+                        "step": {
+                          "id": "docs",
+                          "number": 3
+                        },
+                        "place": {
+                          "part": {
+                            "kind": "step",
+                            "step": "docs"
+                          }
+                        },
+                        "title": {
+                          "text": "State the cap in the webhook guide"
+                        },
+                        "state": "proposed",
+                        "files": [
+                          "docs/webhooks.md"
+                        ],
+                        "says": [
+                          "after 1"
+                        ],
+                        "when": "5 min",
+                        "also": [],
+                        "bars": [
+                          {
+                            "from": 4285,
+                            "to": 8571,
+                            "mark": "sets"
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "after",
+                        "says": "Then review and tests",
+                        "bars": []
+                      },
+                      {
+                        "kind": "person",
+                        "who": "You",
+                        "what": "approve the change before opening a PR to main",
+                        "bars": [
+                          {
+                            "from": 10000,
+                            "to": 10000,
+                            "mark": "you"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "choices",
+                  "index": "Choices",
+                  "heading": "Choices made for you",
+                  "body": {
+                    "kind": "choices",
+                    "rows": [
+                      {
+                        "question": "Where does the cap live?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "One constant in src/retry.rs",
+                            "says": "Every caller goes through retry_delay_ms, so one place covers them all.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "A setting per customer",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "where"
+                                  }
+                                },
+                                "text": "Prefer: A setting per customer"
+                              }
+                            }
+                          },
+                          {
+                            "name": "An environment variable",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "where"
+                                  }
+                                },
+                                "text": "Prefer: An environment variable"
+                              }
+                            }
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "where"
+                          }
+                        }
+                      },
+                      {
+                        "question": "What happens from attempt 64 on?",
+                        "steps": [],
+                        "compared_on": [],
+                        "options": [
+                          {
+                            "name": "It keeps waiting 30 seconds",
+                            "says": "The delivery queue already decides when to give up.",
+                            "values": [],
+                            "picked": true
+                          },
+                          {
+                            "name": "Stop retrying",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "past-64"
+                                  }
+                                },
+                                "text": "Prefer: Stop retrying"
+                              }
+                            }
+                          },
+                          {
+                            "name": "Return an error",
+                            "says": "Nobody asked for it",
+                            "values": [],
+                            "link": {
+                              "label": "Prefer this",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "choice",
+                                    "id": "past-64"
+                                  }
+                                },
+                                "text": "Prefer: Return an error"
+                              }
+                            }
+                          }
+                        ],
+                        "place": {
+                          "part": {
+                            "kind": "choice",
+                            "id": "past-64"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "risks",
+                  "index": "Risks",
+                  "heading": "What could go wrong",
+                  "body": {
+                    "kind": "risks",
+                    "heads": [
+                      "What happens",
+                      "How it shows",
+                      "What is done then"
+                    ],
+                    "rows": [
+                      {
+                        "what": "A customer that relies on waits above 30 seconds sees more requests.",
+                        "shows": "A test fails",
+                        "then": "Somebody mends it",
+                        "steps": [],
+                        "place": {
+                          "part": {
+                            "kind": "risks"
+                          },
+                          "passage": {
+                            "start": 1,
+                            "end": 1
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "limits",
+                  "index": "Limits",
+                  "heading": "Limits",
+                  "body": {
+                    "kind": "limits",
+                    "groups": [
+                      {
+                        "name": "Stays the same",
+                        "rows": [
+                          {
+                            "says": "Everything the steps do not name",
+                            "place": {
+                              "part": {
+                                "kind": "same"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "name": "Left out",
+                        "rows": [
+                          {
+                            "what": "Jitter between customers",
+                            "says": "Nobody asked for it",
+                            "link": {
+                              "label": "Add it",
+                              "to": {
+                                "kind": "note",
+                                "place": {
+                                  "part": {
+                                    "kind": "left_out"
+                                  },
+                                  "passage": {
+                                    "start": 1,
+                                    "end": 1
+                                  }
+                                },
+                                "text": "Add: Jitter between customers"
+                              }
+                            },
+                            "place": {
+                              "part": {
+                                "kind": "left_out"
+                              },
+                              "passage": {
+                                "start": 1,
+                                "end": 1
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "source",
+                  "body": {
+                    "kind": "source",
+                    "says": "Read 1 source",
+                    "link": {
+                      "label": "Where this comes from",
+                      "to": {
+                        "kind": "evidence",
+                        "evidence": {
+                          "kind": "sources"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
           }
         }
       ],
@@ -9092,10 +13182,10 @@
               "in_flight_weighted": 0,
               "reserved_weighted": 0,
               "prompt_parts": {
-                "context": 2052,
-                "plan": 2378
+                "context": 2596,
+                "plan": 2592
               },
-              "prompt_bytes": 4660,
+              "prompt_bytes": 5418,
               "tool_calls": 0,
               "tool_errors": 0,
               "repair_turns": 0,
@@ -9128,9 +13218,9 @@
               "in_flight_weighted": 0,
               "reserved_weighted": 0,
               "prompt_parts": {
-                "plan": 2378
+                "plan": 2592
               },
-              "prompt_bytes": 3174,
+              "prompt_bytes": 3388,
               "tool_calls": 0,
               "tool_errors": 0,
               "repair_turns": 0,
@@ -9163,10 +13253,10 @@
               "in_flight_weighted": 0,
               "reserved_weighted": 0,
               "prompt_parts": {
-                "context": 2245,
-                "plan": 2577
+                "context": 2789,
+                "plan": 2785
               },
-              "prompt_bytes": 5052,
+              "prompt_bytes": 5804,
               "tool_calls": 0,
               "tool_errors": 0,
               "repair_turns": 0,
@@ -9200,10 +13290,10 @@
               "in_flight_weighted": 0,
               "reserved_weighted": 0,
               "prompt_parts": {
-                "assignment": 686,
-                "plan": 1053
+                "assignment": 626,
+                "plan": 1256
               },
-              "prompt_bytes": 2063,
+              "prompt_bytes": 2206,
               "tool_calls": 1,
               "tool_errors": 0,
               "repair_turns": 0,
@@ -9237,10 +13327,10 @@
               "in_flight_weighted": 0,
               "reserved_weighted": 0,
               "prompt_parts": {
-                "assignment": 415,
-                "plan": 1739
+                "assignment": 370,
+                "plan": 1882
               },
-              "prompt_bytes": 2487,
+              "prompt_bytes": 2585,
               "tool_calls": 1,
               "tool_errors": 0,
               "repair_turns": 0,
@@ -9274,10 +13364,10 @@
               "in_flight_weighted": 0,
               "reserved_weighted": 0,
               "prompt_parts": {
-                "assignment": 421,
-                "plan": 1739
+                "assignment": 378,
+                "plan": 1882
               },
-              "prompt_bytes": 2486,
+              "prompt_bytes": 2586,
               "tool_calls": 1,
               "tool_errors": 0,
               "repair_turns": 0,
@@ -9313,9 +13403,9 @@
               "reserved_weighted": 0,
               "prompt_parts": {
                 "context": 2096,
-                "plan": 2577
+                "plan": 2785
               },
-              "prompt_bytes": 4827,
+              "prompt_bytes": 5035,
               "tool_calls": 1,
               "tool_errors": 0,
               "repair_turns": 0,
@@ -9351,9 +13441,9 @@
               "reserved_weighted": 0,
               "prompt_parts": {
                 "context": 2096,
-                "plan": 2577
+                "plan": 2785
               },
-              "prompt_bytes": 4827,
+              "prompt_bytes": 5035,
               "tool_calls": 1,
               "tool_errors": 0,
               "repair_turns": 0,

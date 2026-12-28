@@ -1,0 +1,352 @@
+{
+  "claim": "In the first hour, no webhook retry waits more than 30 seconds",
+  "why": {
+    "reason": "Today each wait doubles with no limit. The tenth try comes 8 and a half minutes after the ninth, and attempt 64 would break the calculation. Three customers reported it this month.",
+    "from": [
+      "src/retry.rs:18",
+      "PAY-418"
+    ]
+  },
+  "picture": {
+    "title": "In the first 17 minutes: 10 tries today, 38 after",
+    "note": "The first five tries land at the same moment as today.",
+    "draw": {
+      "kind": "lanes",
+      "end": 1023,
+      "ticks": [
+        {
+          "at": 0,
+          "label": "0"
+        },
+        {
+          "at": 300,
+          "label": "5 min"
+        },
+        {
+          "at": 600,
+          "label": "10 min"
+        },
+        {
+          "at": 900,
+          "label": "15 min"
+        }
+      ],
+      "lanes": [
+        {
+          "name": "Today",
+          "says": "10 tries",
+          "at": [
+            1,
+            3,
+            7,
+            15,
+            31,
+            63,
+            127,
+            255,
+            511,
+            1023
+          ],
+          "gap": {
+            "from": 511,
+            "to": 1023,
+            "says": "8 min 32 s"
+          }
+        },
+        {
+          "name": "After",
+          "says": "38 tries",
+          "at": [
+            1,
+            3,
+            7,
+            15,
+            31,
+            61,
+            91,
+            121,
+            151,
+            181,
+            211,
+            241,
+            271,
+            301,
+            331,
+            361,
+            391,
+            421,
+            451,
+            481,
+            511,
+            541,
+            571,
+            601,
+            631,
+            661,
+            691,
+            721,
+            751,
+            781,
+            811,
+            841,
+            871,
+            901,
+            931,
+            961,
+            991,
+            1021
+          ],
+          "after": true,
+          "steps": [
+            "cap"
+          ]
+        }
+      ]
+    }
+  },
+  "outcomes": [
+    {
+      "what": "Longest wait between two tries",
+      "today": "no limit",
+      "after": "30 seconds, then 10 min",
+      "checked": {
+        "step": "cap"
+      }
+    },
+    {
+      "what": "Attempt 64",
+      "today": "would break the calculation",
+      "after": "waits 30 seconds",
+      "checked": {
+        "step": "attempt"
+      }
+    },
+    {
+      "what": "Tries in 3 days, if nobody answers",
+      "today": "17",
+      "after": "about 550",
+      "checked": {
+        "step": "cap"
+      },
+      "worse": true
+    }
+  ],
+  "how": {
+    "text": "Every wait already goes through one function, `retry_delay_ms`. It now takes the smaller of two numbers: the doubled wait, or 30 seconds. The doubling is checked too, so attempt 64 gives a number and not an error. After the first hour the limit becomes 10 minutes."
+  },
+  "steps": [
+    {
+      "id": "cap",
+      "title": "Cap the wait at 30 seconds, then at 10 minutes",
+      "does": "Takes the smaller of the doubled wait and a limit. The limit is 30 seconds in the first hour and 10 minutes after it.",
+      "takes": "12m",
+      "scope": [
+        "src/retry.rs",
+        "tests/retry.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "cargo test --test retry tenth_try_waits_30_seconds",
+          "proves": "The tenth try waits 30 seconds",
+          "proof": [
+            "tests/retry.rs"
+          ]
+        },
+        {
+          "cmd": "cargo test --test retry a_silent_address_gets_549_tries_in_three_days",
+          "proves": "A silent address gets 549 tries in three days",
+          "proof": [
+            "tests/retry.rs"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "src/retry.rs",
+          "what": "Takes the smaller of the doubled wait and a limit. The limit is 30 seconds in the first hour and 10 minutes after it.",
+          "code": "/// The longest wait between two tries, in the first hour and after it.\nconst MAX_RETRY_DELAY_MS: u64 = 30_000;\nconst SLOW_RETRY_DELAY_MS: u64 = 600_000;\nconst FIRST_HOUR_MS: u64 = 3_600_000;\n\npub fn retry_delay_ms(attempt: Attempt, waited_ms: u64) -> u64 {\n    let limit = if waited_ms < FIRST_HOUR_MS {\n        MAX_RETRY_DELAY_MS\n    } else {\n        SLOW_RETRY_DELAY_MS\n    };\n    1_000u64.saturating_mul(attempt.factor()).min(limit)\n}"
+        },
+        {
+          "at": "tests/retry.rs",
+          "what": "The test of this step",
+          "code": "fn tenth_try_waits_30_seconds() {\n    assert_eq!(retry_delay_ms(Attempt(9)), 30_000);\n}"
+        },
+        {
+          "at": "tests/retry.rs",
+          "what": "The test of this step",
+          "code": "fn a_silent_address_gets_549_tries_in_three_days() {\n    assert_eq!(tries_within(THREE_DAYS), 549);\n}"
+        }
+      ]
+    },
+    {
+      "id": "attempt",
+      "title": "Keep attempt 64 from breaking",
+      "does": "Checks the doubling. When the number no longer fits, it uses the largest one, and the limit of step 1 applies.",
+      "takes": "8m",
+      "scope": [
+        "src/attempt.rs",
+        "tests/retry.rs"
+      ],
+      "criteria": [
+        {
+          "cmd": "cargo test --test retry attempt_64_waits_30_seconds",
+          "proves": "Attempt 64 waits 30 seconds",
+          "proof": [
+            "tests/retry.rs"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "src/attempt.rs",
+          "what": "Checks the doubling. When the number no longer fits, it uses the largest one, and the limit of step 1 applies.",
+          "code": "pub fn factor(self) -> u64 {\n    1u64.checked_shl(self.0).unwrap_or(u64::MAX)\n}"
+        },
+        {
+          "at": "tests/retry.rs",
+          "what": "The test of this step",
+          "code": "fn attempt_64_waits_30_seconds() {\n    assert_eq!(retry_delay_ms(Attempt(64)), 30_000);\n}"
+        }
+      ],
+      "depends_on": [
+        "cap"
+      ]
+    },
+    {
+      "id": "guide",
+      "title": "Say it in the webhook guide",
+      "does": "Tells customers how long the waits get and when the tries stop.",
+      "takes": "5m",
+      "scope": [
+        "docs/webhooks.md"
+      ],
+      "criteria": [
+        {
+          "cmd": "grep -q \"up to 30 seconds\" docs/webhooks.md",
+          "proves": "The guide says how long the waits get",
+          "proof": []
+        }
+      ],
+      "changes": [
+        {
+          "at": "docs/webhooks.md",
+          "what": "Tells customers how long the waits get and when the tries stop.",
+          "code": "We retry for 3 days. In the first hour no wait is longer\nthan 30 seconds. After it we try every 10 minutes."
+        }
+      ],
+      "depends_on": [
+        "cap"
+      ]
+    }
+  ],
+  "work_cost": 1.7,
+  "way_back": "one revert",
+  "meanwhile": "Nothing reaches customers until you ship.",
+  "outside": [
+    {
+      "what": "The billing and alerts services",
+      "note": "they use this function, and neither changes",
+      "touch": "reads",
+      "count": 2,
+      "unit": "service"
+    }
+  ],
+  "choices": [
+    {
+      "id": "limit",
+      "question": "Where does the limit live?",
+      "picked": {
+        "name": "One constant in the code",
+        "says": "Every retry goes through it, so one place covers them all."
+      },
+      "others": [
+        {
+          "name": "A setting per customer",
+          "says": "Adds a screen and a table. Nobody has asked for different limits."
+        },
+        {
+          "name": "A setting per server",
+          "says": "Two servers could end up with different limits."
+        }
+      ],
+      "steps": [
+        "cap"
+      ]
+    },
+    {
+      "id": "dead-address",
+      "question": "What happens to an address that never answers?",
+      "picked": {
+        "name": "Every 10 minutes after the first hour",
+        "says": "You chose this. About 550 tries in 3 days."
+      },
+      "others": [
+        {
+          "name": "It keeps trying every 30 seconds",
+          "says": "The queue already gives up after 3 days. About 8,600 tries."
+        },
+        {
+          "name": "It stops after 24 hours",
+          "says": "About 2,900 tries. An outage over a weekend would lose events."
+        }
+      ],
+      "steps": [
+        "cap",
+        "guide"
+      ]
+    }
+  ],
+  "risks": [
+    {
+      "what": "A server that is coming back gets hit too often",
+      "shows": "The dashboard shows an address that answers and then fails again.",
+      "then": "Raise the constant. It is one line and ships in 20 minutes.",
+      "steps": [
+        "cap"
+      ]
+    },
+    {
+      "what": "Another service counted on the long waits",
+      "shows": "Its own tests fail: two services use this function.",
+      "then": "That service keeps the old wait until its team agrees.",
+      "steps": [
+        "cap"
+      ]
+    }
+  ],
+  "limits": {
+    "same": [
+      "The first five tries, the 3 days before giving up, and what each webhook says."
+    ],
+    "left_out": [
+      {
+        "what": "Spreading the tries of different customers",
+        "why": "It matters when many addresses fail at once. That has not happened this year."
+      },
+      {
+        "what": "An alert when an address never answers",
+        "why": "It adds about 10 minutes and one more file. Nobody is told today, and nobody will be after this.",
+        "unprotected": true
+      }
+    ],
+    "unchecked": [
+      {
+        "what": "That no customer counts on the longer waits",
+        "why": "The code does not say. Support may know."
+      }
+    ]
+  },
+  "sources": {
+    "read": [
+      "src/retry.rs",
+      "src/attempt.rs",
+      "src/delivery.rs",
+      "config/queue.toml",
+      "docs/webhooks.md",
+      "PAY-418"
+    ],
+    "missed": [
+      "The webhooks dashboard: it asks for a sign-in"
+    ]
+  }
+}

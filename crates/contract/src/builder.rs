@@ -11,11 +11,13 @@
 use serde::{Deserialize, Serialize};
 use yunta_domain::document::{
     DocumentKind, FindingsDocument, QuestionsDocument, RecommendationDocument, SpecDocument,
-    TasksDocument, TextDocument,
+    TextDocument,
 };
 use yunta_domain::id::{Digest, StepId};
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::workflow::PermissionsMode;
 
+use crate::planning::PLANNING;
 use crate::rules::{RuleId, RuleScope, RULES};
 use crate::tools::{tools_for_session, SessionNodeKind, SessionToolContext, ToolSpec};
 
@@ -94,7 +96,7 @@ pub fn rules_for_session(ctx: &SessionToolContext) -> Vec<&'static crate::rules:
 /// Publishes the example JSON shape for a [`DocumentKind`].
 pub fn document_shape_example(kind: DocumentKind) -> serde_json::Value {
     match kind {
-        DocumentKind::Tasks => serde_json::to_value(TasksDocument::example()).unwrap_or_default(),
+        DocumentKind::Tasks => serde_json::to_value(PlanDocument::example()).unwrap_or_default(),
         DocumentKind::Spec => serde_json::to_value(SpecDocument::example()).unwrap_or_default(),
         DocumentKind::Findings => {
             serde_json::to_value(FindingsDocument::example()).unwrap_or_default()
@@ -107,6 +109,26 @@ pub fn document_shape_example(kind: DocumentKind) -> serde_json::Value {
         }
         DocumentKind::Text => serde_json::to_value(TextDocument::example()).unwrap_or_default(),
     }
+}
+
+/// A document as JSON with each of its fields on a line of its own, and each item of a list of
+/// objects: a list of forty numbers takes one line and not forty.
+fn line_by_field(document: &serde_json::Value) -> String {
+    use serde_json::Value;
+    let Value::Object(fields) = document else {
+        return document.to_string();
+    };
+    let fields = fields.iter().map(|(name, value)| {
+        let value = match value {
+            Value::Array(items) if items.iter().any(Value::is_object) => {
+                let items = items.iter().map(|item| format!("    {item}"));
+                format!("[\n{}\n  ]", items.collect::<Vec<_>>().join(",\n"))
+            }
+            value => value.to_string(),
+        };
+        format!("  \"{name}\": {value}")
+    });
+    format!("{{\n{}\n}}", fields.collect::<Vec<_>>().join(",\n"))
 }
 
 /// Builds a [`Contract`] in strict immutable-to-volatile prefix order.
@@ -146,11 +168,13 @@ pub fn build_contract(input: &ContractInput) -> Contract {
             shared.push_str("\n\n");
         }
         for (name, kind) in &input.expected_outputs {
-            let example =
-                serde_json::to_string_pretty(&document_shape_example(*kind)).unwrap_or_default();
             shared.push_str(&format!(
-                "Expected output `{name}` shape:\n```json\n{example}\n```\n"
+                "Expected output `{name}` shape:\n```json\n{}\n```\n",
+                line_by_field(&document_shape_example(*kind)),
             ));
+            if *kind == DocumentKind::Tasks {
+                shared.push_str(&format!("\n{PLANNING}"));
+            }
         }
     }
     if !shared.is_empty() {

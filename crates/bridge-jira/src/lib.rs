@@ -270,6 +270,11 @@ fn jira_review(
         "\n**Review** `{}`\n\n",
         brief.question.replace('`', "'")
     ));
+    if !brief.plan.is_empty() {
+        md.push_str("**The plan**\n\n");
+        md.push_str(&code_items(&brief.plan));
+        md.push_str("\n**Before you answer**\n\n");
+    }
     md.push_str(&code_items(&brief.attention));
     if !brief.choices.is_empty() {
         md.push_str("\n**What happens next**\n\n");
@@ -2287,6 +2292,8 @@ mod tests {
         review.notes[0].text = "PRIVATE_NOTE".into();
         let body = markdown_to_adf(&format_jira_decision_markdown(&review, None)).to_string();
         for line in [
+            "Support global pack flag",
+            "Undo: ",
             "Document fallback when HOME is unset",
             "implement",
             "1 more time after this",
@@ -2303,6 +2310,7 @@ mod tests {
         let restricted = markdown_to_adf(&format_jira_decision_markdown(&review, None)).to_string();
         assert!(!restricted.contains("PRIVATE_INPUT"));
         assert!(!restricted.contains("Document fallback when HOME is unset"));
+        assert!(!restricted.contains("Support global pack flag"));
         review.kind = yunta_domain::event::DecisionKind::Failure;
         review.question = "PRIVATE_ERROR".into();
         let failure = markdown_to_adf(&format_jira_decision_markdown(&review, None)).to_string();

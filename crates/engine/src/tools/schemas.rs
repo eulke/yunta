@@ -48,13 +48,13 @@ pub struct PatchSubmissionToolParams {
     /// Optional output name; defaults to the last submitted output.
     #[serde(default)]
     pub output: Option<String>,
-    /// JSON Pointer path inside the previous submission (for example `/tasks/0/criteria/0`).
+    /// JSON Pointer path inside the previous submission (for example `/steps/0/criteria/0`).
     #[serde(default)]
     pub path: Option<String>,
-    /// Task id inside a `tasks` submission to replace or update.
+    /// Id of the step of a plan to replace.
     #[serde(default)]
-    pub task_id: Option<String>,
-    /// Replacement JSON value for the targeted field or task.
+    pub step_id: Option<String>,
+    /// Replacement JSON value for the targeted field or step.
     pub value: Value,
 }
 
@@ -245,7 +245,7 @@ fn tool_descriptor_object(tool: RunTool) -> (&'static str, JsonObject) {
             schema_object::<SubmitToolParams>(),
         ),
         RunTool::PatchSubmission => (
-            "Patch a single rejected field, task, or JSON Pointer path on the previous `submit` payload and re-validate.",
+            "Patch a single rejected field, step, or JSON Pointer path on the previous `submit` payload and re-validate.",
             schema_object::<PatchSubmissionToolParams>(),
         ),
         RunTool::Ask => (

@@ -73,7 +73,7 @@ Check that the workflow and repository match your intent. Then ask the assistant
 
 ## Review the same run
 
-Ask the assistant to read that run, or open it in the [web app](web.md) with `yunta open <run-id>`. Use the same server and project. `run_thread` returns the run from top to bottom in the words every screen shows, and says whether it needs you. `run_plan` returns the plan with its proofs, `run_changes` the changed files and their lines, and `run_voice` what one agent said and did. Check the destination in `run_get`. Inspect the diff, checks, and any quoted operation inputs before you choose a route. If `can_resolve` is false, ask an authorized approver to review the decision.
+Ask the assistant to read that run, or open it in the [web app](web.md) with `yunta open <run-id>`. Use the same server and project. `run_thread` returns the run from top to bottom in the words every screen shows, and says whether it needs you. `run_plan` returns the plan in the same words, with the name that a note takes beside each part. `run_changes` returns the changed files and their lines, and `run_voice` what one agent said and did. Check the destination in `run_get`. Inspect the diff, checks, and any quoted operation inputs before you choose a route. If `can_resolve` is false, ask an authorized approver to review the decision.
 
 ## Ask about a run
 

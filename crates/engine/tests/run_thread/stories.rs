@@ -4,6 +4,7 @@
 
 use serde_json::{json, Value};
 use yunta_providers::port::SessionFailureCause;
+use yunta_testkit::plans;
 
 use crate::cast::{answers_notes, runs, says, stays_in, submits, writes, Act, Scene};
 use crate::project::GUIDE;
@@ -86,22 +87,20 @@ fn proof(name: &str, looks_for: &str, file: &str, says: &str) -> String {
 
 /// The plan as the agent first writes it, or after a person asked for one more proof.
 pub fn plan(adjusted: bool) -> Value {
-    let mut plan = json!({
-        "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-        "description": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift.",
-        "design": "`retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check.",
+    let mut plan = plans::filled(json!({
+        "claim": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
+        "how": { "text": "Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64 overflows the shift. `retry_delay_ms` multiplies with saturation and takes the smaller of the result and `MAX_RETRY_DELAY_MS`. `Attempt::factor` shifts with a check." },
         "choices": [
-            { "id": "where", "question": "Where does the cap live?", "choice": "One constant in src/retry.rs",
-              "alternatives": ["A setting per customer", "An environment variable"],
-              "why": "Every caller goes through retry_delay_ms, so one place covers them all." },
-            { "id": "past-64", "question": "What happens from attempt 64 on?", "choice": "It keeps waiting 30 seconds",
-              "alternatives": ["Stop retrying", "Return an error"],
-              "why": "The delivery queue already decides when to give up." }
+            { "id": "where", "question": "Where does the cap live?",
+              "picked": { "name": "One constant in src/retry.rs", "says": "Every caller goes through retry_delay_ms, so one place covers them all." },
+              "others": [{ "name": "A setting per customer", "says": "Nobody asked for it" }, { "name": "An environment variable", "says": "Nobody asked for it" }] },
+            { "id": "past-64", "question": "What happens from attempt 64 on?",
+              "picked": { "name": "It keeps waiting 30 seconds", "says": "The delivery queue already decides when to give up." },
+              "others": [{ "name": "Stop retrying", "says": "Nobody asked for it" }, { "name": "Return an error", "says": "Nobody asked for it" }] },
         ],
-        "shapes": [],
-        "risks": ["A customer that relies on waits above 30 seconds sees more requests."],
-        "out_of_scope": ["Jitter between customers"],
-        "tasks": [
+        "risks": [plans::risk("A customer that relies on waits above 30 seconds sees more requests.")],
+        "limits": plans::leaving_out(&["Jitter between customers"]),
+        "steps": [
             { "id": "cap", "title": "Cap the delay at 30 seconds",
               "scope": ["src/retry.rs", "tests/caps_at_thirty_seconds.sh"],
               "criteria": [{ "cmd": "grep -q 'min(MAX_RETRY_DELAY_MS)' src/retry.rs", "proves": "Attempt 9 waits 30 seconds, not 512", "proof": [] }],
@@ -114,10 +113,10 @@ pub fn plan(adjusted: bool) -> Value {
               "scope": ["docs/webhooks.md", "tests/guide_names_the_cap.sh"],
               "criteria": [{ "cmd": "grep -q 'up to 30 seconds' docs/webhooks.md", "proves": "The guide names the cap", "proof": [] }],
               "changes": [{ "at": "docs/webhooks.md", "what": "Name the longest wait" }] }
-        ]
-    });
+        ],
+    }));
     if adjusted {
-        let cap = &mut plan["tasks"][0];
+        let cap = &mut plan["steps"][0];
         cap["notes"] = json!("Attempts 0 to 4 stay at 1, 2, 4, 8 and 16 seconds.");
         cap["criteria"].as_array_mut().unwrap().push(json!({
             "cmd": "grep -q 'attempt.factor()' src/retry.rs", "guard": true, "proof": [],
@@ -227,6 +226,7 @@ fn builds(scene: &Scene<'_>) -> Vec<Act> {
         ]
     } else if builds("overflow") {
         vec![
+            Act::WaitsFor("docs starts"),
             says("A shift by 64 has no result in 64 bits. `checked_shl` says so, and the largest number stands in for it."),
             writes("src/attempt.rs", &overflow()),
             stays_in("overflow", "sh tests/attempt_64_stays_bounded.sh"),
@@ -234,6 +234,8 @@ fn builds(scene: &Scene<'_>) -> Vec<Act> {
         ]
     } else {
         vec![
+            Act::Arrives("docs starts"),
+            Act::WaitsFor("overflow"),
             says("The guide promises a wait that doubles for ever. I am naming the limit."),
             writes("docs/webhooks.md", &guide()),
             stays_in("docs", "sh tests/guide_names_the_cap.sh"),
@@ -450,17 +452,13 @@ pub fn small(scene: &Scene<'_>) -> Vec<Act> {
             says("One task is enough: a sentence of the guide, with a check that looks for it."),
             submits(
                 "tasks",
-                json!({
-                    "summary": "The guide names the longest wait.",
-                    "description": "It promises a wait that doubles for ever.",
-                    "design": "One sentence of docs/webhooks.md.",
-                    "choices": [{ "id": "place", "question": "Where does it say it?", "choice": "In the sentence that explains the retries",
-                        "alternatives": ["A section of its own"], "why": "Whoever reads about retries reads that sentence." }],
-                    "shapes": [], "risks": [], "out_of_scope": [],
-                    "tasks": [{ "id": "docs", "title": "State the cap in the webhook guide", "scope": ["docs/webhooks.md"],
+                plans::filled(json!({
+                    "claim": "The guide names the longest wait.",
+                    "how": { "text": "It promises a wait that doubles for ever. One sentence of docs/webhooks.md." },
+                    "choices": [{ "id": "place", "question": "Where does it say it?", "picked": { "name": "In the sentence that explains the retries", "says": "Whoever reads about retries reads that sentence." }, "others": [{ "name": "A section of its own", "says": "Nobody asked for it" }] }],
+                    "steps": [{ "id": "docs", "title": "State the cap in the webhook guide", "scope": ["docs/webhooks.md"],
                         "criteria": [{ "cmd": "grep -q 'up to 30 seconds' docs/webhooks.md", "proves": "The guide names the cap", "proof": [] }],
-                        "changes": [{ "at": "docs/webhooks.md", "what": "Name the longest wait" }] }],
-                }),
+                        "changes": [{ "at": "docs/webhooks.md", "what": "Name the longest wait" }] }] })),
             ),
             writes("docs/webhooks.md", &guide()),
             stays_in("fix", "grep -n '30 seconds' docs/webhooks.md"),

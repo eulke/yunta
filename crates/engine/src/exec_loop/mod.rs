@@ -1190,7 +1190,7 @@ pub(crate) fn collect_approved_judge_paths(events: &[Event]) -> BTreeSet<String>
 ///   keeping every `config.judges` pattern protected.
 pub(crate) fn session_approved_judge_paths(
     events: &[Event],
-    current_task: Option<&yunta_domain::document::TaskItem>,
+    current_task: Option<&yunta_domain::plan::PlanStep>,
     plan_self: bool,
 ) -> BTreeSet<String> {
     let run_approved = collect_approved_judge_paths(events);
@@ -1432,6 +1432,7 @@ mod tests {
     use yunta_domain::document::DocumentKind;
     use yunta_domain::event::DecisionKind;
     use yunta_domain::id::{NodePath, OutputName, Seq, Timestamp};
+    use yunta_testkit::plans;
 
     #[test]
     fn replacement_tasks_cannot_inherit_waivers_or_late_replies_for_reused_ids() {
@@ -1484,9 +1485,7 @@ nodes:
             decision: DecisionId::example(),
             accepted_criterion: Some("task:edit:c1".into()),
         };
-        let mut task = yunta_domain::document::TasksDocument::example()
-            .tasks
-            .remove(0);
+        let mut task = plans::parser().steps.remove(0);
         task.id = yunta_domain::id::TaskId::parse("edit").unwrap();
         task.criteria.extend(task.criteria.clone());
         let base = event(

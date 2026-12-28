@@ -52,6 +52,7 @@ use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::{
     says_model, ProtocolTestMode, ProtocolTestProvider, SaidInTurn, TestProviderTrace, TurnWork,
 };
+use yunta_testkit::plans;
 
 const RUNNERS: &str = "version: 1
 runners:
@@ -1449,13 +1450,13 @@ nodes:
   plan: { kind: agent, permissions: read, runner: spare, prompt: Plan it, outputs: { tasks: tasks } }
   impl: { kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Do it }
 "#;
-    let plan = serde_json::json!({
-        "summary": "Write the result",
-        "tasks": [{
+    let plan = plans::filled(serde_json::json!({
+        "claim": "Write the result",
+        "steps": [{
             "id": "t1", "title": "Write it", "scope": ["src/**"],
             "criteria": [{ "cmd": "test -s src/result.txt", "proves": "it is there", "proof": [] }]
-        }]
-    });
+        }],
+    }));
     let project = Project::new(&[("impl", workflow)]);
     for stops_first in [false, true] {
         let engine = project.engine(ProtocolTestMode::AutoFulfill);

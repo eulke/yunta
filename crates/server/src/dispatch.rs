@@ -1126,7 +1126,7 @@ impl Dispatcher {
     }
 
     /// Records durably in [`yunta_store::backend::ControlStore`] that `actor_id` opened
-    /// canonical decision review `place` (e.g. `overview`, `task:t1`, `file:src/lib.rs`,
+    /// canonical decision review `place` (e.g. `overview`, `step:t1`, `file:src/lib.rs`,
     /// `findings`) so state survives restarts and stays consistent across surfaces and pods.
     fn record_opened_place(
         &self,
@@ -3089,7 +3089,15 @@ impl Dispatcher {
                     &p.run_id,
                     "read plan of run",
                 )?;
-                let mut plan = to_val(eng.run_plan(&p.run_id, &p.document)?)?;
+                let reader = self.run_reader(&catalog, auth, &p.run_id);
+                let plan = tokio::task::spawn_blocking(move || {
+                    let plan = eng.run_plan(&p.run_id, &p.document, &reader);
+                    eng.learn_from_earlier_runs(&p.run_id);
+                    plan
+                })
+                .await
+                .map_err(|e| ProtocolError::internal(e.to_string()))??;
+                let mut plan = to_val(plan)?;
                 redact_json_value(&mut plan, &self.redactor());
                 Ok(plan)
             }
@@ -3249,8 +3257,16 @@ impl Dispatcher {
                     text: p.text,
                     notes: p.notes,
                 };
-                let mut decision =
-                    eng.get_decision_for_reader(&p.run_id, &p.decision_id, &draft, auth.remote)?;
+                let reader = self.run_reader(&catalog, auth, &p.run_id);
+                let read = Arc::clone(&eng);
+                let (run, decision) = (p.run_id.clone(), p.decision_id);
+                let mut decision = tokio::task::spawn_blocking(move || {
+                    let decision = read.get_decision_for_reader(&run, &decision, &draft, &reader);
+                    read.learn_from_earlier_runs(&run);
+                    decision
+                })
+                .await
+                .map_err(|e| ProtocolError::internal(e.to_string()))??;
                 self.project_handoff_entry_gate_decision(
                     &catalog,
                     auth,
@@ -3310,7 +3326,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&first.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(self.decision_for_reader(auth, &eng, dec)?)
+                        to_val(self.decision_for_reader(&catalog, auth, &eng, dec)?)
                     }
                     DecisionNoteRequest::Single(p) => {
                         let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
@@ -3332,7 +3348,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&p.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(self.decision_for_reader(auth, &eng, dec)?)
+                        to_val(self.decision_for_reader(&catalog, auth, &eng, dec)?)
                     }
                 }
             }

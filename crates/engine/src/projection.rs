@@ -4,8 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::document::{
-    DocumentKind, QuestionsDocument, Receipt, RecommendationDocument, SpecDocument, TaskItem,
-    TasksDocument,
+    DocumentKind, QuestionsDocument, Receipt, RecommendationDocument, SpecDocument,
 };
 use yunta_domain::event::{
     CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, Failure,
@@ -16,6 +15,8 @@ use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{
     DecisionId, Digest, FindingId, GateId, NodePath, OptionId, RunId, SessionId, TaskId,
 };
+use yunta_domain::plan::card::{PlanCard, PlanPanes};
+use yunta_domain::plan::{PlanDocument, PlanStep};
 use yunta_domain::workflow::{NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::thread::RunPlan;
@@ -148,9 +149,9 @@ impl TaskPlans {
             for digest in plans.chain(self.accepted.iter().rev()) {
                 let known = titles.entry(digest).or_insert_with(|| {
                     read(digest)
-                        .and_then(|bytes| serde_json::from_slice::<TasksDocument>(&bytes).ok())
+                        .and_then(|bytes| serde_json::from_slice::<PlanDocument>(&bytes).ok())
                         .into_iter()
-                        .flat_map(|plan| plan.tasks)
+                        .flat_map(|plan| plan.steps)
                         .map(|task| (task.id.to_string(), task.title))
                         .collect()
                 });
@@ -731,7 +732,7 @@ pub fn project_run_view(
 #[derive(Clone, Default)]
 pub(crate) struct ShownSlotDocs {
     checks: Vec<BaseCriterionView>,
-    pub(crate) plan: Option<TasksDocument>,
+    pub(crate) plan: Option<PlanDocument>,
     pub(crate) proof_files: BTreeMap<String, String>,
     pub(crate) task_proof_files: BTreeMap<(TaskId, String), String>,
     pub(crate) spec_writer_node: Option<NodePath>,
@@ -768,7 +769,7 @@ impl ShownSlotDocs {
         out: &mut Vec<BaseCriterionView>,
     ) {
         if multiple_plans {
-            for task in self.plan.iter().flat_map(|plan| &plan.tasks) {
+            for task in self.plan.iter().flat_map(|plan| &plan.steps) {
                 out.extend(criteria_of(task).map(|criterion| BaseCriterionView {
                     criterion_id: format!("shown:{slot}/{}", criterion.criterion_id),
                     proves: format!("{} · {}", task.title, criterion.proves),
@@ -785,7 +786,7 @@ impl ShownSlotDocs {
     }
 }
 
-fn criteria_of(task: &TaskItem) -> impl Iterator<Item = BaseCriterionView> + '_ {
+fn criteria_of(task: &PlanStep) -> impl Iterator<Item = BaseCriterionView> + '_ {
     use yunta_domain::document::TaskCriterion;
     task.criteria.iter().enumerate().map(|(index, criterion)| {
         let (command, proves, files, guard) = match criterion {
@@ -827,14 +828,14 @@ fn criteria_of(task: &TaskItem) -> impl Iterator<Item = BaseCriterionView> + '_ 
 }
 
 pub(crate) fn promised(
-    plan: &TasksDocument,
+    plan: &PlanDocument,
     proof: Option<&SpecDocument>,
 ) -> Vec<BaseCriterionView> {
     let mut documents = ShownSlotDocs::default();
     for (task, tests) in proof.into_iter().flat_map(|spec| &spec.tasks) {
         documents.add_proof(task, tests);
     }
-    let mut checks: Vec<_> = plan.tasks.iter().flat_map(criteria_of).collect();
+    let mut checks: Vec<_> = plan.steps.iter().flat_map(criteria_of).collect();
     checks.append(&mut documents.checks);
     checks
 }
@@ -864,12 +865,15 @@ fn red_checks<'a>(
 ///
 /// A check is `pending` until the engine judges it on the base commit, which it does when an
 /// agent ends the work of its task: the log holds nothing about it before that.
+///
+/// `as_read` words it for whoever asks.
 pub(crate) fn project_run_plan(
     document: &Digest,
     events: &[Event],
     read: ReadBlob<'_>,
+    as_read: impl FnOnce(&PlanDocument) -> (PlanCard, PlanPanes),
 ) -> Option<RunPlan> {
-    let plan: TasksDocument = events
+    let plan: PlanDocument = events
         .iter()
         .any(|ev| {
             matches!(&ev.body, EventBody::DocumentAccepted { doc_kind: DocumentKind::Tasks, digest, .. }
@@ -947,7 +951,10 @@ pub(crate) fn project_run_plan(
             check.base_status = *status;
         }
     }
+    let (card, panes) = as_read(&plan);
     Some(RunPlan {
+        card,
+        panes,
         plan,
         base_criteria,
         proof_files: documents.proof_files,
@@ -959,6 +966,8 @@ pub(crate) fn project_run_plan(
 /// proof-file ownership.
 #[derive(Clone, Default)]
 pub(crate) struct DecisionSlotContext {
+    /// The document the plan of the view was read from.
+    pub(crate) plan: Option<Digest>,
     pub(crate) shown_slots: Vec<ShownSlotDocs>,
     pub(crate) default_task_proof_files: BTreeMap<(TaskId, String), String>,
 }
@@ -969,12 +978,12 @@ pub(crate) struct DecisionSlotContext {
 #[allow(clippy::type_complexity)]
 pub(crate) fn resolve_part_docs<'a>(
     part: &yunta_domain::document::Part,
-    default_plan: Option<&'a TasksDocument>,
+    default_plan: Option<&'a PlanDocument>,
     default_proof_files: &'a BTreeMap<String, String>,
     default_task_proof_files: &'a BTreeMap<(TaskId, String), String>,
     shown_slots: &'a [ShownSlotDocs],
 ) -> (
-    Option<&'a TasksDocument>,
+    Option<&'a PlanDocument>,
     &'a BTreeMap<String, String>,
     &'a BTreeMap<(TaskId, String), String>,
 ) {
@@ -2249,7 +2258,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                         match doc_kind {
                             DocumentKind::Tasks => {
                                 if let Ok(bytes) = blobs.get(digest) {
-                                    if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes)
+                                    if let Ok(doc) = serde_json::from_slice::<PlanDocument>(&bytes)
                                     {
                                         let src = SelectedPlanSource::NodeOutput(
                                             full_src.clone(),
@@ -2262,7 +2271,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                             Some(&src),
                                         );
                                         let unstarted: BTreeSet<TaskId> = doc
-                                            .tasks
+                                            .steps
                                             .iter()
                                             .map(|t| t.id.clone())
                                             .filter(|id| !started.contains(id))
@@ -2308,7 +2317,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                         match doc_ref.doc_kind {
                             DocumentKind::Tasks => {
                                 if let Ok(bytes) = blobs.get(&doc_ref.digest) {
-                                    if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes)
+                                    if let Ok(doc) = serde_json::from_slice::<PlanDocument>(&bytes)
                                     {
                                         let src = SelectedPlanSource::CallInput(
                                             name.as_str().to_string(),
@@ -2320,7 +2329,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                             Some(&src),
                                         );
                                         let unstarted: BTreeSet<TaskId> = doc
-                                            .tasks
+                                            .steps
                                             .iter()
                                             .map(|t| t.id.clone())
                                             .filter(|id| !started.contains(id))
@@ -2380,13 +2389,13 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         }
     }
 
-    let plan: Option<TasksDocument> = latest_plan_digest.as_ref().and_then(|d| {
+    let plan: Option<PlanDocument> = latest_plan_digest.as_ref().and_then(|d| {
         blobs
             .get(d)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
     });
-    let prev_plan: Option<TasksDocument> = prev_round_plan_digest.as_ref().and_then(|d| {
+    let prev_plan: Option<PlanDocument> = prev_round_plan_digest.as_ref().and_then(|d| {
         blobs
             .get(d)
             .ok()
@@ -2448,7 +2457,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     let unstarted_tasks: BTreeSet<TaskId> = plan
         .as_ref()
         .map(|p| {
-            p.tasks
+            p.steps
                 .iter()
                 .map(|t| t.id.clone())
                 .filter(|id| !started_tasks.contains(id))
@@ -2715,7 +2724,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             next_task_count: plan
                 .as_ref()
                 .filter(|_| builds_the_plan)
-                .map(|p| p.tasks.len()),
+                .map(|p| p.steps.len()),
             settles_findings,
             note_routing: routing,
             recommended: gate_rec.is_some_and(|r| r.option == opt.id),
@@ -2845,7 +2854,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             let effective_prev_plan_digest = prev_hist_explicit_plan
                 .or(prev_hist_plan_digest)
                 .or_else(|| prev_round_plan_digest.clone());
-            let effective_prev_plan: Option<TasksDocument> = effective_prev_plan_digest
+            let effective_prev_plan: Option<PlanDocument> = effective_prev_plan_digest
                 .as_ref()
                 .and_then(|d| {
                     blobs
@@ -2941,14 +2950,14 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 notes: prev_notes,
                 part_changes: match (&effective_prev_plan, &plan) {
                     (Some(before), Some(after)) => {
-                        let changed = after.changed_tasks(before);
+                        let changed = after.changed_steps(before);
                         let mut diffs: BTreeMap<_, _> = before
-                            .tasks
+                            .steps
                             .iter()
-                            .map(|t| (format!("task:{}", t.id), PartDiffState::Gone))
+                            .map(|t| (format!("step:{}", t.id), PartDiffState::Gone))
                             .collect();
-                        for t in &after.tasks {
-                            let key = format!("task:{}", t.id);
+                        for t in &after.steps {
+                            let key = format!("step:{}", t.id);
                             let diff = if !diffs.contains_key(&key) {
                                 PartDiffState::New
                             } else if changed.contains(&t.id) {
@@ -3011,6 +3020,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             menu: menu_entries,
             recommendation,
             plan,
+            card: None,
             questions,
             document_deliverers,
             base_criteria,
@@ -3028,6 +3038,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             stopped_on: None,
         },
         DecisionSlotContext {
+            plan: latest_plan_digest,
             shown_slots,
             default_task_proof_files: task_proof_files,
         },
@@ -3351,6 +3362,7 @@ mod tests {
     use yunta_domain::id::{OptionId, OutputName, Seq, Timestamp};
     use yunta_domain::workflow::parse_workflow;
     use yunta_store::blobs::LocalBlobStore;
+    use yunta_testkit::plans;
 
     #[test]
     fn run_read_exposes_each_command_failure_without_private_output() {
@@ -3411,13 +3423,13 @@ mod tests {
         }
 
         fn plan(&mut self, summary: &str) -> Digest {
-            self.keep(serde_json::json!({
-                "summary": summary,
-                "tasks": [{
+            self.keep(plans::filled(serde_json::json!({
+                "claim": summary,
+                "steps": [{
                     "id": "cap", "title": "Cap the wait", "scope": ["src/**", "tests/**"],
                     "criteria": [{ "cmd": "test cap", "proves": "the wait has a cap" }],
                 }],
-            }))
+            })))
         }
 
         fn proof(&mut self) -> Digest {
@@ -3475,7 +3487,7 @@ mod tests {
         ]);
         let read = documents.read();
         let said = |events: &[Event]| -> Vec<(String, BaseStatus)> {
-            let shown = project_run_plan(&plan, events, &read).unwrap();
+            let shown = project_run_plan(&plan, events, &read, alone).unwrap();
             assert_eq!(
                 shown.proof_files.keys().collect::<Vec<_>>(),
                 ["tests/cap.rs"]
@@ -3498,6 +3510,15 @@ mod tests {
         assert_eq!(said(&events), rows(BaseStatus::Red, BaseStatus::Green));
     }
 
+    fn alone(plan: &PlanDocument) -> (PlanCard, PlanPanes) {
+        let around = yunta_domain::plan::telling::Around {
+            in_base: &|_| true,
+            planned_by: None,
+        };
+        let telling = yunta_domain::plan::telling::Telling::alone(plan);
+        (telling.card(), telling.panes(around))
+    }
+
     #[test]
     fn a_plan_keeps_the_proofs_its_author_wrote_for_it_and_no_later_ones() {
         let mut documents = Documents::default();
@@ -3510,9 +3531,9 @@ mod tests {
             accepted("spec", "spec", &proof),
         ]);
         let read = documents.read();
-        let shown = |digest: &Digest| project_run_plan(digest, &events, &read);
+        let shown = |digest: &Digest| project_run_plan(digest, &events, &read, alone);
         let replaced = shown(&first).unwrap();
-        assert_eq!(replaced.plan.summary, "Cap it");
+        assert_eq!(replaced.plan.claim, "Cap it");
         assert!(replaced.proof_files.is_empty());
         assert_eq!(shown(&second).unwrap().proof_files.len(), 1);
         assert_eq!(shown(&proof), None, "a proof is not a plan");
@@ -3598,17 +3619,9 @@ nodes:
         .unwrap();
 
         let make_plan = |summary: &str| {
-            let doc = TasksDocument {
-                summary: summary.into(),
-                description: None,
-                design: None,
-                choices: Vec::new(),
-                shapes: Vec::new(),
-                risks: Vec::new(),
-                out_of_scope: Vec::new(),
-                tasks: vec![yunta_domain::document::TaskItem {
-                    id: TaskId::parse("edit").unwrap(),
-                    title: summary.into(),
+            let doc = plans::plan(
+                summary,
+                vec![yunta_domain::plan::PlanStep {
                     scope: vec!["src/**".into()],
                     criteria: vec![TaskCriterion::Cmd {
                         cmd: "true".into(),
@@ -3617,14 +3630,9 @@ nodes:
                         guard: false,
                         environment: None,
                     }],
-                    depends_on: Vec::new(),
-                    changes: Vec::new(),
-                    notes: None,
-                    unproven: None,
-                    uses: Vec::new(),
-                    invariants: Vec::new(),
+                    ..plans::step("edit", summary)
                 }],
-            };
+            );
             blobs
                 .put(&serde_json::to_vec(&doc).unwrap(), 65_536)
                 .unwrap()
@@ -3703,8 +3711,8 @@ nodes:
                 5,
                 EventBody::DecisionNoted {
                     decision: dec_id.clone(),
-                    part: yunta_domain::document::Part::Task {
-                        task: TaskId::parse("edit").unwrap(),
+                    part: yunta_domain::document::Part::Step {
+                        step: TaskId::parse("edit").unwrap(),
                     },
                     passage: None,
                     text: Some(note_digest),
@@ -3764,17 +3772,9 @@ nodes:
 "#,
         )
         .unwrap();
-        let doc = TasksDocument {
-            summary: "Shared plan".into(),
-            description: None,
-            design: None,
-            choices: Vec::new(),
-            shapes: Vec::new(),
-            risks: Vec::new(),
-            out_of_scope: Vec::new(),
-            tasks: vec![yunta_domain::document::TaskItem {
-                id: TaskId::parse("edit").unwrap(),
-                title: "Edit".into(),
+        let doc = plans::plan(
+            "Shared plan",
+            vec![yunta_domain::plan::PlanStep {
                 scope: vec!["src/**".into()],
                 criteria: vec![TaskCriterion::Cmd {
                     cmd: "true".into(),
@@ -3783,19 +3783,14 @@ nodes:
                     guard: false,
                     environment: None,
                 }],
-                depends_on: Vec::new(),
-                changes: Vec::new(),
-                notes: None,
-                unproven: None,
-                uses: Vec::new(),
-                invariants: Vec::new(),
+                ..plans::step("edit", "Edit")
             }],
-        };
+        );
         let digest_b = blobs
             .put(&serde_json::to_vec(&doc).unwrap(), 65_536)
             .unwrap();
         let mut doc_a = doc;
-        doc_a.summary = "Sibling call A".into();
+        doc_a.claim = "Sibling call A".into();
         let digest_a = blobs
             .put(&serde_json::to_vec(&doc_a).unwrap(), 65_536)
             .unwrap();
@@ -3928,8 +3923,8 @@ nodes:
                 9,
                 EventBody::DecisionNoted {
                     decision: dec_id.clone(),
-                    part: yunta_domain::document::Part::Task {
-                        task: TaskId::parse("edit").unwrap(),
+                    part: yunta_domain::document::Part::Step {
+                        step: TaskId::parse("edit").unwrap(),
                     },
                     passage: None,
                     text: Some(note_digest.clone()),
@@ -4035,8 +4030,8 @@ nodes:
                 6,
                 EventBody::DecisionNoted {
                     decision: dec_id_2.clone(),
-                    part: yunta_domain::document::Part::Task {
-                        task: TaskId::parse("edit").unwrap(),
+                    part: yunta_domain::document::Part::Step {
+                        step: TaskId::parse("edit").unwrap(),
                     },
                     passage: None,
                     text: Some(note_digest.clone()),
@@ -4131,8 +4126,8 @@ nodes:
                 5,
                 EventBody::DecisionNoted {
                     decision: dec_id_3.clone(),
-                    part: yunta_domain::document::Part::Task {
-                        task: TaskId::parse("edit").unwrap(),
+                    part: yunta_domain::document::Part::Step {
+                        step: TaskId::parse("edit").unwrap(),
                     },
                     passage: None,
                     text: Some(note_digest.clone()),
@@ -4243,8 +4238,8 @@ nodes:
                 6,
                 EventBody::DecisionNoted {
                     decision: dec_contest.clone(),
-                    part: yunta_domain::document::Part::Task {
-                        task: TaskId::parse("edit").unwrap(),
+                    part: yunta_domain::document::Part::Step {
+                        step: TaskId::parse("edit").unwrap(),
                     },
                     passage: None,
                     text: Some(note_digest),
@@ -4379,32 +4374,22 @@ nodes:
         let tmp = tempfile::tempdir().unwrap();
         let blobs = LocalBlobStore::open(tmp.path()).unwrap();
 
-        let make_plan = |tid: &str| TasksDocument {
-            summary: format!("Plan {tid}"),
-            description: None,
-            design: None,
-            choices: Vec::new(),
-            shapes: Vec::new(),
-            risks: Vec::new(),
-            out_of_scope: Vec::new(),
-            tasks: vec![yunta_domain::document::TaskItem {
-                id: TaskId::parse(tid).unwrap(),
-                title: format!("Task {tid}"),
-                scope: vec!["**".into()],
-                criteria: vec![yunta_domain::document::TaskCriterion::Cmd {
-                    cmd: "true".into(),
-                    proves: "ok".into(),
-                    proof: Vec::new(),
-                    guard: true,
-                    environment: None,
+        let make_plan = |tid: &str| {
+            plans::plan(
+                &format!("Plan {tid}"),
+                vec![yunta_domain::plan::PlanStep {
+                    scope: vec!["**".into()],
+                    criteria: vec![yunta_domain::document::TaskCriterion::Cmd {
+                        cmd: "true".into(),
+                        proves: "ok".into(),
+                        proof: Vec::new(),
+                        guard: true,
+                        environment: None,
+                    }],
+                    unproven: Some("test".into()),
+                    ..plans::step(tid, &format!("Task {tid}"))
                 }],
-                changes: Vec::new(),
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: Some("test".into()),
-            }],
+            )
         };
         let plan_a_digest = blobs
             .put(&serde_json::to_vec(&make_plan("alpha")).unwrap(), 65_536)
@@ -4526,21 +4511,21 @@ nodes:
         let alpha_part = yunta_domain::document::Part::QualifiedShown {
             index: 1,
             inner: Box::new(yunta_domain::document::Part::ProofFile {
-                task: TaskId::parse("alpha").unwrap(),
+                step: TaskId::parse("alpha").unwrap(),
                 path: "tests/shared.rs".into(),
             }),
         };
         let gamma_part = yunta_domain::document::Part::QualifiedShown {
             index: 1,
             inner: Box::new(yunta_domain::document::Part::ProofFile {
-                task: TaskId::parse("gamma").unwrap(),
+                step: TaskId::parse("gamma").unwrap(),
                 path: "tests/shared.rs".into(),
             }),
         };
         let mismatched_part = yunta_domain::document::Part::QualifiedShown {
             index: 1,
             inner: Box::new(yunta_domain::document::Part::ProofFile {
-                task: TaskId::parse("beta").unwrap(),
+                step: TaskId::parse("beta").unwrap(),
                 path: "tests/shared.rs".into(),
             }),
         };
@@ -4669,7 +4654,7 @@ nodes:
             yunta_domain::document::Part::Plan,
             yunta_domain::document::Part::Risks,
             yunta_domain::document::Part::Choices,
-            yunta_domain::document::Part::OutOfScope,
+            yunta_domain::document::Part::LeftOut,
         ] {
             let qualified_plan_on_spec = yunta_domain::document::Part::QualifiedShown {
                 index: 2,
@@ -4743,13 +4728,9 @@ nodes:
         let dec_sub = DecisionId::from_parts(100, 3);
 
         let make_plan = |tid: &str| {
-            let doc = TasksDocument {
-                summary: format!("plan {tid}"),
-                description: None,
-                design: None,
-                tasks: vec![yunta_domain::document::TaskItem {
-                    id: TaskId::parse(tid).unwrap(),
-                    title: format!("Task {tid}"),
+            let doc = plans::plan(
+                &format!("plan {tid}"),
+                vec![yunta_domain::plan::PlanStep {
                     scope: vec!["src/**".into()],
                     criteria: vec![yunta_domain::document::TaskCriterion::Cmd {
                         cmd: "true".into(),
@@ -4758,18 +4739,10 @@ nodes:
                         guard: true,
                         environment: None,
                     }],
-                    changes: vec![],
-                    uses: vec![],
-                    depends_on: vec![],
-                    invariants: vec![],
-                    notes: None,
                     unproven: Some("test".into()),
+                    ..plans::step(tid, &format!("Task {tid}"))
                 }],
-                shapes: vec![],
-                choices: vec![],
-                risks: vec![],
-                out_of_scope: vec![],
-            };
+            );
             blobs
                 .put(&serde_json::to_vec(&doc).unwrap(), 65_536)
                 .unwrap()
@@ -4869,7 +4842,7 @@ nodes:
         // 1. Unqualified continuing `Part::ProofFile` on a single-spec gate (`shows: [nodes.spec-a.spec]`)
         //    when disjoint `plan-b` (`beta`) is the latest plan must route to `task: alpha`.
         let unqual_part = yunta_domain::document::Part::ProofFile {
-            task: TaskId::parse("alpha").unwrap(),
+            step: TaskId::parse("alpha").unwrap(),
             path: "tests/a.rs".into(),
         };
         let events_unqual = vec![
@@ -4965,14 +4938,14 @@ nodes:
         let slot1_input_part = yunta_domain::document::Part::QualifiedShown {
             index: 1,
             inner: Box::new(yunta_domain::document::Part::ProofFile {
-                task: TaskId::parse("alpha").unwrap(),
+                step: TaskId::parse("alpha").unwrap(),
                 path: "tests/a.rs".into(),
             }),
         };
         let slot2_local_part = yunta_domain::document::Part::QualifiedShown {
             index: 2,
             inner: Box::new(yunta_domain::document::Part::ProofFile {
-                task: TaskId::parse("local").unwrap(),
+                step: TaskId::parse("local").unwrap(),
                 path: "tests/local.rs".into(),
             }),
         };

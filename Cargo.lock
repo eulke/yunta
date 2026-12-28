@@ -7158,6 +7158,7 @@ dependencies = [
  "globset",
  "indexmap 2.15.0",
  "ipnet",
+ "jiff 1.1.1",
  "oci-spec",
  "proptest",
  "quick-xml",
@@ -7278,6 +7279,7 @@ version = "0.2.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
+ "jiff 1.1.1",
  "rmcp",
  "serde_json",
  "surco-markdown",
@@ -7337,11 +7339,13 @@ name = "yunta-render"
 version = "0.2.0"
 dependencies = [
  "dot-writer",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "surco-cli",
  "surco-core",
  "surco-markdown",
+ "surco-term",
  "surco-tokens",
  "yunta-domain",
  "yunta-protocol",

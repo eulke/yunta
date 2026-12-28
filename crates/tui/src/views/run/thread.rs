@@ -14,9 +14,10 @@ use std::sync::Arc;
 use ratatui::style::Style;
 use ratatui::text::Span;
 use surco_tokens::Tone;
-use yunta_domain::document::{FindingSeverity, PlanChoice};
+use yunta_domain::document::FindingSeverity;
 use yunta_domain::event::RunFollows;
 use yunta_domain::id::{DecisionId, RunId, SessionId};
+use yunta_domain::plan::PlanChoice;
 use yunta_protocol::thread::{
     ChangedFile, CheckFailure, ChecksState, DecisionState, FactTone, PlanStanding, StepState,
     ThreadEntry, ThreadEntryBody, ThreadTask, ThreadTaskState,
@@ -818,7 +819,7 @@ impl Telling<'_> {
         painted
     }
 
-    fn choice(&self, entry: &str, choice: &yunta_domain::document::PlanChoice) -> Vec<Row> {
+    fn choice(&self, entry: &str, choice: &yunta_domain::plan::PlanChoice) -> Vec<Row> {
         let theme = self.pen.theme;
         let pen = self.pen.narrower(NUMBERED);
         let fold = Fold::Choice(entry.to_string(), choice.id.clone());
@@ -829,7 +830,7 @@ impl Telling<'_> {
             choice: choice.id.clone(),
         };
         let left = self.pen.row().gap(NUMBERED);
-        let left = left.stop(stop, pen.clean(&choice.choice), theme.body());
+        let left = left.stop(stop, pen.clean(&choice.picked.name), theme.body());
         let right = self.pen.row().say(self.fold_sign(open), theme.muted());
         painted.push(self.pen.between(left, right));
         let part = yunta_domain::document::Part::Choice {
@@ -1328,9 +1329,14 @@ pub(super) fn finding_rows(pen: Pen<'_>, entry: &str, finding: &FindingView) -> 
 /// Why an agent chose what it chose for the person, and what it passed over.
 pub(super) fn choice_words(
     pen: Pen<'_>,
-    choice: &yunta_domain::document::PlanChoice,
+    choice: &yunta_domain::plan::PlanChoice,
 ) -> Vec<ratatui::text::Line<'static>> {
-    let mut lines = pen.body(&choice.why);
+    let says = &choice.picked.says;
+    let mut lines = if says.is_empty() {
+        Vec::new()
+    } else {
+        pen.body(says)
+    };
     for says in choice_adds(choice) {
         lines.extend(pen.muted(&says));
     }

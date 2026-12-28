@@ -162,8 +162,8 @@ impl Desk {
         let named = |id: &str, label: &str| place(id.to_string(), label.to_string());
         let mut places = vec![named("overview", "The change")];
         if let Some(plan) = &view.plan {
-            for task in &plan.tasks {
-                places.push(place(format!("task:{}", task.id), task.title.clone()));
+            for step in &plan.steps {
+                places.push(place(format!("step:{}", step.id), step.title.clone()));
             }
         }
         for path in view.diff_files.keys() {
@@ -172,11 +172,7 @@ impl Desk {
         if let Some(plan) = &view.plan {
             for (id, label, held) in [
                 ("choices", "Choices made for you", !plan.choices.is_empty()),
-                (
-                    "out_of_scope",
-                    "Out of scope",
-                    !plan.out_of_scope.is_empty(),
-                ),
+                ("left_out", "Out of scope", !plan.limits.left_out.is_empty()),
                 ("risks", "Risks", !plan.risks.is_empty()),
             ] {
                 if held {
@@ -282,13 +278,13 @@ pub struct Place {
 
 fn place_of(part: &Part) -> String {
     match inner(part) {
-        Part::Task { task }
-        | Part::Change { task, .. }
-        | Part::Proof { task }
-        | Part::ProofFile { task, .. } => format!("task:{task}"),
+        Part::Step { step }
+        | Part::Change { step, .. }
+        | Part::Proof { step }
+        | Part::ProofFile { step, .. } => format!("step:{step}"),
         Part::ChangedFile { path } => format!("file:{path}"),
         Part::Choices | Part::Choice { .. } => "choices".to_string(),
-        Part::OutOfScope => "out_of_scope".to_string(),
+        Part::LeftOut => "left_out".to_string(),
         Part::Risks => "risks".to_string(),
         Part::Findings | Part::Finding { .. } => "findings".to_string(),
         _ => "overview".to_string(),
@@ -1111,7 +1107,7 @@ fn budget_risk(view: &DecisionView, run: &RunView) -> Vec<TonedLine> {
         started.insert(task);
         spent = spent.saturating_add(tokens);
     }
-    let waiting = plan.tasks.len().saturating_sub(started.len()) as u64;
+    let waiting = plan.steps.len().saturating_sub(started.len()) as u64;
     if started.is_empty() || waiting == 0 {
         return Vec::new();
     }

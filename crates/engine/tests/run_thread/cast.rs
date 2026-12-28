@@ -35,6 +35,11 @@ pub enum Act {
     },
     /// Starts a command and stays in it until the test lets go of this name.
     StaysIn(&'static str, String),
+    /// Tells the others by this name that it is there.
+    Arrives(&'static str),
+    /// Does nothing until an agent is there by this name: two that work at once share one clock, so
+    /// without an order when each of them starts and ends is up to the machine.
+    WaitsFor(&'static str),
     /// Leaves this text in a file of the worktree, or takes the file away.
     Writes(&'static str, Option<String>),
     Calls(&'static str, Value),
@@ -141,9 +146,11 @@ impl Cast {
         }
     }
 
+    /// Holds the next agent that comes to `name`, whoever was there before.
     pub fn hold(&self, name: &'static str) {
         self.held.send_modify(|held| {
             held.names.insert(name);
+            held.there.remove(name);
         });
     }
 
@@ -170,10 +177,14 @@ impl Cast {
             .and_then(|call| call.command.as_ref());
         let name = command.and_then(|command| self.stays.lock().unwrap().remove(command));
         if let Some(name) = name {
-            self.held.send_modify(|held| {
-                held.there.insert(name);
-            });
+            self.arrives(name);
         }
+    }
+
+    fn arrives(&self, name: &'static str) {
+        self.held.send_modify(|held| {
+            held.there.insert(name);
+        });
     }
 
     async fn plays(&self, stage: &Stage, acts: Vec<Act>) -> Result<(), SessionFailureCause> {
@@ -202,6 +213,8 @@ impl Cast {
                         .unwrap();
                     stage.ends(call, &command, "").await;
                 }
+                Act::Arrives(name) => self.arrives(name),
+                Act::WaitsFor(name) => self.is_there(name).await,
                 Act::Writes(path, text) => {
                     self.hands.pass(6);
                     let file = stage.tree.join(path);

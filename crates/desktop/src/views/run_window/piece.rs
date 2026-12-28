@@ -9,8 +9,9 @@
 use std::rc::Rc;
 
 use gpui::SharedString;
-use yunta_domain::document::{Part, Passage, PlanChoice};
+use yunta_domain::document::{Part, Passage};
 use yunta_domain::id::{DecisionId, Digest, RunId, SessionId, Timestamp};
+use yunta_domain::plan::PlanChoice;
 use yunta_domain::relay::Figure;
 use yunta_protocol::thread::{ChangedFile, FactTone, StepState, ThreadTask};
 use yunta_protocol::views::FindingView;

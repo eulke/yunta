@@ -6,14 +6,16 @@
 
 use std::collections::BTreeSet;
 
-use yunta_domain::document::{DocumentKind, Part, RecommendationDocument, TasksDocument};
+use yunta_domain::document::{DocumentKind, RecommendationDocument};
 use yunta_domain::event::{Failure, RunStatus, SessionFailureCause};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{Digest, FindingId, NodePath, RunnerName, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::step_name;
+use yunta_domain::plan::PlanDocument;
 use yunta_protocol::thread::{StepDoes, StepState, ThreadEntryBody};
 use yunta_protocol::views::FindingView;
 
+use super::plan::Followed;
 use super::words::{self, Reads};
 use super::{Place, Sources};
 use crate::model_views::Worker;
@@ -53,8 +55,8 @@ pub(super) struct Work {
     pub(super) findings: Vec<FindingId>,
     /// Who wrote the notes its agent answered, one for each.
     pub(super) answered: Vec<String>,
-    /// The notes among those it says it followed, with who wrote each and what it is about.
-    pub(super) followed: Vec<(String, Part)>,
+    /// The notes among those it says it followed.
+    pub(super) followed: Vec<Followed>,
     pub(super) pull_request: Option<u64>,
     pub(super) end: Option<(Timestamp, End)>,
     pub(super) asked: Option<String>,
@@ -295,7 +297,7 @@ impl Work {
 fn document(kind: DocumentKind, digest: &Digest, from: &Sources<'_>) -> Option<String> {
     match kind {
         DocumentKind::Tasks => {
-            let plan: TasksDocument = from.document(digest)?;
+            let plan: PlanDocument = from.document(digest)?;
             Some(super::plan::proofs(&plan, None))
         }
         DocumentKind::Spec => {

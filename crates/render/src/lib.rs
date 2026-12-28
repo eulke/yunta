@@ -7,10 +7,11 @@
 //!
 //! Its map:
 //! - `blocks`: Ergonomic `surco-core` [`surco_core::Document`] and [`surco_core::Block`] helper builders.
+//! - `columns`: Styled text set in a number of columns, and a document that a terminal prints whole.
 //! - `model_picker`: What every model picker shows and does: lists by provider, effort, search, and when the lists are asked for.
 //! - `new_run`: State machine of the New run screen: what it holds, sends and says, for the terminal and the desktop to paint.
 //! - `next_model`: The model a stopped run goes on with: what it starts on, and the pick a resume or a retry sends.
-//! - `plan`: A decision and a plan as a page, the line of each option, and what an answer brings before a person gives it.
+//! - `plan`: A decision and a plan as a page, the card of a plan as text with its drawings in characters, the line of each option, and what an answer brings before a person gives it.
 //! - `project_runners`: The runners a project has, for who writes a workflow: the rule of each and what it runs here.
 //! - `relay`: What a screen draws of a run where its model changes: who wrote each answer of a conversation, the relay before it, and who runs each step.
 //! - `run_window`: State machine of a run's window: its box, decisions, confirmations, live words and side chat, for every screen to paint.
@@ -22,6 +23,7 @@
 //! - `stories`: Named `Stories` catalog exercising rendered pages in terminal cells and Markdown.
 
 pub(crate) mod blocks;
+pub mod columns;
 pub mod method_views;
 pub mod model_picker;
 pub mod new_run;
@@ -41,9 +43,11 @@ mod tests {
     use surco_cli::{ColorDepth, GlyphSet, Terminal};
     use surco_tokens::Theme;
     use yunta_domain::document::Passage;
+    use yunta_domain::id::Timestamp;
     use yunta_domain::outline::BaseStatus;
     use yunta_protocol::views::DecisionView;
 
+    use crate::plan::card::Reading;
     use crate::plan::render_decision;
     use crate::stories::{all_stories, sample_plan_review_decision};
 
@@ -182,7 +186,12 @@ mod tests {
         ] {
             let resolved = serde_json::from_value(result.clone()).unwrap();
             assert_eq!(&applied_lines(&resolved), after);
-            let page = render_method_result(Method::DecisionResolve, &result).unwrap();
+            let page = render_method_result(
+                Method::DecisionResolve,
+                &result,
+                Reading::at(Timestamp::example()),
+            )
+            .unwrap();
             let cells = plain_terminal(140, GlyphSet::Unicode).draw(&page);
             let markdown = surco_markdown::page(&page);
             for line in after {
@@ -207,7 +216,8 @@ mod tests {
                 vec!["1. Grant 7m 30s more (grant)", "2. Stop run (stop)"],
             ),
         ] {
-            let output = plain_terminal(140, GlyphSet::Unicode).draw(&render_decision(view));
+            let output = plain_terminal(140, GlyphSet::Unicode)
+                .draw(&render_decision(view, Reading::at(Timestamp::example())));
             for needle in lines.iter().map(String::as_str).chain(typed) {
                 assert!(output.contains(needle), "missing {needle:?} in:\n{output}");
             }
@@ -243,7 +253,8 @@ mod tests {
                 "warnings": [], "issues": [], "project_initialized": true, "follows": follows,
             });
             for (method, answer) in [(Method::RunGet, run), (Method::RunPreflight, report)] {
-                let page = render_method_result(method, &answer).unwrap();
+                let page = render_method_result(method, &answer, Reading::at(Timestamp::example()))
+                    .unwrap();
                 let shown = plain_terminal(140, GlyphSet::Unicode).draw(&page);
                 assert!(shown.contains(earlier), "{shown}");
                 match told {
@@ -264,7 +275,7 @@ mod tests {
         criterion.criterion_id = "spec:global-flag:t1".into();
         criterion.command = "test -f required".into();
         criterion.proof_files.clear();
-        let doc = render_decision(&view);
+        let doc = render_decision(&view, Reading::at(Timestamp::example()));
         let output = plain_terminal(120, GlyphSet::Unicode).draw(&doc);
         assert!(output.contains("test -f required"));
         assert!(output.contains("spec:global-flag:t1"));
@@ -273,7 +284,8 @@ mod tests {
     #[test]
     fn a_check_that_has_not_run_on_the_base_is_not_counted_as_passing_there() {
         let page = |view: &DecisionView| {
-            plain_terminal(120, GlyphSet::Unicode).draw(&render_decision(view))
+            plain_terminal(120, GlyphSet::Unicode)
+                .draw(&render_decision(view, Reading::at(Timestamp::example())))
         };
         let mut view = sample_plan_review_decision();
         let judged = page(&view);
@@ -295,9 +307,12 @@ mod tests {
     #[test]
     fn decision_page_keeps_identical_line_and_item_numbers_in_cells_and_markdown() {
         let decision = sample_plan_review_decision();
-        let doc = render_decision(&decision);
+        let doc = render_decision(&decision, Reading::at(Timestamp::example()));
 
-        let cells_out = plain_terminal(120, GlyphSet::Unicode).draw(&doc);
+        // Wide enough for each sentence in one line.
+        let columns = 200;
+        let fitted = crate::columns::fitted(&doc, usize::from(columns));
+        let cells_out = plain_terminal(columns, GlyphSet::Unicode).draw(&fitted);
         let md_out = surco_markdown::page(&doc);
 
         for needle in [
@@ -307,10 +322,14 @@ mod tests {
             "10",
             "assert_eq!(make_fixture(), 3);",
             "[your note] Also assert zero side effects.",
-            "1. Remote registry mirrors",
-            "2. Signed third-party bundles",
-            "1. Stale lockfile entries when switching branches",
-            "2. Permission denied on read-only home directory",
+            "Remote registry mirrors",
+            "1@left_out",
+            "Signed third-party bundles",
+            "2@left_out",
+            "Stale lockfile entries when switching branches",
+            "1@risks",
+            "Permission denied on read-only home directory",
+            "2@risks",
         ] {
             assert!(
                 cells_out.contains(needle),
@@ -330,7 +349,7 @@ mod tests {
         for proof in view.proof_files.values_mut() {
             *proof = source.to_string();
         }
-        let tasks = view.plan.as_mut().map(|plan| &mut plan.tasks);
+        let tasks = view.plan.as_mut().map(|plan| &mut plan.steps);
         for change in tasks
             .into_iter()
             .flatten()
@@ -341,7 +360,8 @@ mod tests {
         for note in &mut view.notes {
             note.passage = Passage::new(line, line).ok();
         }
-        plain_terminal(120, GlyphSet::Unicode).draw(&render_decision(&view))
+        plain_terminal(120, GlyphSet::Unicode)
+            .draw(&render_decision(&view, Reading::at(Timestamp::example())))
     }
 
     #[test]

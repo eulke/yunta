@@ -304,7 +304,7 @@ impl<'a> Driver<'a> {
 
     fn row_of(&mut self, part: &Part) -> Outcome<String> {
         let name = match part {
-            Part::Task { task } => format!("/task:{task}"),
+            Part::Step { step: task } => format!("/task:{task}"),
             Part::Choice { id } => format!("/choice:{id}"),
             other => return Err(format!("the driver opens no {other:?}")),
         };
@@ -318,7 +318,7 @@ impl<'a> Driver<'a> {
     /// Opens the evidence of `place`, or what the thread shows of it.
     fn opens_place(&mut self, place: &ScriptPlace) -> Outcome {
         match &place.part {
-            Part::Task { .. } => {
+            Part::Step { .. } => {
                 self.uncovers()?;
                 let row = self.row_of(&place.part)?;
                 self.desk.click(&row)

@@ -3,8 +3,8 @@
 
 use yunta_domain::learning::{LearningProposal, LearningSignal};
 use yunta_domain::metrics::{
-    EconomicsMetrics, FlakyTestRecord, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView,
-    QualityReworkMetrics,
+    cents_of, EconomicsMetrics, FlakyTestRecord, FlowMetrics, HarnessHealthMetrics,
+    MetricsSummaryView, QualityReworkMetrics,
 };
 
 use crate::postgres::{get_client, pg_err, PostgresStore, POSTGRES_LEARNING_EVENTS_LOCK_KEY};
@@ -418,11 +418,6 @@ impl PostgresStore {
         since_ms: Option<i64>,
         until_ms: Option<i64>,
     ) -> Result<MetricsSummaryView, StoreError> {
-        /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
-        const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
-        /// One million tokens scaling divisor for cost estimation.
-        const ONE_MILLION_TOKENS: u64 = 1_000_000;
-
         let pool = self.pool();
         let project_owned = project_id.map(str::to_string);
         let since_floor = since_ms.unwrap_or(i64::MIN);
@@ -539,9 +534,7 @@ impl PostgresStore {
             let estimated_cost_cents = if recorded_cost_u > 0 {
                 recorded_cost_u
             } else {
-                weighted_u
-                    .saturating_mul(BASELINE_CENTS_PER_MILLION_TOKENS)
-                    / ONE_MILLION_TOKENS
+                cents_of(weighted_u)
             };
             let clean_bps = delivered_u
                 .saturating_mul(BASIS_POINTS_WHOLE)

@@ -8,13 +8,14 @@
 use serde_json::{json, Value};
 use yunta_domain::config::Config;
 use yunta_domain::document::{Receipt, ReceiptSession};
-use yunta_domain::id::Digest;
+use yunta_domain::id::{Digest, Timestamp};
 use yunta_domain::launch::SessionLaunch;
 use yunta_protocol::methods::{Method, PreflightMode, RunRequest};
 use yunta_protocol::views::{NodeRouteView, SessionView, VoiceMessage};
 use yunta_render::method_views::{
     render_config_value, render_method_result, render_run_node_status, render_run_voice,
 };
+use yunta_render::plan::card::Reading;
 use yunta_render::views::{
     render_launch_plan, render_preflight, render_receipt, render_receipt_pr_document,
     render_run_status,
@@ -148,7 +149,12 @@ fn a_provider_lists_its_models_by_family_with_what_a_person_writes_to_pick_one()
         antigravity.models.clear();
     }
     let lists = serde_json::to_value(&lists).expect("lists");
-    let page = render_method_result(Method::ProviderModels, &lists).expect("a page");
+    let page = render_method_result(
+        Method::ProviderModels,
+        &lists,
+        Reading::at(Timestamp::example()),
+    )
+    .expect("a page");
     assert_says(
         &page,
         &[
@@ -194,7 +200,12 @@ fn a_provider_says_the_rule_of_each_runner_and_what_it_is_today() {
             },
         },
     }]);
-    let page = render_method_result(Method::ProviderList, &status).expect("a page");
+    let page = render_method_result(
+        Method::ProviderList,
+        &status,
+        Reading::at(Timestamp::example()),
+    )
+    .expect("a page");
     assert_says(
         &page,
         &[

@@ -31,6 +31,7 @@
 //! - `network_address`: Reach classification of IP addresses and loopback host names (global, private, loopback, cloud metadata, forbidden).
 //! - `organizations`: Persistent organizations, teams, subject validation, and project ownership invariants.
 //! - `outline`: What a run does as a person reads it: one sentence, the stops of its route and the decisions a person can settle before it starts.
+//! - `plan`: What an agent proposes to do (`PlanDocument`), what is wrong with it (`check`), when its steps happen (`schedule`), what building it takes by what earlier runs took (`forecast`), what moved between two rounds (`rounds`) and how a person reads it on every screen (`telling` words the `card`).
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
@@ -75,6 +76,7 @@ pub mod naming;
 pub mod network_address;
 pub mod organizations;
 pub mod outline;
+pub mod plan;
 pub mod policy;
 pub mod rag;
 pub mod relay;

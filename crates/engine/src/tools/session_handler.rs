@@ -10,12 +10,13 @@ use yunta_contract::tools::RunTool;
 use yunta_domain::config::{AskPolicy, Config, ScopeRequestMode};
 use yunta_domain::document::{
     DocumentKind, FindingItem, FindingLocation, FindingsDocument, QuestionsDocument,
-    RecommendationDocument, SpecDocument, TaskCriterion, TaskItem, TasksDocument,
+    RecommendationDocument, SpecDocument, TaskCriterion,
 };
 use yunta_domain::event::{DecisionKind, DecisionOption, EventBody, NoteKey};
 use yunta_domain::id::{
     CommandName, DecisionId, Digest, FindingId, GateId, NodePath, OptionId, OutputName, SessionId,
 };
+use yunta_domain::plan::{PlanDocument, PlanStep};
 use yunta_domain::workflow::OutputType;
 use yunta_store::traits::BlobStore;
 
@@ -24,6 +25,7 @@ use crate::tools::validate::{
     self, apply_submission_patch, is_broad_or_leading_wildcard, is_hard_protected_path,
     is_safe_tree_relative_path, path_matches_pattern_list, validate_adoption_level_0_tasks,
     validate_recommendation, validate_spec_for_run, validate_tasks_static,
+    validate_what_a_plan_says,
 };
 use crate::tools::{KnowledgeRunToolHandler, RunToolHandler};
 
@@ -102,8 +104,8 @@ pub struct PlanDraft {
 pub struct SessionToolState {
     /// Accepted scalar or document outputs keyed by declared output name.
     pub accepted_outputs: BTreeMap<OutputName, Value>,
-    /// Accepted `TasksDocument` (when planner or `plan: self` submits `tasks`).
-    pub accepted_tasks: Option<TasksDocument>,
+    /// Accepted `PlanDocument` (when planner or `plan: self` submits `tasks`).
+    pub accepted_tasks: Option<PlanDocument>,
     /// Content digest of `accepted_tasks` when submitted during this session.
     pub accepted_tasks_digest: Option<Digest>,
     /// Sequence number of the `DocumentAccepted` event for `accepted_tasks`.
@@ -153,8 +155,8 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub max_object_bytes: u64,
     pub declared_outputs: BTreeMap<OutputName, OutputType>,
     pub plan_self: bool,
-    pub current_task: Option<TaskItem>,
-    pub accepted_plan: Option<TasksDocument>,
+    pub current_task: Option<PlanStep>,
+    pub accepted_plan: Option<PlanDocument>,
     pub accepted_plan_digest: Option<Digest>,
     pub accepted_plan_origin: Option<u64>,
     pub accepted_plan_session: Option<SessionId>,
@@ -167,7 +169,11 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub spec_protected_files: Vec<String>,
     pub approved_judge_paths: BTreeSet<String>,
     pub effective_level: Option<yunta_domain::ingestion::AdoptionLevel>,
+    /// Whether the workflow of this step has a step that builds a plan.
     pub has_tasks_exec_node: bool,
+    /// Whether the run builds a plan in any of its workflows. A planner in a called workflow
+    /// writes for the step of the workflow that calls it.
+    pub builds_a_plan: bool,
     pub is_merge_repair: bool,
     pub gate_approvers: BTreeMap<String, Vec<String>>,
     pub node_ask: Option<AskPolicy>,
@@ -235,7 +241,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             .map_err(|e| refusal(RuleId::ObjectSize, Some(&e.to_string())))
     }
 
-    fn contestable_ids(&self, task: &TaskItem) -> Vec<String> {
+    fn contestable_ids(&self, task: &PlanStep) -> Vec<String> {
         use crate::exec_loop::closing::{task_check_specs, task_gone_specs};
         task_check_specs(task, &self.rt.config.run, self.rt.accepted_spec.as_ref())
             .into_iter()
@@ -341,20 +347,20 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             .unwrap_or(&last_output);
         if output != last_output
             || args.get("path").is_some_and(|v| !v.is_null())
-                && args.get("task_id").is_some_and(|v| !v.is_null())
+                && args.get("step_id").is_some_and(|v| !v.is_null())
         {
             return Err(refusal(
                 RuleId::Shape,
-                Some("edit the same output using exactly one path or task_id"),
+                Some("edit the same output using exactly one of `path` and `step_id`"),
             ));
         }
         let path = args.get("path").and_then(Value::as_str);
-        let task_id = args.get("task_id").and_then(Value::as_str);
+        let step_id = args.get("step_id").and_then(Value::as_str);
         let replacement = args
             .get("value")
             .cloned()
             .ok_or_else(|| refusal(RuleId::Shape, Some("`patch_submission` requires `value`")))?;
-        let patched = apply_submission_patch(&last_val, path, task_id, replacement)?;
+        let patched = apply_submission_patch(&last_val, path, step_id, replacement)?;
         self.validate_and_accept_submission(output, patched)
     }
 
@@ -413,14 +419,17 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
 
         match expected_type {
             OutputType::Document(DocumentKind::Tasks) => {
-                let doc: TasksDocument = serde_json::from_value(value.clone())
+                let doc: PlanDocument = serde_json::from_value(value.clone())
                     .map_err(|e| refusal(RuleId::Shape, Some(&format!("invalid `tasks`: {e}"))))?;
+                let is_built = self.rt.plan_self || self.rt.builds_a_plan;
+                validate_what_a_plan_says(&doc, &self.rt.tree, is_built)?;
                 let static_res = validate_tasks_static(
                     &doc,
                     &value,
                     &self.rt.config,
                     self.rt.accepted_spec.as_ref(),
                     &self.rt.allows_protected_proposal,
+                    is_built,
                 )?;
                 if let Some(level) = self.rt.effective_level {
                     if self.rt.plan_self || self.rt.has_tasks_exec_node {
@@ -502,7 +511,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     origin_seq: None,
                 })?;
 
-                let task_ids: Vec<&str> = doc.tasks.iter().map(|t| t.id.as_str()).collect();
+                let task_ids: Vec<&str> = doc.steps.iter().map(|t| t.id.as_str()).collect();
                 let output_summary = json!({
                     "digest": digest.as_str(),
                     "tasks": task_ids,
@@ -782,8 +791,8 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         }
     }
 
-    fn validate_tasks_at_base(&self, doc: &TasksDocument) -> Result<(), ToolRefusal> {
-        for task in &doc.tasks {
+    fn validate_tasks_at_base(&self, doc: &PlanDocument) -> Result<(), ToolRefusal> {
+        for task in &doc.steps {
             for crit in &task.criteria {
                 let Some((cmd, cmd_name, is_guard)) = self.resolve_criterion_cmd(crit)? else {
                     continue;
@@ -853,7 +862,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     return Err(refusal(
                         RuleId::SpecRed,
                         Some(&format!(
-                            "spec test `{}` for task `{tid}` produced no_result on base (timeout, signal, or refusal is not red): {}",
+                            "spec test `{}` for step `{tid}` produced no_result on base (timeout, signal, or refusal is not red): {}",
                             test.cmd, outcome.distilled
                         )),
                     ));
@@ -862,7 +871,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     return Err(refusal(
                         RuleId::SpecRed,
                         Some(&format!(
-                            "spec test `{}` for task `{tid}` already passed on base",
+                            "spec test `{}` for step `{tid}` already passed on base",
                             test.cmd
                         )),
                     ));
@@ -1144,7 +1153,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 .current_task
                 .as_ref()
                 .map(std::slice::from_ref)
-                .or_else(|| submitted.as_ref().map(|p| p.tasks.as_slice()))
+                .or_else(|| submitted.as_ref().map(|p| p.steps.as_slice()))
                 .unwrap_or_default();
             has_proof = tasks
                 .iter()
@@ -1432,11 +1441,11 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             } else if let Some(plan) = self.rt.accepted_plan.as_ref() {
                 // Validate that named document parts exist in the accepted plan/spec.
                 let exists = match part {
-                    yunta_domain::document::Part::Task { task } => {
-                        plan.tasks.iter().any(|t| &t.id == task)
+                    yunta_domain::document::Part::Step { step: task } => {
+                        plan.steps.iter().any(|t| &t.id == task)
                     }
-                    yunta_domain::document::Part::Change { task, path } => plan
-                        .tasks
+                    yunta_domain::document::Part::Change { step: task, path } => plan
+                        .steps
                         .iter()
                         .find(|t| &t.id == task)
                         .is_some_and(|t| t.changes.iter().any(|c| &c.at == path)),
@@ -1446,13 +1455,13 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     yunta_domain::document::Part::Choice { id } => {
                         plan.choices.iter().any(|c| &c.id == id)
                     }
-                    yunta_domain::document::Part::Proof { task } => {
-                        plan.tasks.iter().any(|t| &t.id == task)
+                    yunta_domain::document::Part::Proof { step: task } => {
+                        plan.steps.iter().any(|t| &t.id == task)
                     }
-                    yunta_domain::document::Part::ProofFile { task, path } => {
+                    yunta_domain::document::Part::ProofFile { step: task, path } => {
                         task_proof_paths.contains(&(task.as_str().to_string(), path.clone()))
                     }
-                    _ => true,
+                    _ => crate::notes::has_section(plan, part).unwrap_or(true),
                 };
                 if !exists {
                     return Err(refusal(
@@ -1756,9 +1765,197 @@ fn approve_deny_menu() -> Vec<DecisionOption> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use yunta_domain::config::Config;
     use yunta_store::blobs::LocalBlobStore;
+    use yunta_testkit::plans;
+
+    /// What a session that writes a plan has, in a run where every command fails.
+    fn planner(tree: &Path) -> SessionToolRuntime<LocalBlobStore> {
+        SessionToolRuntime {
+            session_id: SessionId::example(),
+            node: NodePath::parse("plan").unwrap(),
+            visit: 1,
+            tree: tree.to_path_buf(),
+            config: Config::default(),
+            max_object_bytes: 1024 * 1024,
+            declared_outputs: BTreeMap::from([(
+                OutputName::parse("tasks").unwrap(),
+                OutputType::Document(DocumentKind::Tasks),
+            )]),
+            plan_self: false,
+            current_task: None,
+            accepted_plan: None,
+            accepted_plan_digest: None,
+            accepted_plan_origin: None,
+            accepted_plan_session: None,
+            accepted_spec: None,
+            accepted_spec_digest: None,
+            accepted_spec_origin: None,
+            accepted_spec_session: None,
+            recommended_gate_menus: BTreeMap::new(),
+            carried_notes: Vec::new(),
+            spec_protected_files: Vec::new(),
+            approved_judge_paths: BTreeSet::new(),
+            effective_level: None,
+            has_tasks_exec_node: false,
+            builds_a_plan: false,
+            is_merge_repair: false,
+            gate_approvers: BTreeMap::new(),
+            node_ask: None,
+            allows_protected_proposal: Vec::new(),
+            contest_rounds_used: 0,
+            blobs: Arc::new(LocalBlobStore::open(tree.join("blobs")).unwrap()),
+            knowledge: None,
+            rag_search: None,
+            append_event: Arc::new(|_| Ok(1)),
+            next_decision_id: Arc::new(DecisionId::example),
+            next_finding_id: Arc::new(FindingId::example),
+            eval_command: Arc::new(|cmd, _, _| {
+                let passed = cmd == "true";
+                Ok(CommandEvalOutcome {
+                    passed,
+                    exit_code: Some(if passed { 0 } else { 1 }),
+                    distilled: if passed { "ok" } else { "red on base" }.to_string(),
+                    output_digest: None,
+                })
+            }),
+            live_check: Arc::new(|_| Ok(json!({ "passed": true }))),
+            list_findings: Arc::new(|_| Vec::new()),
+            expand_scope: Arc::new(|_| Ok(())),
+            state: Arc::new(Mutex::new(SessionToolState::default())),
+        }
+    }
+
+    /// The rule and the lines that send `plan` back to its author, in a run whose agents build it
+    /// or in one where nobody does. `None` when it is accepted.
+    fn sent_back(
+        tree: &Path,
+        builds_a_plan: bool,
+        plan: &PlanDocument,
+    ) -> Option<(RuleId, Vec<String>)> {
+        let handler = SessionRunToolHandler::new(SessionToolRuntime {
+            builds_a_plan,
+            ..planner(tree)
+        });
+        let refusal = handler
+            .handle(RunTool::Submit, json!({ "output": "tasks", "value": plan }))
+            .err()?;
+        Some((
+            refusal.rule,
+            refusal.why.lines().map(str::to_owned).collect(),
+        ))
+    }
+
+    /// A step an agent can build: one file, and a criterion that fails today.
+    fn buildable(id: &str) -> PlanStep {
+        PlanStep {
+            scope: vec!["src/retry.rs".to_owned()],
+            criteria: vec![TaskCriterion::Cmd {
+                cmd: "false".to_owned(),
+                proves: "The delay has a limit".to_owned(),
+                proof: Vec::new(),
+                guard: false,
+                environment: None,
+            }],
+            ..plans::step(id, "Limit the delay")
+        }
+    }
+
+    /// Three turns to learn three mistakes is what this rejects: each line names its place, and
+    /// the refusal carries the rule of the first.
+    #[test]
+    fn a_plan_with_three_faults_comes_back_once_with_the_three() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let plan = plans::plan(
+            "No delay passes one minute\nand the log says so",
+            vec![PlanStep {
+                depends_on: vec![yunta_domain::id::TaskId::parse("later").unwrap()],
+                undo: yunta_domain::plan::Undo::Never("The old delays are gone".to_owned()),
+                ..buildable("cap")
+            }],
+        );
+
+        let (rule, lines) = sent_back(tmp.path(), true, &plan).expect("the plan comes back");
+
+        assert_eq!(rule, RuleId::PlanSays);
+        assert_eq!(
+            lines,
+            [
+                "/claim: it is one sentence, on one line",
+                "/steps/0/depends_on/0: the plan has no step `later`",
+                "/steps/0/ask_first: nothing takes step `cap` back, so a person decides right before it: add `ask_first`",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plan_nobody_builds_here_passes_without_criteria() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        for name in ["study", "trip"] {
+            let plan = plans::named(name);
+            assert!(
+                plan.steps.iter().all(|step| step.criteria.is_empty()),
+                "`{name}` says what each step leaves, not a criterion"
+            );
+            assert_eq!(sent_back(tmp.path(), false, &plan), None, "{name}");
+            let (rule, _) = sent_back(tmp.path(), true, &plan).expect("agents cannot build it");
+            assert_eq!(rule, RuleId::CriteriaPresent, "{name}");
+        }
+    }
+
+    /// A reason is worth what the person finds where it says it comes from.
+    #[test]
+    fn a_reason_from_a_line_that_does_not_exist_comes_back() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/retry.rs"), "one\ntwo\nthree\n").unwrap();
+        let because = |from: &[&str]| {
+            let mut plan = plans::plan("No delay passes one minute", vec![buildable("cap")]);
+            plan.why.from = from.iter().map(|&from| from.to_owned()).collect();
+            sent_back(tmp.path(), true, &plan)
+        };
+
+        assert_eq!(
+            because(&["src/retry.rs:3", "Ticket 812", "Log of 21 December, 14:30"]),
+            None
+        );
+        assert_eq!(
+            because(&["src/retry.rs:1-3", "src/retry.rs:4", "src/wait.rs:1"]),
+            Some((
+                RuleId::PlanNames,
+                vec![
+                    "/why/from/1: `src/retry.rs` has 3 lines and no line 4".to_owned(),
+                    "/why/from/2: the repository has no file `src/wait.rs` to read".to_owned(),
+                ]
+            ))
+        );
+    }
+
+    #[test]
+    fn a_plan_with_a_step_of_a_person_comes_back_only_where_agents_build_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let asked = PlanStep {
+            who: Some("Ana".to_owned()),
+            leaves: Some("The new key, in the vault".to_owned()),
+            ..plans::step("key", "Ask for the new key")
+        };
+        let plan = plans::plan(
+            "The service uses the new key",
+            vec![buildable("use"), asked],
+        );
+
+        assert_eq!(sent_back(tmp.path(), false, &plan), None);
+        assert_eq!(
+            sent_back(tmp.path(), true, &plan),
+            Some((
+                RuleId::CriteriaPresent,
+                vec!["/steps/1/who: agents of this run build every step of this plan, and Ana does step `key`: leave the step out and name it in `limits.left_out`, or leave `who` out and say how an agent proves it".to_owned()]
+            ))
+        );
+    }
 
     #[test]
     fn knowledge_calls_per_session_zero_refuses_search_and_read_knowledge() {
@@ -1791,6 +1988,7 @@ mod tests {
             approved_judge_paths: BTreeSet::new(),
             effective_level: None,
             has_tasks_exec_node: false,
+            builds_a_plan: false,
             is_merge_repair: false,
             gate_approvers: BTreeMap::new(),
             node_ask: None,
@@ -1899,6 +2097,7 @@ mod tests {
             approved_judge_paths: BTreeSet::new(),
             effective_level: None,
             has_tasks_exec_node: false,
+            builds_a_plan: false,
             is_merge_repair: false,
             gate_approvers: BTreeMap::new(),
             node_ask: None,
@@ -1989,6 +2188,7 @@ mod tests {
             approved_judge_paths: BTreeSet::new(),
             effective_level: Some(yunta_domain::ingestion::AdoptionLevel::ReproOnly),
             has_tasks_exec_node: true,
+            builds_a_plan: true,
             is_merge_repair: false,
             gate_approvers: BTreeMap::new(),
             node_ask: None,
@@ -2052,8 +2252,6 @@ mod tests {
     fn submit_tasks_and_spec_capture_assigned_origin_seq_for_contest_isolation() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("lib.rs"), "pub fn f() {}\n").unwrap();
-        let blobs =
-            Arc::new(yunta_store::blobs::LocalBlobStore::open(tmp.path().join("blobs")).unwrap());
         let emitted: Arc<Mutex<Vec<EventBody>>> = Arc::new(Mutex::new(Vec::new()));
         let seq_counter = Arc::new(std::sync::atomic::AtomicU64::new(40));
 
@@ -2070,69 +2268,28 @@ mod tests {
         let state = Arc::new(Mutex::new(SessionToolState::default()));
         let emitted_c = Arc::clone(&emitted);
         let seq_c = Arc::clone(&seq_counter);
-        let tasks_payload = json!({
-            "summary": "Plan summary",
-            "tasks": [{
+        let tasks_payload = plans::filled(json!({
+            "claim": "Plan summary",
+            "steps": [{
                 "id": "edit",
                 "title": "Edit lib",
                 "scope": ["lib.rs", "tests/**"],
                 "criteria": [{ "cmd": "false", "proves": "needs impl", "proof": [], "guard": false }],
                 "changes": [{ "at": "lib.rs", "what": "update" }]
-            }]
-        });
-        let base_plan: TasksDocument = serde_json::from_value(tasks_payload.clone()).unwrap();
+            }],
+        }));
+        let base_plan: PlanDocument = serde_json::from_value(tasks_payload.clone()).unwrap();
         let rt = SessionToolRuntime {
-            node: NodePath::parse("plan-self").unwrap(),
-            visit: 1,
-            session_id: SessionId::example(),
-            tree: tmp.path().to_path_buf(),
-            max_object_bytes: 1_000_000,
-            config: Config::default(),
             declared_outputs,
             plan_self: true,
-            current_task: None,
             accepted_plan: Some(base_plan),
-            accepted_plan_digest: None,
-            accepted_plan_origin: None,
-            accepted_plan_session: None,
-            accepted_spec: None,
-            accepted_spec_digest: None,
-            accepted_spec_origin: None,
-            accepted_spec_session: None,
-            recommended_gate_menus: BTreeMap::new(),
-            carried_notes: Vec::new(),
-            spec_protected_files: Vec::new(),
-            approved_judge_paths: BTreeSet::new(),
-            effective_level: None,
-            has_tasks_exec_node: false,
-            is_merge_repair: false,
-            gate_approvers: BTreeMap::new(),
-            node_ask: None,
-            allows_protected_proposal: Vec::new(),
-            contest_rounds_used: 0,
-            blobs,
-            knowledge: None,
-            rag_search: None,
             append_event: Arc::new(move |body| {
                 let assigned = seq_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 emitted_c.lock().unwrap().push(body);
                 Ok(assigned)
             }),
-            next_decision_id: Arc::new(DecisionId::example),
-            next_finding_id: Arc::new(FindingId::example),
-            eval_command: Arc::new(|cmd, _, _| {
-                let passed = cmd == "true";
-                Ok(CommandEvalOutcome {
-                    passed,
-                    exit_code: Some(if passed { 0 } else { 1 }),
-                    distilled: if passed { "ok" } else { "red on base" }.to_string(),
-                    output_digest: None,
-                })
-            }),
-            live_check: Arc::new(|_| Ok(json!({ "passed": true }))),
-            list_findings: Arc::new(|_| Vec::new()),
-            expand_scope: Arc::new(|_| Ok(())),
             state: Arc::clone(&state),
+            ..planner(tmp.path())
         };
         let handler = SessionRunToolHandler::new(rt);
 

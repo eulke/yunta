@@ -103,6 +103,7 @@ After acceptance, confirm the recorded receipt with `yunta verify <run-id> --jso
 ## 5. Next steps for custom workflows
 
 - **Scaffold multi-task flows:** run `yunta new feature --shape tasks` and `yunta check feature` to generate a plan → approve → implement skeleton, or inspect [the starter fix](../../packs/starter/workflows/fix.yaml) for adding a `pull_request` node.
+- **Leave the plan to its guide:** an agent with a `tasks` output receives how to write a plan that somebody who does not know the code can read, its drawing included. In the prompt, say only what your team adds, such as the figures to compare.
 - **Pass structured data between steps:** declare `reads` on a command node to receive upstream context at `$YUNTA_CONTEXT`, and write declared outputs to `$YUNTA_OUTPUTS` (validated atomically on exit).
 - **Automate bounded recovery:** start with `on_failure: { "*": ask }` while developing, then add bounded retries (`{ retry: 1 }`) or standby repair routes as shown in [Fragua](../gallery.md#explore-fraguas-three-depths).
 - **Edit visually without losing comments:** open the workflow in [Studio](web.md#edit-a-workflow-in-studio) to modify nodes and YAML together with compare-and-swap save protection.

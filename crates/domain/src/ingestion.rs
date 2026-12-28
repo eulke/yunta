@@ -479,21 +479,21 @@ pub fn verify_locked_pack_signature(
 /// (`**/*.md`, `docs/**`), unless the run is a `merge_repair` carrying inherited criteria.
 pub fn validate_adoption_level_2_tasks(
     adoption_level: AdoptionLevel,
-    tasks: &crate::document::TasksDocument,
+    plan: &crate::plan::PlanDocument,
     is_merge_repair: bool,
 ) -> Result<(), Vec<String>> {
     if adoption_level < AdoptionLevel::FullEvidence || is_merge_repair {
         return Ok(());
     }
     let mut violations = Vec::new();
-    for task in &tasks.tasks {
-        if task.unproven.is_some() {
+    for step in plan.steps.iter().filter(|step| step.is_built()) {
+        if step.unproven.is_some() {
             let touches_non_doc =
-                task.scope.is_empty() || task.scope.iter().any(|p| !is_doc_only_scope_pattern(p));
+                step.scope.is_empty() || step.scope.iter().any(|p| !is_doc_only_scope_pattern(p));
             if touches_non_doc {
                 violations.push(format!(
-                    "task `{}` uses `unproven` on non-documentation scope under Adoption Level 2 (full_evidence)",
-                    task.id.as_str()
+                    "step `{}` uses `unproven` on non-documentation scope under Adoption Level 2 (full_evidence)",
+                    step.id.as_str()
                 ));
             }
         }

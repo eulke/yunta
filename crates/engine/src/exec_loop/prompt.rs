@@ -9,12 +9,13 @@ use std::time::Duration;
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::{Config, KnownCli, ProviderLookupError, RunConfig};
-use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
+use yunta_domain::document::{DocumentKind, SpecDocument};
 use yunta_domain::event::{Event, EventBody, NoteKey};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{GateId, NodePath, OptionId, ProviderId, RunId, SessionId, TaskId};
 use yunta_domain::model::Candidate;
+use yunta_domain::plan::{PlanDocument, PlanSources, PlanStep};
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{
     Node, NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec,
@@ -141,7 +142,7 @@ fn value_env_for_task(
     state: &RunState,
     checked: &CheckedWorkflow,
     node: Option<&NodePath>,
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
 ) -> MapValueEnv {
     let node_id = node.map(NodePath::leaf);
     let mut env = value_env_for_node(state, checked, node_id.as_ref());
@@ -163,7 +164,7 @@ pub(crate) fn load_and_render_prompt(
     checked: &CheckedWorkflow,
     node: Option<&NodePath>,
     prompt: Option<&(yunta_domain::yaml::SourceSpan, PromptSource)>,
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
 ) -> Result<String, String> {
     let raw = match prompt {
         Some((_, PromptSource::Inline(s))) => s.clone(),
@@ -231,7 +232,7 @@ pub(crate) fn render_prompt_templates_strict(
     state: &RunState,
     checked: &CheckedWorkflow,
     node: Option<&NodePath>,
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
 ) -> Result<String, String> {
     let spans = extract_template_spans(raw)
         .map_err(|e| format!("invalid prompt template expression: {e}"))?;
@@ -372,8 +373,9 @@ pub(crate) fn hydrate_tool_state<B: yunta_store::traits::BlobStore>(
 ) -> crate::tools::session_handler::SessionToolState {
     use serde_json::json;
     use yunta_domain::document::{
-        DocumentKind, FindingsDocument, RecommendationDocument, SpecDocument, TasksDocument,
+        DocumentKind, FindingsDocument, RecommendationDocument, SpecDocument,
     };
+    use yunta_domain::plan::PlanDocument;
 
     let mut state = crate::tools::session_handler::SessionToolState {
         contested,
@@ -414,9 +416,9 @@ pub(crate) fn hydrate_tool_state<B: yunta_store::traits::BlobStore>(
             } if ev_node == node => match doc_kind {
                 DocumentKind::Tasks => {
                     if let Ok(bytes) = blobs.get(digest) {
-                        if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
+                        if let Ok(doc) = serde_json::from_slice::<PlanDocument>(&bytes) {
                             let task_ids: Vec<&str> =
-                                doc.tasks.iter().map(|t| t.id.as_str()).collect();
+                                doc.steps.iter().map(|t| t.id.as_str()).collect();
                             let summary = json!({
                                 "digest": digest.as_str(),
                                 "tasks": task_ids,
@@ -521,12 +523,28 @@ pub(crate) fn hydrate_tool_state<B: yunta_store::traits::BlobStore>(
 
 /// Share contracts, not the implementation instructions for unrelated workers.
 /// Explicit workflow context reads remain authoritative and complete.
-fn relevant_plan(plan: &TasksDocument, task: Option<&TaskItem>) -> String {
+fn relevant_plan(plan: &PlanDocument, task: Option<&PlanStep>) -> String {
     let Some(task) = task else {
         return serde_json::to_string(plan).unwrap_or_default();
     };
-    let mut relevant = plan.clone();
-    relevant.tasks.retain(|t| task.depends_on.contains(&t.id));
+    // What a person reads to answer the plan builds nothing. A round that changes only that
+    // leaves every step as it was judged, so it stays out of what a builder is told.
+    let mut relevant = PlanDocument {
+        picture: None,
+        look_first: Vec::new(),
+        outcomes: Vec::new(),
+        starts: None,
+        date: None,
+        money: None,
+        work_cost: None,
+        way_back: None,
+        meanwhile: None,
+        outside: Vec::new(),
+        risks: Vec::new(),
+        sources: PlanSources::default(),
+        ..plan.clone()
+    };
+    relevant.steps.retain(|t| task.depends_on.contains(&t.id));
     relevant.shapes.retain(|s| {
         s.owner == task.id || task.depends_on.contains(&s.owner) || task.uses.contains(&s.name)
     });
@@ -564,7 +582,7 @@ pub(super) fn prior_plan_output(
 
 pub(crate) fn task_effort(
     runner: &ResolvedRunner,
-    task: Option<&TaskItem>,
+    task: Option<&PlanStep>,
     repair: bool,
 ) -> Option<String> {
     let Some(cli) = runner.adapts_to_the_task() else {
@@ -627,7 +645,7 @@ pub(crate) fn build_compiled_visit_prompt(
         if Some(digest) != inv.accepted_plan_digest.as_ref() {
             volatile.push_str(&format!("\n### Previous output `{output}`\n{value}\n"));
         }
-        volatile.push_str(&format!("\nReview the prior plan for `{output}` against the current request and gates. Use `patch_submission` with base_digest and a path or task_id for the first edit, or submit a full replacement. Every revision is validated.\nDraft base digest: {digest}\n"));
+        volatile.push_str(&format!("\nReview the prior plan for `{output}` against the current request and gates. Use `patch_submission` with base_digest and a path or step_id for the first edit, or submit a full replacement. Every revision is validated.\nDraft base digest: {digest}\n"));
     }
     volatile.push('\n');
 
@@ -827,7 +845,7 @@ pub(crate) fn collect_recommended_gate_menus(
     out
 }
 
-/// Canonical producer identity for a resolved `TasksDocument` (either a node's output
+/// Canonical producer identity for a resolved `PlanDocument` (either a node's output
 /// or a forwarded sub-workflow input) so byte-identical sibling plans remain distinguishable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlanSource {
@@ -947,7 +965,7 @@ pub(crate) struct ResolvedPlanAndSpec {
     pub(crate) plan: Option<(
         yunta_domain::id::Digest,
         Option<yunta_domain::id::SessionId>,
-        TasksDocument,
+        PlanDocument,
     )>,
     pub(crate) plan_origin: Option<u64>,
     pub(crate) plan_source: Option<PlanSource>,
@@ -964,7 +982,7 @@ pub(crate) struct ResolvedPlanAndSpec {
     pub(crate) spec_error: Option<String>,
 }
 
-/// Resolves the bound `TasksDocument` and `SpecDocument` (with their content digests,
+/// Resolves the bound `PlanDocument` and `SpecDocument` (with their content digests,
 /// originating sessions, and binding sequence) strictly within the requesting workflow frame
 /// (`call_prefix`), current walk (`active_nodes`), and verified accepted-document provenance.
 pub(crate) fn latest_plan_and_spec_with_digests(
@@ -1037,7 +1055,7 @@ pub(crate) async fn resolve_context_reads(
     checked: &CheckedWorkflow,
     tree: &Path,
     reads: &[ReadSpec],
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
 ) -> String {
     if reads.is_empty() {
         return String::new();
@@ -1293,7 +1311,7 @@ pub(crate) fn load_node_skills(
     state: &RunState,
     checked: &CheckedWorkflow,
     skill_refs: &[SkillRef],
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
 ) -> Vec<SkillSpec> {
     if skill_refs.is_empty() {
         return Vec::new();
@@ -1875,7 +1893,7 @@ pub(crate) fn collect_carried_notes(
         &yunta_domain::id::Digest,
         Option<u64>,
         Option<&PlanSource>,
-        &TasksDocument,
+        &PlanDocument,
     )>,
     bound_spec: Option<(
         &yunta_domain::id::Digest,
@@ -2940,7 +2958,7 @@ pub(crate) fn collect_carried_notes(
                 // Always load decision-time plan/spec bindings for BOTH qualified and unqualified
                 // notes so re-entering a call for revision quotes the exact reviewed passage
                 // rather than an absent or replaced current-invocation document.
-                let decision_plan_override: Option<TasksDocument> =
+                let decision_plan_override: Option<PlanDocument> =
                     note_plan_binding.and_then(|(_, (d, _))| {
                         engine
                             .blobs()
@@ -3054,11 +3072,20 @@ mod tests {
     use yunta_domain::config::ProviderConfig;
     use yunta_domain::id::{DecisionId, RunnerName};
     use yunta_domain::model::RunModels;
+    use yunta_domain::plan::PlanShape;
+    use yunta_testkit::plans;
 
     #[test]
     fn task_context_preserves_dependencies_without_copying_every_assignment() {
-        let mut plan = TasksDocument::example();
-        let common = plan.tasks[0].clone();
+        let mut plan = plans::named("fix");
+        plan.steps.truncate(1);
+        let common = plan.steps[0].clone();
+        plan.shapes = vec![PlanShape {
+            name: "MAX_RETRY_DELAY_MS".into(),
+            owner: common.id.clone(),
+            file: "src/retry.rs".into(),
+            code: None,
+        }];
         for index in 1..=27 {
             let mut worker = common.clone();
             worker.id = TaskId::parse(format!("consumer-{index}")).unwrap();
@@ -3070,25 +3097,25 @@ mod tests {
                 worker.uses.clear();
                 worker.notes = Some("private assignment instructions".into());
             }
-            plan.tasks.push(worker);
+            plan.steps.push(worker);
         }
         let full = relevant_plan(&plan, None);
-        assert_eq!(serde_json::from_str::<TasksDocument>(&full).unwrap(), plan);
+        assert_eq!(serde_json::from_str::<PlanDocument>(&full).unwrap(), plan);
         let mut sent = 0;
-        for assignment in &plan.tasks {
+        for assignment in &plan.steps {
             let scoped = relevant_plan(&plan, Some(assignment));
             sent += scoped.len();
             assert!(!scoped.contains("private assignment instructions"));
-            let narrowed: TasksDocument = serde_json::from_str(&scoped).unwrap();
-            assert_eq!(narrowed.summary, plan.summary);
+            let narrowed: PlanDocument = serde_json::from_str(&scoped).unwrap();
+            assert_eq!(narrowed.claim, plan.claim);
             if assignment.depends_on.is_empty() {
-                assert!(narrowed.tasks.is_empty());
+                assert!(narrowed.steps.is_empty());
             } else {
-                assert_eq!(narrowed.tasks, vec![common.clone()]);
+                assert_eq!(narrowed.steps, vec![common.clone()]);
                 assert_eq!(narrowed.shapes, plan.shapes);
             }
         }
-        let repeated = full.len() * plan.tasks.len();
+        let repeated = full.len() * plan.steps.len();
         assert!(sent < repeated);
         eprintln!("Plan bytes across 28 assignments, complete {repeated}, scoped {sent}");
     }
@@ -3117,7 +3144,7 @@ runners:
             let line = models.line_of_a_runner(&config, config.run.default_loads, &runner);
             resolve_line(&line, &config).unwrap()
         };
-        let mut simple = TasksDocument::example().tasks[0].clone();
+        let mut simple = plans::parser().steps[0].clone();
         simple.invariants.clear();
         simple.unproven = None;
         simple.criteria.truncate(1);

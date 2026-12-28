@@ -1377,7 +1377,7 @@ impl RunScreen {
             passage: None,
             document: Some(document.clone()),
             removed: false,
-            words: held.choice.clone(),
+            words: held.picked.name.clone(),
         })
     }
 
@@ -1665,7 +1665,7 @@ impl RunScreen {
                 path: name.to_string(),
             },
             ("findings", ..) => About::Findings,
-            ("task", Some(document), Ok(task)) => About::Task { document, task },
+            ("step", Some(document), Ok(task)) => About::Task { document, task },
             (_, Some(document), _) => About::RestOfPlan { document },
             (_, None, _) => return Turn::default(),
         };

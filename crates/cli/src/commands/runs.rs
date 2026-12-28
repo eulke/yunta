@@ -1776,26 +1776,37 @@ fn validate_note_anchor_on_view(
             format!("part `{part}` does not accept a line passage"),
         ));
     }
+    let rows =
+        |of: fn(&yunta_domain::plan::PlanDocument) -> usize| Some(dec.plan.as_ref().map_or(0, of));
     let line_count: Option<usize> = match part {
-        Part::Decision | Part::Plan | Part::Choices | Part::Findings | Part::Shown { .. } => None,
-        Part::Task { task } => {
+        Part::Decision
+        | Part::Plan
+        | Part::Claim
+        | Part::Why
+        | Part::Picture
+        | Part::How
+        | Part::Money
+        | Part::Choices
+        | Part::Findings
+        | Part::Shown { .. } => None,
+        Part::Step { step: task } => {
             let exists = dec
                 .plan
                 .as_ref()
-                .is_some_and(|p| p.tasks.iter().any(|t| &t.id == task));
+                .is_some_and(|p| p.steps.iter().any(|t| &t.id == task));
             if !exists {
                 return Err(ProtocolError::invalid(
                     "unknown_part",
-                    format!("task `{}` does not exist on this decision", task.as_str()),
+                    format!("step `{}` does not exist on this decision", task.as_str()),
                 ));
             }
             None
         }
-        Part::Change { task, path } => {
+        Part::Change { step: task, path } => {
             let ch = dec
                 .plan
                 .as_ref()
-                .and_then(|p| p.tasks.iter().find(|t| &t.id == task))
+                .and_then(|p| p.steps.iter().find(|t| &t.id == task))
                 .and_then(|t| t.changes.iter().find(|c| &c.at == path))
                 .ok_or_else(|| {
                     ProtocolError::invalid(
@@ -1822,15 +1833,15 @@ fn validate_note_anchor_on_view(
                 })?;
             Some(split_lines(sh.code.as_deref().unwrap_or("")).len())
         }
-        Part::Proof { task } => {
+        Part::Proof { step: task } => {
             let t = dec
                 .plan
                 .as_ref()
-                .and_then(|p| p.tasks.iter().find(|t| &t.id == task))
+                .and_then(|p| p.steps.iter().find(|t| &t.id == task))
                 .ok_or_else(|| {
                     ProtocolError::invalid(
                         "unknown_part",
-                        format!("task `{}` does not exist on this decision", task.as_str()),
+                        format!("step `{}` does not exist on this decision", task.as_str()),
                     )
                 })?;
             Some(t.criteria.len())
@@ -1868,8 +1879,12 @@ fn validate_note_anchor_on_view(
             }
             return Ok(());
         }
-        Part::OutOfScope => Some(dec.plan.as_ref().map_or(0, |p| p.out_of_scope.len())),
-        Part::Risks => Some(dec.plan.as_ref().map_or(0, |p| p.risks.len())),
+        Part::LookFirst => rows(|plan| plan.look_first.len()),
+        Part::Outcomes => rows(|plan| plan.outcomes.len()),
+        Part::Risks => rows(|plan| plan.risks.len()),
+        Part::Same => rows(|plan| plan.limits.same.len()),
+        Part::LeftOut => rows(|plan| plan.limits.left_out.len()),
+        Part::Unchecked => rows(|plan| plan.limits.unchecked.len()),
         Part::Choice { id } => {
             let exists = dec
                 .plan
@@ -2117,9 +2132,11 @@ pub fn open_in_system_browser(url: &str) {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use yunta_domain::document::{Part, Passage, TaskItem, TasksDocument};
+    use yunta_domain::document::{Part, Passage};
     use yunta_domain::event::DecisionKind;
     use yunta_domain::id::{DecisionId, NodePath, RunId, TaskId};
+    use yunta_domain::plan::PlanStep;
+    use yunta_testkit::plans;
 
     fn sample_decision_view() -> DecisionView {
         let mut proof_files = BTreeMap::new();
@@ -2134,27 +2151,14 @@ mod tests {
             question: "Review documents".into(),
             menu: vec![],
             recommendation: None,
-            plan: Some(TasksDocument {
-                summary: "beta plan".into(),
-                description: None,
-                design: None,
-                tasks: vec![TaskItem {
-                    id: TaskId::parse("beta").unwrap(),
-                    title: "Beta".into(),
+            plan: Some(plans::plan(
+                "beta plan",
+                vec![PlanStep {
                     scope: vec!["src/**".into()],
-                    criteria: vec![],
-                    changes: vec![],
-                    uses: vec![],
-                    depends_on: vec![],
-                    invariants: vec![],
-                    notes: None,
-                    unproven: None,
+                    ..plans::step("beta", "Beta")
                 }],
-                shapes: vec![],
-                choices: vec![],
-                risks: vec![],
-                out_of_scope: vec![],
-            }),
+            )),
+            card: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: vec![],
@@ -2185,7 +2189,7 @@ mod tests {
                 part: Part::QualifiedShown {
                     index: 1,
                     inner: Box::new(Part::ProofFile {
-                        task: TaskId::parse("alpha").unwrap(),
+                        step: TaskId::parse("alpha").unwrap(),
                         path: "tests/alpha.txt".into(),
                     }),
                 },
@@ -2195,8 +2199,8 @@ mod tests {
             PartNote {
                 part: Part::QualifiedShown {
                     index: 1,
-                    inner: Box::new(Part::Task {
-                        task: TaskId::parse("alpha").unwrap(),
+                    inner: Box::new(Part::Step {
+                        step: TaskId::parse("alpha").unwrap(),
                     }),
                 },
                 passage: None,
@@ -2223,8 +2227,8 @@ mod tests {
         let bad_passage = vec![PartNote {
             part: Part::QualifiedShown {
                 index: 1,
-                inner: Box::new(Part::Task {
-                    task: TaskId::parse("alpha").unwrap(),
+                inner: Box::new(Part::Step {
+                    step: TaskId::parse("alpha").unwrap(),
                 }),
             },
             passage: Some(Passage { start: 1, end: 1 }),

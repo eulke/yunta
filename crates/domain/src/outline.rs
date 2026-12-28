@@ -17,6 +17,9 @@
 //! never disagree. It promises a stop for a person only when the walk is certain of it: a gate
 //! that waits on an undecided step, or on a workflow the run has not entered, may never come, and
 //! `Nothing for you right now` is all that can be said of it.
+//!
+//! What the run does with a plan reads the same route: [`Progress::builder_of`] is the step that
+//! builds it, and [`Progress::once_built`] what follows until a person is asked.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,6 +32,8 @@ use crate::event::{CriterionVerdict, DecisionKind, DecisionOption, RunOutcome, R
 use crate::expr::{collect_refs, ValueEnv};
 use crate::fold::{OpenDecision, RedChecks, RunState};
 use crate::id::{DecisionId, NodeId, NodePath, RunnerName, Timestamp};
+#[cfg(feature = "full")]
+use crate::plan::telling;
 use crate::scheduler::{
     asks_always, expiry_option, foreseen_walk, next, nodes_inputs_rule_out, project_call_state,
     standing_given_answer, walk_progress, Step, Visit, Walk,
@@ -1386,6 +1391,205 @@ impl<'a> Progress<'a> {
     }
 }
 
+/// What a run does with a plan built, until it needs a person.
+#[cfg(feature = "full")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OnceBuilt {
+    /// The steps that work after it, as the rail names them.
+    pub then: Vec<String>,
+    /// The first gate that asks a person, and what for. Absent too while that gate may not come.
+    pub asks: Option<(NodePath, telling::Asks)>,
+}
+
+/// What follows a step in the workflow it is in.
+#[cfg(feature = "full")]
+#[derive(Default)]
+struct Following {
+    then: Vec<String>,
+    /// The gate that ends it.
+    until: Option<Until>,
+}
+
+#[cfg(feature = "full")]
+enum Until {
+    Asks(NodeId, telling::Asks),
+    /// It depends on what the run does before it, so nothing past it is certain.
+    MayAsk,
+}
+
+#[cfg(feature = "full")]
+impl Route<'_> {
+    /// Gates are left out of what follows: nobody works at one.
+    fn following(&self, step: &NodeId, project_base: Option<&str>) -> Following {
+        let pull_request = self.pull_request(project_base);
+        let folded = |at: &RouteStep<'_>| {
+            let decided = |other: &&RouteStep<'_>| other.decided_by == at.decided_by;
+            at.decided_by.is_some() && self.steps.iter().filter(decided).count() > 1
+        };
+        let mut then: Vec<String> = Vec::new();
+        for next in &self.steps {
+            if !self.comes_after(next, step) {
+                continue;
+            }
+            let NodeKind::Gate(gate) = &next.node.kind else {
+                let name = next.id.to_string();
+                if !folded(next) && !then.contains(&name) {
+                    then.push(name);
+                }
+                continue;
+            };
+            let asks = self.stops_for_a_person(next.node)
+                && self.given_answer(next.id, next.node).is_none();
+            if !asks && next.mark != RouteStopMark::Waiting {
+                continue;
+            }
+            let until = if self.walk.unresolved.contains(next.id) {
+                Until::MayAsk
+            } else {
+                Until::Asks(
+                    next.id.clone(),
+                    telling::Asks {
+                        who: match gate.approvers.is_empty() {
+                            true => "You".to_owned(),
+                            false => "An approver".to_owned(),
+                        },
+                        why: self.reason_to_ask(next.id, gate, pull_request.as_ref()),
+                        ships: pull_request.is_some_and(|it| it.waits_on(next.id)),
+                    },
+                )
+            };
+            return Following {
+                then,
+                until: Some(until),
+            };
+        }
+        Following { then, until: None }
+    }
+
+    /// Whether `next` waits for `step`. An invariant judges what every step leaves, and a repair
+    /// belongs to what was at work when the run sent for it.
+    fn comes_after(&self, next: &RouteStep<'_>, step: &NodeId) -> bool {
+        if next.node.common.standby {
+            let started = |step: &NodeId| {
+                let visit = self.state.nodes.get(&NodePath::from_node(step));
+                visit.and_then(|visit| visit.last_started_seq)
+            };
+            return started(step).is_some_and(|step| started(next.id) > Some(step));
+        }
+        next.node.is_invariant() || self.plan.ancestors(next.id).contains(step)
+    }
+}
+
+#[cfg(feature = "full")]
+impl Progress<'_> {
+    /// The step that builds the plan `writer` wrote, or the call that takes the plan while the run
+    /// has not entered it. `None` when nothing in this run builds it.
+    #[must_use]
+    pub fn builder_of(&self, writer: &NodePath) -> Option<NodePath> {
+        std::iter::successors(Some(writer.clone()), NodePath::parent).find_map(|wrote| {
+            let step = wrote.leaf();
+            let plans_for_itself = |at: &NodeId| wrote == *writer && *at == step;
+            self.builds_in(wrote.parent().as_ref(), &|at, source| match source {
+                TaskPlanSource::SelfPlan => plans_for_itself(at),
+                TaskPlanSource::Ref(source) => is_output_of(source, &step),
+            })
+        })
+    }
+
+    /// The first step whose plan is the one `is_it` knows, in the workflow `call` runs or in one a
+    /// call there gives the plan to.
+    fn builds_in(
+        &self,
+        call: Option<&NodePath>,
+        is_it: &dyn Fn(&NodeId, &TaskPlanSource) -> bool,
+    ) -> Option<NodePath> {
+        self.route_in(call, |route| {
+            route.steps.iter().find_map(|at| {
+                let path = inside(call, at.id);
+                match &at.node.kind {
+                    NodeKind::Tasks(tasks) => is_it(at.id, &tasks.plan).then_some(path),
+                    NodeKind::Call(taken) if route.plan.builds_a_plan_inside(at.id) => {
+                        let mut inputs = taken.inputs.iter();
+                        let (name, _) = inputs.find(|(_, source)| {
+                            is_it(at.id, &TaskPlanSource::Ref((*source).clone()))
+                        })?;
+                        let within = self.builds_in(Some(&path), &|_, source| {
+                            matches!(source, TaskPlanSource::Ref(source) if is_input(source, name.as_str()))
+                        });
+                        Some(within.unwrap_or(path))
+                    }
+                    _ => None,
+                }
+            })
+        })
+    }
+
+    /// What the run does once `builder` built its plan: the rest of the workflow the step is in and
+    /// then what follows each call it is inside of, until a gate asks a person. Of a call the run
+    /// left it says nothing, as its inputs and answers went with it.
+    #[must_use]
+    pub fn once_built(&self, builder: &NodePath, project_base: Option<&str>) -> OnceBuilt {
+        let mut once_built = OnceBuilt::default();
+        for path in std::iter::successors(Some(builder.clone()), NodePath::parent) {
+            let call = path.parent();
+            let following = self.route_in(call.as_ref(), |route| {
+                Some(route.following(&path.leaf(), project_base))
+            });
+            let Following { then, until } = following.unwrap_or_default();
+            for step in then {
+                if !once_built.then.contains(&step) {
+                    once_built.then.push(step);
+                }
+            }
+            match until {
+                None => {}
+                Some(Until::MayAsk) => break,
+                Some(Until::Asks(gate, asks)) => {
+                    once_built.asks = Some((inside(call.as_ref(), &gate), asks));
+                    break;
+                }
+            }
+        }
+        once_built
+    }
+
+    /// The route of the workflow `call` runs, or of the run's own.
+    fn route_in<T>(
+        &self,
+        call: Option<&NodePath>,
+        read: impl FnOnce(&Route<'_>) -> Option<T>,
+    ) -> Option<T> {
+        match call {
+            None => read(&Route::of(self.state, self.plan)),
+            Some(call) => self.in_the_call(call, read),
+        }
+    }
+}
+
+/// Whether `source` is an output of `step`: `nodes.plan.tasks`, as a step names the plan it builds,
+/// or `${nodes.plan.tasks}`, as a call gives it on.
+#[cfg(feature = "full")]
+fn is_output_of(source: &str, step: &NodeId) -> bool {
+    let output = named(source).strip_prefix("nodes.");
+    let output = output.and_then(|output| output.split_once('.'));
+    output.is_some_and(|(writer, _)| writer == step.as_str())
+}
+
+/// Whether `source` is the input `name` of its workflow: `inputs.plan`.
+#[cfg(feature = "full")]
+fn is_input(source: &str, name: &str) -> bool {
+    named(source).strip_prefix("inputs.") == Some(name)
+}
+
+#[cfg(feature = "full")]
+fn named(source: &str) -> &str {
+    let source = source.trim();
+    let inside = source
+        .strip_prefix("${")
+        .and_then(|it| it.strip_suffix('}'));
+    inside.unwrap_or(source).trim().trim_end_matches('?')
+}
+
 /// The step of the workflow the call runs, or of the run's own.
 fn inside(call: Option<&NodePath>, step: &NodeId) -> NodePath {
     call.map_or_else(|| NodePath::from_node(step), |call| call.join(step))
@@ -1398,7 +1602,7 @@ pub fn beside(node: &NodePath, step: &NodeId) -> NodePath {
 }
 
 /// `a`, `a and b`, `a, b and c`, with `or` where one of them is enough.
-fn enumeration(words: &[String], joined: &str) -> String {
+pub(crate) fn enumeration(words: &[String], joined: &str) -> String {
     match words {
         [] => String::new(),
         [only] => only.clone(),
@@ -1477,17 +1681,22 @@ nodes:
     }
 
     fn checked(source: &str) -> CheckedWorkflow {
-        check_workflow(
-            parse_workflow(source).unwrap(),
-            &config(),
-            &CheckContext {
-                called_workflows: ["audit", "publish", "release"]
-                    .map(|name| (name.to_owned(), parse_workflow(CALLED).unwrap()))
-                    .into(),
-                ..CheckContext::default()
-            },
-        )
-        .unwrap()
+        checked_with(source, &[])
+    }
+
+    /// Where a call to one of `called` runs that workflow and not [`CALLED`].
+    fn checked_with(source: &str, called: &[(&str, &str)]) -> CheckedWorkflow {
+        let mut called_workflows: BTreeMap<_, _> = ["audit", "publish", "release"]
+            .map(|name| (name.to_owned(), parse_workflow(CALLED).unwrap()))
+            .into();
+        for (name, source) in called {
+            called_workflows.insert((*name).to_owned(), parse_workflow(source).unwrap());
+        }
+        let context = CheckContext {
+            called_workflows,
+            ..CheckContext::default()
+        };
+        check_workflow(parse_workflow(source).unwrap(), &config(), &context).unwrap()
     }
 
     /// `depth=thorough, consult=false`: an answer when the workflow has a gate of that name,
@@ -1614,7 +1823,20 @@ nodes:
 
     impl Run {
         fn start(source: &str, given: &str) -> Self {
-            let (request, plan) = request(source, given);
+            Self::of(request(source, given))
+        }
+
+        /// Of a workflow that calls some of `called`.
+        #[cfg(feature = "full")]
+        fn start_with(source: &str, called: &[(&str, &str)]) -> Self {
+            let state = RunState {
+                config: config().run,
+                ..RunState::default()
+            };
+            Self::of((state, checked_with(source, called)))
+        }
+
+        fn of((request, plan): (RunState, CheckedWorkflow)) -> Self {
             let mut run = Self {
                 state: RunState::default(),
                 plan,
@@ -2821,6 +3043,115 @@ nodes:
         run.is_answered("yes");
         run.finishes("audit/agree");
         says(&run, "At ship", "Nothing for you until ship");
+    }
+
+    /// What the run does with the plan of `writer`: `fix, then tests, then ship: You before opening
+    /// a PR to main (ships)`.
+    #[cfg(feature = "full")]
+    fn goes_on(run: &Run, writer: &str) -> String {
+        let progress = run.progress();
+        let Some(builder) = progress.builder_of(&NodePath::parse(writer).unwrap()) else {
+            return "nobody builds it".to_owned();
+        };
+        let OnceBuilt { then, asks } = progress.once_built(&builder, Some("main"));
+        let mut says = vec![builder.to_string()];
+        says.extend(then);
+        says.extend(asks.map(|(gate, asks)| {
+            let ships = if asks.ships { " (ships)" } else { "" };
+            format!("{gate}: {} {}{ships}", asks.who, asks.why)
+        }));
+        says.join(", then ")
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn a_plan_says_what_the_run_does_once_it_is_built() {
+        let fix = |given: &str| {
+            let mut run = Run::start(&source("fix"), given);
+            run.starts("fix");
+            run
+        };
+        for (given, says) in [
+            (
+                "",
+                "fix, then tests, then ship: You before opening a PR to main (ships)",
+            ),
+            ("ship=ship", "fix, then tests, then pr"),
+            ("ship=local", "fix, then tests"),
+        ] {
+            assert_eq!(goes_on(&fix(given), "fix"), says, "{given}");
+        }
+
+        let says = "implement, then review-thorough, then tests, \
+                    then ship: You before opening a PR to main (ships)";
+        let mut run = at_the_plan();
+        assert_eq!(goes_on(&run, "plan"), says);
+        run.is_answered("approve");
+        run.finishes("approve-plan");
+        run.does("implement");
+        run.does("review-thorough");
+        run.passes_its_checks();
+        run.asks_at("ship");
+        assert_eq!(goes_on(&run, "plan"), says, "while the gate waits");
+        run.is_answered("ship");
+        run.finishes("ship");
+        assert_eq!(goes_on(&run, "plan"), says, "once it is answered");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn a_plan_nobody_builds_has_nothing_after_it() {
+        let nodes =
+            "  plan: {kind: agent, permissions: read, prompt: Plan., outputs: {tasks: tasks}}\n";
+        let mut run = Run::start(
+            &of(&format!("{nodes}{}", gate("agree", ", after: [plan]"))),
+            "",
+        );
+        run.starts("plan");
+        assert_eq!(goes_on(&run, "plan"), "nobody builds it");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn past_a_gate_that_may_not_come_a_plan_promises_nothing() {
+        let build =
+            "  plan: {kind: agent, permissions: read, prompt: Plan., outputs: {tasks: tasks}}
+  work: {kind: tasks, plan: nodes.plan.tasks, prompt: Build.}
+  look: {kind: command, after: [work], script: 'true', outputs: {odd: bool}}
+";
+        let odd = gate("odd", ", after: [look], when: 'nodes.look.odd'");
+        let write = "  write: {kind: command, after: [odd], script: 'true'}\n";
+        let mut run = Run::start(&of(&format!("{build}{odd}{write}")), "");
+        run.does("plan");
+        assert_eq!(goes_on(&run, "plan"), "work, then look");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn a_plan_a_call_builds_goes_on_with_the_call_and_then_with_the_run() {
+        let plan =
+            "  plan: {kind: agent, permissions: read, prompt: Plan., outputs: {tasks: tasks}}
+  audit: {kind: call, after: [plan], workflow: audit, inputs: {plan: '${nodes.plan.tasks}'}}
+";
+        let called = "version: 1
+inputs: {plan: {type: tasks}}
+defaults: {runner: builder, on_failure: {\"*\": ask}}
+nodes:
+  work: {kind: tasks, plan: inputs.plan, prompt: Build.}
+  look: {kind: command, after: [work], script: 'true'}
+";
+        let whole = of(&format!("{plan}{}", gate("ship", ", after: [audit]")));
+        let mut run = Run::start_with(&whole, &[("audit", called)]);
+        run.does("plan");
+        let ship = "then ship: You to accept the result";
+        assert_eq!(
+            goes_on(&run, "plan"),
+            format!("audit, {ship}"),
+            "not there yet"
+        );
+        run.enters("audit", called);
+        let inside = format!("audit/work, then look, {ship}");
+        assert_eq!(goes_on(&run, "plan"), inside);
     }
 
     #[test]
