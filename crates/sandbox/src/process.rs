@@ -355,7 +355,7 @@ pub struct WatchdogSample {
     pub rss_bytes: u64,
 }
 
-/// Starts `wrapped`. A box of Linux starts in a thread of its own, with its filter.
+/// Starts `wrapped`. A box of Linux starts in a thread of its own, with its options and its filter.
 fn start(wrapped: &WrappedCommand) -> std::io::Result<Child> {
     let mut cmd = Command::new(&wrapped.program);
     cmd.current_dir(&wrapped.cwd)
@@ -373,7 +373,7 @@ fn start(wrapped: &WrappedCommand) -> std::io::Result<Child> {
 
     #[cfg(target_os = "linux")]
     if wrapped.backend == SandboxBackend::Bubblewrap {
-        return crate::bwrap::start(cmd, wrapped.args.clone());
+        return crate::bwrap::start(cmd, wrapped.options.clone(), wrapped.args.clone());
     }
     cmd.args(&wrapped.args).spawn()
 }
@@ -618,6 +618,7 @@ mod tests {
         let wrapped = WrappedCommand {
             belongings: Vec::new(),
             program: "/bin/sh".into(),
+            options: Vec::new(),
             args: vec!["-c".into(), "printf retained; exit 17".into()],
             env: Default::default(),
             cwd: "/".into(),

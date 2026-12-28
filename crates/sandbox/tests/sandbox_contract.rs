@@ -2094,11 +2094,11 @@ E"#)
         assert!(ok, "{err}");
     }
 
-    /// The filter of a box is open while the box starts, and boxes start at the same time. One that
-    /// found the filter of another could read from it and leave the other with less.
+    /// The filter and the variables of a box are open while the box starts, and boxes start at the
+    /// same time. One that found those of another could read its keys and leave the other with less.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn no_box_finds_the_filter_of_another() {
+    async fn no_box_finds_what_another_starts_with() {
         let plain = PlainBox::new("contract-filters");
         let boxes = (0..24).map(|number| {
             let conf = plain.conf.clone();
@@ -2109,8 +2109,84 @@ E"#)
         for one in boxes.collect::<Vec<_>>() {
             let (ok, open, err) = one.await.unwrap();
             assert!(ok, "{err}");
-            assert!(!open.contains("seccomp"), "{open}");
+            assert!(!open.contains("memfd"), "{open}");
         }
+    }
+
+    /// Any account of a machine reads the arguments of every process, and a box has the keys of the
+    /// person and of its session in its variables. They reach its program, and no argument on the
+    /// way there has one.
+    /// Reached by: `crates/sandbox/src/bwrap.rs`, `crates/sandbox/src/helper.rs`, `crates/cli/src/main.rs`
+    #[tokio::test]
+    async fn no_process_of_a_box_has_a_key_in_its_arguments() {
+        let plain = PlainBox::new("contract-arguments");
+        let socket_path = plain.sess.join("proxy.sock");
+        let _listening = UnixListener::bind(&socket_path).unwrap();
+        let (port, token) = (9, "argument-canary-token".to_string());
+        let proxy = if cfg!(target_os = "macos") {
+            ProxyEndpoint::LoopbackTcp { port, token }
+        } else {
+            ProxyEndpoint::UnixSocket { socket_path, token }
+        };
+        let mut conf = base_confinement(
+            &plain.tree,
+            plain.conf.writable.clone(),
+            Vec::new(),
+            plain.conf.unreadable.clone(),
+            plain.conf.readable.clone(),
+            Network::Proxy(proxy),
+            Vec::new(),
+            "contract-arguments",
+            &plain.sess,
+        );
+        conf.env.insert("KEY".into(), "argument-canary-key".into());
+        #[cfg(target_os = "linux")]
+        {
+            conf.helper_binary = Some(built_yunta());
+        }
+
+        let script = r#"echo "$KEY $HTTPS_PROXY"; read -r _ # program-of-the-box"#;
+        let wrapped =
+            wrap_command(&conf, Path::new("/bin/sh"), &["-c".into(), script.into()]).unwrap();
+        let mark = ProcessMark::new(&conf.tree, "contract-arguments");
+        let mut child = ConfinedChild::spawn(wrapped, mark).unwrap();
+        let mut has = String::new();
+        let mut out = BufReader::new(child.child.stdout.take().unwrap());
+        out.read_line(&mut has).await.unwrap();
+        assert!(
+            has.contains("argument-canary-key") && has.contains("argument-canary-token"),
+            "{has}"
+        );
+        let all = String::from_utf8(outside("ps -Aww -o args=").stdout).unwrap();
+        assert!(all.contains("program-of-the-box"), "{all}");
+        let tells: Vec<&str> = all
+            .lines()
+            .filter(|line| line.contains("argument-canary"))
+            .collect();
+        assert!(tells.is_empty(), "{tells:#?}");
+        drop(child.child.stdin.take());
+        child.child.wait().await.unwrap();
+    }
+
+    /// The variables of a box are as they were given, one that looks like an option of the sandbox
+    /// too. One with a zero inside starts nothing: what follows the zero would be read apart.
+    #[tokio::test]
+    async fn a_box_has_its_variables_as_they_were_given() {
+        let mut plain = PlainBox::new("contract-variables");
+        for (name, value) in [("EMPTY", ""), ("OPTION", "--"), ("TEXT", " one\ntwo\n")] {
+            plain.conf.env.insert(name.into(), value.into());
+        }
+        let (ok, has, err) = plain
+            .sh(r#"printf '%s|' "${EMPTY-unset}" "$OPTION" "$TEXT""#)
+            .await;
+        assert!(ok, "{err}");
+        assert_eq!(has, "|--| one\ntwo\n|");
+
+        let two_in_one = "one\0--setenv\0OTHER\0set";
+        plain.conf.env.insert("TEXT".into(), two_in_one.into());
+        let wrapped = wrap_command(&plain.conf, Path::new("/bin/sh"), &[]).unwrap();
+        let mark = ProcessMark::new(&plain.tree, "contract-variables");
+        assert!(ConfinedChild::spawn(wrapped, mark).is_err());
     }
 
     /// The threads of a runtime come and go, and the kernel can end a process together with the

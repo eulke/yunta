@@ -121,4 +121,12 @@ yunta audit export --jsonl
 
 [Containerfile](../../deploy/Containerfile) packages the `yunta` server binary as a non-root user (`uid 10001`) with `bubblewrap` (`bwrap`) installed so each session runs inside the same Linux confinement box as on bare metal. Grant unprivileged user namespaces in your container runtime profile (`seccomp` and `apparmor` settings matching the Linux confinement guide) so `bwrap` can mount session sandboxes cleanly.
 
+Uncover the `/proc` of the container too. A container covers parts of it by default, and then the kernel gives a sandbox no `/proc` of its own, so an agent reads the names and the arguments of every process in the container:
+
+| Where the container runs | What to set |
+| --- | --- |
+| Docker | `--security-opt systempaths=unconfined` |
+| Podman | `--security-opt unmask=ALL` |
+| Kubernetes | `procMount: Unmasked` in the `securityContext` of the container, and `hostUsers: false` in the pod |
+
 [Organize workspaces](workspace-and-knowledge.md) · [Configure authentication](server.md) · [Classify incoming work](ingestion-and-adoption.md) · [Understand the security model](../../SECURITY.md)

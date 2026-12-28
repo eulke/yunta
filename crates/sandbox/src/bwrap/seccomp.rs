@@ -159,7 +159,7 @@ fn of_one_architecture(calls: &Calls) -> Vec<Instruction> {
 }
 
 /// The filter as the kernel reads it.
-fn filter() -> Vec<u8> {
+pub(super) fn filter() -> Vec<u8> {
     let mut all = Vec::new();
     for calls in &ARCHITECTURES {
         all.push(load(ARCHITECTURE));
@@ -179,31 +179,6 @@ fn filter() -> Vec<u8> {
             [code_low, code_high, *then, *otherwise, a, b, c, d]
         })
         .collect()
-}
-
-/// The filter in a descriptor for the one `bwrap` that starts while this lives. Every program that
-/// starts meanwhile has it too, so only [`super::start`] opens one.
-#[cfg(target_os = "linux")]
-pub(super) struct OpenFilter(std::fs::File);
-
-#[cfg(target_os = "linux")]
-impl OpenFilter {
-    pub(super) fn new() -> std::io::Result<Self> {
-        use std::io::{Seek, Write};
-
-        // Without `CLOEXEC`, because this is the way it reaches `bwrap`.
-        let file = rustix::fs::memfd_create("seccomp", rustix::fs::MemfdFlags::empty())?;
-        let mut file = std::fs::File::from(file);
-        file.write_all(&filter())?;
-        file.rewind()?;
-        Ok(Self(file))
-    }
-
-    /// What tells `bwrap` where its filter is.
-    pub(super) fn arguments(&self) -> [String; 2] {
-        use std::os::fd::AsRawFd;
-        ["--seccomp".to_string(), self.0.as_raw_fd().to_string()]
-    }
 }
 
 #[cfg(test)]

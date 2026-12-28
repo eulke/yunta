@@ -5,33 +5,44 @@
 //! that kept something waiting ends a few seconds later with every box that it started. So one
 //! thread starts them all, and it lives for as long as the daemon does.
 //!
-//! It starts them one after the other, which their filter needs. `bwrap` reads the filter from a
-//! descriptor that it inherits, and so does every other program that starts while the descriptor
-//! is open. A box that had the one of another could read from it, and the other `bwrap` would find
-//! the filter begun, or nothing.
+//! `bwrap` reads its filter and its options from two descriptors that it inherits. The options are
+//! not arguments because the variables of the box are among them, the keys of the person and of the
+//! session too, and any account of the machine reads the arguments of a process.
+//!
+//! Every program that starts while the descriptors are open inherits them. So this thread starts
+//! the boxes one after the other: one that had those of another could read its keys, and the other
+//! would find them begun, or nothing. What another thread starts at that moment can have them too.
+//! It runs outside any box, as the person, who can read the variables of a box anyway.
 
-use std::io;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Seek, Write};
+use std::os::fd::AsRawFd;
 use std::sync::{mpsc, Mutex, PoisonError};
 
 use tokio::process::{Child, Command};
 use tokio::runtime::Handle;
 
-use super::seccomp::OpenFilter;
-
 /// A box to start, and where whoever asked for it waits.
 struct Order {
     bwrap: Command,
+    options: Vec<String>,
     arguments: Vec<String>,
     runtime: Handle,
     answer: mpsc::Sender<io::Result<Child>>,
 }
 
-/// Starts `bwrap` with its filter and `arguments`.
-pub(crate) fn start(bwrap: Command, arguments: Vec<String>) -> io::Result<Child> {
+/// Starts `bwrap` with its filter, `options` and `arguments`.
+pub(crate) fn start(
+    bwrap: Command,
+    options: Vec<String>,
+    arguments: Vec<String>,
+) -> io::Result<Child> {
     let gone = || io::Error::other("the thread that starts the boxes ended");
     let (answer, started) = mpsc::channel();
     let order = Order {
         bwrap,
+        options,
         arguments,
         runtime: Handle::current(),
         answer,
@@ -57,13 +68,40 @@ fn orders() -> io::Result<mpsc::Sender<Order>> {
 fn carry_out(order: Order) {
     let Order {
         mut bwrap,
+        options,
         arguments,
         runtime,
         answer,
     } = order;
     let _runtime = runtime.enter();
-    let started =
-        OpenFilter::new().and_then(|filter| bwrap.args(filter.arguments()).args(arguments).spawn());
+    let started = handed(&super::seccomp::filter()).and_then(|filter| {
+        let options = handed(&one_after_the_other(options)?)?;
+        bwrap
+            .args(["--seccomp", &filter.as_raw_fd().to_string()])
+            .args(["--args", &options.as_raw_fd().to_string()])
+            .args(arguments)
+            .spawn()
+    });
     // best-effort: a box that nobody waits for ends here, with the answer.
     let _ = answer.send(started);
+}
+
+/// `bytes` in a descriptor for the one `bwrap` that starts while this is open.
+fn handed(bytes: &[u8]) -> io::Result<File> {
+    // Without `CLOEXEC`, because this is the way it reaches `bwrap`.
+    let file = rustix::fs::memfd_create("for-bwrap", rustix::fs::MemfdFlags::empty())?;
+    let mut file = File::from(file);
+    file.write_all(bytes)?;
+    file.rewind()?;
+    Ok(file)
+}
+
+/// `options` as `bwrap --args` reads them, where a zero ends each one. An option with a zero inside
+/// is an error: what follows it would be an option of its own.
+fn one_after_the_other(options: Vec<String>) -> io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    for option in options {
+        all.extend(CString::new(option)?.into_bytes_with_nul());
+    }
+    Ok(all)
 }

@@ -1071,7 +1071,8 @@ pub struct CommandConfinementInput<'a> {
     pub config: &'a Config,
     pub secrets: &'a BTreeMap<String, String>,
     pub proxy: Option<&'a ProxyEndpoint>,
-    /// Whether the command may start servers on this machine, as [`network_of_step`] says.
+    /// Whether the command may start servers on this machine: its step or the configuration opens
+    /// `localhost`, and the organization lets it.
     pub localhost: bool,
     pub external_sandbox: bool,
     pub helper_binary: Option<PathBuf>,
@@ -2497,33 +2498,32 @@ mod tests {
 
             // 2. Linux bwrap mount ordering: tree, session_dir, and knowledge_ro MUST be mounted
             //    AFTER the `--tmpfs` that hides ~/.yunta/data, on it or on a directory above it, and
-            //    ~/.cargo/credentials.toml MUST be masked with `/dev/null` AFTER
-            //    `--ro-bind ~/.cargo`.
+            //    ~/.cargo/credentials.toml MUST be hidden AFTER the mount that shows ~/.cargo.
             let wrapped = yunta_sandbox::bwrap::wrap_with_bin(
                 &conf,
                 Path::new("/bin/sh"),
                 &[],
-                yunta_sandbox::bwrap::DevProcMode::FreshDevProc,
+                yunta_sandbox::bwrap::ProcView::Own,
                 PathBuf::from("/usr/bin/bwrap"),
             )
             .expect("bwrap wrap");
             let hides_data = wrapped
-                .args
+                .options
                 .windows(2)
                 .rposition(|w| w[0] == "--tmpfs" && canon_data.starts_with(&w[1]))
                 .expect("tmpfs over the data");
             let tree_bind = wrapped
-                .args
+                .options
                 .windows(3)
                 .rposition(|w| w[0] == "--bind" && w[1] == canon_tree.to_string_lossy())
                 .expect("tree bind");
             let session_bind = wrapped
-                .args
+                .options
                 .windows(3)
                 .rposition(|w| w[0] == "--bind" && w[1] == canon_session.to_string_lossy())
                 .expect("session bind");
             let ro_bind = wrapped
-                .args
+                .options
                 .windows(3)
                 .rposition(|w| w[0] == "--ro-bind" && w[1] == canon_ro.to_string_lossy())
                 .expect("ro bind");
@@ -2531,29 +2531,30 @@ mod tests {
                 assert!(
                     bind > hides_data,
                     "mode={mode:?}: `{}` must be mounted over what hides the data",
-                    wrapped.args[bind + 1]
+                    wrapped.options[bind + 1]
                 );
             }
-            let creds_mask = wrapped
-                .args
+            // By a mask, or by a cover over a directory that it is in, as `/tmp` where the test runs.
+            let hides_creds = wrapped
+                .options
                 .windows(3)
                 .rposition(|w| {
-                    w[0] == "--ro-bind"
+                    (w[0] == "--ro-bind"
                         && w[1] == "/dev/null"
-                        && w[2] == canon_creds.to_string_lossy()
+                        && w[2] == canon_creds.to_string_lossy())
+                        || (w[0] == "--tmpfs" && canon_creds.starts_with(&w[1]))
                 })
-                .expect("bwrap cargo credentials /dev/null mask");
-            if mode != ReadMode::Open {
-                let cargo_bind = wrapped
-                    .args
-                    .windows(3)
-                    .position(|w| w[0] == "--ro-bind" && w[1] == canon_cargo.to_string_lossy())
-                    .expect("bwrap cargo ro-bind");
-                assert!(
-                    creds_mask > cargo_bind,
-                    "mode={mode:?}: bwrap ~/.cargo/credentials.toml mask must follow ~/.cargo ro-bind"
-                );
-            }
+                .expect("what hides ~/.cargo/credentials.toml");
+            // Read-only, or under a layer where `bwrap` and the file system have them.
+            let shows_cargo = wrapped.options.windows(2).rposition(|w| {
+                ["--ro-bind", "--overlay-src"].contains(&w[0].as_str())
+                    && w[1] == canon_cargo.to_string_lossy()
+            });
+            assert!(mode == ReadMode::Open || shows_cargo.is_some());
+            assert!(
+                Some(hides_creds) > shows_cargo,
+                "mode={mode:?}: bwrap must hide ~/.cargo/credentials.toml after it shows ~/.cargo"
+            );
         }
     }
 
@@ -2641,17 +2642,17 @@ mod tests {
                 &conf,
                 Path::new("/bin/sh"),
                 &[],
-                yunta_sandbox::bwrap::DevProcMode::FreshDevProc,
+                yunta_sandbox::bwrap::ProcView::Own,
                 PathBuf::from("/usr/bin/bwrap"),
             )
             .expect("bwrap wrap");
             let ro_tree = wrapped
-                .args
+                .options
                 .windows(3)
                 .rposition(|w| w[0] == "--ro-bind" && w[1] == canon_repo.to_string_lossy())
                 .expect("bwrap tree ro-bind");
             assert!(
-                !wrapped.args[ro_tree..]
+                !wrapped.options[ro_tree..]
                     .windows(2)
                     .any(|w| w[0] == "--tmpfs" && w[1] == canon_repo.to_string_lossy()),
                 "mode={mode:?}: bwrap must never overlay --tmpfs over tree == project_root after --ro-bind"

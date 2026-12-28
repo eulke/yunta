@@ -49,13 +49,27 @@ pub(crate) use start::start;
 /// it does not meet the ones that open later either.
 const FOLDERS_OF_SOCKETS: [&str; 4] = ["/run", "/tmp", "/var/tmp", "/dev/shm"];
 
-/// Strategy for mounting `/dev` and `/proc` selected once by [`crate::probe::probe_bwrap_mode`].
+/// Whose processes a box finds in `/proc`. [`crate::probe::probe_proc_view`] asks the kernel once
+/// which of the two it gives. The devices in `/dev`, terminals among them, are of the box in both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DevProcMode {
-    /// Mounts fresh `--dev /dev` (with `/dev/pts`) and `--proc /proc`.
-    FreshDevProc,
-    /// Falls back to `--dev-bind /dev /dev` (for SELinux policies that block fresh `/proc`).
-    BindHostDev,
+pub enum ProcView {
+    /// Its own alone, in a `/proc` made for it.
+    Own,
+    /// All that the `/proc` of the machine shows. The kernel makes no second one where a part of
+    /// the first is covered, as a container of Docker, Podman or Kubernetes has it. The box reads
+    /// the names and arguments of the others there, and neither their variables nor their files,
+    /// which belong to another user namespace.
+    OfTheMachine,
+}
+
+impl ProcView {
+    /// The options of `bwrap` that give a box its `/dev` and its `/proc`.
+    pub(crate) const fn mounts(self) -> &'static [&'static str] {
+        match self {
+            Self::Own => &["--dev", "/dev", "--proc", "/proc"],
+            Self::OfTheMachine => &["--dev", "/dev"],
+        }
+    }
 }
 
 /// What of `confinement` reaches the host from inside `--unshare-net` only through
@@ -102,22 +116,22 @@ pub fn wrap(
     confinement: &Confinement,
     program: &Path,
     args: &[String],
-    mode: DevProcMode,
+    proc_view: ProcView,
 ) -> Result<WrappedCommand, SandboxError> {
     let bwrap_bin = find_bwrap().ok_or_else(|| SandboxError::Unavailable {
         backend: "bubblewrap",
         reason: "`bwrap` was not found on PATH".to_string(),
         remediation: "install the `bubblewrap` package from your distribution".to_string(),
     })?;
-    wrap_with_bin(confinement, program, args, mode, bwrap_bin)
+    wrap_with_bin(confinement, program, args, proc_view, bwrap_bin)
 }
 
-/// Wraps `(program, args)` in the given `bwrap_bin` executable path with explicit [`DevProcMode`].
+/// Wraps `(program, args)` in the given `bwrap_bin` executable path with explicit [`ProcView`].
 pub fn wrap_with_bin(
     confinement: &Confinement,
     program: &Path,
     args: &[String],
-    mode: DevProcMode,
+    proc_view: ProcView,
     bwrap_bin: PathBuf,
 ) -> Result<WrappedCommand, SandboxError> {
     verify_no_protected_symlink_escapes(confinement)?;
@@ -140,19 +154,7 @@ pub fn wrap_with_bin(
         "/".to_string(),
     ];
 
-    match mode {
-        DevProcMode::FreshDevProc => {
-            bwrap_args.extend(["--dev".to_string(), "/dev".to_string()]);
-            bwrap_args.extend(["--proc".to_string(), "/proc".to_string()]);
-        }
-        DevProcMode::BindHostDev => {
-            bwrap_args.extend([
-                "--dev-bind".to_string(),
-                "/dev".to_string(),
-                "/dev".to_string(),
-            ]);
-        }
-    }
+    bwrap_args.extend(proc_view.mounts().iter().map(ToString::to_string));
 
     for covered in FOLDERS_OF_SOCKETS {
         if Path::new(covered).is_dir() {
@@ -728,16 +730,10 @@ pub fn wrap_with_bin(
     }
 
     bwrap_args.extend(["--chdir".to_string(), path_str(&canon_tree)]);
-    bwrap_args.push("--".to_string());
 
     // When proxying over a Unix socket or exposing ephemeral environment sockets inside
     // `--unshare-net`, interpose `yunta sandbox-helper`.
-    let proxy_unix = match &confinement.network {
-        Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, token }) => {
-            Some((socket_path, token))
-        }
-        _ => None,
-    };
+    let mut command = vec!["--".to_string()];
     let needs = helper_needs(confinement);
     if !needs.is_empty() {
         let Some(helper_bin) = &confinement.helper_binary else {
@@ -750,29 +746,34 @@ pub fn wrap_with_bin(
                 remediation: "ensure the `yunta` binary is resolvable as `helper_binary` before running confined commands".to_string(),
             });
         };
-        bwrap_args.push(path_str(helper_bin));
-        bwrap_args.push("sandbox-helper".to_string());
-        if let Some((socket_path, token)) = proxy_unix {
+        command.push(path_str(helper_bin));
+        command.push("sandbox-helper".to_string());
+        if let Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, token }) =
+            &confinement.network
+        {
             let canon_sock = canonicalize_best_effort(socket_path);
-            bwrap_args.push("--proxy-socket".to_string());
-            bwrap_args.push(path_str(&canon_sock));
-            bwrap_args.push("--proxy-token".to_string());
-            bwrap_args.push(token.clone());
+            command.push("--proxy-socket".to_string());
+            command.push(path_str(&canon_sock));
+            bwrap_args.extend([
+                "--setenv".to_string(),
+                crate::helper::PROXY_TOKEN.to_string(),
+                token.clone(),
+            ]);
         }
         for ep in &confinement.env_endpoints {
             let canon_sock = canonicalize_best_effort(&ep.socket_path);
-            bwrap_args.push("--env-endpoint".to_string());
-            bwrap_args.push(format!("{}={}", ep.service, path_str(&canon_sock)));
+            command.push("--env-endpoint".to_string());
+            command.push(format!("{}={}", ep.service, path_str(&canon_sock)));
         }
         for (port, canon_sock) in &pinned_forwards {
-            bwrap_args.push("--loopback-forward".to_string());
-            bwrap_args.push(format!("{port}={}", path_str(canon_sock)));
+            command.push("--loopback-forward".to_string());
+            command.push(format!("{port}={}", path_str(canon_sock)));
         }
-        bwrap_args.push("--".to_string());
+        command.push("--".to_string());
     }
 
-    bwrap_args.push(path_str(program));
-    bwrap_args.extend(args.iter().cloned());
+    command.push(path_str(program));
+    command.extend(args.iter().cloned());
 
     // Never pass untrusted `confinement.env` (e.g. `LD_PRELOAD`) to the unconfined `/usr/bin/bwrap`
     // launcher process; sandboxed variables are injected strictly inside the namespace via
@@ -787,7 +788,8 @@ pub fn wrap_with_bin(
     Ok(WrappedCommand {
         belongings: Vec::new(),
         program: bwrap_bin,
-        args: bwrap_args,
+        options: bwrap_args,
+        args: command,
         env: outer_env,
         cwd: canon_tree,
         backend: SandboxBackend::Bubblewrap,
@@ -1520,47 +1522,41 @@ mod tests {
 
         // Call `wrap_with_bwrap_path` via direct arg builder when `bwrap` isn't installed on macOS.
         let bwrap_bin = PathBuf::from("/usr/bin/bwrap");
-        let wrapped = wrap_with_bin(
-            &conf,
-            Path::new("/bin/sh"),
-            &[],
-            DevProcMode::FreshDevProc,
-            bwrap_bin,
-        )
-        .expect("wrap");
+        let wrapped = wrap_with_bin(&conf, Path::new("/bin/sh"), &[], ProcView::Own, bwrap_bin)
+            .expect("wrap");
         let canon_cfg = path_str(&canonicalize_best_effort(&cfg));
         let canon_skills = path_str(&canonicalize_best_effort(&skills));
 
         let prot_cfg_pos = wrapped
-            .args
+            .options
             .windows(3)
             .position(|w| w[0] == "--ro-bind" && w[1] == canon_cfg && w[2] == canon_cfg)
             .expect("protected cfg ro-bind");
         let hide_cfg_pos = wrapped
-            .args
+            .options
             .windows(3)
             .rposition(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == canon_cfg)
             .expect("nested unreadable cfg /dev/null bind");
         assert!(
             hide_cfg_pos > prot_cfg_pos,
             "nested unreadable /dev/null mount must follow protected ro-bind: {:?}",
-            wrapped.args
+            wrapped.options
         );
 
         let prot_skills_pos = wrapped
-            .args
+            .options
             .windows(3)
             .position(|w| w[0] == "--ro-bind" && w[1] == canon_skills && w[2] == canon_skills)
             .expect("protected skills ro-bind");
         let hide_skills_pos = wrapped
-            .args
+            .options
             .windows(2)
             .rposition(|w| w[0] == "--tmpfs" && w[1] == canon_skills)
             .expect("nested unreadable skills tmpfs");
         assert!(
             hide_skills_pos > prot_skills_pos,
             "nested unreadable tmpfs mount must follow protected ro-bind: {:?}",
-            wrapped.args
+            wrapped.options
         );
     }
 
@@ -1648,7 +1644,7 @@ mod tests {
             &conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             bwrap_bin.clone(),
         )
         .expect("wrap 1");
@@ -1665,7 +1661,7 @@ mod tests {
         // and nested `.yunta/config.yaml` under absent `.yunta` does not crash with ENOENT.
         let canon_acceptance = path_str(&canonicalize_best_effort(&absent_acceptance_dir));
         let acceptance_placeholder = w1
-            .args
+            .options
             .windows(3)
             .find_map(|w| {
                 (w[0] == "--ro-bind" && w[2] == canon_acceptance && w[1] != canon_acceptance)
@@ -1684,11 +1680,11 @@ mod tests {
         let canon_gh = path_str(&canonicalize_best_effort(&tree.join(".github")));
         let canon_wf = path_str(&canonicalize_best_effort(&tree.join(".github/workflows")));
         assert!(w1
-            .args
+            .options
             .windows(3)
             .any(|w| w[0] == "--bind" && w[1] == canon_gh && w[2] == canon_gh));
         assert!(w1
-            .args
+            .options
             .windows(3)
             .any(|w| w[0] == "--bind" && w[1] == canon_wf && w[2] == canon_wf));
 
@@ -1696,13 +1692,13 @@ mod tests {
         let canon_absent_nested = path_str(&canonicalize_best_effort(&absent_nested));
         let canon_home_hooks = path_str(&canonicalize_best_effort(&absent_home_hooks));
         let canon_home_skills = path_str(&canonicalize_best_effort(&absent_home_skills));
-        assert!(w1.args.windows(3).any(|w| {
+        assert!(w1.options.windows(3).any(|w| {
             w[0] == "--ro-bind"
                 && w[2] == canon_absent_tree
                 && w[1] != canon_absent_tree
                 && !w[1].contains("host-secret.txt")
         }));
-        assert!(w1.args.windows(3).any(|w| {
+        assert!(w1.options.windows(3).any(|w| {
             w[0] == "--ro-bind"
                 && w[2] == canon_absent_nested
                 && w[1] != canon_absent_nested
@@ -1711,7 +1707,7 @@ mod tests {
         // Absent protected files inside writable `$HOME` provider state dirs MUST also be bound
         // read-only to the ephemeral file placeholder so agents cannot plant `~/.codex/hooks.json`.
         let hooks_placeholder = w1
-            .args
+            .options
             .windows(3)
             .find_map(|w| {
                 (w[0] == "--ro-bind" && w[2] == canon_home_hooks && w[1] != canon_home_hooks)
@@ -1729,7 +1725,7 @@ mod tests {
         // Absent protected directories (e.g. `~/.codex/skills`) MUST bind an empty read-only
         // directory placeholder so providers do not hit `ENOTDIR`.
         let skills_placeholder = w1
-            .args
+            .options
             .windows(3)
             .find_map(|w| {
                 (w[0] == "--ro-bind" && w[2] == canon_home_skills && w[1] != canon_home_skills)
@@ -1753,16 +1749,10 @@ mod tests {
         std::fs::write(&absent_home_hooks, "").unwrap();
         std::fs::create_dir(&absent_home_skills).unwrap();
 
-        let w2 = wrap_with_bin(
-            &conf,
-            Path::new("/bin/sh"),
-            &[],
-            DevProcMode::FreshDevProc,
-            bwrap_bin,
-        )
-        .expect("wrap 2");
+        let w2 = wrap_with_bin(&conf, Path::new("/bin/sh"), &[], ProcView::Own, bwrap_bin)
+            .expect("wrap 2");
         assert!(
-            w2.args.windows(3).any(|w| {
+            w2.options.windows(3).any(|w| {
                 w[0] == "--ro-bind" && w[2] == canon_home_hooks && w[1] != canon_home_hooks
             }),
             "concurrent session 2 must bind placeholder even after session 1 materialized mountpoint"
@@ -1833,7 +1823,7 @@ mod tests {
             &conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect_err("escaping symlink in protected path must fail closed");
@@ -1853,7 +1843,7 @@ mod tests {
             &in_tree_conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect_err("in-tree symlink in protected path must fail closed on bwrap");
@@ -1915,7 +1905,7 @@ mod tests {
             &bad_conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .is_err());
@@ -1958,18 +1948,18 @@ mod tests {
             &glob_conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect("wrap glob");
         let canon_key = path_str(&canonicalize_best_effort(&key_file));
         let canon_ok = path_str(&canonicalize_best_effort(&ok_file));
         assert!(wrapped
-            .args
+            .options
             .windows(3)
             .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == canon_key));
         assert!(!wrapped
-            .args
+            .options
             .windows(3)
             .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == canon_ok));
 
@@ -2086,13 +2076,13 @@ mod tests {
             &nested_conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect("absent parent+child and absent child under existing dir must wrap cleanly");
         let canon_docs = path_str(&canonicalize_best_effort(&tree.join("docs")));
         let docs_ph = nested_wrapped
-            .args
+            .options
             .windows(3)
             .find_map(|w| {
                 (w[0] == "--ro-bind" && w[2] == canon_docs && w[1] != canon_docs)
@@ -2108,7 +2098,7 @@ mod tests {
         ));
         assert!(
             !nested_wrapped
-                .args
+                .options
                 .windows(3)
                 .any(|w| w[0] == "--ro-bind" && w[2] == canon_absent_under_existing),
             "absent descendant under an existing protected directory must be skipped to avoid EROFS"
@@ -2148,11 +2138,11 @@ mod tests {
             let bwrap = root.join(format!("bwrap-{answer}"));
             std::fs::write(&bwrap, format!("#!/bin/sh\nexit {answer}\n")).expect("bwrap");
             std::fs::set_permissions(&bwrap, PermissionsExt::from_mode(0o755)).expect("mode");
-            let (shell, mode) = (Path::new("/bin/sh"), DevProcMode::FreshDevProc);
-            let args = wrap_with_bin(&conf, shell, &[], mode, bwrap)
+            let (shell, view) = (Path::new("/bin/sh"), ProcView::Own);
+            let options = wrap_with_bin(&conf, shell, &[], view, bwrap)
                 .expect("wrap")
-                .args;
-            let mounts = args.windows(2).filter(|pair| pair[0].starts_with("--"));
+                .options;
+            let mounts = options.windows(2).filter(|pair| pair[0].starts_with("--"));
             mounts
                 .filter_map(|pair| {
                     let place = Path::new(&pair[1]).strip_prefix(&person).ok()?;
@@ -2219,18 +2209,18 @@ mod tests {
             &conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect("wrap");
         let canon_sub = path_str(&canonicalize_best_effort(&sub));
         assert!(
             !wrapped
-                .args
+                .options
                 .windows(3)
                 .any(|w| w[0] == "--ro-bind" && w[2] == canon_sub),
             "deeper readable subdir inside writable tree must not be overlaid read-only: {:?}",
-            wrapped.args
+            wrapped.options
         );
     }
 
@@ -2246,10 +2236,10 @@ mod tests {
         conf.system = named.map(|path| SystemPart::Path(path.into())).to_vec();
 
         let bwrap = PathBuf::from("/usr/bin/bwrap");
-        let mode = DevProcMode::FreshDevProc;
-        let wrapped = wrap_with_bin(&conf, Path::new("/bin/true"), &[], mode, bwrap).expect("wrap");
+        let view = ProcView::Own;
+        let wrapped = wrap_with_bin(&conf, Path::new("/bin/true"), &[], view, bwrap).expect("wrap");
         let mounts = |path: &Path| -> Vec<&str> {
-            let three = wrapped.args.windows(3);
+            let three = wrapped.options.windows(3);
             let of_it = three.filter(|three| three.iter().skip(1).all(|at| *at == path_str(path)));
             of_it
                 .filter_map(|three| three.first().map(String::as_str))
@@ -2303,7 +2293,7 @@ mod tests {
             &conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect_err("env_endpoints without helper_binary must fail closed");
@@ -2367,7 +2357,7 @@ mod tests {
                 conf,
                 Path::new("/bin/sh"),
                 &[],
-                DevProcMode::FreshDevProc,
+                ProcView::Own,
                 PathBuf::from("/usr/bin/bwrap"),
             )
         };
@@ -2398,13 +2388,18 @@ mod tests {
             .args
             .windows(2)
             .any(|w| w[0] == path_str(&helper) && w[1] == "sandbox-helper"));
-        assert!(wrapped.args.windows(4).any(|w| w[0] == "--proxy-socket"
-            && w[1] == canon_sock
-            && w[2] == "--proxy-token"
-            && w[3] == "proxy-token"));
+        assert!(wrapped
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--proxy-socket" && w[1] == canon_sock));
+        assert!(
+            !wrapped.args.iter().any(|arg| arg.contains("proxy-token")),
+            "every account of the machine reads the arguments: {:?}",
+            wrapped.args
+        );
         assert!(
             wrapped
-                .args
+                .options
                 .windows(3)
                 .any(|w| w[0] == "--ro-bind" && w[1] == canon_helper && w[2] == canon_helper),
             "the helper binary is mounted read-only"
@@ -2449,7 +2444,7 @@ mod tests {
                 conf,
                 Path::new("/bin/sh"),
                 &[],
-                DevProcMode::FreshDevProc,
+                ProcView::Own,
                 PathBuf::from("/usr/bin/bwrap"),
             )
         };
@@ -2552,7 +2547,7 @@ mod tests {
             &conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect("wrap_with_bin");
@@ -2579,26 +2574,26 @@ mod tests {
         let canon_creds = canonicalize_best_effort(&cargo_creds);
 
         let yunta_tmpfs_pos = wrapped
-            .args
+            .options
             .windows(2)
             .rposition(|w| w[0] == "--tmpfs" && w[1] == path_str(&canon_yunta))
             .expect("yunta tmpfs");
         assert!(
-            !wrapped.args.contains(&path_str(&canon_data)),
+            !wrapped.options.contains(&path_str(&canon_data)),
             "a cover in a folder that is empty already tells what is there"
         );
         let tree_bind_pos = wrapped
-            .args
+            .options
             .windows(3)
             .rposition(|w| w[0] == "--bind" && w[1] == path_str(&canon_tree))
             .expect("tree bind");
         let session_bind_pos = wrapped
-            .args
+            .options
             .windows(3)
             .rposition(|w| w[0] == "--bind" && w[1] == path_str(&canon_session))
             .expect("session bind");
         let ro_bind_pos = wrapped
-            .args
+            .options
             .windows(3)
             .rposition(|w| w[0] == "--ro-bind" && w[1] == path_str(&canon_ro))
             .expect("knowledge ro-bind");
@@ -2607,12 +2602,12 @@ mod tests {
         }
 
         let cargo_bind_pos = wrapped
-            .args
+            .options
             .windows(3)
             .position(|w| w[0] == "--ro-bind" && w[1] == path_str(&canon_cargo))
             .expect("cargo ro-bind");
         let creds_mask_pos = wrapped
-            .args
+            .options
             .windows(3)
             .rposition(|w| {
                 w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == path_str(&canon_creds)
@@ -2662,14 +2657,14 @@ mod tests {
             &conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect("wrap_with_bin");
 
         let canon_docs = canonicalize_best_effort(&tree.join("docs"));
         let docs_binds: Vec<String> = wrapped
-            .args
+            .options
             .windows(3)
             .filter(|w| w[0] == "--ro-bind" && w[2] == path_str(&canon_docs))
             .map(|w| w[1].clone())
@@ -2729,7 +2724,7 @@ mod tests {
             &conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect_err("marker_dir inside writable session_dir must fail closed");
@@ -2785,7 +2780,7 @@ mod tests {
             &conf,
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect("wrap_with_bin");
@@ -2793,11 +2788,11 @@ mod tests {
         let canon_inner = canonicalize_best_effort(&inner_protected);
         assert!(
             wrapped
-                .args
+                .options
                 .windows(3)
                 .any(|w| w[0] == "--ro-bind" && w[2] == path_str(&canon_inner)),
             "protected path inside deeper writable root must still be bound read-only: {:?}",
-            wrapped.args
+            wrapped.options
         );
     }
 
@@ -2841,13 +2836,13 @@ mod tests {
             &mk_conf(vec![tree.join("shared")]),
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect("session 1 wrap");
         let canon_shared = canonicalize_best_effort(&tree.join("shared"));
         let ph1 = w1
-            .args
+            .options
             .windows(3)
             .find(|w| w[0] == "--ro-bind" && w[2] == path_str(&canon_shared))
             .map(|w| PathBuf::from(&w[1]))
@@ -2860,12 +2855,12 @@ mod tests {
             &mk_conf(vec![tree.join("shared/")]),
             Path::new("/bin/sh"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect("session 2 wrap");
         let ph2 = w2
-            .args
+            .options
             .windows(3)
             .find(|w| w[0] == "--ro-bind" && w[2] == path_str(&canon_shared))
             .map(|w| PathBuf::from(&w[1]))
@@ -2966,7 +2961,7 @@ mod tests {
             &base,
             Path::new("/bin/true"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .unwrap();
@@ -2975,23 +2970,23 @@ mod tests {
         let canon_backups = std::fs::canonicalize(&backups).unwrap();
         let canon_sock = std::fs::canonicalize(&bridge_sock).unwrap();
 
-        let args = &wrapped.args;
+        let options = &wrapped.options;
         // Overlay mounts `--ro-bind <stub> <claude_json>` and `.claude/backups` is masked via `--tmpfs`.
-        assert!(args.windows(3).any(|w| {
+        assert!(options.windows(3).any(|w| {
             w[0] == "--ro-bind"
                 && w[1] == canon_stub.to_string_lossy()
                 && w[2] == canon_claude_json.to_string_lossy()
         }));
-        assert!(args
+        assert!(options
             .windows(2)
             .any(|w| w[0] == "--tmpfs" && w[1] == canon_backups.to_string_lossy()));
         // Pinned loopback bridge socket is bind-mounted and passed to `sandbox-helper`.
-        assert!(args.windows(3).any(|w| {
+        assert!(options.windows(3).any(|w| {
             w[0] == "--bind"
                 && w[1] == canon_sock.to_string_lossy()
                 && w[2] == canon_sock.to_string_lossy()
         }));
-        assert!(args.windows(2).any(|w| {
+        assert!(wrapped.args.windows(2).any(|w| {
             w[0] == "--loopback-forward"
                 && w[1] == format!("18787={}", canon_sock.to_string_lossy())
         }));
@@ -3005,7 +3000,7 @@ mod tests {
             &no_helper,
             Path::new("/bin/true"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .is_err());
@@ -3022,7 +3017,7 @@ mod tests {
             &bad_sock,
             Path::new("/bin/true"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .is_err());
@@ -3036,7 +3031,7 @@ mod tests {
             &dir_overlay,
             Path::new("/bin/true"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .is_err());
@@ -3057,12 +3052,12 @@ mod tests {
                 &symlink_overlay,
                 Path::new("/bin/true"),
                 &[],
-                DevProcMode::FreshDevProc,
+                ProcView::Own,
                 PathBuf::from("/usr/bin/bwrap"),
             )
             .unwrap();
             let canon_dotfile = std::fs::canonicalize(&dotfile).unwrap();
-            assert!(wrapped_sym.args.windows(3).any(|w| {
+            assert!(wrapped_sym.options.windows(3).any(|w| {
                 w[0] == "--ro-bind"
                     && w[1] == canon_stub.to_string_lossy()
                     && w[2] == canon_dotfile.to_string_lossy()
@@ -3118,7 +3113,7 @@ mod tests {
             &conf,
             Path::new("/bin/true"),
             &[],
-            DevProcMode::FreshDevProc,
+            ProcView::Own,
             PathBuf::from("/usr/bin/bwrap"),
         )
         .unwrap();
@@ -3127,13 +3122,13 @@ mod tests {
             let target = canon_codex.join(name);
             let target_str = target.to_string_lossy();
             let ro_bind = wrapped
-                .args
+                .options
                 .windows(3)
                 .find(|w| w[0] == "--ro-bind" && w[2] == target_str)
                 .unwrap_or_else(|| {
                     panic!(
                         "expected --ro-bind for absent protected dir {name}, args={:?}",
-                        wrapped.args
+                        wrapped.options
                     )
                 });
             assert!(

@@ -12,6 +12,11 @@ use std::process::ExitCode;
 /// Reserve the conventional wrapper failure status when no child exit code exists.
 pub const HELPER_UNAVAILABLE: u8 = 125;
 
+/// The variable with the token of the proxy, which is no argument because any account of the
+/// machine reads those. The program that the helper starts has the token in the variables of the
+/// proxy instead.
+pub const PROXY_TOKEN: &str = "YUNTA_PROXY_TOKEN";
+
 /// One ephemeral environment Unix-socket forwarder specification passed to `sandbox-helper`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelperEnvEndpoint {
@@ -142,7 +147,7 @@ async fn run_sandbox_helper_with_signals(
 
     let mut forwarders = Vec::new();
     let mut cmd = Command::new(&child_program);
-    cmd.args(&child_args);
+    cmd.args(&child_args).env_remove(PROXY_TOKEN);
 
     // Bind fixed `--loopback-forward` ports FIRST before any ephemeral `127.0.0.1:0` proxy or
     // environment listener so the kernel cannot assign a fixed gateway port to an ephemeral bind.

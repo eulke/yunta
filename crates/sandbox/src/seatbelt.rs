@@ -573,6 +573,7 @@ pub(crate) fn wrap_with_alias(
     Ok(WrappedCommand {
         belongings: Vec::new(),
         program: bin,
+        options: Vec::new(),
         args: wrapped_args,
         env,
         cwd: canonicalize_best_effort(&confinement.tree),

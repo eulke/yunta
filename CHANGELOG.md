@@ -89,6 +89,8 @@ All notable product releases of Yunta are documented here.
 - `permissions.system.allow` opens Unix sockets, devices, and services and drivers of macOS to every sandbox: Docker, the Nix daemon, a serial port, the GPU of a Mac. You, the machine and the organization set it, and a project cannot. A receipt says which sessions had something open.
 - A pattern of `permissions.read.deny` that matches a folder hides what is in it on macOS too, and a hidden file cannot be renamed to read it. Before, a command that knew the name of such a file read it.
 - What is hidden in your home answers that it does not exist, so a tool that looks for an optional file goes on without it.
+- On Linux the variables of a sandbox, with the keys of your providers, no longer travel in the arguments of its processes. Before, any account of the machine could read them there while the sandbox ran.
+- A sandbox of Linux inside a Docker container has devices of its own. Before, it used those of the container, the terminals of its other programs among them.
 - On Linux a command that runs for a long time no longer ends with `signal: 9` when the daemon drops an idle thread.
 - `yunta init` proposes the caches of pip and pnpm where macOS keeps them.
 

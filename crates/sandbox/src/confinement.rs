@@ -358,12 +358,16 @@ impl Confinement {
 }
 
 /// Command line prepared to launch a confined process. Its `Debug` prints the environment's keys
-/// and the number of arguments: the values, and on Linux the arguments that pass them to the
-/// sandbox, hold the session's secrets.
+/// and the number of options and arguments: the values, and on Linux the options that pass them to
+/// the sandbox, hold the session's secrets.
 pub struct WrappedCommand {
     /// What was made on the disk for this process alone, and goes with it.
     pub(crate) belongings: Vec<Box<dyn std::any::Any + Send + Sync>>,
     pub program: PathBuf,
+    /// The options of `bwrap`, which it reads from a descriptor before `args`: the variables of the
+    /// box are among them, and any account of the machine reads the arguments of a process. Empty
+    /// for any other program.
+    pub options: Vec<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
@@ -377,6 +381,7 @@ impl std::fmt::Debug for WrappedCommand {
         let Self {
             belongings: _,
             program,
+            options,
             args,
             env,
             cwd,
@@ -385,6 +390,7 @@ impl std::fmt::Debug for WrappedCommand {
         } = self;
         f.debug_struct("WrappedCommand")
             .field("program", program)
+            .field("options", &options.len())
             .field("args", &args.len())
             .field("env", &env.keys().collect::<Vec<_>>())
             .field("cwd", cwd)
@@ -1175,6 +1181,7 @@ fn wrap_prepared(
         return Ok(WrappedCommand {
             belongings: Vec::new(),
             program: program.to_path_buf(),
+            options: Vec::new(),
             args: args.to_vec(),
             env: confinement.env.clone(),
             cwd: canonicalize_best_effort(&confinement.tree),
@@ -1190,8 +1197,8 @@ fn wrap_prepared(
 
     #[cfg(target_os = "linux")]
     {
-        let mode = crate::probe::probe_bwrap_mode()?;
-        crate::bwrap::wrap(confinement, program, args, mode)
+        let view = crate::probe::probe_proc_view()?;
+        crate::bwrap::wrap(confinement, program, args, view)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1589,7 +1596,7 @@ pub(crate) mod tests {
                     conf,
                     Path::new("/bin/sh"),
                     &[],
-                    crate::bwrap::DevProcMode::FreshDevProc,
+                    crate::bwrap::ProcView::Own,
                     PathBuf::from("/usr/bin/bwrap"),
                 )
             }),
@@ -1907,17 +1914,18 @@ pub(crate) mod tests {
     }
 
     /// A wrapped command's `Debug` names each environment variable and prints neither a value nor
-    /// an argument, since the Linux sandbox receives the values as arguments.
+    /// an option, since the Linux sandbox receives the values as options.
     #[test]
     fn a_wrapped_command_prints_its_environment_keys_and_no_value() {
         let wrapped = WrappedCommand {
             belongings: Vec::new(),
             program: PathBuf::from("/usr/bin/bwrap"),
-            args: vec![
+            options: vec![
                 "--setenv".to_string(),
                 "ANTHROPIC_API_KEY".to_string(),
                 "sk-secret-value".to_string(),
             ],
+            args: Vec::new(),
             env: BTreeMap::from([(
                 "ANTHROPIC_API_KEY".to_string(),
                 "sk-secret-value".to_string(),

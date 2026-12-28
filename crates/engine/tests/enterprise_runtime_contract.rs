@@ -30,7 +30,7 @@ use yunta_providers::launch::{
     ProviderIssue, ProviderLaunch, ProviderRequest, StateAccess,
 };
 use yunta_sandbox::ca_bundle::CaBundle;
-use yunta_sandbox::confinement::Confinement;
+use yunta_sandbox::confinement::{Confinement, Network, ProxyEndpoint};
 use yunta_sandbox::host_paths::HostPaths;
 use yunta_sandbox::process::ProcessMark;
 use yunta_store::traits::BlobStore as _;
@@ -602,10 +602,16 @@ fn read_only_launch(
     let mut request = machine.request(&provider, &config);
     request.state_access = StateAccess::ReadOnly;
     let resolved = resolve_provider(&request, None).unwrap();
+    let mut confinement = machine.session_box(&config, "expected", secrets);
+    // Its CLI asks the provider through the proxy.
+    confinement.network = Network::Proxy(ProxyEndpoint::LoopbackTcp {
+        port: 1,
+        token: String::new(),
+    });
     derive_launch(
         &resolved,
         LaunchSite {
-            confinement: machine.session_box(&config, "expected", secrets),
+            confinement,
             conversation_dir: &machine.root.join("expected-conversation"),
             run_token: None,
         },
