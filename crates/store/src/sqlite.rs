@@ -72,6 +72,12 @@ fn active_worker_slots(
     Ok(counts)
 }
 
+/// How many runs go on and how many wait, read from the index of their status. One pass over the
+/// table would read every run that ended as well.
+pub(crate) const LIVE_AND_WAITING_RUNS: &str = "SELECT
+    (SELECT COUNT(*) FROM runs WHERE status = 'running'),
+    (SELECT COUNT(*) FROM runs WHERE status = 'waiting')";
+
 pub(crate) const ACTIVE_WORKER_SLOTS: &str = "SELECT rs.project_id, COUNT(*)
     FROM worker_leases wl LEFT JOIN run_starters rs ON rs.run_id = wl.run_id
     WHERE wl.active GROUP BY rs.project_id";
@@ -3840,14 +3846,9 @@ fn event_may_change_run_status(body: &EventBody) -> bool {
 }
 
 fn count_live_and_waiting_on_conn(conn: &Connection) -> Result<(usize, usize), StoreError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT
-            COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
-         FROM runs",
-    )?;
-    let (running, waiting): (i64, i64) =
-        stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let (running, waiting): (i64, i64) = conn
+        .prepare_cached(LIVE_AND_WAITING_RUNS)?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok((
         usize::try_from(running).unwrap_or(0),
         usize::try_from(waiting).unwrap_or(0),
@@ -5427,6 +5428,71 @@ mod tests {
         (Actor::engine(), question)
     }
 
+    /// Item `nth` from outside, whose `run` opens with a question.
+    fn item_from_outside(run: &RunId, nth: u128) -> PreparedIngestItem {
+        let now_ms = 1_700_000_000_000;
+        let work = IncidentKey {
+            fingerprint: format!("tracker:cart-{nth}"),
+            project_id: "shop".into(),
+            workspace: None,
+            workflow: Some("fix".into()),
+            words: None,
+        };
+        PreparedIngestItem::prepare(
+            work,
+            Some(format!("event-{nth}")),
+            now_ms,
+            Cooldown::AsGiven,
+            run_of_an_item(run, 1),
+            &[question_about_an_item(DecisionId::from_parts(
+                now_ms as u64,
+                nth,
+            ))],
+        )
+        .unwrap()
+        .with_audit_row((
+            now_ms,
+            "tracker".into(),
+            "ingestion.submit".into(),
+            "{}".into(),
+        ))
+    }
+
+    /// What a run costs the store as it starts and as it ends, in steps of SQLite, does not grow
+    /// with the runs that ended before it.
+    #[test]
+    fn a_run_costs_the_same_however_many_ended() {
+        let steps_after = |ended: usize| {
+            let store = SqliteStore::open_in_memory().unwrap();
+            store.seed_benchmark_runs(ended).unwrap();
+            let steps = Arc::new(AtomicU64::new(0));
+            let counted = Arc::clone(&steps);
+            let count_each_step = move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                false
+            };
+            store
+                .lock()
+                .unwrap()
+                .progress_handler(1, Some(count_each_step))
+                .unwrap();
+
+            let run = RunId::from_parts(1_700_000_000_000, 1);
+            let started = store
+                .ingest_incident_and_create_run_batch(vec![item_from_outside(&run, 1)])
+                .unwrap();
+            assert_eq!(started[0].as_ref().unwrap().0, IncidentCheck::Accepted);
+            assert_eq!(store.run_counts().snapshot(), (0, 1));
+            let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+            store
+                .append_next_batch(&run, Timestamp::from_millis(1_700_000_000_000), closed)
+                .unwrap();
+            assert_eq!(store.run_counts().snapshot(), (0, 0));
+            steps.load(Ordering::Relaxed)
+        };
+        assert_eq!(steps_after(1_000), steps_after(1));
+    }
+
     /// A connection compiles each statement once, also one that sorts, joins or takes a limit. So
     /// an item from outside pays for what it writes and reads, and for no compilation.
     /// Reached by: `crates/store/src/server_state.rs`
@@ -5455,37 +5521,11 @@ mod tests {
             conn.lock().unwrap().authorizer(Some(record)).unwrap();
         }
 
-        let now_ms = 1_700_000_000_000;
         for nth in 1..=2 {
             compiled.lock().unwrap().clear();
-            let run = RunId::from_parts(now_ms as u64, nth);
-            let work = IncidentKey {
-                fingerprint: format!("tracker:cart-{nth}"),
-                project_id: "shop".into(),
-                workspace: None,
-                workflow: Some("fix".into()),
-                words: None,
-            };
-            let item = PreparedIngestItem::prepare(
-                work,
-                Some(format!("event-{nth}")),
-                now_ms,
-                Cooldown::AsGiven,
-                run_of_an_item(&run, 1),
-                &[question_about_an_item(DecisionId::from_parts(
-                    now_ms as u64,
-                    nth,
-                ))],
-            )
-            .unwrap()
-            .with_audit_row((
-                now_ms,
-                "tracker".into(),
-                "ingestion.submit".into(),
-                "{}".into(),
-            ));
+            let run = RunId::from_parts(1_700_000_000_000, nth);
             let started = store
-                .ingest_incident_and_create_run_batch(vec![item])
+                .ingest_incident_and_create_run_batch(vec![item_from_outside(&run, nth)])
                 .unwrap();
             assert_eq!(started[0].as_ref().unwrap().0, IncidentCheck::Accepted);
             store.events_for_run_page(&run, 0, Some(10)).unwrap();

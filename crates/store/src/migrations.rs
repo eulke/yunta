@@ -691,6 +691,10 @@ pub(crate) const RUN_EXTERNAL_REFS_SQL: &str = "CREATE TABLE IF NOT EXISTS run_e
 CREATE INDEX IF NOT EXISTS idx_run_external_refs_run_id
     ON run_external_refs(run_id);";
 
+/// Finds the runs that go on or wait among all that ended, which each change of a run has to count.
+const RUNS_STATUS_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_runs_status
+    ON runs(status);";
+
 /// Drops a table nobody reads: the log of a run says its branch.
 pub(crate) const DROP_ACTIVE_BRANCHES_SQL: &str = "DROP TABLE IF EXISTS active_branches;";
 
@@ -730,6 +734,8 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         INCIDENT_REQUESTS_SQL,
         "\n",
         RUN_EXTERNAL_REFS_SQL,
+        "\n",
+        RUNS_STATUS_INDEX_SQL,
         "\n",
         DROP_ACTIVE_BRANCHES_SQL,
     ],
@@ -778,6 +784,7 @@ fn keep_incidents_by_work(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration:
     }
     tx.execute_batch(INCIDENT_REQUESTS_SQL)?;
     tx.execute_batch(RUN_EXTERNAL_REFS_SQL)?;
+    tx.execute_batch(RUNS_STATUS_INDEX_SQL)?;
     tx.execute_batch(DROP_ACTIVE_BRANCHES_SQL)?;
     Ok(())
 }
@@ -2169,7 +2176,7 @@ mod tests {
             "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
             "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
             "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
-            "e4f25e50bb1d52cf6e527236ea80da127773ad27483052602b7a4fb5ca112019",
+            "56f555479791ddc07e52f9025224559ccae047f94888384a0fdb85d6fa8fad65",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

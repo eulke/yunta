@@ -56,7 +56,7 @@ use crate::postgres::migrations::{
 use crate::postgres::pubsub::{MAX_PG_NOTIFY_BYTES, PG_CHANNEL_RUN_EVENTS};
 use crate::sqlite::{
     deserialize_event_body, incident_columns, IncidentCheck, IngestItemOutcome, PreparedIngestItem,
-    RunStatusCounts,
+    RunStatusCounts, LIVE_AND_WAITING_RUNS,
 };
 use crate::traits::{
     EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
@@ -3349,13 +3349,7 @@ async fn check_or_record_incident_pg(
 
 async fn count_live_and_waiting_on_client(client: &Client) -> Result<(usize, usize), StoreError> {
     let row = client
-        .query_one(
-            "SELECT
-                COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
-             FROM runs",
-            &[],
-        )
+        .query_one(LIVE_AND_WAITING_RUNS, &[])
         .await
         .map_err(pg_err)?;
     let running: i64 = row.get(0);
@@ -3370,12 +3364,7 @@ async fn count_live_and_waiting_on_tx(
     tx: &deadpool_postgres::Transaction<'_>,
 ) -> Result<(usize, usize), StoreError> {
     let stmt = tx
-        .prepare_cached(
-            "SELECT
-                COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
-             FROM runs",
-        )
+        .prepare_cached(LIVE_AND_WAITING_RUNS)
         .await
         .map_err(pg_err)?;
     let row = tx.query_one(&stmt, &[]).await.map_err(pg_err)?;
