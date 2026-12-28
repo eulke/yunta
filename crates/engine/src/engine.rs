@@ -408,6 +408,46 @@ impl LoadedConfigReport {
         !matches!(self.project, ConfigLayerLoadState::Absent)
             || !self.effective.run.runners.is_empty()
     }
+
+    /// Refuses a start fail-closed on any invalid layer (`config_invalid`) or uninitialized
+    /// repository (`project_not_initialized`).
+    pub fn check_for_start(&self, is_remote: bool) -> Result<(), ProtocolError> {
+        if let Some((scope, state)) = self.invalid_layers().into_iter().next() {
+            if let Some(sanitized) = sanitize_config_layer_error(scope, state, is_remote) {
+                let loc = match (sanitized.line, sanitized.column) {
+                    (Some(l), Some(c)) => format!(" at {l}:{c}"),
+                    (Some(l), None) => format!(" at line {l}"),
+                    _ => String::new(),
+                };
+                return Err(ProtocolError::refused(
+                    "config_invalid",
+                    format!(
+                        "{} config `{}`{loc} is invalid ({}): {}",
+                        sanitized.scope, sanitized.path, sanitized.rule, sanitized.message
+                    ),
+                ));
+            }
+        }
+        if !self.is_project_initialized() {
+            return Err(ProtocolError::refused(
+                "project_not_initialized",
+                "repository has no `.yunta/config.yaml` and no configured runners; run `yunta init` first",
+            ));
+        }
+        if let Some(violation) = self
+            .effective
+            .host
+            .gateway_violations
+            .iter()
+            .find(|v| v.project_scoped)
+        {
+            return Err(ProtocolError::refused(
+                &violation.rule,
+                violation.message.clone(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Redacts host filesystem paths and server-side (`machine`/`person`) details when `is_remote` is `true`.
@@ -1736,6 +1776,13 @@ enum RunOrigin {
     MergeRepair(String),
 }
 
+/// The readings of the configuration that those who ask at once share.
+#[derive(Default)]
+struct ConfigReads {
+    with_person: yunta_blocking::SharedRead<LoadedConfigReport>,
+    without_person: yunta_blocking::SharedRead<LoadedConfigReport>,
+}
+
 struct PendingWorkerSignals {
     worker_id: String,
     epoch: u64,
@@ -1755,6 +1802,7 @@ pub struct Engine {
     active_policy: Arc<yunta_blocking::Mutex<Option<OrgPolicy>>>,
     policy_generation: Arc<std::sync::atomic::AtomicU64>,
     config_cache: Mutex<(Option<CachedConfig>, Option<CachedConfig>)>,
+    config_reads: ConfigReads,
     checked_wf_cache: Mutex<CheckedWfCache>,
     pub(crate) repository_cache: Mutex<Option<crate::target::CachedRepository>>,
     adoption_levels: Arc<yunta_blocking::Mutex<BTreeMap<(String, String), u8>>>,
@@ -1980,6 +2028,7 @@ impl Engine {
             active_policy: Arc::new(yunta_blocking::Mutex::new(None)),
             policy_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             config_cache: Mutex::new((None, None)),
+            config_reads: ConfigReads::default(),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
             repository_cache: Mutex::new(None),
             adoption_levels: Arc::new(yunta_blocking::Mutex::new(BTreeMap::new())),
@@ -2087,6 +2136,7 @@ impl Engine {
             active_policy: Arc::clone(&self.active_policy),
             policy_generation: Arc::clone(&self.policy_generation),
             config_cache: Mutex::new((None, None)),
+            config_reads: ConfigReads::default(),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
             repository_cache: Mutex::new(None),
             adoption_levels: Arc::clone(&self.adoption_levels),
@@ -5748,6 +5798,19 @@ impl Engine {
         self.load_config_report_scoped(!self.is_remote_mode())
     }
 
+    /// [`Self::load_config_report_scoped`] for one of many who may ask at once, as a bridge does
+    /// for each item it brings: they share what is read of the files.
+    pub async fn shared_config_report(&self, allow_person: bool) -> LoadedConfigReport {
+        let reads = if allow_person {
+            &self.config_reads.with_person
+        } else {
+            &self.config_reads.without_person
+        };
+        reads
+            .get(|| self.load_config_report_scoped(allow_person))
+            .await
+    }
+
     /// Loads all configuration layers, skipping host `person` config when `allow_person` is `false`.
     pub fn load_config_report_scoped(&self, allow_person: bool) -> LoadedConfigReport {
         let include_person = allow_person && !self.is_remote_mode();
@@ -5963,48 +6026,15 @@ impl Engine {
         }
     }
 
-    /// Validates configuration health before starting a run, refusing fail-closed on any
-    /// invalid layer (`config_invalid`) or uninitialized repository (`project_not_initialized`).
+    /// Loads the configuration of a start and refuses what [`LoadedConfigReport::check_for_start`]
+    /// does.
     pub fn validate_config_for_start(
         &self,
         allow_person: bool,
         is_remote: bool,
     ) -> Result<LoadedConfigReport, ProtocolError> {
         let report = self.load_config_report_scoped(allow_person);
-        if let Some((scope, state)) = report.invalid_layers().into_iter().next() {
-            if let Some(sanitized) = sanitize_config_layer_error(scope, state, is_remote) {
-                let loc = match (sanitized.line, sanitized.column) {
-                    (Some(l), Some(c)) => format!(" at {l}:{c}"),
-                    (Some(l), None) => format!(" at line {l}"),
-                    _ => String::new(),
-                };
-                return Err(ProtocolError::refused(
-                    "config_invalid",
-                    format!(
-                        "{} config `{}`{loc} is invalid ({}): {}",
-                        sanitized.scope, sanitized.path, sanitized.rule, sanitized.message
-                    ),
-                ));
-            }
-        }
-        if !report.is_project_initialized() {
-            return Err(ProtocolError::refused(
-                "project_not_initialized",
-                "repository has no `.yunta/config.yaml` and no configured runners; run `yunta init` first",
-            ));
-        }
-        if let Some(violation) = report
-            .effective
-            .host
-            .gateway_violations
-            .iter()
-            .find(|v| v.project_scoped)
-        {
-            return Err(ProtocolError::refused(
-                &violation.rule,
-                violation.message.clone(),
-            ));
-        }
+        report.check_for_start(is_remote)?;
         Ok(report)
     }
 

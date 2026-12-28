@@ -226,19 +226,13 @@ impl Dispatcher {
             let sought = Sought::by(&envelope, scope);
             managed_destinations(&catalog, &sender.auth, &sought, installed)?
         } else if only_project {
-            let config = self.config_for_start(&engine, auth.remote).await?;
+            let config = config_for_start(&engine, auth.remote).await?;
             let routes = &config.config.run.ingestion_routes;
             let places = plain_destinations(routes, &envelope, sender.known);
             checked = Some(config);
             places
         } else {
-            let allow_person = !auth.remote;
-            let loaded =
-                tokio::task::spawn_blocking(move || engine.load_config_report_scoped(allow_person))
-                    .await
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
-                    })?;
+            let loaded = engine.shared_config_report(!auth.remote).await;
             let routes = &loaded.effective.run.ingestion_routes;
             plain_destinations(routes, &envelope, sender.known)
         };
@@ -365,7 +359,7 @@ impl Dispatcher {
         let config = match &sent.only_project {
             Some(config) if to.project_id == DEFAULT_PROJECT => config.clone(),
             _ => {
-                let config = self.config_for_start(&engine, remote).await?;
+                let config = config_for_start(&engine, remote).await?;
                 policy = engine
                     .active_policy()
                     .or_else(|| self.policy.active_policy());
@@ -413,26 +407,20 @@ impl Dispatcher {
         }
         Ok(admitted.run)
     }
+}
 
-    /// The configuration of `engine`, checked for a start and read once for the whole of it.
-    async fn config_for_start(
-        &self,
-        engine: &Arc<Engine>,
-        remote: bool,
-    ) -> Result<PreloadedStartConfig, ProtocolError> {
-        let engine = Arc::clone(engine);
-        let loaded =
-            tokio::task::spawn_blocking(move || engine.validate_config_for_start(!remote, remote))
-                .await
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
-                })??;
-        Ok(PreloadedStartConfig {
-            config: loaded.effective,
-            revision: loaded.revision,
-            project_raw_bytes: loaded.project_raw_bytes,
-        })
-    }
+/// The configuration of `engine`, checked for a start and read once for the whole of it.
+async fn config_for_start(
+    engine: &Engine,
+    remote: bool,
+) -> Result<PreloadedStartConfig, ProtocolError> {
+    let loaded = engine.shared_config_report(!remote).await;
+    loaded.check_for_start(remote)?;
+    Ok(PreloadedStartConfig {
+        config: loaded.effective,
+        revision: loaded.revision,
+        project_raw_bytes: loaded.project_raw_bytes,
+    })
 }
 
 /// Refuses an item that `bridge` brings as somebody else's.
