@@ -3532,8 +3532,9 @@ async fn run_sandbox_helper_cmd(
         None => None,
         Some(socket) => match std::env::var(PROXY_TOKEN) {
             Ok(token) => Some((socket, token)),
-            Err(err) => {
-                eprintln!("yunta sandbox-helper: `--proxy-socket` needs `{PROXY_TOKEN}`: {err}");
+            // The error of a value that is not text holds the value.
+            Err(_) => {
+                eprintln!("yunta sandbox-helper: `--proxy-socket` needs `{PROXY_TOKEN}`");
                 return unavailable;
             }
         },

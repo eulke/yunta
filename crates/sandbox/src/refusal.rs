@@ -10,7 +10,8 @@
 //! log of macOS, for the rest. The log takes a few seconds to answer, so it is asked only when the
 //! output has the words that a refusal leaves, and not after every test that fails. What the words
 //! can say does not wait for it: Linux keeps no such log, and the one of macOS answers only to an
-//! account that administers the machine, and loses some of the refusals that Node meets.
+//! account that administers the machine, is late on a busy one, and loses some of the refusals that
+//! Node meets.
 //!
 //! A program says in one line what it wanted and what became of it, so a path or a port counts only
 //! with the words beside it: a report that names a hidden file met no limit.
@@ -766,16 +767,19 @@ mod tests {
         assert_ne!(child.wait_exit_code().await, Some(0));
 
         let name = plain.name();
-        let refused = of_the_log(&log_of(name, started.elapsed()).await, name);
-        for expected in [
+        let met = [
             Refusal::Write(Some(root.join("outside"))),
             Refusal::Protected(tree.join("AGENTS.md")),
             Refusal::Port(39171),
-        ] {
+        ];
+        // The system writes its log in its own time, and a busy machine is late with it.
+        let mut told = Vec::new();
+        while !met.iter().all(|one| told.contains(one)) {
             assert!(
-                refused.contains(&expected),
-                "{expected:?} not in {refused:?}"
+                started.elapsed() < 3 * LOG_TIME_LIMIT,
+                "{met:?} not all in {told:?}"
             );
+            told = of_the_log(&log_of(name, started.elapsed()).await, name);
         }
     }
 

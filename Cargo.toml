@@ -111,6 +111,7 @@ bytesize = "2"
 cargo_metadata = "0.23"
 clap = { version = "4", default-features = false, features = ["derive", "env", "std", "help", "usage", "error-context", "suggestions", "color"] }
 clap_complete = "4"
+command-fds = { version = "0.3", features = ["tokio"] }
 const-hex = "1"
 cookie = "0.18"
 croner = { version = "5", default-features = false, features = ["std", "jiff"] }
@@ -155,6 +156,7 @@ percent-encoding = "2"
 plist = "1"
 portable-pty = "0.9"
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
+process-wrap = { version = "11", default-features = false, features = ["process-session", "tokio1"] }
 prometheus-client = "0.26"
 proptest = "1"
 pulldown-cmark = { version = "0.13", default-features = false }

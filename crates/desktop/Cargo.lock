@@ -1284,6 +1284,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "command-fds"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f7cac61f94c3dde1a995a8819fa609572d309118648f02d166c21ed1bdfd977"
+dependencies = [
+ "nix 0.32.0",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5252,6 +5263,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "process-wrap"
+version = "11.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a09c5e166b18572c1a5a18ba88b6626bb6c869fb63f1f20da7246b173e9e140"
+dependencies = [
+ "futures",
+ "indexmap 2.15.0",
+ "nix 0.32.0",
+ "tokio",
+]
+
+[[package]]
 name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8858,6 +8881,7 @@ dependencies = [
  "aho-corasick",
  "base64 0.23.1",
  "bytes",
+ "command-fds",
  "directories",
  "getrandom 0.4.4",
  "http",
@@ -8867,6 +8891,7 @@ dependencies = [
  "jiff 1.1.1",
  "nix 0.32.0",
  "path-clean",
+ "process-wrap",
  "reflink-copy",
  "regex",
  "rustix",

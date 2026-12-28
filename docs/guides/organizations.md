@@ -121,12 +121,14 @@ yunta audit export --jsonl
 
 [Containerfile](../../deploy/Containerfile) packages the `yunta` server binary as a non-root user (`uid 10001`) with `bubblewrap` (`bwrap`) installed so each session runs inside the same Linux confinement box as on bare metal. Grant unprivileged user namespaces in your container runtime profile (`seccomp` and `apparmor` settings matching the Linux confinement guide) so `bwrap` can mount session sandboxes cleanly.
 
-Uncover the `/proc` of the container too. A container covers parts of it by default, and then the kernel gives a sandbox no `/proc` of its own, so an agent reads the names and the arguments of every process in the container:
+Uncover the `/proc` of the container too. A container covers parts of it by default, and then the kernel gives a sandbox no `/proc` of its own, so an agent reads the names and the arguments of every process that the one of the container shows:
 
 | Where the container runs | What to set |
 | --- | --- |
 | Docker | `--security-opt systempaths=unconfined` |
-| Podman | `--security-opt unmask=ALL` |
+| Podman | `--security-opt 'unmask=/proc/*'` |
 | Kubernetes | `procMount: Unmasked` in the `securityContext` of the container, and `hostUsers: false` in the pod |
+
+Docker and Kubernetes uncover parts of `/sys` with it. Kubernetes needs nodes that run pods in user namespaces, and refuses `Unmasked` in a namespace that enforces the `restricted` Pod Security Standard.
 
 [Organize workspaces](workspace-and-knowledge.md) · [Configure authentication](server.md) · [Classify incoming work](ingestion-and-adoption.md) · [Understand the security model](../../SECURITY.md)

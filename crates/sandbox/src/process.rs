@@ -336,7 +336,7 @@ impl ProcessGroupKiller {
     }
 }
 
-/// Live process spawned inside an OS sandbox with its own process group.
+/// Live process spawned inside an OS sandbox, which leads a session and a process group.
 pub struct ConfinedChild {
     pub child: Child,
     pub pid: u32,
@@ -355,7 +355,9 @@ pub struct WatchdogSample {
     pub rss_bytes: u64,
 }
 
-/// Starts `wrapped`. A box of Linux starts in a thread of its own, with its options and its filter.
+/// Starts `wrapped` in a session of its own. In the one of the daemon, `/dev/tty` is the terminal
+/// where the person started Yunta, and a box would open it to read and to write.
+/// A box of Linux starts in a thread of its own, with its options and its filter.
 fn start(wrapped: &WrappedCommand) -> std::io::Result<Child> {
     let mut cmd = Command::new(&wrapped.program);
     cmd.current_dir(&wrapped.cwd)
@@ -367,9 +369,7 @@ fn start(wrapped: &WrappedCommand) -> std::io::Result<Child> {
         .kill_on_drop(true);
 
     #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
+    lead_a_session(&mut cmd)?;
 
     #[cfg(target_os = "linux")]
     if wrapped.backend == SandboxBackend::Bubblewrap {
@@ -378,9 +378,19 @@ fn start(wrapped: &WrappedCommand) -> std::io::Result<Child> {
     cmd.args(&wrapped.args).spawn()
 }
 
+/// Makes `command` the leader of a new session, and with it of a new process group, which is what
+/// the end of a launch signals.
+#[cfg(unix)]
+fn lead_a_session(command: &mut Command) -> std::io::Result<()> {
+    use process_wrap::tokio::{CommandWrap, CommandWrapper, ProcessSession};
+    // The standard library has it only in its nightly version. This takes the hook alone, because
+    // the child of `process_wrap` waits for all that the program left running.
+    ProcessSession.pre_spawn(command, &CommandWrap::from(Command::new("")))
+}
+
 impl ConfinedChild {
-    /// Spawns `wrapped` with a completely cleared environment, piped stdio, and its own process
-    /// group; its end sweeps every process carrying `process_mark`.
+    /// Spawns `wrapped` with a completely cleared environment, piped stdio, and its own session;
+    /// its end sweeps every process carrying `process_mark`.
     pub fn spawn(wrapped: WrappedCommand, process_mark: ProcessMark) -> Result<Self, SandboxError> {
         let child = match start(&wrapped) {
             Ok(c) => c,

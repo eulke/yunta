@@ -17,6 +17,11 @@
 mod unix_contract {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
+    #[cfg(target_os = "linux")]
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
 
     use base64::Engine;
     use tempfile::TempDir;
@@ -1849,6 +1854,13 @@ termios.tcsetattr(side, termios.TCSANOW, settings)
 os.write(side, b"x")
 assert os.read(main, 1) == b"x"
 os.close(os.open(os.ttyname(side), os.O_RDWR | os.O_NOCTTY))
+inside, main = pty.fork()
+if inside == 0:
+    try: open("/dev/tty", "w").write("own")
+    finally: os._exit(0)
+said = os.read(main, 99)
+assert said == b"own", said
+os.waitpid(inside, 0)
 for folder in (os.environ["TMPDIR"], os.getcwd()):
     os.chdir(folder)
     server = socket.socket(socket.AF_UNIX)
@@ -1885,6 +1897,45 @@ E"#)
         }
         drop(theirs.stdin.take());
         theirs.wait().unwrap();
+    }
+
+    /// A person starts Yunta in a terminal, and the daemon stays in the session of that terminal. A
+    /// box in the same session would find it behind `/dev/tty`, open to read and to write.
+    /// Reached by: `crates/sandbox/src/process.rs`
+    #[test]
+    fn a_box_does_not_open_the_terminal_where_its_daemon_started() {
+        let in_a_terminal = r"
+import os, pty, sys
+program, terminal = pty.fork()
+if program == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+try:
+    while said := os.read(terminal, 4096):
+        os.write(1, said)
+except OSError:
+    pass # Linux ends the reading so
+sys.exit(os.waitpid(program, 0)[1] != 0)";
+        let ran = std::process::Command::new("python3")
+            .args(["-c", in_a_terminal])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "unix_contract::opens_its_terminal_only_outside_a_box",
+            ])
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && told.contains("1 passed"), "{told}");
+    }
+
+    #[tokio::test]
+    #[ignore = "a program that another test runs in a terminal, not a test"]
+    async fn opens_its_terminal_only_outside_a_box() {
+        let opens = "exec 3<>/dev/tty";
+        assert!(outside(opens).status.success(), "there is no terminal");
+        let (opened, _, _) = PlainBox::new("contract-terminal").sh(opens).await;
+        assert!(!opened, "a box opened the terminal of its daemon");
     }
 
     /// The program that listens on a socket acts from outside the box, so seeing its path is not
@@ -2094,12 +2145,24 @@ E"#)
         assert!(ok, "{err}");
     }
 
-    /// The filter and the variables of a box are open while the box starts, and boxes start at the
-    /// same time. One that found those of another could read its keys and leave the other with less.
+    /// The filter and the variables of a box are open while the box starts, and other programs start
+    /// at the same time, boxes or not. One that found them could read the keys of that box and leave
+    /// it with less.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn no_box_finds_what_another_starts_with() {
+    async fn no_program_finds_what_a_box_starts_with() {
         let plain = PlainBox::new("contract-filters");
+        let boxes_start = Arc::new(AtomicBool::new(true));
+        let others = std::thread::spawn({
+            let boxes_start = Arc::clone(&boxes_start);
+            move || {
+                let mut open = Vec::new();
+                while boxes_start.load(Ordering::Relaxed) {
+                    open.extend(outside("ls -l /proc/self/fd").stdout);
+                }
+                String::from_utf8(open).unwrap()
+            }
+        });
         let boxes = (0..24).map(|number| {
             let conf = plain.conf.clone();
             // The end of a launch takes every process of its name with it.
@@ -2111,6 +2174,9 @@ E"#)
             assert!(ok, "{err}");
             assert!(!open.contains("memfd"), "{open}");
         }
+        boxes_start.store(false, Ordering::Relaxed);
+        let open = others.join().unwrap();
+        assert!(open.contains("pipe") && !open.contains("memfd"), "{open}");
     }
 
     /// Any account of a machine reads the arguments of every process, and a box has the keys of the

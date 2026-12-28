@@ -2338,7 +2338,7 @@ mod tests {
             sockets: Vec::new(),
             system: Vec::new(),
             env_endpoints: Vec::new(),
-            env: BTreeMap::new(),
+            env: BTreeMap::from([("KEY".to_string(), "person-key".to_string())]),
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
@@ -2393,7 +2393,10 @@ mod tests {
             .windows(2)
             .any(|w| w[0] == "--proxy-socket" && w[1] == canon_sock));
         assert!(
-            !wrapped.args.iter().any(|arg| arg.contains("proxy-token")),
+            !wrapped
+                .args
+                .iter()
+                .any(|arg| arg.contains("proxy-token") || arg.contains("person-key")),
             "every account of the machine reads the arguments: {:?}",
             wrapped.args
         );

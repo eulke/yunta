@@ -69,7 +69,8 @@
 (allow file-map-executable)
 
 ; Terminals of its own, for a tool that runs another inside one. macOS marks the ones that the box
-; opened. What the person types in the others is not for a box to read.
+; opened. What the person types in the others is not for a box to read. `/dev/tty` is the terminal
+; of the session that asks, and a launch begins a session, so it is one of these too.
 (allow pseudo-tty)
 (allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))
 (allow file-ioctl (literal "/dev/dtracehelper") (literal "/dev/tty"))

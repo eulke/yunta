@@ -78,8 +78,9 @@ fn git_config_control(name: &str) -> bool {
 }
 
 /// Returns `true` for confinement-owned variables (the homes of the providers and of the tools,
-/// temporary dirs, and the TLS trust variables a staged [`crate::ca_bundle::CaBundle`] sets) that must not be
-/// injected via `env.pass`, provider env, declared secrets, or cache bindings.
+/// temporary dirs, the token of the proxy, and the TLS trust variables a staged
+/// [`crate::ca_bundle::CaBundle`] sets) that must not be injected via `env.pass`, provider env,
+/// declared secrets, or cache bindings.
 #[must_use]
 pub fn is_confinement_owned_env_var(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -91,6 +92,7 @@ pub fn is_confinement_owned_env_var(name: &str) -> bool {
             | "CLAUDE_ENV_FILE"
             | "CODEX_HOME"
             | "ZDOTDIR"
+            | crate::helper::PROXY_TOKEN
     ) || crate::ca_bundle::is_tls_trust_variable(name)
 }
 
@@ -1409,6 +1411,7 @@ mod tests {
             "GIT_SSL_CAINFO",
             "CARGO_HTTP_CAINFO",
             "CODEX_CA_CERTIFICATE",
+            "YUNTA_PROXY_TOKEN",
         ];
         for key in blocked {
             pass_vars.insert(key.to_string(), "/evil/pass".to_string());

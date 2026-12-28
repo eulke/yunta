@@ -5,21 +5,17 @@
 //! that kept something waiting ends a few seconds later with every box that it started. So one
 //! thread starts them all, and it lives for as long as the daemon does.
 //!
-//! `bwrap` reads its filter and its options from two descriptors that it inherits. The options are
-//! not arguments because the variables of the box are among them, the keys of the person and of the
-//! session too, and any account of the machine reads the arguments of a process.
-//!
-//! Every program that starts while the descriptors are open inherits them. So this thread starts
-//! the boxes one after the other: one that had those of another could read its keys, and the other
-//! would find them begun, or nothing. What another thread starts at that moment can have them too.
-//! It runs outside any box, as the person, who can read the variables of a box anyway.
+//! `bwrap` reads its filter and its options from two descriptors, which no other program inherits.
+//! The options are not arguments because the variables of the box are among them, the keys of the
+//! person and of the session too, and any account of the machine reads the arguments of a process.
 
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Seek, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{mpsc, Mutex, PoisonError};
 
+use command_fds::CommandFdExt;
 use tokio::process::{Child, Command};
 use tokio::runtime::Handle;
 
@@ -74,26 +70,26 @@ fn carry_out(order: Order) {
         answer,
     } = order;
     let _runtime = runtime.enter();
-    let started = handed(&super::seccomp::filter()).and_then(|filter| {
-        let options = handed(&one_after_the_other(options)?)?;
+    let started = descriptor_of(&super::seccomp::filter()).and_then(|filter| {
+        let options = descriptor_of(&one_after_the_other(options)?)?;
         bwrap
             .args(["--seccomp", &filter.as_raw_fd().to_string()])
             .args(["--args", &options.as_raw_fd().to_string()])
             .args(arguments)
+            .preserved_fds(vec![filter, options])
             .spawn()
     });
     // best-effort: a box that nobody waits for ends here, with the answer.
     let _ = answer.send(started);
 }
 
-/// `bytes` in a descriptor for the one `bwrap` that starts while this is open.
-fn handed(bytes: &[u8]) -> io::Result<File> {
-    // Without `CLOEXEC`, because this is the way it reaches `bwrap`.
-    let file = rustix::fs::memfd_create("for-bwrap", rustix::fs::MemfdFlags::empty())?;
+/// A descriptor that reads `bytes`, and that a program has only when it is handed over.
+fn descriptor_of(bytes: &[u8]) -> io::Result<OwnedFd> {
+    let file = rustix::fs::memfd_create("for-bwrap", rustix::fs::MemfdFlags::CLOEXEC)?;
     let mut file = File::from(file);
     file.write_all(bytes)?;
     file.rewind()?;
-    Ok(file)
+    Ok(file.into())
 }
 
 /// `options` as `bwrap --args` reads them, where a zero ends each one. An option with a zero inside

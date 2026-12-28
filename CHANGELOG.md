@@ -90,7 +90,8 @@ All notable product releases of Yunta are documented here.
 - A pattern of `permissions.read.deny` that matches a folder hides what is in it on macOS too, and a hidden file cannot be renamed to read it. Before, a command that knew the name of such a file read it.
 - What is hidden in your home answers that it does not exist, so a tool that looks for an optional file goes on without it.
 - On Linux the variables of a sandbox, with the keys of your providers, no longer travel in the arguments of its processes. Before, any account of the machine could read them there while the sandbox ran.
-- A sandbox of Linux inside a Docker container has devices of its own. Before, it used those of the container, the terminals of its other programs among them.
+- A sandbox no longer opens the terminal where you started Yunta. Before, every command in it could, to read and to write.
+- A sandbox of Linux has devices of its own also in a container that covers parts of `/proc`, as Docker does. Before, it used there those of the container, the terminals of its other programs among them.
 - On Linux a command that runs for a long time no longer ends with `signal: 9` when the daemon drops an idle thread.
 - `yunta init` proposes the caches of pip and pnpm where macOS keeps them.
 
@@ -110,7 +111,7 @@ All notable product releases of Yunta are documented here.
 - **Corrections:** pass `--follows` where you passed `--corrects`, and `follows` where a client sent `corrects` to `run.start`.
 - **Notes of a task:** a task in a run's view no longer has `carried_notes`. `run.thread` returns the notes of each answer in its decision.
 - **Reading outside your home:** with `permissions.read.mode: allowlist`, a session reads no directory at the top of the file system but the ones the operating system runs from. Mounted disks and directories of your own, such as `/Volumes` or `/data`, were readable. Name one in `permissions.read.allow` of a trusted layer if a session needs it.
-- **The GPU and other programs:** a sandbox of macOS no longer uses the GPU, nor a service that common tools do without, and one of Linux no longer reaches a program through its socket, such as the Nix daemon. Name what the work needs in `permissions.system.allow` of your own configuration. The output of a command that stops there says the name to write.
+- **The GPU and other programs:** a sandbox of macOS no longer uses the GPU, nor a service that common tools do without, and one of Linux no longer reaches a program through its socket, such as the Nix daemon, nor the devices of the Docker container it runs in. Name what the work needs in `permissions.system.allow` of your own configuration. The output of a command that stops there says the name to write.
 - **Settings of your tools:** a wide `scope`, such as `**` or `tree`, no longer includes them. Name the ones a step edits: `scope: ["src/**", ".vscode/**"]`.
 - **`pkill` and `pgrep` on macOS:** they stop in a sandbox, because they ask for the arguments of every program of yours. `killall NAME` ends what the command started.
 - **`bubblewrap`:** a sandbox of Linux that would see a Unix socket needs version 0.5 or later, and an older one is refused with that reason.
