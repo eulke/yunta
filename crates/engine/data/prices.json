@@ -1,5 +1,5 @@
 {
-  "checked_at": 1798374293944,
+  "checked_at": 1798480676809,
   "prices": {
     "chat-latest": {"rates":{"standard":{"input":"5","cache_read":"0.5","cache_write":"5","cache_write_1h":"5","output":"30"}}},
     "claude-fable-5": {"rates":{"standard":{"input":"10","cache_read":"1","cache_write":"12.5","cache_write_1h":"20","output":"50"}}},
