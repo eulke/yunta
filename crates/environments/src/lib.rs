@@ -1,7 +1,10 @@
 //! Ephemeral test environment lifecycle backed by the Docker/Podman Engine API (`bollard`),
 //! egress-blocked (`internal: true`) networks, OS-assigned `:0` ephemeral ports, real host-side
-//! TCP and Unix-domain [`crate::confinement::EnvEndpoint`] forwarders, TCP readiness polling,
-//! TTL expiration watchdog, and reset strategies.
+//! TCP and Unix-domain [`EnvEndpoint`] forwarders, TCP readiness polling, TTL expiration
+//! watchdog, and reset strategies.
+//!
+//! Not a box: these containers hold the services that a check talks to, and the check itself
+//! still runs in the box of `yunta-sandbox`, which opens for it the forwarders named here.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
@@ -28,7 +31,7 @@ use yunta_domain::environment::{
     EnvValidationError, EnvironmentSpec, DEFAULT_SERVICE_READINESS_TIMEOUT_SECS,
 };
 
-use crate::confinement::EnvEndpoint;
+use yunta_sandbox::confinement::EnvEndpoint;
 
 /// Default connection timeout in seconds for Docker/Podman Engine API requests.
 const ENGINE_API_TIMEOUT_SECS: u64 = 120;
@@ -1560,7 +1563,7 @@ mod tests {
         let image = std::env::var("YUNTA_LIVE_POSTGRES_IMAGE")
             .expect("set YUNTA_LIVE_POSTGRES_IMAGE to a digest-pinned local postgres image");
         let endpoint = ComposeBackend::detect_bollard_endpoint(
-            &crate::host_paths::HostPaths::from_process().home,
+            &yunta_sandbox::host_paths::HostPaths::from_process().home,
         )
         .expect("live Docker or Podman socket must be reachable");
 

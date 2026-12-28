@@ -1,7 +1,7 @@
 //! Codex CLI configuration and confinement profile.
 
 use crate::{
-    BaseUrlSetting, CliProfile, LightChoice, LoginFile, ManagedFiles, ManagedFormat, ManagedKey,
+    BaseUrlSetting, CliProfile, CommandEnv, LightChoice, LoginFile, ManagedFiles, ManagedFormat, ManagedKey,
     ManagedSettings, ModelApi, PersonalSwitch, ProviderKind, SkillDelivery, UnkeptConversation,
 };
 
@@ -43,6 +43,7 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     self_written: &[".codex/ipc/", ".codex/skills/"],
     skills: SkillDelivery::AppServerRoots,
     loopback_ipc: false,
+    command_env: Some(CommandEnv::Setting("shell_environment_policy.set")),
     base_url: Some(BaseUrlSetting::ModelProviderOverride),
     model_api: Some(ModelApi::OpenAiResponses),
     api_base_url: Some("https://api.openai.com/v1"),

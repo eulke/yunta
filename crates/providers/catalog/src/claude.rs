@@ -1,7 +1,7 @@
 //! Claude Code configuration and confinement profile.
 
 use crate::{
-    BaseUrlSetting, CliProfile, LightChoice, ManagedFiles, ManagedFormat, ManagedKey,
+    BaseUrlSetting, CliProfile, CommandEnv, LightChoice, ManagedFiles, ManagedFormat, ManagedKey,
     ManagedSettings, ModelApi, PersonalSwitch, ProviderKind, ReplaceableState, SkillDelivery,
     UnkeptConversation,
 };
@@ -30,6 +30,7 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     self_written: &[],
     skills: SkillDelivery::PluginDir,
     loopback_ipc: false,
+    command_env: Some(CommandEnv::Script("CLAUDE_ENV_FILE")),
     base_url: Some(BaseUrlSetting::Env("ANTHROPIC_BASE_URL")),
     model_api: Some(ModelApi::AnthropicMessages),
     api_base_url: None,

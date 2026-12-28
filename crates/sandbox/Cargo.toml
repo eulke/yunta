@@ -10,16 +10,14 @@ description = "Operating-system confinement (macOS Seatbelt and Linux bubblewrap
 [dependencies]
 aho-corasick.workspace = true
 base64.workspace = true
-bollard.workspace = true
 bytes.workspace = true
-bytesize.workspace = true
 directories.workspace = true
-futures-util.workspace = true
 getrandom.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+jiff.workspace = true
 path-clean.workspace = true
 regex = { workspace = true, features = ["perf", "unicode"] }
 rustls.workspace = true
@@ -38,9 +36,14 @@ yunta-domain.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["fs"] }
-rustix.workspace = true
+process-wrap.workspace = true
+reflink-copy.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 sysinfo.workspace = true
 walkdir.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+command-fds.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

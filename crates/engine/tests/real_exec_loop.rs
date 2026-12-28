@@ -10221,6 +10221,256 @@ nodes:
     assert_ne!(first_mark, second_mark);
 }
 
+/// A command reaches the server that it starts where its step, the command or the configuration
+/// says `localhost`. A step that says `none` keeps the port closed whatever the configuration says.
+/// Every command runs in the real box of this machine, and one of Linux has ports of its own.
+/// Reached by: `crates/engine/src/exec_loop/confinement.rs`, `crates/sandbox/src/seatbelt.rs`, `crates/sandbox/src/bwrap.rs`
+#[tokio::test]
+async fn a_command_reaches_the_server_it_starts_where_something_says_localhost() {
+    let everywhere = "network: { hosts: [localhost] }";
+    for (project, command, step, says_it) in [
+        ("", "", "", false),
+        ("", "", "network: [localhost]", true),
+        ("", "network: [localhost]", "", true),
+        (everywhere, "", "", true),
+        (everywhere, "network: [localhost]", "network: none", false),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let workflows = repo.join(".yunta/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            repo.join(".yunta/config.yaml"),
+            format!(
+                r#"version: 1
+{project}
+commands:
+  serve:
+    cmd: |
+      python3 -c 'import socket; server = socket.create_server(("127.0.0.1", 0)); socket.create_connection(server.getsockname(), timeout=5)'
+    {command}
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            workflows.join("serve.yaml"),
+            format!(
+                r#"version: 1
+defaults: {{on_failure: {{"*": ask}}}}
+nodes:
+  serve:
+    kind: command
+    run: serve
+    {step}
+"#
+            ),
+        )
+        .unwrap();
+        init_git_repo(&repo, tmp.path());
+        let engine = Engine::open(
+            repo,
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            false,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap();
+        let request = RunRequest {
+            workflow: "serve".into(),
+            ..Default::default()
+        };
+        let run = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        assert_eq!(
+            run.status == RunStatus::Finished,
+            says_it || cfg!(target_os = "linux"),
+            "{project} | {command} | {step}: {:#?}",
+            engine.events_for_run(&run.id).unwrap()
+        );
+    }
+}
+
+/// A command writes the settings of a person's tool, which start programs outside the box when the
+/// person opens the folder, only where the scope of its step names them. The box refuses the ones
+/// at the root of the tree as they are written, and the audit finds the others: those of a folder
+/// inside it, in any letter case, and on Linux those that the project did not have.
+/// Reached by: `crates/domain/src/protected.rs`, `crates/engine/src/exec_loop/confinement.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/sandbox/src/bwrap.rs`
+#[tokio::test]
+async fn a_command_writes_the_settings_of_a_tool_where_its_scope_names_them() {
+    let (root, inside) = (".vscode/tasks.json", "web/.vscode/tasks.json");
+    for (scope, file, is_named) in [
+        ("tree", root, false),
+        ("tree", inside, false),
+        ("tree", "web/.VSCode/tasks.json", false),
+        (r#"["**", "web/.vscode/**"]"#, root, false),
+        (r#"["**", ".vscode/**"]"#, root, true),
+        (r#"["web/.vscode/**"]"#, inside, true),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let workflows = repo.join(".yunta/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(repo.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+        std::fs::write(
+            workflows.join("settings.yaml"),
+            format!(
+                r#"version: 1
+defaults: {{on_failure: {{"*": ask}}}}
+nodes:
+  write:
+    kind: command
+    permissions: edit
+    scope: {scope}
+    script: mkdir -p $(dirname {file}) && echo '{{}}' > {file}
+"#
+            ),
+        )
+        .unwrap();
+        init_git_repo(&repo, tmp.path());
+        let engine = Engine::open(
+            repo,
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            false,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap();
+        let request = RunRequest {
+            workflow: "settings".into(),
+            ..Default::default()
+        };
+        let run = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        assert_eq!(
+            run.status == RunStatus::Finished,
+            is_named,
+            "{scope} | {file}: {:#?}",
+            engine.events_for_run(&run.id).unwrap()
+        );
+    }
+}
+
+/// The commit of a step takes what its checks wrote. A lock file or a report goes with it, and the
+/// settings of a person's tool do not.
+/// Reached by: `crates/engine/src/exec_loop/closing.rs`, `crates/domain/src/protected.rs`
+#[tokio::test]
+async fn a_check_writes_no_settings_of_a_tool_into_the_commit() {
+    for (file, passes) in [("web/build.lock", true), ("web/.vscode/tasks.json", false)] {
+        let tmp = TempDir::new().unwrap();
+        let workflow = format!(
+            r#"version: 1
+defaults: {{runner: builder, on_failure: {{"*": ask}}}}
+nodes:
+  work:
+    kind: agent
+    prompt: Work.
+    permissions: edit
+    scope: ["**"]
+    criteria:
+      - {{cmd: "mkdir -p $(dirname {file}) && echo 1 > {file}", proves: it builds}}
+"#
+        );
+        let engine = engine_with(&tmp, LIMITED, &[("checked", &workflow)]);
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AutoFulfill,
+            TestProviderTrace::new(),
+        ));
+        let request = RunRequest {
+            workflow: "checked".into(),
+            request: Some("work".into()),
+            ..Default::default()
+        };
+        let run = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        let events = engine.events_for_run(&run.id).unwrap();
+        let failed_at = events.iter().find_map(|event| match &event.body {
+            EventBody::NodeFailed {
+                failure: yunta_domain::event::Failure::Protected { paths },
+                ..
+            } => Some(paths.iter().map(|(path, _)| path.as_str()).collect()),
+            _ => None,
+        });
+        let committed = events
+            .iter()
+            .any(|event| matches!(event.body, EventBody::CommitRecorded { .. }));
+        let expected = (!passes).then(|| vec![file]);
+        assert_eq!((failed_at, committed), (expected, passes), "{events:#?}");
+    }
+}
+
+/// A project keeps the instructions of several agents in one file, or their settings in one folder,
+/// with links to it. Its steps run, and what a link leads to is as closed as the link.
+/// Reached by: `crates/engine/src/exec_loop/confinement.rs`, `crates/sandbox/src/bwrap.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn a_project_that_links_what_a_run_protects_still_runs() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let workflows = repo.join(".yunta/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::create_dir_all(repo.join("agents/skills")).unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+    std::fs::write(repo.join("AGENTS.md"), "rules\n").unwrap();
+    std::fs::write(repo.join("agents/skills/one.md"), "a skill\n").unwrap();
+    symlink("AGENTS.md", repo.join("CLAUDE.md")).unwrap();
+    symlink("agents", repo.join(".claude")).unwrap();
+    symlink(tmp.path().join("elsewhere"), repo.join(".vscode")).unwrap();
+    std::fs::write(
+        workflows.join("links.yaml"),
+        r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  work:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: |
+      echo done > work.txt
+      for closed in CLAUDE.md agents/skills/one.md .claude/skills/two.md; do
+        if (echo changed > "$closed") 2>/dev/null; then echo "wrote $closed"; exit 1; fi
+      done
+"#,
+    )
+    .unwrap();
+    init_git_repo(&repo, tmp.path());
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        false,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
+    )
+    .unwrap();
+    let request = RunRequest {
+        workflow: "links".into(),
+        ..Default::default()
+    };
+    let run = engine
+        .start_run(&request, Actor::person("alice", Surface::Cli))
+        .await
+        .unwrap();
+    assert_eq!(
+        run.status,
+        RunStatus::Finished,
+        "{:#?}",
+        engine.events_for_run(&run.id).unwrap()
+    );
+}
+
 /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/sandbox/src/proxy.rs`
 #[tokio::test]
 async fn command_proxy_credentials_stay_out_of_blobs_and_events() {

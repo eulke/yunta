@@ -1,24 +1,49 @@
-//! macOS Seatbelt confinement backend (`/usr/bin/sandbox-exec -p <profile>`).
+//! macOS confinement: `/usr/bin/sandbox-exec -D BOX=<name> -p <profile>`.
 //!
-//! Seatbelt evaluates rules in order with last-match wins. Note that macOS
-//! `sandbox-exec` requires `"localhost:<port>"` (not `"127.0.0.1:<port>"`) for
-//! loopback port allowlist rules.
+//! A profile is closed: what no rule opens is refused. `seatbelt/system.sbpl` holds what every box
+//! may do with macOS itself, and the words the other rules are written with. This module appends
+//! the services, the network and the files of one box. The last rule that matches decides, and its
+//! [`Limit`] is the one the system logs with the name of the box, so the order of the rules is part
+//! of what they say.
 //!
-//! Writable and readable entries are literal paths. A regex appears only for the
-//! temporary siblings of a replaceable file, written and read beside a literal grant
-//! on its target, and for leaf globs in `unreadable`. Opening the target's directory
-//! instead would let the process plant any file there. Both grants hold for regular
-//! files only: a symbolic link renamed over the target would send the next writer of
-//! that file, confined or not, to whatever the link names.
+//! # Opening something to every box
 //!
-//! Every path is granted by its canonical form, so a symbolic link standing at a writable
-//! root when the next launch canonicalizes it would hand that launch a grant on whatever
-//! the link names, the whole home included. Each writable root therefore carries a rule
-//! that refuses a symbolic link at the root itself, created there or renamed onto it.
-//! The rules follow every write allow, so a wider writable root that contains a narrower
-//! one cannot lift the narrower root's rule. Creating the root as a directory or a file,
-//! and writing beneath it, stay allowed; a link beneath a root is harmless, because the
-//! sandbox checks the path a write resolves to.
+//! A tool that runs outside a box and stops inside it met a refusal, and the log of the system has
+//! it: `log show --last 1m --predicate 'subsystem == "com.apple.sandbox.reporting"'`. When its limit
+//! is `system`, the entry goes in `system.sbpl`, with the tool that needs it. A tool often asks for
+//! more than it needs: take the entries away one at a time, and what stops nothing is refused `with
+//! no-report` instead. A service that opens programs, files or connections for whoever asks is never
+//! an entry, because it does so from outside the box.
+//!
+//! # Files
+//!
+//! Writable and readable entries are literal paths. A regex appears only for the temporary siblings
+//! of a replaceable file, written and read beside a literal grant on its target, and for leaf globs
+//! in `unreadable`. Opening the target's directory instead would let the process plant any file
+//! there. Both grants hold for regular files only: a symbolic link renamed over the target would
+//! send the next writer of that file, confined or not, to whatever the link names.
+//!
+//! Every path is granted by its canonical form, so a symbolic link standing at a writable root when
+//! the next launch canonicalizes it would hand that launch a grant on whatever the link names, the
+//! whole home included. Each writable root therefore carries a rule that refuses a symbolic link at
+//! the root itself, created there or renamed onto it. The rules follow every write allow, so a wider
+//! writable root that contains a narrower one cannot lift the narrower root's rule. Creating the
+//! root as a directory or a file, and writing beneath it, stay allowed; a link beneath a root is
+//! harmless, because the sandbox checks the path a write resolves to.
+//!
+//! A path that is hidden or protected inside a writable root is held in place with every directory
+//! above it, up to the root. A rule names a path, so a file under another name is out of its rule.
+//!
+//! # Network
+//!
+//! macOS knows two hosts, `*` and `localhost`, and `localhost` is every address of this machine. A
+//! box that may use local ports can therefore open a server that other machines reach, when the
+//! server listens on every address: no rule tells it from one on `127.0.0.1`.
+//!
+//! Every box of this machine shares its ports, with each other and with the programs of the
+//! person. One that may use local ports is for servers of its own, so the ports that somebody has
+//! when it starts are closed to it, to connect and to listen: a database, the Docker API, a server
+//! that another box left running. A program that starts to listen later can be reached.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -27,28 +52,30 @@ use crate::confinement::{
     canonicalize_best_effort, canonicalize_parent_preserving_leaf, intermediate_ancestors,
     intermediate_ancestors_preserving_leaf, is_leaf_glob, open_nofollow_regular_file,
     verify_declared_paths, verify_no_nested_writable_link, verify_no_protected_symlink_escapes,
-    Confinement, Network, ProxyEndpoint, SandboxError, WrappedCommand,
+    Confinement, Network, ProxyEndpoint, SandboxError, SystemPart, WrappedCommand,
 };
+use crate::ports::{ports_in_use, Port};
+use crate::refusal::Limit;
 use yunta_domain::launch::SandboxBackend;
 
 /// Path to the macOS Seatbelt launcher binary.
 pub const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
 
-/// Well-known host loopback service ports denied even when `loopback_ipc` is enabled
-/// unless explicitly owned by the session's own egress proxy or ephemeral environments.
-const DENIED_HOST_LOOPBACK_PORTS: &[u16] = &[
-    22, 80, 443, 2375, 2376, 3306, 5432, 6379, 8000, 8080, 8443, 9200, 11434, 27017,
-];
-
 /// What macOS keeps in `/var` for its own programs, readable where a box hides the rest of
 /// `/var`: the time zone, which developer tools `git` and `python3` stand for, and which shell
 /// `sh` is. Without them `git` does not run, and macOS asks the person at the screen to install
 /// the tools they have. All are links and tables of the system.
-const SYSTEM_PLACES: [&str; 3] = [
+pub(crate) const SYSTEM_PLACES: [&str; 3] = [
     "/private/var/db/timezone",
     "/private/var/db/xcode_select_link",
     "/private/var/select",
 ];
+
+/// Where every program of the person leaves what it needs for a while: copies of what they work
+/// on, sockets, the work of another agent. A box has a temporary directory of its own, so it reads
+/// none of this unless a rule of the person opens a place by its name.
+pub(crate) const TEMPORARY_OF_ALL: [&str; 3] =
+    ["/private/tmp", "/private/var/folders", "/private/var/tmp"];
 
 /// The list where the developer tools of macOS note which program each of them is: its file in the
 /// person's temporary directory, and the variable that puts it in another place. Every box has its
@@ -56,27 +83,184 @@ const SYSTEM_PLACES: [&str; 3] = [
 /// is not for a box to write: whatever it names is what `git` runs outside.
 const TOOLS_FOUND: &str = "xcrun_db";
 
-/// Renders the exact Seatbelt Scheme profile for `confinement`.
-pub fn render_profile(confinement: &Confinement) -> String {
-    render_profile_for(confinement, None)
+/// What every box may do with macOS itself, and the words its other rules are written with.
+const SYSTEM: &str = include_str!("seatbelt/system.sbpl");
+
+/// The parameter of a profile that holds the name the system logs its refusals under.
+const BOX: &str = "BOX";
+
+/// The service that checks the certificate of a server for the programs that leave it to macOS,
+/// as those written in Go and Swift. To check one it may fetch an address the certificate names,
+/// from outside the box, so only a box with a network asks it.
+const TRUST_SERVICE: &str = "com.apple.trustd.agent";
+
+/// The rules of one box, in the order macOS reads them.
+struct Profile(String);
+
+impl Profile {
+    /// Adds the rule `(verb filters...)`. A rule with no filter is about everything.
+    fn rule(&mut self, verb: &str, filters: &str) {
+        self.0.push('(');
+        self.0.push_str(verb);
+        if !filters.is_empty() {
+            self.0.push(' ');
+            self.0.push_str(filters);
+        }
+        self.0.push_str(")\n");
+    }
+
+    fn allow(&mut self, operations: &str, filters: &str) {
+        self.rule(&format!("allow {operations}"), filters);
+    }
+
+    fn deny(&mut self, limit: Limit, operations: &str, filters: &str) {
+        self.rule(
+            &format!("deny {operations} (refused \"{}\")", limit.word()),
+            filters,
+        );
+    }
+
+    /// Refuses to write at `filter`, for the reason `limit`.
+    fn keep(&mut self, limit: Limit, filter: &str) {
+        self.rule(&format!("keep \"{}\"", limit.word()), filter);
+    }
+
+    /// Lets a program go through `link` to what it leads to, which has a rule of its own. macOS
+    /// asks whether a file exists by the name it was given, so the names below are open too.
+    fn follow(&mut self, link: &Path) {
+        self.rule("show", &at(link));
+        self.rule("cross", &below(link));
+    }
 }
 
-/// Renders the Seatbelt Scheme profile for `confinement`, optionally allowing read access
-/// to an absolute `program` binary (so binaries built inside `$HOME` still execute under
-/// private-home confinement without exposing `$HOME`).
-pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> String {
-    let mut lines = vec!["(version 1)".to_string(), "(allow default)".to_string()];
+/// `path` and everything below it.
+fn below(path: &Path) -> String {
+    format!("(subpath \"{}\")", escape_scheme(path))
+}
 
-    let mut own_loopback_ports: BTreeSet<u16> = BTreeSet::new();
-    if let Network::Proxy(ProxyEndpoint::LoopbackTcp { port, .. }) = &confinement.network {
-        own_loopback_ports.insert(*port);
-    }
-    for ep in &confinement.env_endpoints {
-        if let Some(port) = ep.loopback_port {
-            own_loopback_ports.insert(port);
+/// `path` alone.
+fn at(path: &Path) -> String {
+    format!("(literal \"{}\")", escape_scheme(path))
+}
+
+/// Every name `glob` matches, when its leaf has a `*`.
+fn matching(glob: &Path) -> Option<String> {
+    leaf_glob_seatbelt_regex(glob).map(|rx| format!("(regex #\"{rx}$\")"))
+}
+
+/// Every name `glob` matches, and everything below it.
+fn matching_or_below(glob: &Path) -> Option<String> {
+    leaf_glob_seatbelt_regex(glob).map(|rx| format!("(regex #\"{rx}(/|$)\")"))
+}
+
+/// A port of this machine, or all of them.
+fn on_this_machine(port: impl std::fmt::Display) -> String {
+    format!("\"localhost:{port}\"")
+}
+
+/// Whoever has `port` of this machine.
+fn port_filter(port: impl std::fmt::Display) -> String {
+    format!("(remote ip {})", on_this_machine(port))
+}
+
+fn depth(path: &Path) -> usize {
+    path.components().count()
+}
+
+/// The paths of a confinement by the names macOS checks, with every link followed.
+struct Places {
+    tree: PathBuf,
+    scratch: Option<PathBuf>,
+    writable: Vec<PathBuf>,
+    readable: Vec<PathBuf>,
+    hidden: Vec<PathBuf>,
+    /// Hidden names with a `*` in their leaf, as written.
+    hidden_globs: Vec<PathBuf>,
+}
+
+impl Places {
+    fn of(confinement: &Confinement) -> Self {
+        let real = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            paths.iter().map(|p| canonicalize_best_effort(p)).collect()
+        };
+        let readable = real(&confinement.readable);
+        let (globs, whole): (Vec<PathBuf>, Vec<PathBuf>) = confinement
+            .unreadable
+            .iter()
+            .cloned()
+            .partition(|path| is_leaf_glob(path));
+        let mut hidden = real(&whole);
+        hidden.extend(
+            TEMPORARY_OF_ALL
+                .iter()
+                .map(PathBuf::from)
+                .filter(|place| !readable.contains(place)),
+        );
+        Self {
+            tree: canonicalize_best_effort(&confinement.tree),
+            scratch: confinement
+                .session_dir
+                .as_deref()
+                .map(canonicalize_best_effort),
+            writable: real(&confinement.writable),
+            readable,
+            hidden,
+            hidden_globs: globs,
         }
     }
 
+    /// The folders of the box itself.
+    fn own(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.tree).chain(&self.scratch)
+    }
+}
+
+/// Renders the exact Seatbelt Scheme profile for `confinement`, on a machine where nobody listens.
+pub fn render_profile(confinement: &Confinement) -> String {
+    profile_of(confinement, None, &BTreeSet::new()).0
+}
+
+/// The profile of `confinement`, which may read `program`: a binary that was built inside `$HOME`
+/// runs in a box that hides it. Somebody has each port of `taken`.
+fn profile_of(
+    confinement: &Confinement,
+    program: Option<&Path>,
+    taken: &BTreeSet<Port>,
+) -> Profile {
+    let places = Places::of(confinement);
+    let mut profile = Profile(SYSTEM.to_string());
+    network(&mut profile, confinement, &places, taken);
+    writes(&mut profile, confinement, &places);
+    reads(&mut profile, confinement, &places, program);
+    system(&mut profile, confinement);
+    profile
+}
+
+/// Nothing of the network, then the ports and sockets of the confinement one by one, and the
+/// sockets that the box makes in its own folders. Somebody has each port of `taken`.
+///
+/// How a rule is written decides whether macOS holds it. With `localhost:*` open, a rule against
+/// one port closes it only after a rule against every address, and with one port and one direction
+/// in each rule. Written as one rule for all the ports, or as an exception of the opening, it
+/// closes some and says nothing about the others.
+fn network(
+    profile: &mut Profile,
+    confinement: &Confinement,
+    places: &Places,
+    taken: &BTreeSet<Port>,
+) {
+    if confinement.network != Network::None {
+        let service = format!("(global-name \"{TRUST_SERVICE}\")");
+        profile.allow("mach-lookup", &service);
+    }
+    let mut own_ports: BTreeSet<u16> = confinement
+        .env_endpoints
+        .iter()
+        .filter_map(|endpoint| endpoint.loopback_port)
+        .collect();
+    if let Network::Proxy(ProxyEndpoint::LoopbackTcp { port, .. }) = &confinement.network {
+        own_ports.insert(*port);
+    }
     let pinned_ports: BTreeSet<u16> = confinement
         .pinned_loopback
         .iter()
@@ -85,352 +269,257 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
         .collect();
 
     if confinement.loopback_ipc {
-        // macOS Seatbelt ignores per-port `(deny network-outbound (remote ip "localhost:<port>"))`
-        // rules if preceded by a blanket `(deny network*)` + `(allow ... "localhost:*")`; scoping
-        // each operation explicitly keeps external IPv4/IPv6/UDP, undeclared Unix sockets, AND
-        // denied loopback ports kernel-enforced with `EPERM`.
-        lines.push("(deny network-bind)".to_string());
-        lines.push("(deny network-inbound)".to_string());
-        lines.push("(allow network-bind (local ip \"localhost:*\"))".to_string());
-        lines.push("(allow network-inbound (local ip \"localhost:*\"))".to_string());
-        lines.push("(deny network-outbound (remote unix-socket))".to_string());
-        lines.push("(deny network-outbound (remote ip \"*:*\"))".to_string());
-        lines.push("(allow network-outbound (remote ip \"localhost:*\"))".to_string());
-        let mut denied_ports: BTreeSet<u16> = DENIED_HOST_LOOPBACK_PORTS
-            .iter()
-            .copied()
-            .filter(|port| !pinned_ports.contains(port))
-            .collect();
-        denied_ports.extend(confinement.denied_loopback_ports.iter().copied());
-        for port in denied_ports {
-            if !own_loopback_ports.contains(&port) {
-                lines.push(format!(
-                    "(deny network-outbound (remote ip \"localhost:{port}\"))"
-                ));
-            }
+        let any = "(local ip \"localhost:*\")";
+        profile.deny(Limit::Network, "network-bind network-inbound", "");
+        profile.allow("network-bind network-inbound", any);
+        profile.deny(Limit::Network, "network-outbound", "(remote unix-socket)");
+        profile.deny(Limit::Network, "network-outbound", "(remote ip \"*:*\")");
+        profile.allow("network-outbound", &port_filter("*"));
+        for port in &confinement.denied_loopback_ports {
+            profile.rule("taken", &format!("ip {}", on_this_machine(port)));
+        }
+        for port in taken {
+            let (protocol, number) = match port {
+                Port::Tcp(number) => ("tcp", number),
+                Port::Udp(number) => ("udp", number),
+            };
+            profile.rule("taken", &format!("{protocol} {}", on_this_machine(number)));
         }
     } else {
-        // Network: deny all by default, then allow only proxy port, pinned loopback gateways,
-        // env endpoints, and allowed Unix sockets.
-        lines.push("(deny network*)".to_string());
-        if let Network::Proxy(ProxyEndpoint::LoopbackTcp { port, .. }) = &confinement.network {
-            lines.push(format!(
-                "(allow network-outbound (remote ip \"localhost:{port}\"))"
-            ));
-        }
-        for port in &pinned_ports {
-            lines.push(format!(
-                "(allow network-outbound (remote ip \"localhost:{port}\"))"
-            ));
-        }
+        profile.deny(Limit::Network, "network*", "");
+    }
+    for port in own_ports.union(&pinned_ports) {
+        profile.allow("network-outbound", &port_filter(port));
     }
 
-    for ep in &confinement.env_endpoints {
-        if let Some(port) = ep.loopback_port {
-            lines.push(format!(
-                "(allow network-outbound (remote ip \"localhost:{port}\"))"
-            ));
+    // Every program of Apple tries the old log first.
+    profile.rule(
+        "deny network-outbound (with no-report)",
+        &at(Path::new("/private/var/run/syslog")),
+    );
+    let endpoints = confinement.env_endpoints.iter().map(|ep| &ep.socket_path);
+    for socket in endpoints.chain(&confinement.sockets) {
+        profile.allow("network-outbound", &at(&canonicalize_best_effort(socket)));
+    }
+    for folder in places.own() {
+        profile.allow(
+            "network-bind network-inbound network-outbound",
+            &below(folder),
+        );
+    }
+}
+
+/// Nothing, then the devices and the folders the box may write, less what it hides or protects
+/// inside them. A path refused inside a writable folder has its parents held in place too:
+/// a parent under another name would take the path out of its rule.
+fn writes(profile: &mut Profile, confinement: &Confinement, places: &Places) {
+    profile.deny(Limit::Write, "file-write*", "");
+    for device in ["/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"] {
+        profile.allow("file-write*", &at(Path::new(device)));
+    }
+    profile.allow(
+        "file-write*",
+        "(literal \"/dev/ptmx\") (regex #\"^/dev/fd/\")",
+    );
+    profile.allow(
+        "file-write*",
+        "(require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\"))",
+    );
+
+    // Shallowest first, so that a folder of the box inside a hidden place stays writable.
+    let mut folders: Vec<(usize, bool, String)> = Vec::new();
+    for root in &places.writable {
+        folders.push((depth(root), false, below(root)));
+        for hidden in &places.hidden {
+            if hidden != root && hidden.starts_with(root) {
+                folders.push((depth(hidden), true, below(hidden)));
+                let parents = intermediate_ancestors(root, hidden);
+                folders.extend(parents.iter().map(|dir| (depth(dir), true, at(dir))));
+            }
         }
-        let sock = canonicalize_best_effort(&ep.socket_path);
-        lines.push(format!(
-            "(allow network-outbound (literal \"{}\"))",
-            escape_scheme(&sock)
-        ));
+        for glob in &places.hidden_globs {
+            let Some((parent, filter)) = glob.parent().zip(matching_or_below(glob)) else {
+                continue;
+            };
+            let parent = canonicalize_best_effort(parent);
+            if parent.starts_with(root) {
+                let inside = parent.join("inside");
+                folders.push((depth(&inside), true, filter));
+                let parents = intermediate_ancestors(root, &inside);
+                folders.extend(parents.iter().map(|dir| (depth(dir), true, at(dir))));
+            }
+        }
     }
-
-    for sock in &confinement.sockets {
-        let canon = canonicalize_best_effort(sock);
-        lines.push(format!(
-            "(allow network-outbound (literal \"{}\"))",
-            escape_scheme(&canon)
-        ));
-    }
-
-    // Writes: deny all, allow standard devices + declared writable paths, then deny protected paths
-    // and their intermediate ancestors (blocking `rename` of parent directories).
-    lines.push("(deny file-write*)".to_string());
-    lines.push("(allow file-write* (literal \"/dev/null\"))".to_string());
-    lines.push("(allow file-write* (literal \"/dev/zero\"))".to_string());
-    lines.push("(allow file-write* (literal \"/dev/tty\"))".to_string());
-    lines.push("(allow file-write* (literal \"/dev/dtracehelper\"))".to_string());
-    lines.push("(allow file-write* (regex #\"^/dev/fd/\"))".to_string());
-
-    let mut canon_writable: Vec<PathBuf> = Vec::new();
-    for w in &confinement.writable {
-        let canon = canonicalize_best_effort(w);
-        lines.push(format!(
-            "(allow file-write* (subpath \"{}\"))",
-            escape_scheme(&canon)
-        ));
-        canon_writable.push(canon);
+    folders.sort();
+    folders.dedup();
+    for (_, hidden, filter) in &folders {
+        if *hidden {
+            profile.keep(Limit::Hidden, filter);
+        } else {
+            profile.allow("file-write*", filter);
+        }
     }
 
     // A replaceable file opens its literal target and its sibling temporary names, never the
     // directory: the rename lands only on the target, and no other name can be created there.
     // `vnode-type` keeps both regular files, so neither a symbolic link nor a directory can be
     // created at those names or renamed onto them from a writable path.
-    let mut canon_replaceable: Vec<PathBuf> = Vec::new();
     for file in &confinement.replaceable {
-        let canon = canonicalize_best_effort(&file.target);
-        lines.push(format!(
-            "(allow file-write* (require-all (literal \"{}\") (vnode-type REGULAR-FILE)))",
-            escape_scheme(&canon)
-        ));
-        if let Some(rx) = leaf_glob_seatbelt_regex(&file.temporary) {
-            lines.push(format!(
-                "(allow file-write* (require-all (regex #\"{rx}\") (vnode-type REGULAR-FILE)))"
-            ));
+        let target = at(&canonicalize_best_effort(&file.target));
+        for names in [Some(target), matching(&file.temporary)]
+            .into_iter()
+            .flatten()
+        {
+            profile.allow(
+                "file-write*",
+                &format!("(require-all {names} (vnode-type REGULAR-FILE))"),
+            );
         }
-        canon_replaceable.push(canon);
     }
 
-    for root in &canon_writable {
-        lines.push(format!(
-            "(deny file-write* (require-all (literal \"{}\") (vnode-type SYMLINK)))",
-            escape_scheme(root)
-        ));
+    for root in &places.writable {
+        profile.keep(
+            Limit::Link,
+            &format!("(require-all {} (vnode-type SYMLINK))", at(root)),
+        );
     }
 
-    for p in &confinement.protected {
-        let lexical = canonicalize_parent_preserving_leaf(p);
-        let canon = canonicalize_best_effort(p);
-        lines.push(format!(
-            "(deny file-write* (subpath \"{}\"))",
-            escape_scheme(&lexical)
-        ));
-        for w in &canon_writable {
-            for ancestor in intermediate_ancestors_preserving_leaf(w, &lexical) {
-                lines.push(format!(
-                    "(deny file-write* (literal \"{}\"))",
-                    escape_scheme(&ancestor)
-                ));
+    for path in &confinement.protected {
+        let lexical = canonicalize_parent_preserving_leaf(path);
+        let real = canonicalize_best_effort(path);
+        profile.keep(Limit::Protected, &below(&lexical));
+        for root in &places.writable {
+            for dir in intermediate_ancestors_preserving_leaf(root, &lexical) {
+                profile.keep(Limit::Protected, &at(&dir));
             }
         }
-        if canon != lexical {
-            lines.push(format!(
-                "(deny file-write* (subpath \"{}\"))",
-                escape_scheme(&canon)
-            ));
-            for w in &canon_writable {
-                for ancestor in intermediate_ancestors(w, &canon) {
-                    lines.push(format!(
-                        "(deny file-write* (literal \"{}\"))",
-                        escape_scheme(&ancestor)
-                    ));
+        if real != lexical {
+            profile.keep(Limit::Protected, &below(&real));
+            for root in &places.writable {
+                for dir in intermediate_ancestors(root, &real) {
+                    profile.keep(Limit::Protected, &at(&dir));
                 }
             }
         }
     }
+}
 
-    // Reads and metadata: order rules strictly by canonical path depth (shallowest first,
-    // deny winning equal-depth ties) so deeper allows (`tree`, `session_dir`, `knowledge_ro`)
-    // remain accessible beneath an unreadable `data_dir` (even when `read.allow` opens `~`)
-    // while deeper denies (`read.deny`, credential files, `loads: run`) still override enclosing
-    // allowed directories.
-    let canon_tree = canonicalize_best_effort(&confinement.tree);
-    let temporary_globs: Vec<&Path> = confinement
+/// Everything, less what the box hides, shallowest first with the hidden last at one depth: the
+/// tree and the scratch directory stay open beneath a hidden data directory, even when
+/// `read.allow` opens `~`, and a credential stays hidden inside a folder that is open.
+fn reads(
+    profile: &mut Profile,
+    confinement: &Confinement,
+    places: &Places,
+    program: Option<&Path>,
+) {
+    let targets: Vec<PathBuf> = confinement
+        .replaceable
+        .iter()
+        .map(|file| canonicalize_best_effort(&file.target))
+        .collect();
+    let temporaries: Vec<&Path> = confinement
         .replaceable
         .iter()
         .map(|file| file.temporary.as_path())
         .collect();
-    let canon_readable: Vec<PathBuf> = confinement
-        .readable
+    let system_places: Vec<PathBuf> = SYSTEM_PLACES
         .iter()
-        .map(|r| canonicalize_best_effort(r))
+        .map(PathBuf::from)
+        .filter(|place| places.hidden.iter().any(|root| place.starts_with(root)))
         .collect();
-    let canon_session_dir = confinement
-        .session_dir
-        .as_deref()
-        .map(canonicalize_best_effort);
-    let mut unreadable_globs: Vec<PathBuf> = Vec::new();
-    let mut canon_unreadable: Vec<PathBuf> = Vec::new();
-    for u in &confinement.unreadable {
-        if is_leaf_glob(u) {
-            if !unreadable_globs.contains(u) {
-                unreadable_globs.push(u.clone());
-            }
-        } else {
-            canon_unreadable.push(canonicalize_best_effort(u));
-        }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    enum ReadRuleKind {
-        Allow = 0,
-        Deny = 1,
-    }
-
-    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-    enum ReadRuleTarget {
-        Subpath(PathBuf),
-        Literal(PathBuf),
-        Regex(String),
-    }
-
-    let mut read_rules: Vec<(usize, ReadRuleKind, ReadRuleTarget)> = Vec::new();
-    let push_subpath = |rules: &mut Vec<(usize, ReadRuleKind, ReadRuleTarget)>,
-                        kind: ReadRuleKind,
-                        path: PathBuf| {
-        let depth = path.components().count();
-        rules.push((depth, kind, ReadRuleTarget::Subpath(path)));
-    };
-    let push_glob = |rules: &mut Vec<(usize, ReadRuleKind, ReadRuleTarget)>,
-                     kind: ReadRuleKind,
-                     glob: &Path| {
-        if let (Some(parent), Some(rx)) = (glob.parent(), leaf_glob_seatbelt_regex(glob)) {
-            let depth = canonicalize_best_effort(parent)
-                .components()
-                .count()
-                .saturating_add(1);
-            rules.push((depth, kind, ReadRuleTarget::Regex(rx)));
-        }
+    let folders = || {
+        places
+            .own()
+            .chain(&places.readable)
+            .chain(&places.writable)
+            .chain(&system_places)
     };
 
-    push_subpath(&mut read_rules, ReadRuleKind::Allow, canon_tree.clone());
-    if let Some(ref sd) = canon_session_dir {
-        push_subpath(&mut read_rules, ReadRuleKind::Allow, sd.clone());
-    }
-    for r in &canon_readable {
-        push_subpath(&mut read_rules, ReadRuleKind::Allow, r.clone());
-    }
-    for w in &canon_writable {
-        push_subpath(&mut read_rules, ReadRuleKind::Allow, w.clone());
-    }
-    for target in &canon_replaceable {
-        let depth = target.components().count();
-        read_rules.push((
-            depth,
-            ReadRuleKind::Allow,
-            ReadRuleTarget::Literal(target.clone()),
-        ));
-    }
-    for glob in &temporary_globs {
-        push_glob(&mut read_rules, ReadRuleKind::Allow, glob);
-    }
-    let mut system_places = SYSTEM_PLACES.map(PathBuf::from).to_vec();
-    system_places.retain(|place| canon_unreadable.iter().any(|root| place.starts_with(root)));
-    for place in &system_places {
-        push_subpath(&mut read_rules, ReadRuleKind::Allow, place.clone());
-    }
-    for u in &canon_unreadable {
-        push_subpath(&mut read_rules, ReadRuleKind::Deny, u.clone());
-    }
-    for glob in &unreadable_globs {
-        push_glob(&mut read_rules, ReadRuleKind::Deny, glob);
-    }
-    read_rules.sort();
-    read_rules.dedup();
-
-    for (_, kind, target) in &read_rules {
-        let verb = match kind {
-            ReadRuleKind::Allow => "allow",
-            ReadRuleKind::Deny => "deny",
-        };
-        match target {
-            ReadRuleTarget::Subpath(path) => {
-                let escaped = escape_scheme(path);
-                lines.push(format!("({verb} file-read-data (subpath \"{escaped}\"))"));
-                lines.push(format!(
-                    "({verb} file-read-metadata (subpath \"{escaped}\"))"
-                ));
-            }
-            ReadRuleTarget::Literal(path) => {
-                let escaped = escape_scheme(path);
-                lines.push(format!("({verb} file-read-data (literal \"{escaped}\"))"));
-                lines.push(format!(
-                    "({verb} file-read-metadata (literal \"{escaped}\"))"
-                ));
-            }
-            ReadRuleTarget::Regex(rx) => {
-                lines.push(format!("({verb} file-read-data (regex #\"{rx}\"))"));
-                lines.push(format!("({verb} file-read-metadata (regex #\"{rx}\"))"));
-            }
+    let mut rules: Vec<(usize, bool, String)> = Vec::new();
+    rules.extend(folders().map(|path| (depth(path), false, below(path))));
+    rules.extend(targets.iter().map(|path| (depth(path), false, at(path))));
+    rules.extend(places.hidden.iter().map(|p| (depth(p), true, below(p))));
+    let shown = temporaries.iter();
+    let shown = shown.map(|glob| (*glob, false, matching(glob)));
+    let hidden = places.hidden_globs.iter();
+    let hidden = hidden.map(|glob| (glob.as_path(), true, matching_or_below(glob)));
+    for (glob, is_hidden, filter) in shown.chain(hidden) {
+        if let Some((parent, filter)) = glob.parent().zip(filter) {
+            let leaf = depth(&canonicalize_best_effort(parent)).saturating_add(1);
+            rules.push((leaf, is_hidden, filter));
         }
     }
+    rules.sort();
+    rules.dedup();
+    for (_, hidden, filter) in &rules {
+        profile.rule(if *hidden { "hide" } else { "show" }, filter);
+    }
 
-    // Collect literal paths for allowed binaries and sockets so they remain readable and
-    // stat-able even under an unreadable `$HOME`, `/tmp`, or `data_dir`.
-    let mut literal_allows: Vec<PathBuf> = Vec::new();
-    for extra_bin in [program, confinement.helper_binary.as_deref()]
+    let mut files: Vec<PathBuf> = Vec::new();
+    for binary in [program, confinement.helper_binary.as_deref()]
         .into_iter()
         .flatten()
+        .filter(|binary| binary.is_absolute())
     {
-        if extra_bin.is_absolute() {
-            let canon = canonicalize_best_effort(extra_bin);
-            literal_allows.push(canon);
-            if extra_bin
-                != literal_allows
-                    .last()
-                    .map(PathBuf::as_path)
-                    .unwrap_or(extra_bin)
-            {
-                literal_allows.push(extra_bin.to_path_buf());
-            }
+        let real = canonicalize_best_effort(binary);
+        if binary != real {
+            files.push(binary.to_path_buf());
         }
+        files.push(real);
     }
-    for sock in &confinement.sockets {
-        literal_allows.push(canonicalize_best_effort(sock));
-    }
-    for ep in &confinement.env_endpoints {
-        literal_allows.push(canonicalize_best_effort(&ep.socket_path));
-    }
+    files.extend(confinement.named_places());
+    let links: Vec<PathBuf> = confinement
+        .links_to_what_it_shows()
+        .into_iter()
+        .filter(|link| places.hidden.iter().any(|root| link.starts_with(root)))
+        .collect();
 
-    // Allow `file-read-metadata` on exact (`literal`) ancestor directories of every allowed
-    // path so `getcwd`, `realpath`, and directory traversal succeed without exposing sibling
-    // files or directory listings under `$HOME` (`file-read-data` stays denied).
-    let mut traversal_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
-    let collect_ancestors = |target: &Path, out: &mut BTreeSet<PathBuf>| {
-        let mut cur = target.parent();
-        while let Some(anc) = cur {
-            if anc.as_os_str().is_empty() || anc == Path::new("/") {
-                break;
-            }
-            out.insert(anc.to_path_buf());
-            cur = anc.parent();
-        }
-    };
-    collect_ancestors(&canon_tree, &mut traversal_ancestors);
-    if let Some(ref sd) = canon_session_dir {
-        collect_ancestors(sd, &mut traversal_ancestors);
+    // The parents of all that is open can be crossed and not listed: `getcwd` and `realpath` ask
+    // about each one.
+    let siblings = temporaries.iter().filter_map(|glob| glob.parent());
+    let inside: Vec<PathBuf> = siblings
+        .map(|dir| canonicalize_best_effort(dir).join("inside"))
+        .collect();
+    let parents: BTreeSet<&Path> = folders()
+        .chain(&targets)
+        .chain(&files)
+        .chain(&links)
+        .chain(&inside)
+        .flat_map(|path| path.ancestors().skip(1))
+        .filter(|dir| !dir.as_os_str().is_empty() && *dir != Path::new("/"))
+        .chain(TEMPORARY_OF_ALL.iter().map(Path::new))
+        .collect();
+    for dir in parents {
+        profile.rule("cross", &at(dir));
     }
-    for r in &canon_readable {
-        collect_ancestors(r, &mut traversal_ancestors);
+    for file in &files {
+        profile.rule("show", &at(file));
     }
-    for place in &system_places {
-        collect_ancestors(place, &mut traversal_ancestors);
+    for link in &links {
+        profile.follow(link);
     }
-    for w in &canon_writable {
-        collect_ancestors(w, &mut traversal_ancestors);
-    }
-    for target in &canon_replaceable {
-        collect_ancestors(target, &mut traversal_ancestors);
-    }
-    for lit in &literal_allows {
-        collect_ancestors(lit, &mut traversal_ancestors);
-    }
-    for glob in &temporary_globs {
-        if let Some(parent) = glob.parent() {
-            let canon_parent = canonicalize_best_effort(parent);
-            traversal_ancestors.insert(canon_parent.clone());
-            collect_ancestors(&canon_parent, &mut traversal_ancestors);
-        }
-    }
-    for anc in traversal_ancestors {
-        lines.push(format!(
-            "(allow file-read-metadata (literal \"{}\"))",
-            escape_scheme(&anc)
-        ));
-    }
+    // The language of the person, which every program of Apple asks for and does without.
+    profile.rule(
+        "deny file-read* (with no-report)",
+        "(regex #\"/\\.CFUserTextEncoding$\")",
+    );
+}
 
-    for lit in literal_allows {
-        let escaped = escape_scheme(&lit);
-        lines.push(format!("(allow file-read-data (literal \"{escaped}\"))"));
-        lines.push(format!(
-            "(allow file-read-metadata (literal \"{escaped}\"))"
-        ));
+/// What a person lets the box use of this machine, over all that the other rules close.
+fn system(profile: &mut Profile, confinement: &Confinement) {
+    for place in confinement.system_paths() {
+        profile.rule("use-at", &format!("\"{}\"", escape_scheme(&place)));
     }
-
-    lines.join("\n") + "\n"
+    for part in &confinement.system {
+        let SystemPart::Name(name) = part else {
+            continue;
+        };
+        let (word, name) = name
+            .strip_suffix('*')
+            .map_or(("use", name.as_str()), |start| ("use-all", start));
+        profile.rule(word, &format!("\"{}\"", escape_scheme(Path::new(name))));
+    }
 }
 
 /// Wraps `(program, args)` in `/usr/bin/sandbox-exec -p <profile>`.
@@ -459,17 +548,20 @@ pub(crate) fn wrap_with_alias(
             remediation: "macOS confinement requires `/usr/bin/sandbox-exec`".to_string(),
         });
     }
-    let mut profile = render_profile_for(confinement, Some(program));
-    // Allow traversal of the link itself. All subtree grants name its fresh target.
+    let taken = if confinement.loopback_ipc {
+        yunta_blocking::run(ports_in_use)?
+    } else {
+        BTreeSet::new()
+    };
+    let mut profile = profile_of(confinement, Some(program), &taken);
     if let Some(alias) = cache_alias {
-        profile.push_str(&format!(
-            "(allow file-read-data file-read-metadata (literal \"{}\"))\n",
-            escape_scheme(alias)
-        ));
+        profile.follow(alias);
     }
-    let mut wrapped_args = Vec::with_capacity(args.len() + 3);
+    let mut wrapped_args = Vec::with_capacity(args.len() + 5);
+    wrapped_args.push("-D".to_string());
+    wrapped_args.push(format!("{BOX}={}", confinement.name()));
     wrapped_args.push("-p".to_string());
-    wrapped_args.push(profile);
+    wrapped_args.push(profile.0);
     wrapped_args.push(program.to_string_lossy().into_owned());
     wrapped_args.extend(args.iter().cloned());
     let mut env = confinement.env.clone();
@@ -479,8 +571,9 @@ pub(crate) fn wrap_with_alias(
     }
 
     Ok(WrappedCommand {
-        cache: None,
+        belongings: Vec::new(),
         program: bin,
+        options: Vec::new(),
         args: wrapped_args,
         env,
         cwd: canonicalize_best_effort(&confinement.tree),
@@ -524,6 +617,7 @@ fn escape_scheme(path: &Path) -> String {
     out
 }
 
+/// The start of a path up to a leaf that the leaf glob `path` matches.
 fn leaf_glob_seatbelt_regex(path: &Path) -> Option<String> {
     let parent = path.parent()?;
     let leaf = path.file_name()?.to_str()?;
@@ -544,7 +638,6 @@ fn leaf_glob_seatbelt_regex(path: &Path) -> Option<String> {
             push_scheme_regex_escaped(ch.encode_utf8(&mut buf), &mut out);
         }
     }
-    out.push('$');
     Some(out)
 }
 
@@ -572,6 +665,25 @@ mod tests {
     use crate::confinement::ReplaceableFile;
     use std::collections::BTreeMap;
 
+    /// Whatever no rule opens is refused, and each refusal says which limit decided it.
+    #[test]
+    fn the_fixed_rules_close_the_default_and_name_known_limits() {
+        let rules: Vec<&str> = SYSTEM
+            .lines()
+            .filter(|line| !line.trim_start().starts_with(';'))
+            .collect();
+        let rules = rules.join("\n");
+        assert!(rules.contains("(deny default (refused \"system\"))"));
+        assert!(!rules.contains("(allow default"));
+        let named: BTreeSet<&str> = rules
+            .split("(refused \"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        let known: BTreeSet<&str> = Limit::ALL.iter().map(|limit| limit.word()).collect();
+        assert!(named.is_subset(&known), "{named:?} is not all in {known:?}");
+    }
+
     #[test]
     fn renders_localhost_port_rule_and_protected_ancestors() {
         let conf = Confinement {
@@ -585,6 +697,7 @@ mod tests {
                 token: "tok".to_string(),
             }),
             sockets: vec![PathBuf::from("/tmp/s/run.sock")],
+            system: Vec::new(),
             env_endpoints: vec![],
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -597,14 +710,15 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:43210\"))"));
         assert!(!profile.contains("127.0.0.1:43210"));
-        assert!(profile.contains("(deny file-write* (literal \""));
-        assert!(profile.contains("(deny file-read-data (subpath \""));
-        assert!(profile.contains("(allow file-read-data (subpath \""));
+        assert!(profile.contains("(keep \"protected\" (literal \""));
+        assert!(profile.contains("(hide (subpath \""));
+        assert!(profile.contains("(show (subpath \""));
     }
 
     #[test]
@@ -636,6 +750,7 @@ mod tests {
             ],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -648,35 +763,34 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
         let deny_yunta = profile
-            .rfind("(deny file-read-data (subpath \"/Users/alice/.yunta\"))")
+            .rfind("(hide (subpath \"/Users/alice/.yunta\"))")
             .expect("yunta deny");
         let deny_data = profile
-            .rfind("(deny file-read-data (subpath \"/Users/alice/.yunta/data\"))")
+            .rfind("(hide (subpath \"/Users/alice/.yunta/data\"))")
             .expect("data deny");
         let allow_tree = profile
-            .rfind(
-                "(allow file-read-data (subpath \"/Users/alice/.yunta/data/worktrees/proj/run-1\"))",
-            )
+            .rfind("(show (subpath \"/Users/alice/.yunta/data/worktrees/proj/run-1\"))")
             .expect("tree allow");
         let allow_session = profile
-            .rfind("(allow file-read-data (subpath \"/Users/alice/.yunta/data/r/run-1/s/1\"))")
+            .rfind("(show (subpath \"/Users/alice/.yunta/data/r/run-1/s/1\"))")
             .expect("session allow");
         let allow_ro = profile
-            .rfind("(allow file-read-data (subpath \"/Users/alice/.yunta/data/runs/run-1/ro\"))")
+            .rfind("(show (subpath \"/Users/alice/.yunta/data/runs/run-1/ro\"))")
             .expect("knowledge allow");
         assert!(allow_tree > deny_yunta && allow_tree > deny_data);
         assert!(allow_session > deny_yunta && allow_session > deny_data);
         assert!(allow_ro > deny_yunta && allow_ro > deny_data);
 
         let allow_cargo = profile
-            .find("(allow file-read-data (subpath \"/Users/alice/.cargo\"))")
+            .find("(show (subpath \"/Users/alice/.cargo\"))")
             .expect("cargo allow");
         let deny_cargo_creds = profile
-            .rfind("(deny file-read-data (subpath \"/Users/alice/.cargo/credentials.toml\"))")
+            .rfind("(hide (subpath \"/Users/alice/.cargo/credentials.toml\"))")
             .expect("cargo credentials deny");
         assert!(
             deny_cargo_creds > allow_cargo,
@@ -708,6 +822,7 @@ mod tests {
             ],
             network: Network::None,
             sockets: vec![sock.clone()],
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -720,34 +835,32 @@ mod tests {
             helper_binary: None,
             session_dir: Some(session.clone()),
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
         let deny_data = profile
-            .rfind("(deny file-read-data (subpath \"/Users/alice/.yunta/data\"))")
+            .rfind("(hide (subpath \"/Users/alice/.yunta/data\"))")
             .expect("data deny");
         let allow_tree = profile
-            .rfind(
-                "(allow file-read-data (subpath \"/Users/alice/.yunta/data/worktrees/proj/run-1\"))",
-            )
+            .rfind("(show (subpath \"/Users/alice/.yunta/data/worktrees/proj/run-1\"))")
             .expect("tree allow");
         let allow_session = profile
-            .rfind("(allow file-read-data (subpath \"/Users/alice/.yunta/data/r/run-1/s/1\"))")
+            .rfind("(show (subpath \"/Users/alice/.yunta/data/r/run-1/s/1\"))")
             .expect("session allow");
         let allow_ro = profile
-            .rfind("(allow file-read-data (subpath \"/Users/alice/.yunta/data/runs/run-1/ro\"))")
+            .rfind("(show (subpath \"/Users/alice/.yunta/data/runs/run-1/ro\"))")
             .expect("knowledge allow");
         let allow_sock = profile
-            .rfind("(allow file-read-data (literal \"/Users/alice/.yunta/data/r/run-1/s/1/yunta.sock\"))")
+            .rfind("(show (literal \"/Users/alice/.yunta/data/r/run-1/s/1/yunta.sock\"))")
             .expect("socket allow");
         assert!(allow_tree > deny_data);
         assert!(allow_session > deny_data);
         assert!(allow_ro > deny_data);
         assert!(allow_sock > deny_data);
-        assert!(profile.contains("(deny file-read-metadata (subpath \"/Users/alice/.ssh\"))"));
-        assert!(profile.contains("(deny network-outbound (remote ip \"localhost:22\"))"));
-        assert!(profile.contains("(deny network-outbound (remote ip \"localhost:19001\"))"));
-        assert!(profile.contains("(deny network-outbound (remote ip \"localhost:54321\"))"));
+        assert!(profile.contains("(hide (subpath \"/Users/alice/.ssh\"))"));
+        assert!(profile.contains("(taken ip \"localhost:19001\")"));
+        assert!(profile.contains("(taken ip \"localhost:54321\")"));
     }
 
     #[test]
@@ -772,6 +885,7 @@ mod tests {
             readable: vec![home.join(".config")],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -783,6 +897,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -803,35 +918,31 @@ mod tests {
             "the target's directory must stay closed to writes:\n{profile}"
         );
         assert!(
-            profile.contains("(allow file-read-metadata (literal \"/Users/alice\"))"),
+            profile.contains("(cross (literal \"/Users/alice\"))"),
             "the target's directory must stay traversable:\n{profile}"
         );
         let allow_target = profile
-            .find("(allow file-read-data (literal \"/Users/alice/.claude.json\"))")
+            .find("(show (literal \"/Users/alice/.claude.json\"))")
             .expect("target read allow");
         let deny_target = profile
-            .rfind("(deny file-read-data (subpath \"/Users/alice/.claude.json\"))")
+            .rfind("(hide (subpath \"/Users/alice/.claude.json\"))")
             .expect("target read deny");
         assert!(
             deny_target > allow_target,
             "an equal-depth read deny must follow the target's read allow:\n{profile}"
         );
         let allow_temporary = profile
-            .find(
-                "(allow file-read-data (regex #\"^/Users/alice/\\.claude\\.json\\.tmp\\.[^/]*$\"))",
-            )
+            .find("(show (regex #\"^/Users/alice/\\.claude\\.json\\.tmp\\.[^/]*$\"))")
             .expect("temporary read allow");
         let deny_temporary = profile
-            .rfind("(deny file-read-data (subpath \"/Users/alice/.claude.json.tmp.secret\"))")
+            .rfind("(hide (subpath \"/Users/alice/.claude.json.tmp.secret\"))")
             .expect("temporary read deny");
         assert!(
             deny_temporary > allow_temporary,
             "an equal-depth read deny must follow the temporaries' read allow:\n{profile}"
         );
         assert!(
-            profile.contains(
-                "(deny file-read-data (regex #\"^/Users/alice/\\.config/[^/]*\\.key$\"))"
-            ),
+            profile.contains("(hide (regex #\"^/Users/alice/\\.config/[^/]*\\.key(/|$)\"))"),
             "unreadable leaf glob must render as a Seatbelt regex deny:\n{profile}"
         );
 
@@ -870,6 +981,7 @@ mod tests {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -881,13 +993,14 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
         let last_allow = profile.rfind("(allow file-write*").expect("a write allow");
         for root in &roots {
             let rule = format!(
-                "(deny file-write* (require-all (literal \"{}\") (vnode-type SYMLINK)))",
+                "(keep \"link\" (require-all (literal \"{}\") (vnode-type SYMLINK)))",
                 escape_scheme(&canonicalize_best_effort(root))
             );
             let at = profile
@@ -939,6 +1052,7 @@ mod tests {
             readable: vec![tree.clone()],
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: Default::default(),
@@ -951,6 +1065,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -960,28 +1075,28 @@ mod tests {
         let canon_notes = canonicalize_best_effort(&in_tree_target);
         assert!(
             profile.contains(&format!(
-                "(deny file-write* (subpath \"{}\"))",
+                "(keep \"protected\" (subpath \"{}\"))",
                 escape_scheme(&lexical_agents)
             )),
             "lexical symlink path must be write-denied:\n{profile}"
         );
         assert!(
             profile.contains(&format!(
-                "(deny file-write* (subpath \"{}\"))",
+                "(keep \"protected\" (subpath \"{}\"))",
                 escape_scheme(&lexical_claude)
             )),
             "in-tree symlink lexical path must be write-denied:\n{profile}"
         );
         assert!(
             profile.contains(&format!(
-                "(deny file-write* (literal \"{}\"))",
+                "(keep \"protected\" (literal \"{}\"))",
                 escape_scheme(&canon_sub)
             )),
             "nested in-tree symlink parent dir must be pinned against rename:\n{profile}"
         );
         assert!(
             profile.contains(&format!(
-                "(deny file-write* (subpath \"{}\"))",
+                "(keep \"protected\" (subpath \"{}\"))",
                 escape_scheme(&canon_notes)
             )),
             "in-tree symlink canonical target must be write-denied:\n{profile}"
@@ -1121,6 +1236,7 @@ mod tests {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: crate::confinement::ResourceLimits::default(),
@@ -1142,14 +1258,13 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
         let strict = render_profile(&base);
         assert!(strict.contains("(allow network-outbound (remote ip \"localhost:18787\"))"));
         assert!(!strict.contains("localhost:19000"));
 
-        // Under `loopback_ipc: true`, a pinned port (8080) is exempted from static well-known
-        // port denies, while `denied_loopback_ports` (19000) stays unconditionally denied.
         let ipc = Confinement {
             loopback_ipc: true,
             pinned_loopback: vec![
@@ -1164,10 +1279,20 @@ mod tests {
             ],
             ..base
         };
-        let ipc_profile = render_profile(&ipc);
-        assert!(!ipc_profile.contains("(deny network-outbound (remote ip \"localhost:8080\"))"));
-        assert!(ipc_profile.contains("(deny network-outbound (remote ip \"localhost:5432\"))"));
-        assert!(ipc_profile.contains("(deny network-outbound (remote ip \"localhost:19000\"))"));
+        let taken = [Port::Tcp(5432), Port::Tcp(8080)].into();
+        let ipc_profile = profile_of(&ipc, None, &taken).0;
+        // The last rule about a port decides whether the box reaches it.
+        let last_about = |port: u16| {
+            let named = format!("localhost:{port}\"");
+            let mut about = ipc_profile.lines().filter(|rule| rule.contains(&named));
+            about.next_back().unwrap().to_string()
+        };
+        assert_eq!(
+            last_about(8080),
+            "(allow network-outbound (remote ip \"localhost:8080\"))"
+        );
+        assert_eq!(last_about(5432), "(taken tcp \"localhost:5432\")");
+        assert_eq!(last_about(19000), "(taken ip \"localhost:19000\")");
     }
 
     /// The daemon copies the person's list of developer tools into a box. A command that ran before

@@ -6,18 +6,20 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use yunta_domain::config::KnownCli;
 use yunta_domain::config::{
-    Config, ReadMode, RunConfig, KNOWN_CREDENTIAL_DIRS, KNOWN_CREDENTIAL_FILES,
+    AskPolicy, Config, ReadMode, RunConfig, ScopeRequestMode, KNOWN_CREDENTIAL_DIRS,
+    KNOWN_CREDENTIAL_FILES,
 };
 use yunta_domain::launch::NetworkCeilingIssue;
 use yunta_domain::launch::SecretIssue;
-use yunta_domain::workflow::NetworkSpec;
+use yunta_domain::network::{is_localhost, NetworkHosts, NetworkSpec};
+use yunta_domain::protected::{OpenedSettings, RULES_OF_A_RUN};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_providers::launch::normalize_host;
 use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::confinement::{
     canonicalize_best_effort, is_safe_readable_override, CacheTemplates, Confinement, Network,
-    ProxyEndpoint, ResourceLimits,
+    ProxyEndpoint, ResourceLimits, SystemPart,
 };
 use yunta_sandbox::env::{
     build_session_env, resolve_secret_source, write_session_git_config, SecretRedactor,
@@ -26,6 +28,7 @@ use yunta_sandbox::env::{
 use yunta_sandbox::host_paths::HostPaths;
 use yunta_sandbox::process::ProcessMark;
 use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
+use yunta_sandbox::tools_home::ToolsHome;
 
 use crate::refusal::LaunchFailure;
 
@@ -125,8 +128,8 @@ fn collect_pass_vars(config: &Config) -> BTreeMap<String, String> {
     out
 }
 
-/// Returns the unconditional repository-relative protected path patterns (`.git`, `.yunta`,
-/// `AGENTS.md`, `CLAUDE.md`, and `permissions.paths.deny`) for non-exemptible contexts.
+/// Returns the unconditional repository-relative protected path patterns ([`RULES_OF_A_RUN`] and
+/// `permissions.paths.deny`) for non-exemptible contexts.
 pub(crate) fn unconditional_protected_patterns(config: &RunConfig) -> Vec<String> {
     let mut patterns = hard_unconditional_protected_patterns(config);
     for p in &config.permissions.paths_deny {
@@ -137,16 +140,11 @@ pub(crate) fn unconditional_protected_patterns(config: &RunConfig) -> Vec<String
     patterns
 }
 
-/// Returns strictly non-exemptible protected path patterns (`.git`, `.yunta`, `AGENTS.md`,
-/// `CLAUDE.md`, and organization-mandated `permissions.org_paths_deny`) that can never be
-/// waived by human `JudgeChange` approval or `allows_protected_proposal`.
+/// Returns strictly non-exemptible protected path patterns ([`RULES_OF_A_RUN`] and
+/// organization-mandated `permissions.org_paths_deny`) that can never be waived by human
+/// `JudgeChange` approval or `allows_protected_proposal`.
 pub(crate) fn hard_unconditional_protected_patterns(config: &RunConfig) -> Vec<String> {
-    let mut patterns = vec![
-        ".git".to_string(),
-        ".yunta".to_string(),
-        "AGENTS.md".to_string(),
-        "CLAUDE.md".to_string(),
-    ];
+    let mut patterns = RULES_OF_A_RUN.map(String::from).to_vec();
     for p in &config.permissions.org_paths_deny {
         if !patterns.contains(p) {
             patterns.push(p.clone());
@@ -169,6 +167,18 @@ pub(crate) fn exemptible_protected_patterns(config: &RunConfig) -> Vec<String> {
     patterns
 }
 
+/// The rules that grant a request for more scope without a person, in a step that asks as `ask`
+/// says. None where a person answers every request.
+pub(crate) fn rules_that_grant_scope(config: &RunConfig, ask: Option<AskPolicy>) -> &[String] {
+    let permissions = &config.permissions;
+    let always = ask == Some(AskPolicy::Always) || config.default_ask == AskPolicy::Always;
+    if permissions.scope_requests_mode == ScopeRequestMode::Rules && !always {
+        &permissions.scope_requests_allow
+    } else {
+        &[]
+    }
+}
+
 /// Inserts a protected path into `out`, preferring trailing-slash directory markers over
 /// equal bare paths (because `Path::eq` ignores trailing slashes, `BTreeSet::insert` would
 /// otherwise discard `foo/` when `foo` is already present).
@@ -180,18 +190,67 @@ fn insert_protected_path(out: &mut BTreeSet<PathBuf>, path: PathBuf) {
     }
 }
 
-/// Expands hard-unconditional protected paths plus `config.judges` and project-only
-/// `permissions.paths_deny` inside `tree`, omitting only paths explicitly matched by
-/// `approved_judge_paths` (never exempting `.git`, `.yunta`, `AGENTS.md`, `CLAUDE.md`, or
-/// organization-mandated `org_paths_deny`).
+/// Where a path of the tree is.
+enum Place {
+    Itself,
+    /// It is a link to this other place of the tree.
+    Another(PathBuf),
+    /// It is a link out of the tree, where no box writes, or to nothing.
+    Away,
+}
+
+fn place_of(path: &Path, tree: &Path) -> Place {
+    // Without the `/` that marks a folder, which would lead through the link.
+    let path: PathBuf = path.components().collect();
+    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink()) {
+        return Place::Itself;
+    }
+    match (path.canonicalize(), tree.canonicalize()) {
+        (Ok(target), Ok(tree)) if target != tree && target.starts_with(&tree) => {
+            Place::Another(target)
+        }
+        _ => Place::Away,
+    }
+}
+
+/// `protected` as a box of this system holds it. `bwrap` mounts nothing over a link, so there the
+/// box holds the place of the tree that the link leads to, and the audit after the step finds a
+/// link that is no longer what it was.
+fn held_by_the_box(protected: Vec<PathBuf>, tree: &Path) -> Vec<PathBuf> {
+    if cfg!(not(target_os = "linux")) {
+        return protected;
+    }
+    let held = protected
+        .into_iter()
+        .map(|path| match place_of(&path, tree) {
+            Place::Another(target) => target,
+            Place::Itself | Place::Away => path,
+        });
+    held.collect()
+}
+
+/// Expands hard-unconditional protected paths, the settings of tools that `scope` leaves closed at
+/// the root, `config.judges` and project-only `permissions.paths_deny` inside `tree`, omitting only
+/// paths explicitly matched by `approved_judge_paths` (never exempting [`RULES_OF_A_RUN`], the
+/// settings of tools, or organization-mandated `org_paths_deny`).
 pub(crate) fn expand_protected_paths_with_judges(
     tree: &Path,
     config: &RunConfig,
+    scope: &[String],
     approved_judge_paths: &BTreeSet<String>,
 ) -> Vec<PathBuf> {
     let mut out: BTreeSet<PathBuf> = BTreeSet::new();
     for p in expand_protected_paths(tree, &hard_unconditional_protected_patterns(config)) {
         insert_protected_path(&mut out, p);
+    }
+    for settings in OpenedSettings::by(scope).closed_at_the_root() {
+        let path = tree.join(settings);
+        // A box of Linux closes a name that does not exist with a mount over it, and `git clean`
+        // fails there. The audit after the step finds what was made under that name.
+        let can_be_held = cfg!(not(target_os = "linux")) || path.exists();
+        if can_be_held && !matches!(place_of(&path, tree), Place::Away) {
+            insert_protected_path(&mut out, path);
+        }
     }
     let exemptible = exemptible_protected_patterns(config);
     if exemptible.is_empty() {
@@ -294,11 +353,11 @@ pub(crate) fn expand_protected_paths_with_judges(
 }
 
 /// Expands repository-relative literal paths and glob patterns (`config.judges`,
-/// `permissions.paths.deny`) plus mandatory protected roots (`.git`, `.yunta`,
-/// `AGENTS.md`, `CLAUDE.md`) into concrete filesystem paths inside `tree` for OS confinement.
+/// `permissions.paths.deny`) plus [`RULES_OF_A_RUN`] into concrete filesystem paths inside `tree`
+/// for OS confinement.
 pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> {
     let mut out = BTreeSet::new();
-    for fixed in [".git", ".yunta", "AGENTS.md", "CLAUDE.md"] {
+    for fixed in RULES_OF_A_RUN {
         out.insert(tree.join(fixed));
     }
 
@@ -509,11 +568,40 @@ pub async fn bind_session_proxy_with_policy(
     .await
 }
 
+/// What the session of a step reaches: what the step opens and what the configuration opens to every
+/// step, as far as the organization lets them. A step that says `none` reaches nothing. A command
+/// takes only `localhost` from the configuration, because it names its hosts itself.
+pub(crate) fn network_of_step(
+    step: Option<&NetworkSpec>,
+    config: &RunConfig,
+    policy: Option<&yunta_domain::policy::OrgPolicy>,
+) -> NetworkSpec {
+    let of_every_step = NetworkSpec::from(config.network_hosts.clone());
+    let mut network = match step {
+        None => of_every_step,
+        Some(step) if step.is_none() => return NetworkSpec::default(),
+        Some(step) => step.and(&of_every_step),
+    };
+    let Some(policy) = policy else {
+        return network;
+    };
+    network.localhost &= !policy.denies_this_machine();
+    if policy.network_ceiling == yunta_domain::policy::NetworkCeiling::None {
+        network.hosts = NetworkHosts::default();
+    }
+    if let NetworkHosts::Listed(hosts) = &mut network.hosts {
+        hosts.retain(|host| !policy.is_host_denied(host));
+    }
+    network
+}
+
 /// Resolved per-command secrets, optional live egress proxy, the CA bundle a networked command
 /// stages, and secret redactor for a configured [`yunta_domain::config::CommandSpec`].
 pub(crate) struct CommandSpecRuntime {
     pub(crate) secrets: BTreeMap<String, String>,
     pub(crate) proxy: Option<EgressProxy>,
+    /// Whether the command may start servers on this machine, as [`network_of_step`] says.
+    pub(crate) localhost: bool,
     /// The system's roots alone unless the command reaches the network.
     pub(crate) ca_bundle: CaBundle,
     pub(crate) redactor: SecretRedactor,
@@ -538,12 +626,15 @@ pub(crate) async fn prepare_command_spec_runtime(
     mut existing_redaction_secrets: Vec<String>,
 ) -> Result<CommandSpecRuntime, LaunchFailure> {
     let redaction_patterns = policy.map_or(&[][..], |p| p.redaction_patterns.as_slice());
+    let network = cmd_spec.and_then(|spec| spec.network.as_ref());
+    let localhost = network_of_step(network, &config.run, policy).localhost;
     let Some(spec) = cmd_spec else {
         let redactor =
             SecretRedactor::with_patterns(existing_redaction_secrets, redaction_patterns);
         return Ok(CommandSpecRuntime {
             secrets: BTreeMap::new(),
             proxy: None,
+            localhost,
             ca_bundle: CaBundle::default(),
             redactor,
         });
@@ -553,7 +644,7 @@ pub(crate) async fn prepare_command_spec_runtime(
         .map_err(|issue| LaunchFailure::Refused(issue.into()))?;
     existing_redaction_secrets.extend(secrets.values().cloned());
 
-    let (proxy, ca_bundle) = if spec.network.is_empty() {
+    let (proxy, ca_bundle) = if !network.is_some_and(NetworkSpec::reaches_hosts) {
         (None, CaBundle::default())
     } else {
         let ca_bundle =
@@ -566,20 +657,11 @@ pub(crate) async fn prepare_command_spec_runtime(
                 format!("cannot create command confinement dir: {e}"),
             )
         })?;
-        let net_spec = if spec
-            .network
-            .iter()
-            .any(|h| h.trim().eq_ignore_ascii_case("open"))
-        {
-            NetworkSpec::Open
-        } else {
-            NetworkSpec::Hosts(spec.network.clone())
-        };
         let proxy = bind_session_proxy_with_policy(
             session_dir,
             proxy_password()?,
             None,
-            Some(&net_spec),
+            network,
             config,
             &[],
             external_sandbox,
@@ -594,6 +676,7 @@ pub(crate) async fn prepare_command_spec_runtime(
     Ok(CommandSpecRuntime {
         secrets,
         proxy,
+        localhost,
         ca_bundle,
         redactor,
     })
@@ -741,66 +824,31 @@ async fn bind_session_proxy_with_gateway_extras(
     }
     let has_extra_endpoints = !private_endpoints.is_empty() || !allowed_public_endpoints.is_empty();
 
-    match network_spec {
-        Some(NetworkSpec::None) => {
-            // Agent sessions still reach provider + MCP hosts; commands have no provider so no proxy.
-            if declaration.is_none() && mcp_hosts.is_empty() && !has_extra_endpoints {
-                return Ok(None);
-            }
+    let mut opened: Vec<&String> = Vec::new();
+    match network_spec.map(|spec| &spec.hosts) {
+        Some(NetworkHosts::Open) if ceiling != NetworkCeiling::Open => {
+            return Err(ProxyBindError::Refused(NetworkCeilingIssue::OpenNetwork));
         }
-        Some(NetworkSpec::Open) => {
-            if ceiling != NetworkCeiling::Open {
-                return Err(ProxyBindError::Refused(NetworkCeilingIssue::OpenNetwork));
-            }
-            allow_open_public = true;
-            if declaration.is_some() {
-                for h in &config.run.network_hosts {
-                    let norm = normalize_host(h);
-                    if !norm.is_empty() {
-                        allowed.insert(norm);
-                    }
-                }
-            }
-        }
-        Some(NetworkSpec::Hosts(extra)) => {
-            if ceiling == NetworkCeiling::None {
-                if !extra.is_empty() {
-                    return Err(ProxyBindError::Refused(NetworkCeilingIssue::ExtraHosts));
-                }
-                if declaration.is_none() && !has_extra_endpoints {
-                    return Ok(None);
-                }
-            } else {
-                if declaration.is_some() {
-                    for h in &config.run.network_hosts {
-                        let norm = normalize_host(h);
-                        if !norm.is_empty() {
-                            allowed.insert(norm);
-                        }
-                    }
-                }
-                for h in extra {
-                    let norm = normalize_host(h);
-                    if !norm.is_empty() {
-                        allowed.insert(norm);
-                    }
-                }
-            }
-        }
-        None => {
-            if declaration.is_some() {
-                if ceiling != NetworkCeiling::None {
-                    for h in &config.run.network_hosts {
-                        let norm = normalize_host(h);
-                        if !norm.is_empty() {
-                            allowed.insert(norm);
-                        }
-                    }
-                }
-            } else if !has_extra_endpoints {
-                // Commands and judgments with no `network:` key receive `Network::None`.
-                return Ok(None);
-            }
+        Some(NetworkHosts::Open) => allow_open_public = true,
+        Some(NetworkHosts::Listed(hosts)) => opened.extend(hosts),
+        None => {}
+    }
+    if !opened.is_empty() && ceiling == NetworkCeiling::None {
+        return Err(ProxyBindError::Refused(NetworkCeilingIssue::ExtraHosts));
+    }
+    let is_session = declaration.is_some() || !mcp_hosts.is_empty();
+    if !is_session && !has_extra_endpoints && !allow_open_public && opened.is_empty() {
+        return Ok(None);
+    }
+    let of_every_session =
+        ceiling != NetworkCeiling::None && !network_spec.is_some_and(NetworkSpec::is_none);
+    if declaration.is_some() && of_every_session {
+        opened.extend(config.run.network_hosts.iter().filter(|h| !is_localhost(h)));
+    }
+    for host in opened {
+        let norm = normalize_host(host);
+        if !norm.is_empty() {
+            allowed.insert(norm);
         }
     }
 
@@ -986,6 +1034,28 @@ pub(crate) async fn bind_provider_network(
     Ok(network)
 }
 
+/// The home of the tools in a box that may read `readable` and use what the configuration opens of
+/// this machine. `None` where it does not hide the home of the person, or where another sandbox is
+/// around it.
+fn tools_home(
+    config: &Config,
+    external_sandbox: bool,
+    session_dir: &Path,
+    host_paths: &HostPaths,
+    readable: &[PathBuf],
+) -> Option<ToolsHome> {
+    if config.host.read.mode == ReadMode::Open || external_sandbox {
+        return None;
+    }
+    let opened = opened_of_the_system(config, host_paths).into_iter();
+    let opened = opened.filter_map(|part| match part {
+        SystemPart::Path(path) => Some(path),
+        SystemPart::Name(_) => None,
+    });
+    let places: Vec<PathBuf> = readable.iter().cloned().chain(opened).collect();
+    Some(ToolsHome::new(session_dir, &host_paths.home, &places))
+}
+
 /// Parameters for building a confined command or delivery-judgment [`Confinement`].
 pub struct CommandConfinementInput<'a> {
     pub tree: &'a Path,
@@ -995,9 +1065,15 @@ pub struct CommandConfinementInput<'a> {
     pub process_mark: &'a ProcessMark,
     pub step_id: Option<&'a str>,
     pub writable_tree: bool,
+    /// The patterns of what the launch is to change, which open the settings of the person's tools
+    /// that they name. Empty where nobody declares them, as for a check.
+    pub scope: &'a [String],
     pub config: &'a Config,
     pub secrets: &'a BTreeMap<String, String>,
     pub proxy: Option<&'a ProxyEndpoint>,
+    /// Whether the command may start servers on this machine: its step or the configuration opens
+    /// `localhost`, and the organization lets it.
+    pub localhost: bool,
     pub external_sandbox: bool,
     pub helper_binary: Option<PathBuf>,
     /// The daemon account: the box's `HOME` and `PATH`, and the home its read rules hide.
@@ -1036,8 +1112,13 @@ pub fn build_command_confinement(
         writable.push(input.tree.to_path_buf());
     }
 
-    let protected =
-        expand_protected_paths_with_judges(input.tree, &input.config.run, &BTreeSet::new());
+    let protected = expand_protected_paths_with_judges(
+        input.tree,
+        &input.config.run,
+        input.scope,
+        &BTreeSet::new(),
+    );
+    let protected = held_by_the_box(protected, input.tree);
 
     let (unreadable, mut readable) = build_read_boundaries(
         input.config,
@@ -1046,6 +1127,16 @@ pub fn build_command_confinement(
         input.project_root,
         input.tree,
     );
+    let mut tools_home = tools_home(
+        input.config,
+        input.external_sandbox,
+        input.session_dir,
+        input.host_paths,
+        &readable,
+    );
+    if let Some(home) = &mut tools_home {
+        home.downloads = input.proxy.is_some();
+    }
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.project_root.join(".git"));
@@ -1064,7 +1155,7 @@ pub fn build_command_confinement(
         None => Network::None,
     };
 
-    Ok(Confinement {
+    let mut confinement = Confinement {
         tree: input.tree.to_path_buf(),
         writable,
         protected,
@@ -1072,6 +1163,7 @@ pub fn build_command_confinement(
         readable,
         network,
         sockets,
+        system: opened_of_the_system(input.config, input.host_paths),
         env_endpoints: Vec::new(),
         env,
         limits: ResourceLimits {
@@ -1080,7 +1172,7 @@ pub fn build_command_confinement(
             memory: input.config.run.limits.session_memory,
             processes: input.config.run.limits.session_processes,
         },
-        loopback_ipc: false,
+        loopback_ipc: input.localhost,
         denied_loopback_ports: Vec::new(),
         pinned_loopback: Vec::new(),
         readonly_file_overlays: Vec::new(),
@@ -1094,9 +1186,13 @@ pub fn build_command_confinement(
                 .data_dir
                 .join(yunta_sandbox::bwrap::BWRAP_MARKERS_DIR_NAME),
         ),
+        tools_home,
         external: input.external_sandbox,
         helper_binary: input.helper_binary.clone(),
-    })
+    };
+    let variables = confinement.variables_of_commands();
+    confinement.env.extend(variables);
+    Ok(confinement)
 }
 
 /// What a session's box is built from before any provider is added to it: the tree, the
@@ -1111,6 +1207,9 @@ pub struct SessionBoxInput<'a> {
     pub process_mark: &'a ProcessMark,
     pub step_id: Option<&'a str>,
     pub writable_tree: bool,
+    /// The patterns of what the launch is to change, which open the settings of the person's tools
+    /// that they name. Empty where nobody declares them, as for a check.
+    pub scope: &'a [String],
     pub approved_judge_paths: &'a BTreeSet<String>,
     pub spec_protected_files: &'a [PathBuf],
     pub config: &'a Config,
@@ -1154,11 +1253,13 @@ pub fn build_session_box(input: &SessionBoxInput<'_>) -> Result<Confinement, std
         writable.push(input.tree.to_path_buf());
     }
 
-    let mut protected = expand_protected_paths_with_judges(
+    let protected = expand_protected_paths_with_judges(
         input.tree,
         &input.config.run,
+        input.scope,
         input.approved_judge_paths,
     );
+    let mut protected = held_by_the_box(protected, input.tree);
     protected.extend(input.spec_protected_files.iter().cloned());
 
     let (unreadable, mut readable) = build_read_boundaries(
@@ -1167,6 +1268,13 @@ pub fn build_session_box(input: &SessionBoxInput<'_>) -> Result<Confinement, std
         input.data_dir,
         input.project_root,
         input.tree,
+    );
+    let tools_home = tools_home(
+        input.config,
+        input.external_sandbox,
+        input.session_dir,
+        host_paths,
+        &readable,
     );
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
@@ -1199,6 +1307,7 @@ pub fn build_session_box(input: &SessionBoxInput<'_>) -> Result<Confinement, std
         readable,
         network,
         sockets,
+        system: opened_of_the_system(input.config, host_paths),
         env_endpoints: Vec::new(),
         env,
         limits: ResourceLimits {
@@ -1220,6 +1329,7 @@ pub fn build_session_box(input: &SessionBoxInput<'_>) -> Result<Confinement, std
                 .data_dir
                 .join(yunta_sandbox::bwrap::BWRAP_MARKERS_DIR_NAME),
         ),
+        tools_home,
         external: input.external_sandbox,
         helper_binary: input.helper_binary.clone(),
     })
@@ -1295,6 +1405,19 @@ fn roots_of_people_and_services() -> Vec<PathBuf> {
         })
         .map(|entry| entry.path())
         .collect()
+}
+
+/// What the configuration lets every box use of this machine, with its paths as this host has them.
+fn opened_of_the_system(config: &Config, host_paths: &HostPaths) -> Vec<SystemPart> {
+    let entries = config.host.system.allow.iter();
+    let parts = entries.map(|entry| {
+        if entry.starts_with(['/', '~']) {
+            SystemPart::Path(host_paths.expand_tilde(entry))
+        } else {
+            SystemPart::Name(entry.clone())
+        }
+    });
+    parts.collect()
 }
 
 fn build_read_boundaries(
@@ -1389,6 +1512,11 @@ mod tests {
     use yunta_providers::launch::{derive_launch, resolve_provider, LaunchSite, ResolvedProvider};
     use yunta_providers::launch::{ProviderRequest, StateAccess};
     use yunta_sandbox::confinement::ReplaceableFile;
+
+    /// The rule of a macOS profile that shows, or hides, `path` and everything below it.
+    fn rule(verb: &str, path: &Path) -> String {
+        format!("({verb} (subpath \"{}\"))", path.display())
+    }
 
     /// What a local session asks for `provider` under `loads` in the box `input` describes.
     fn launch_request<'a>(
@@ -1548,6 +1676,7 @@ mod tests {
             process_mark: &ProcessMark::new(&data, "private-gateway"),
             step_id: None,
             writable_tree: false,
+            scope: &[],
             approved_judge_paths: &empty,
             spec_protected_files: &[],
             config: &cfg,
@@ -1563,7 +1692,7 @@ mod tests {
         let network = bind_provider_network(
             &sess,
             &resolved.network(),
-            Some(&NetworkSpec::None),
+            Some(&NetworkSpec::default()),
             &cfg,
             &[],
             false,
@@ -1621,6 +1750,7 @@ mod tests {
                     process_mark: &ProcessMark::new(&data, "test-mark"),
                     step_id: Some("node@1"),
                     writable_tree: true,
+                    scope: &[],
                     approved_judge_paths: &empty_approved,
                     spec_protected_files: &[],
                     config: &cfg,
@@ -1689,6 +1819,7 @@ mod tests {
             process_mark: &ProcessMark::new(&data, "test-mark-approved"),
             step_id: Some("node@2"),
             writable_tree: true,
+            scope: &[],
             approved_judge_paths: &partial_approved,
             spec_protected_files: &[],
             config: &cfg,
@@ -1731,6 +1862,7 @@ mod tests {
             process_mark: &ProcessMark::new(&data, "test-mark-nested"),
             step_id: Some("node@3"),
             writable_tree: true,
+            scope: &[],
             approved_judge_paths: &nested_approved,
             spec_protected_files: &[],
             config: &cfg,
@@ -1759,7 +1891,7 @@ mod tests {
 
         let uncond = unconditional_protected_patterns(&cfg.run);
         let broker_protected =
-            expand_protected_paths_with_judges(&tree, &cfg.run, &nested_approved);
+            expand_protected_paths_with_judges(&tree, &cfg.run, &[], &nested_approved);
         let approved_vec: Vec<String> = nested_approved.iter().cloned().collect();
         let broker = yunta_providers::port::DefaultPolicyBroker::new(
             tree.clone(),
@@ -1816,6 +1948,7 @@ mod tests {
             process_mark: &ProcessMark::new(&data, "loads-test"),
             step_id: Some("node@1"),
             writable_tree: true,
+            scope: &[],
             approved_judge_paths: &empty,
             spec_protected_files: &[],
             config: &cfg,
@@ -1864,7 +1997,7 @@ mod tests {
         cfg.run
             .network_hosts
             .push("config-only.example".to_string());
-        let spec = NetworkSpec::Hosts(vec![
+        let spec = NetworkSpec::from(vec![
             "169.254.169.254".to_string(),
             "metadata.google.internal".to_string(),
             "127.0.0.1".to_string(),
@@ -1943,7 +2076,7 @@ mod tests {
             &sess,
             "tok456".to_string(),
             None,
-            Some(&NetworkSpec::Hosts(vec!["example.com".to_string()])),
+            Some(&vec!["example.com".to_string()].into()),
             &cfg,
             &[],
             true,
@@ -1982,6 +2115,57 @@ mod tests {
         );
     }
 
+    /// macOS closes a name at the root of the tree whether it exists or not. Linux closes those that
+    /// exist, and the audit after the step finds the others.
+    /// Reached by: `crates/domain/src/protected.rs`
+    #[test]
+    fn a_box_closes_the_settings_of_tools_that_no_scope_names() {
+        let td = tempfile::tempdir().unwrap();
+        let tree = td.path();
+        std::fs::create_dir(tree.join(".claude")).unwrap();
+        std::fs::create_dir(tree.join(".vscode")).unwrap();
+        let scope = ["**".to_string(), ".vscode/launch.json".to_string()];
+        let run = Config::default().run;
+        let held = expand_protected_paths_with_judges(tree, &run, &scope, &BTreeSet::new());
+        let absent = cfg!(not(target_os = "linux"));
+        for (settings, closed) in [
+            (".claude/", true),
+            (".vscode/", false),
+            (".zed/", absent),
+            (".mcp.json", absent),
+        ] {
+            // A folder keeps its `/`, which tells a box what is under a name that does not exist.
+            let path = tree.join(settings);
+            let is_held = held.iter().any(|held| held.as_os_str() == path.as_os_str());
+            assert_eq!(is_held, closed, "{settings} in {held:?}");
+        }
+    }
+
+    /// The box of a session is open to what a rule can grant, so a rule that never answers opens
+    /// nothing.
+    #[test]
+    fn a_rule_grants_scope_where_no_person_answers_every_request() {
+        use AskPolicy::{Always, WhenNeeded};
+        let mut run = Config::default().run;
+        run.permissions.scope_requests_allow = vec![".zed/**".into()];
+        for (mode, default_ask, ask, grants) in [
+            (ScopeRequestMode::Rules, WhenNeeded, None, true),
+            (ScopeRequestMode::Rules, WhenNeeded, Some(Always), false),
+            (ScopeRequestMode::Rules, Always, None, false),
+            (ScopeRequestMode::Ask, WhenNeeded, None, false),
+            (ScopeRequestMode::Deny, WhenNeeded, None, false),
+        ] {
+            run.permissions.scope_requests_mode = mode;
+            run.default_ask = default_ask;
+            let rules = rules_that_grant_scope(&run, ask);
+            assert_eq!(
+                !rules.is_empty(),
+                grants,
+                "{mode:?} {default_ask:?} {ask:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn expand_protected_paths_ignores_symlink_directory_loops() {
@@ -2009,7 +2193,7 @@ mod tests {
         };
         let mut approved = BTreeSet::new();
         approved.insert("tests/approved.rs".to_string());
-        let protected = expand_protected_paths_with_judges(td.path(), &cfg, &approved);
+        let protected = expand_protected_paths_with_judges(td.path(), &cfg, &[], &approved);
         let raw_strings: Vec<String> = protected
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -2038,7 +2222,8 @@ mod tests {
         let mut cfg_dup = Config::default();
         cfg_dup.run.permissions.paths_deny = vec!["docs".to_string()];
         cfg_dup.run.judges = vec!["docs/**".to_string()];
-        let merged = expand_protected_paths_with_judges(td.path(), &cfg_dup.run, &BTreeSet::new());
+        let merged =
+            expand_protected_paths_with_judges(td.path(), &cfg_dup.run, &[], &BTreeSet::new());
         assert!(
             merged
                 .iter()
@@ -2103,6 +2288,7 @@ mod tests {
                 approved_judge_paths: &empty,
                 spec_protected_files: &[],
                 writable_tree: false,
+                scope: &[],
                 proxy: None,
                 mcp_socket: None,
                 external_sandbox: false,
@@ -2250,6 +2436,7 @@ mod tests {
                 approved_judge_paths: &empty,
                 spec_protected_files: &[],
                 writable_tree: true,
+                scope: &[],
                 proxy: None,
                 mcp_socket: None,
                 external_sandbox: false,
@@ -2269,34 +2456,19 @@ mod tests {
             //    be allowed AFTER `~/.yunta` and `~/.yunta/data` denies in every ReadMode.
             let profile = yunta_sandbox::seatbelt::render_profile(&conf);
             let deny_yunta = profile
-                .rfind(&format!(
-                    "(deny file-read-data (subpath \"{}\"))",
-                    canon_yunta.display()
-                ))
+                .rfind(&rule("hide", &canon_yunta))
                 .expect("yunta deny");
             let deny_data = profile
-                .rfind(&format!(
-                    "(deny file-read-data (subpath \"{}\"))",
-                    canon_data.display()
-                ))
+                .rfind(&rule("hide", &canon_data))
                 .expect("data deny");
             let allow_tree = profile
-                .rfind(&format!(
-                    "(allow file-read-data (subpath \"{}\"))",
-                    canon_tree.display()
-                ))
+                .rfind(&rule("show", &canon_tree))
                 .expect("tree allow");
             let allow_session = profile
-                .rfind(&format!(
-                    "(allow file-read-data (subpath \"{}\"))",
-                    canon_session.display()
-                ))
+                .rfind(&rule("show", &canon_session))
                 .expect("session allow");
             let allow_ro = profile
-                .rfind(&format!(
-                    "(allow file-read-data (subpath \"{}\"))",
-                    canon_ro.display()
-                ))
+                .rfind(&rule("show", &canon_ro))
                 .expect("knowledge allow");
             assert!(
                 allow_tree > deny_yunta && allow_tree > deny_data,
@@ -2312,17 +2484,11 @@ mod tests {
             );
             let canon_cargo = canonicalize_best_effort(&cargo_dir);
             let deny_creds = profile
-                .rfind(&format!(
-                    "(deny file-read-data (subpath \"{}\"))",
-                    canon_creds.display()
-                ))
+                .rfind(&rule("hide", &canon_creds))
                 .expect("mode credential file deny");
             if mode != ReadMode::Open {
                 let allow_cargo = profile
-                    .find(&format!(
-                        "(allow file-read-data (subpath \"{}\"))",
-                        canon_cargo.display()
-                    ))
+                    .find(&rule("show", &canon_cargo))
                     .expect("cargo allow");
                 assert!(
                     deny_creds > allow_cargo,
@@ -2331,73 +2497,64 @@ mod tests {
             }
 
             // 2. Linux bwrap mount ordering: tree, session_dir, and knowledge_ro MUST be mounted
-            //    AFTER `--tmpfs ~/.yunta` and `--tmpfs ~/.yunta/data`, and ~/.cargo/credentials.toml
-            //    MUST be masked with `/dev/null` AFTER `--ro-bind ~/.cargo`.
+            //    AFTER the `--tmpfs` that hides ~/.yunta/data, on it or on a directory above it, and
+            //    ~/.cargo/credentials.toml MUST be hidden AFTER the mount that shows ~/.cargo.
             let wrapped = yunta_sandbox::bwrap::wrap_with_bin(
                 &conf,
                 Path::new("/bin/sh"),
                 &[],
-                yunta_sandbox::bwrap::DevProcMode::FreshDevProc,
+                yunta_sandbox::bwrap::ProcView::Own,
                 PathBuf::from("/usr/bin/bwrap"),
             )
             .expect("bwrap wrap");
-            let yunta_tmpfs = wrapped
-                .args
+            let hides_data = wrapped
+                .options
                 .windows(2)
-                .rposition(|w| w[0] == "--tmpfs" && w[1] == canon_yunta.to_string_lossy())
-                .expect("yunta tmpfs");
-            let data_tmpfs = wrapped
-                .args
-                .windows(2)
-                .rposition(|w| w[0] == "--tmpfs" && w[1] == canon_data.to_string_lossy())
-                .expect("data tmpfs");
+                .rposition(|w| w[0] == "--tmpfs" && canon_data.starts_with(&w[1]))
+                .expect("tmpfs over the data");
             let tree_bind = wrapped
-                .args
+                .options
                 .windows(3)
                 .rposition(|w| w[0] == "--bind" && w[1] == canon_tree.to_string_lossy())
                 .expect("tree bind");
             let session_bind = wrapped
-                .args
+                .options
                 .windows(3)
                 .rposition(|w| w[0] == "--bind" && w[1] == canon_session.to_string_lossy())
                 .expect("session bind");
             let ro_bind = wrapped
-                .args
+                .options
                 .windows(3)
                 .rposition(|w| w[0] == "--ro-bind" && w[1] == canon_ro.to_string_lossy())
                 .expect("ro bind");
-            assert!(
-                tree_bind > yunta_tmpfs && tree_bind > data_tmpfs,
-                "mode={mode:?}: bwrap worktree bind must follow .yunta/data tmpfs"
-            );
-            assert!(
-                session_bind > yunta_tmpfs && session_bind > data_tmpfs,
-                "mode={mode:?}: bwrap session bind must follow .yunta/data tmpfs"
-            );
-            assert!(
-                ro_bind > yunta_tmpfs && ro_bind > data_tmpfs,
-                "mode={mode:?}: bwrap knowledge ro-bind must follow .yunta/data tmpfs"
-            );
-            let creds_mask = wrapped
-                .args
-                .windows(3)
-                .rposition(|w| {
-                    w[0] == "--ro-bind"
-                        && w[1] == "/dev/null"
-                        && w[2] == canon_creds.to_string_lossy()
-                })
-                .expect("bwrap cargo credentials /dev/null mask");
-            if mode != ReadMode::Open {
-                let cargo_bind = wrapped
-                    .args
-                    .windows(3)
-                    .position(|w| w[0] == "--ro-bind" && w[1] == canon_cargo.to_string_lossy())
-                    .expect("bwrap cargo ro-bind");
+            for bind in [tree_bind, session_bind, ro_bind] {
                 assert!(
-                    creds_mask > cargo_bind,
-                    "mode={mode:?}: bwrap ~/.cargo/credentials.toml mask must follow ~/.cargo ro-bind"
+                    bind > hides_data,
+                    "mode={mode:?}: `{}` must be mounted over what hides the data",
+                    wrapped.options[bind + 1]
                 );
             }
+            // By a mask, or by a cover over a directory that it is in, as `/tmp` where the test runs.
+            let hides_creds = wrapped
+                .options
+                .windows(3)
+                .rposition(|w| {
+                    (w[0] == "--ro-bind"
+                        && w[1] == "/dev/null"
+                        && w[2] == canon_creds.to_string_lossy())
+                        || (w[0] == "--tmpfs" && canon_creds.starts_with(&w[1]))
+                })
+                .expect("what hides ~/.cargo/credentials.toml");
+            // Read-only, or under a layer where `bwrap` and the file system have them.
+            let shows_cargo = wrapped.options.windows(2).rposition(|w| {
+                ["--ro-bind", "--overlay-src"].contains(&w[0].as_str())
+                    && w[1] == canon_cargo.to_string_lossy()
+            });
+            assert!(mode == ReadMode::Open || shows_cargo.is_some());
+            assert!(
+                Some(hides_creds) > shows_cargo,
+                "mode={mode:?}: bwrap must hide ~/.cargo/credentials.toml after it shows ~/.cargo"
+            );
         }
     }
 
@@ -2461,9 +2618,11 @@ mod tests {
                 process_mark: &ProcessMark::new(&data_dir, "box-run-ext"),
                 step_id: Some("box@1"),
                 writable_tree: false,
+                scope: &[],
                 config: &cfg,
                 secrets: &empty_secrets,
                 proxy: None,
+                localhost: false,
                 external_sandbox: false,
                 helper_binary: None,
                 host_paths: &yunta_testkit::host::host_paths(fake_home.clone()),
@@ -2472,16 +2631,10 @@ mod tests {
 
             let profile = yunta_sandbox::seatbelt::render_profile(&conf);
             let allow_tree = profile
-                .rfind(&format!(
-                    "(allow file-read-data (subpath \"{}\"))",
-                    canon_repo.display()
-                ))
+                .rfind(&rule("show", &canon_repo))
                 .expect("tree allow");
             assert!(
-                !profile[allow_tree..].contains(&format!(
-                    "(deny file-read-data (subpath \"{}\"))",
-                    canon_repo.display()
-                )),
+                !profile[allow_tree..].contains(&rule("hide", &canon_repo)),
                 "mode={mode:?}: external tree == project_root must never be denied after allow:\n{profile}"
             );
 
@@ -2489,17 +2642,17 @@ mod tests {
                 &conf,
                 Path::new("/bin/sh"),
                 &[],
-                yunta_sandbox::bwrap::DevProcMode::FreshDevProc,
+                yunta_sandbox::bwrap::ProcView::Own,
                 PathBuf::from("/usr/bin/bwrap"),
             )
             .expect("bwrap wrap");
             let ro_tree = wrapped
-                .args
+                .options
                 .windows(3)
                 .rposition(|w| w[0] == "--ro-bind" && w[1] == canon_repo.to_string_lossy())
                 .expect("bwrap tree ro-bind");
             assert!(
-                !wrapped.args[ro_tree..]
+                !wrapped.options[ro_tree..]
                     .windows(2)
                     .any(|w| w[0] == "--tmpfs" && w[1] == canon_repo.to_string_lossy()),
                 "mode={mode:?}: bwrap must never overlay --tmpfs over tree == project_root after --ro-bind"
@@ -2529,11 +2682,8 @@ mod tests {
         std::fs::copy(fake_home.join(".local/bin/claude"), &agent).unwrap();
 
         let canon_kc = canonicalize_best_effort(&keychains);
-        let deny_rule = format!("(deny file-read-data (subpath \"{}\"))", canon_kc.display());
-        let allow_rule = format!(
-            "(allow file-read-data (subpath \"{}\"))",
-            canon_kc.display()
-        );
+        let deny_rule = rule("hide", &canon_kc);
+        let allow_rule = rule("show", &canon_kc);
         let empty = BTreeSet::new();
         let empty_env = BTreeMap::new();
         let credential = BTreeMap::from([
@@ -2558,6 +2708,7 @@ mod tests {
                 approved_judge_paths: &empty,
                 spec_protected_files: &[],
                 writable_tree: false,
+                scope: &[],
                 proxy: None,
                 mcp_socket: None,
                 external_sandbox: false,
@@ -2700,6 +2851,7 @@ mod tests {
                     process_mark: &ProcessMark::new(&data, "replaceable-test"),
                     step_id: Some("node@1"),
                     writable_tree: true,
+                    scope: &[],
                     approved_judge_paths: &empty_approved,
                     spec_protected_files: &[],
                     config: &cfg,
@@ -2774,7 +2926,7 @@ mod tests {
         .collect();
 
         let tree = std::fs::canonicalize(&tree).unwrap();
-        let protected = expand_protected_paths_with_judges(&tree, &cfg.run, &approved);
+        let protected = expand_protected_paths_with_judges(&tree, &cfg.run, &[], &approved);
         assert!(
             protected.iter().any(|p| p == &tree.join(".yunta")),
             ".yunta must stay unconditionally protected despite approval: {protected:?}"
@@ -2793,8 +2945,128 @@ mod tests {
         );
     }
 
+    #[test]
+    fn localhost_opens_where_the_step_or_the_configuration_says_it() {
+        use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
+        let words = |words: &[&str]| -> Vec<String> { words.iter().map(|w| (*w).into()).collect() };
+        for (step, project, denied, opens) in [
+            (None, &[][..], &[][..], false),
+            (None, &["localhost"], &[], true),
+            (Some(&["localhost"][..]), &[], &[], true),
+            (Some(&["crates.io"]), &[], &[], false),
+            (Some(&["crates.io"]), &["localhost"], &[], true),
+            (Some(&[]), &["localhost"], &[], false),
+            (Some(&["localhost"]), &["localhost"], &["127.0.0.1"], false),
+            (Some(&["localhost"]), &[], &["*.example.com"], true),
+        ] {
+            let step: Option<NetworkSpec> = step.map(|step| words(step).into());
+            let config = RunConfig {
+                network_hosts: words(project),
+                ..RunConfig::default()
+            };
+            let policy = OrgPolicy {
+                network_ceiling: NetworkCeiling::None,
+                network_hosts_deny: words(denied),
+                ..Default::default()
+            };
+            assert_eq!(
+                network_of_step(step.as_ref(), &config, Some(&policy)).localhost,
+                opens,
+                "{step:?} {project:?} {denied:?}"
+            );
+        }
+    }
+
+    /// A tool that looks in its home for a socket that a person opened finds it there, as it finds
+    /// what the box may read.
+    #[test]
+    fn the_home_of_the_tools_shows_what_a_person_opens_of_their_own() {
+        let td = tempfile::tempdir().unwrap();
+        let host_paths = yunta_testkit::host::host_paths(td.path().join("home"));
+        let places = [".tool", "run.sock"].map(PathBuf::from);
+        let [tool, socket] = places.each_ref().map(|place| host_paths.home.join(place));
+        std::fs::create_dir_all(&tool).unwrap();
+        std::fs::write(&socket, "").unwrap();
+        let mut config = Config::default();
+        config.host.system.allow = vec!["~/run.sock".into(), "com.apple.any".into()];
+        let home = tools_home(&config, false, td.path(), &host_paths, &[tool]).unwrap();
+        assert_eq!(home.shown, places);
+    }
+
+    /// A command that says `localhost` beside a host reaches both: the host through the proxy, and
+    /// its own server without it. One that says it alone has no proxy to keep away from.
     #[tokio::test]
-    async fn command_spec_open_network_maps_to_network_spec_open_and_obeys_org_ceiling() {
+    async fn a_command_with_localhost_asks_the_proxy_only_for_other_machines() {
+        let td = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let host_paths = yunta_testkit::host::host_paths(td.path().join("home"));
+        for (network, asks_a_proxy) in [
+            (vec!["localhost"], false),
+            (vec!["localhost", "a.example"], true),
+        ] {
+            let spec = yunta_domain::config::CommandSpec {
+                cmd: "true".into(),
+                report: yunta_domain::config::CommandReportFormat::default(),
+                flake_sensitive: false,
+                repeatable: false,
+                environment: None,
+                network: Some(
+                    network
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+                secrets: Vec::new(),
+            };
+            let session_dir = td.path().join("session");
+            let Ok(runtime) = prepare_command_spec_runtime(
+                &session_dir,
+                td.path(),
+                td.path(),
+                td.path(),
+                &host_paths,
+                Some(&spec),
+                &config,
+                false,
+                None,
+                Vec::new(),
+            )
+            .await
+            else {
+                panic!("the runtime of {network:?}");
+            };
+            let confinement = build_command_confinement(&CommandConfinementInput {
+                tree: td.path(),
+                project_root: td.path(),
+                data_dir: td.path(),
+                session_dir: &session_dir,
+                process_mark: &ProcessMark::new(td.path(), "localhost"),
+                step_id: None,
+                writable_tree: false,
+                scope: &[],
+                config: &config,
+                secrets: &runtime.secrets,
+                proxy: runtime.proxy.as_ref().map(EgressProxy::endpoint),
+                localhost: runtime.localhost,
+                external_sandbox: false,
+                helper_binary: None,
+                host_paths: &host_paths,
+            })
+            .unwrap();
+            assert!(confinement.loopback_ipc, "{network:?}");
+            assert_eq!(runtime.proxy.is_some(), asks_a_proxy, "{network:?}");
+            let kept_off = confinement.env.get("NO_PROXY").map(String::as_str);
+            assert_eq!(
+                kept_off,
+                asks_a_proxy.then_some(yunta_sandbox::confinement::WITHOUT_THE_PROXY),
+                "{network:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn command_spec_open_network_opens_every_public_host_and_obeys_org_ceiling() {
         let td = tempfile::tempdir().unwrap();
         let session_dir = td.path().join("sess");
         let cfg = Config::default();
@@ -2804,7 +3076,7 @@ mod tests {
             flake_sensitive: false,
             repeatable: false,
             environment: None,
-            network: vec!["open".into()],
+            network: Some(vec!["open".to_string()].into()),
             secrets: Vec::new(),
         };
         let restricted_policy = yunta_domain::policy::OrgPolicy {
@@ -2832,7 +3104,7 @@ mod tests {
             yunta_domain::launch::LaunchIssue::NetworkCeiling {
                 issue: NetworkCeilingIssue::OpenNetwork,
             },
-            "command spec network: [\"open\"] must map to NetworkSpec::Open"
+            "command spec network: [\"open\"] must open every public host"
         );
 
         let Ok(allowed) = prepare_command_spec_runtime(

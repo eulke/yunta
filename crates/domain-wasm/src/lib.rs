@@ -84,7 +84,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                     name,
                     CommandSpec {
                         cmd: String::new(),
-                        network: Vec::new(),
+                        network: None,
                         secrets: Vec::new(),
                         repeatable: false,
                         flake_sensitive: false,
@@ -1271,7 +1271,7 @@ nodes:
             CommandName::parse("undeclared-cmd").unwrap(),
             CommandSpec {
                 cmd: "echo ok".to_string(),
-                network: Vec::new(),
+                network: None,
                 secrets: Vec::new(),
                 repeatable: false,
                 flake_sensitive: false,
@@ -1311,7 +1311,7 @@ nodes:
             CommandName::parse("undeclared-cmd").unwrap(),
             CommandSpec {
                 cmd: "echo ok".to_string(),
-                network: Vec::new(),
+                network: None,
                 secrets: Vec::new(),
                 repeatable: false,
                 flake_sensitive: false,

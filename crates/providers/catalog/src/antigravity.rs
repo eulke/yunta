@@ -1,6 +1,6 @@
 //! Antigravity ACP configuration and confinement profile.
 
-use crate::{CliProfile, PersonalSwitch, ProviderKind, SkillDelivery};
+use crate::{CliProfile, CommandEnv, PersonalSwitch, ProviderKind, SkillDelivery};
 
 const ID: &str = "antigravity";
 
@@ -27,6 +27,8 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     self_written: &[],
     skills: SkillDelivery::AcpAddDir,
     loopback_ipc: true,
+    // `zsh` is its shell on macOS, the one system where the home of the tools has another path.
+    command_env: if cfg!(target_os = "macos") { Some(CommandEnv::Zsh) } else { None },
     base_url: None,
     model_api: None,
     api_base_url: None,

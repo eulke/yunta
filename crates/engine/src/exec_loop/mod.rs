@@ -1293,7 +1293,7 @@ pub struct EngineRuntimeHandle {
         Mutex<
             BTreeMap<
                 (RunId, yunta_domain::id::EnvName),
-                yunta_sandbox::compose::ProvisionedEnvironment,
+                yunta_environments::ProvisionedEnvironment,
             >,
         >,
     >,

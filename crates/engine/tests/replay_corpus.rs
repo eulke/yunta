@@ -138,7 +138,7 @@ fn version_one_bundled_pack_workflows_remain_valid() {
             yunta_domain::id::CommandName::parse(cmd).unwrap(),
             yunta_domain::config::CommandSpec {
                 cmd: "true".to_string(),
-                network: Vec::new(),
+                network: None,
                 secrets: Vec::new(),
                 repeatable: true,
                 flake_sensitive: false,

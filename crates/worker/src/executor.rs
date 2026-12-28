@@ -10,6 +10,7 @@ use yunta_domain::cluster::{CheckpointArtifact, WorkerWorkSpec};
 use yunta_domain::config::{parse_config, ConfigScope};
 use yunta_domain::event::EventBody;
 use yunta_domain::id::{ByteSize, Digest, DurationSpec, RunId};
+use yunta_domain::protected::RULES_OF_A_RUN;
 use yunta_exec::command::{
     run_confined_command, CommandOutcome, ExecError, DEFAULT_COMMAND_TIMEOUT_SECS,
 };
@@ -338,6 +339,7 @@ pub async fn execute_claimed_run_with_steering(
             timeout,
             DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
             &redactor,
+            None,
         ) => Some(exec_res),
     };
     let interrupted_non_repeatable = interrupted_effect(work_spec, result.as_ref());
@@ -558,7 +560,7 @@ fn build_worker_confinement(
         }
     };
     let mut protected_set: BTreeSet<PathBuf> = BTreeSet::new();
-    for fixed in [".yunta", ".git", "AGENTS.md", "CLAUDE.md"] {
+    for fixed in RULES_OF_A_RUN {
         insert_protected(&mut protected_set, workspace_dir.join(fixed));
     }
     let mut mem_limit = ByteSize(DEFAULT_WORKER_MEMORY_BYTES);
@@ -653,6 +655,7 @@ fn build_worker_confinement(
         readable: Vec::new(),
         network: Network::None,
         sockets: Vec::new(),
+        system: Vec::new(),
         env_endpoints: Vec::new(),
         env,
         limits: ResourceLimits {
@@ -668,6 +671,7 @@ fn build_worker_confinement(
         replaceable: Vec::new(),
         session_dir: Some(session_tmp.to_path_buf()),
         cache_templates: None,
+        tools_home: None,
         marker_dir: worker_marker_dir,
         external: external_sandbox,
         helper_binary: None,
@@ -753,10 +757,9 @@ mod tests {
         assert_eq!(conf.limits.processes, Some(64));
         assert_eq!(conf.limits.wall, Some(DurationSpec(90)));
         assert_eq!(conf.limits.idle, Some(DurationSpec(30)));
-        assert!(conf.protected.contains(&ws.join(".yunta")));
-        assert!(conf.protected.contains(&ws.join(".git")));
-        assert!(conf.protected.contains(&ws.join("AGENTS.md")));
-        assert!(conf.protected.contains(&ws.join("CLAUDE.md")));
+        for fixed in RULES_OF_A_RUN {
+            assert!(conf.protected.contains(&ws.join(fixed)), "{fixed}");
+        }
         assert!(
             conf.protected
                 .iter()

@@ -5,7 +5,7 @@
 //! 1. Core and worker crates never depend on Surco or presentation crates;
 //!    `yunta-worker` never depends on `yunta-store`, `yunta-forge`, or `yunta-engine`.
 //! 2. Presentation crates never depend on execution/core runtime crates (`exec`,
-//!    `engine`, `store`, `providers`, `sandbox`, `workspace`, `forge`), except `yunta`
+//!    `engine`, `store`, `providers`, `sandbox`, `environments`, `workspace`, `forge`), except `yunta`
 //!    (composition root).
 //! 3. The domain and provider catalog never depend on async or I/O crates (`tokio`, `rusqlite`, `rustix`,
 //!    `reqwest`, `axum`, `sqlx`).
@@ -16,8 +16,8 @@
 //!    forbid unconditional native-only dependencies (`rusqlite`, `rustix`, `nix`, `libproc`,
 //!    `sysinfo`; optional or `cfg(unix)`-gated transport deps remain exempt).
 //! 7. `yunta` (the CLI binary) pulls `yunta-server` only under `cfg(unix)`; its Windows
-//!    dependency graph never includes `exec`, `engine`, `store`, `sandbox`, `providers`,
-//!    or `workspace`.
+//!    dependency graph never includes `exec`, `engine`, `store`, `sandbox`, `environments`,
+//!    `providers`, or `workspace`.
 //! 8. Native surface runtime bindings stay strictly inside their owning crates:
 //!    `gpui`, `gpui_platform`, `portable-pty`, `vt100`, `tray-icon`, and `tree-sitter*`
 //!    are permitted only in `yunta-desktop`; browser bindings (`wasm-bindgen`,
@@ -44,6 +44,7 @@ const CORE_CRATES: &[&str] = &[
     "yunta-contract",
     "yunta-store",
     "yunta-sandbox",
+    "yunta-environments",
     "yunta-providers",
     "yunta-workspace",
     "yunta-forge",
@@ -76,6 +77,7 @@ const RUNTIME_CORE_FORBIDDEN_IN_UI: &[&str] = &[
     "yunta-store",
     "yunta-providers",
     "yunta-sandbox",
+    "yunta-environments",
     "yunta-workspace",
     "yunta-forge",
 ];
@@ -119,6 +121,7 @@ const WINDOWS_FORBIDDEN_ENGINE_CRATES: &[&str] = &[
     "yunta-engine",
     "yunta-store",
     "yunta-sandbox",
+    "yunta-environments",
     "yunta-providers",
     "yunta-workspace",
     "yunta-server",

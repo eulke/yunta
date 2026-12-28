@@ -15,7 +15,11 @@ use yunta_domain::launch::SandboxBackend;
 use yunta_domain::launch::{CliHome, CredentialSource, ProviderIssue};
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
 use yunta_sandbox::ca_bundle::CaBundle;
-use yunta_sandbox::confinement::{Confinement, Network, ReplaceableFile, ResourceLimits};
+use yunta_sandbox::confinement::{
+    Confinement, Network, PinnedLoopbackEndpoint, ProxyEndpoint, ReplaceableFile, ResourceLimits,
+    WITHOUT_THE_PROXY,
+};
+use yunta_sandbox::tools_home::ToolsHome;
 
 use yunta_provider_catalog::ModelApi;
 
@@ -120,6 +124,7 @@ impl Machine {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: box_env,
             limits: ResourceLimits::default(),
@@ -129,6 +134,7 @@ impl Machine {
             readonly_file_overlays: Vec::new(),
             session_dir: Some(self.root.join("session")),
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
             external: false,
             helper_binary: None,
@@ -1440,6 +1446,120 @@ fn antigravity_switch_follows_the_person_arguments_and_hides_its_skills() {
     assert_eq!(person.trailing_args, vec!["--verbose"]);
 }
 
+/// A CLI that talks to itself over local ports stays off those where a person keeps services,
+/// whether one runs there now or not. A step that opened the ports for the servers of its tests
+/// keeps them, because the tests use the same ones.
+#[test]
+fn a_cli_with_local_ports_stays_off_the_services_of_the_person() {
+    let machine = Machine::new();
+    let config = Config::default();
+    let resolved = resolve(&machine, &config, "antigravity", |_| {});
+    let closed_ports = |opened_by_the_step: bool| {
+        let conversation = machine.root.join("conversation");
+        let mut confinement = machine.session_box(&[]);
+        confinement.loopback_ipc = opened_by_the_step;
+        confinement.pinned_loopback = vec![PinnedLoopbackEndpoint {
+            port: 8080,
+            socket_path: None,
+        }];
+        let site = LaunchSite {
+            confinement,
+            conversation_dir: &conversation,
+            run_token: None,
+        };
+        let launch = derive_launch(&resolved, site).unwrap();
+        launch.confinement.denied_loopback_ports
+    };
+    assert_eq!(closed_ports(true), [7311, 9000]);
+    let closed = closed_ports(false);
+    for (port, is_closed) in [(7311, true), (9000, true), (5432, true), (8080, false)] {
+        assert_eq!(closed.contains(&port), is_closed, "{port}");
+    }
+}
+
+/// The commands that an agent runs find the home of the tools, and its CLI keeps the person's,
+/// where its login and its conversations are. A CLI that nobody knows how to tell gets no such home,
+/// and its commands still reach the servers of the step without the proxy.
+/// Reached by: `crates/providers/catalog/src/**`, `crates/sandbox/src/tools_home.rs`
+#[test]
+fn only_the_commands_of_an_agent_find_the_home_of_the_tools() {
+    let machine = Machine::new();
+    machine.codex_login();
+    let home = machine.root.join("session/the agent's/home");
+    let mut corp = provider(None);
+    corp.acp = vec!["corp-agent".to_string()];
+    let config = config(vec![("corp", corp)]);
+    let launch = |provider: &str| {
+        let mut confinement = machine.session_box(&[]);
+        confinement.loopback_ipc = true;
+        confinement.network = Network::Proxy(ProxyEndpoint::LoopbackTcp {
+            port: 7000,
+            token: "token".to_string(),
+        });
+        confinement.tools_home = Some(ToolsHome {
+            path: home.clone(),
+            person: machine.host_paths.home.clone(),
+            shown: Vec::new(),
+            downloads: true,
+        });
+        let conversation = machine.root.join("conversation");
+        let site = LaunchSite {
+            confinement,
+            conversation_dir: &conversation,
+            run_token: None,
+        };
+        let resolved = resolve(&machine, &config, provider, |_| {});
+        let launch = derive_launch(&resolved, site).unwrap();
+        let theirs = machine.host_paths.home.to_str().unwrap();
+        assert_eq!(launch.confinement.env["HOME"], theirs, "{provider}");
+        launch
+    };
+
+    let said_by = |shell: &mut std::process::Command| {
+        let output = shell.env_remove("NO_PROXY").output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let expected = format!("{}|{WITHOUT_THE_PROXY}", home.display());
+
+    let claude = launch("claude");
+    let script = machine.root.join("session/commands-env.sh");
+    let named = &claude.confinement.env["CLAUDE_ENV_FILE"];
+    assert_eq!(Path::new(named), script);
+    assert!(claude.confinement.protected.contains(&script));
+    std::fs::write(&script, file_text(&claude, &script).unwrap()).unwrap();
+    let read_first = r#". "$0" && printf '%s|%s' "$HOME" "$NO_PROXY""#;
+    let mut sh = std::process::Command::new("/bin/sh");
+    assert_eq!(said_by(sh.args(["-c", read_first, named])), expected);
+
+    let codex = launch("codex");
+    let settings = codex.trailing_args.iter();
+    let named = settings
+        .filter(|arg| arg.starts_with("shell_environment_policy.set.HOME="))
+        .map(|arg| {
+            arg.parse::<toml::Table>().unwrap()["shell_environment_policy"]["set"]["HOME"].clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(named, [toml::Value::from(home.to_str().unwrap())]);
+
+    if cfg!(target_os = "macos") {
+        let agy = launch("antigravity");
+        let folder = machine.root.join("session/commands-zsh");
+        let named = &agy.confinement.env["ZDOTDIR"];
+        assert_eq!(Path::new(named), folder);
+        assert!(agy.confinement.protected.contains(&folder));
+        let script = folder.join(".zshenv");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&script, file_text(&agy, &script).unwrap()).unwrap();
+        let mut zsh = std::process::Command::new("/bin/zsh");
+        zsh.args(["-c", r#"printf '%s|%s' "$HOME" "$NO_PROXY""#]);
+        assert_eq!(said_by(zsh.env("ZDOTDIR", named)), expected);
+    }
+
+    let corp = launch("corp").confinement;
+    assert_eq!(corp.tools_home, None);
+    assert_eq!(corp.env["NO_PROXY"], WITHOUT_THE_PROXY);
+}
+
 /// Codex under `loads: run` gets a home built for the conversation: `config.toml` holds the file
 /// store and only the person's validated login-identity keys, its login file and lock link to the
 /// person's, and the sandbox opens only that login (replaceable, by its resolved path when the
@@ -2154,6 +2274,21 @@ fn a_dynamic_gateway_reaches_an_agent_through_its_base_url_env() {
         recorded.gateway.map(|g| g.redacted_for_remote().origin),
         Some("<redacted>".to_string())
     );
+}
+
+/// A receipt says that a box had something of the machine open. What it was stays on the machine.
+#[test]
+fn a_launch_records_that_its_box_uses_the_machine_and_not_what() {
+    let machine = Machine::new();
+    let mut config = Config::default();
+    let recorded =
+        |config: &Config| resolve(&machine, config, "claude", |_| {}).session_launch(&config.host);
+    assert!(!recorded(&config).summary().contains("system.allow"));
+
+    config.host.system.allow = vec!["/run/one.sock".to_string()];
+    let opened = recorded(&config);
+    assert!(opened.summary().contains("system.allow"));
+    assert!(!format!("{opened:?}").contains("one.sock"));
 }
 
 /// A sandbox that cannot let a rename land grants a replaced file as writable, and a launch that

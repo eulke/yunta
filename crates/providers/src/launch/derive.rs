@@ -8,8 +8,9 @@ use serde_json::Value;
 use yunta_domain::config::{KnownCli, LoadsPolicy};
 use yunta_domain::launch::SandboxBackend;
 use yunta_domain::launch::{CliHome, CredentialSource, ProviderIssue};
-use yunta_provider_catalog::{BaseUrlSetting, PersonalSwitch, UnkeptConversation};
+use yunta_provider_catalog::{BaseUrlSetting, CommandEnv, PersonalSwitch, UnkeptConversation};
 use yunta_sandbox::confinement::{canonicalize_best_effort, Confinement, ReplaceableFile};
+use yunta_sandbox::ports::SERVICE_PORTS;
 
 use super::{ResolvedProvider, ResolvedProviderGateway, StateAccess};
 use crate::claude::{
@@ -17,7 +18,8 @@ use crate::claude::{
     CLAUDE_GATEWAY_SETTINGS_FILENAME,
 };
 use crate::codex::{
-    append_codex_gateway_args, deterministic_codex_gateway_key, BUILTIN_CODEX_GATEWAY_KEY,
+    append_codex_gateway_args, deterministic_codex_gateway_key, format_codex_toml_override,
+    BUILTIN_CODEX_GATEWAY_KEY,
 };
 use crate::declaration::{ProviderDeclaration, ProviderKind, KEYCHAIN_PATHS};
 use crate::port::CodexGatewayOverride;
@@ -122,6 +124,12 @@ impl std::fmt::Debug for LaunchEntry {
     }
 }
 
+/// The script in the session directory with the variables of the agent's commands.
+const COMMANDS_ENV_FILENAME: &str = "commands-env.sh";
+
+/// The folder in the session directory where the `zsh` of the agent's commands finds that script.
+const COMMANDS_ZSH_FOLDER: &str = "commands-zsh";
+
 /// The leaf-glob characters a catalog login path may end in.
 const GLOB_CHARS: [char; 6] = ['*', '?', '[', ']', '{', '}'];
 
@@ -145,6 +153,11 @@ pub fn derive_launch(
     let cli = declaration.builtin;
     let host_paths = &resolved.host_paths;
     let mut confinement = site.confinement;
+    let command_env = cli.and_then(|cli| cli.profile().command_env);
+    if command_env.is_none() {
+        confinement.tools_home = confinement.tools_home.filter(|home| !home.stands_apart());
+    }
+    let for_commands = confinement.variables_of_commands();
     let mut files = Vec::new();
     let mut trailing_args = resolved.args.clone();
 
@@ -213,6 +226,7 @@ pub fn derive_launch(
     confinement
         .readable
         .extend(resolved.binary_readable.iter().cloned());
+    let only_for_the_cli = declaration.loopback_ipc && !confinement.loopback_ipc;
     confinement.loopback_ipc |= declaration.loopback_ipc;
     withhold_logins(resolved, &mut confinement);
 
@@ -243,6 +257,15 @@ pub fn derive_launch(
     confinement
         .denied_loopback_ports
         .clone_from(&resolved.denied_loopback_ports);
+    // A CLI that talks to itself through local ports stays off the services of the person, also of
+    // one that starts later. A step with `localhost` tests servers, which use the same ports.
+    if only_for_the_cli {
+        let pinned = &confinement.pinned_loopback;
+        let services = SERVICE_PORTS
+            .into_iter()
+            .filter(|port| pinned.iter().all(|gateway| gateway.port != *port));
+        confinement.denied_loopback_ports.extend(services);
+    }
 
     match declaration.kind {
         ProviderKind::Claude => {
@@ -275,6 +298,17 @@ pub fn derive_launch(
         }
     }
 
+    match command_env {
+        Some(way) => variables_for_commands(
+            way,
+            for_commands,
+            &mut confinement,
+            &mut files,
+            &mut trailing_args,
+        ),
+        None => confinement.env.extend(for_commands),
+    }
+
     Ok(ProviderLaunch {
         program: resolved.binary.launch_path.clone(),
         leading_args: declaration.default_args.clone(),
@@ -282,6 +316,53 @@ pub fn derive_launch(
         confinement,
         files,
     })
+}
+
+/// Gives `variables` to the commands that the CLI runs for its agent, and not to the CLI.
+fn variables_for_commands(
+    way: CommandEnv,
+    variables: BTreeMap<String, String>,
+    confinement: &mut Confinement,
+    files: &mut Vec<LaunchFile>,
+    trailing_args: &mut Vec<String>,
+) {
+    if variables.is_empty() {
+        return;
+    }
+    let (variable, named, script) = match (way, &confinement.session_dir) {
+        (CommandEnv::Setting(table), _) => {
+            for (name, value) in variables {
+                let setting = format_codex_toml_override(&format!("{table}.{name}"), value.into());
+                trailing_args.extend(["-c".to_string(), setting]);
+            }
+            return;
+        }
+        (_, None) => return,
+        (CommandEnv::Script(variable), Some(session_dir)) => {
+            let script = session_dir.join(COMMANDS_ENV_FILENAME);
+            (variable, script.clone(), script)
+        }
+        (CommandEnv::Zsh, Some(session_dir)) => {
+            let folder = session_dir.join(COMMANDS_ZSH_FOLDER);
+            let script = folder.join(".zshenv");
+            ("ZDOTDIR", folder, script)
+        }
+    };
+    let text = variables
+        .iter()
+        .map(|(name, value)| format!("export {name}='{}'\n", value.replace('\'', r"'\''")))
+        .collect();
+    confinement
+        .env
+        .insert(variable.to_string(), named.to_string_lossy().into_owned());
+    confinement.protected.push(named);
+    files.push(LaunchFile {
+        path: script,
+        entry: LaunchEntry::File {
+            text,
+            private: false,
+        },
+    });
 }
 
 /// The CLI's own home, granted in place: its state written (or read, for a launch that writes

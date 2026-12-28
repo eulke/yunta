@@ -79,14 +79,12 @@ async fn run_command() -> ExitCode {
         #[cfg(unix)]
         Some(Command::SandboxHelper {
             proxy_socket,
-            proxy_token,
             env_endpoints,
             loopback_forwards,
             command,
         }) => {
             return run_sandbox_helper_cmd(
                 proxy_socket.clone(),
-                proxy_token.clone(),
                 env_endpoints.clone(),
                 loopback_forwards.clone(),
                 command.clone(),
@@ -3094,24 +3092,27 @@ async fn run_session_bridge_cmd(path: PathBuf) -> ExitCode {
 
 #[cfg(unix)]
 async fn run_sandbox_helper_cmd(
-    sock: Option<PathBuf>,
-    tok: Option<String>,
+    proxy_socket: Option<PathBuf>,
     env_endpoints: Vec<String>,
     loopback_forwards: Vec<String>,
     command: Vec<String>,
 ) -> ExitCode {
-    let unavailable = ExitCode::from(yunta_sandbox::helper::HELPER_UNAVAILABLE);
+    use yunta_sandbox::helper::{HELPER_UNAVAILABLE, PROXY_TOKEN};
+    let unavailable = ExitCode::from(HELPER_UNAVAILABLE);
     let Some((program, child_args)) = command.split_first() else {
         eprintln!("yunta sandbox-helper: missing child program after `--`");
         return unavailable;
     };
-    let proxy = match (sock, tok) {
-        (Some(s), Some(t)) => Some((s, t)),
-        (None, None) => None,
-        _ => {
-            eprintln!("yunta sandbox-helper: `--proxy-socket` and `--proxy-token` must be paired");
-            return unavailable;
-        }
+    let proxy = match proxy_socket {
+        None => None,
+        Some(socket) => match std::env::var(PROXY_TOKEN) {
+            Ok(token) => Some((socket, token)),
+            // The error of a value that is not text holds the value.
+            Err(_) => {
+                eprintln!("yunta sandbox-helper: `--proxy-socket` needs `{PROXY_TOKEN}`");
+                return unavailable;
+            }
+        },
     };
     let mut parsed_envs = Vec::with_capacity(env_endpoints.len());
     for raw in &env_endpoints {
