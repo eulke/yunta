@@ -86,6 +86,10 @@ pub(crate) fn measure(root: &Path) -> Result<BTreeMap<String, usize>, String> {
         boundaries::command_new_outside_owner(root)?,
     );
     counts.insert(
+        "bridge_tool_outside_bridge".to_string(),
+        boundaries::bridge_tool_outside_bridge(root)?,
+    );
+    counts.insert(
         "http_client_outside_owner".to_string(),
         boundaries::http_client_outside_owner(root)?,
     );
