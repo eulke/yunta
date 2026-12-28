@@ -223,7 +223,7 @@ pub async fn start(
     start_with_clocks(config, bridge, api, monotonic, wall_secs).await
 }
 
-/// [`start`] with the time that `now_ms` tells, for the lock of a confirmation, the clicks that come
+/// [`start()`] with the time that `now_ms` tells, for the lock of a confirmation, the clicks that come
 /// twice and the age of a request.
 pub async fn start_with_clock(
     config: SlackBridgeConfig,

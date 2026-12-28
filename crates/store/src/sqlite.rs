@@ -962,8 +962,8 @@ impl SqliteStore {
         Ok(Some(appended))
     }
 
-    /// See [`crate::StoreBackend::link_account`]. The update that changes nothing is what makes
-    /// the statement answer with a row that was there.
+    /// See [`ControlStore::link_account`](crate::backend::ControlStore::link_account). The update that
+    /// changes nothing is what makes the statement answer with a row that was there.
     pub fn link_account(&self, link: &AccountLink) -> Result<String, StoreError> {
         let conn = self.lock()?;
         let subject = conn

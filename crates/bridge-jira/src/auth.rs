@@ -22,7 +22,7 @@ const RFC3986_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// Atlassian Connect JWT claims verified by [`verify_jira_jwt`].
+/// The claims of the JWT that Atlassian Connect sends with a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JiraJwtClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
